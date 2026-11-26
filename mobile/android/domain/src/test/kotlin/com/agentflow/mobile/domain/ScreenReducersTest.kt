@@ -239,5 +239,16 @@ class ScreenReducersTest {
             HomeContentState.Loaded(snapshot),
             HomeContentState.from(HomeUiState(activeHost = host, snapshot = snapshot, errorMessage = "stale")),
         )
+        assertEquals(
+            HomeContentState.AuthExpired("기기 인증이 만료됐습니다"),
+            HomeContentState.from(
+                HomeUiState(
+                    activeHost = host,
+                    snapshot = snapshot,
+                    errorMessage = "기기 인증이 만료됐습니다",
+                    authExpired = true,
+                ),
+            ),
+        )
     }
 }

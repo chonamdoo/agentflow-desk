@@ -56,6 +56,7 @@ import {
 } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { BotRoutingPanel } from "./bot-routing-panel";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import type { BotChatMessageRow, BotGenUiBlockRow, BotRunSummaryRow } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
@@ -224,7 +225,7 @@ export interface BotWorkspaceProps {
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
   { id: "overview", label: "설정" },
-  { id: "permissions", label: "승인 방식" },
+  { id: "permissions", label: "확인 기준" },
   { id: "history", label: "기록" },
 ];
 
@@ -271,7 +272,7 @@ function formatBotStatusKo(status: BotRosterItem["status"]): string {
     case "delegating":
       return "협업 중";
     case "paused":
-      return "일시 중지";
+      return "멈춤";
     default:
       return "대기";
   }
@@ -292,12 +293,12 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
   },
   {
     name: "pause",
-    description: "이 봇의 자동 실행을 일시 중지합니다",
+    description: "이 봇의 자동 실행을 멈춥니다",
     kind: "command",
   },
   {
     name: "resume",
-    description: "일시 중지된 봇을 다시 활성화합니다",
+    description: "멈춘 봇을 다시 켭니다",
     kind: "command",
   },
   {
@@ -344,31 +345,32 @@ interface AutonomyModeMeta {
 const AUTONOMY_MODE_MAP: Record<0 | 1 | 2 | 3, AutonomyModeMeta> = {
   0: {
     level: 0,
-    title: "매번 묻기",
-    short: "매번 묻기",
-    badge: "매번 묻기",
+    title: "매번 확인",
+    short: "매번 확인",
+    badge: "매번 확인",
     description: "외부 발송·변경 작업을 실행하기 전에 매번 확인합니다.",
   },
   1: {
     level: 1,
-    title: "자동 검토",
-    short: "자동 검토",
-    badge: "자동 검토",
+    title: "위험할 때만 확인",
+    short: "위험할 때만 확인",
+    badge: "위험할 때만 확인",
     description: "조회·조사·초안 작성은 바로 실행하고, 외부 전송과 변경만 확인합니다.",
   },
   2: {
     level: 2,
-    title: "묻지 않음",
-    short: "묻지 않음",
-    badge: "묻지 않음",
-    description: "허용된 범위의 작업을 확인 없이 자동으로 실행합니다.",
+    title: "바로 실행",
+    short: "바로 실행",
+    badge: "바로 실행",
+    description: "허용된 범위의 작업을 확인 없이 바로 실행합니다.",
   },
   3: {
     level: 3,
-    title: "묻지 않음 (위임 포함)",
-    short: "묻지 않음",
-    badge: "위임 포함",
-    description: "허용된 외부 발송과 프로젝트 위임까지 자동 실행합니다. 결제·삭제만 확인합니다.",
+    title: "바로 실행 (작업 맡기기 포함)",
+    short: "바로 실행",
+    badge: "작업 맡기기 포함",
+    description:
+      "허용된 외부 발송과 프로젝트 작업 맡기기까지 바로 실행합니다. 결제·삭제만 확인합니다.",
   },
 };
 
@@ -431,10 +433,10 @@ function mapRunStateMeta(state: string): {
     return { tone: "failed", glyph: "alert", label: "실패" };
   }
   if (normalized === "cancelled" || normalized === "aborted" || normalized === "estopped") {
-    return { tone: "failed", glyph: "cancelled", label: "취소됨" };
+    return { tone: "failed", glyph: "cancelled", label: "종료됨" };
   }
   if (normalized === "paused") {
-    return { tone: "refusal", glyph: "paused", label: "일시 중지" };
+    return { tone: "refusal", glyph: "paused", label: "멈춤" };
   }
   if (normalized === "waiting" || normalized === "needs_you" || normalized === "wall_wait") {
     return { tone: "needs", glyph: "needs", label: "확인 필요" };
@@ -1016,7 +1018,9 @@ export function BotWorkspace({
                         </span>
                       ) : null}
                     </div>
-                    <p className="truncate text-xs text-muted-foreground">{activeBot.role}</p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {sanitizeBotSummaryDisplay(activeBot.role)}
+                    </p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1050,7 +1054,7 @@ export function BotWorkspace({
                   data-testid="bot-thread-description"
                   className="break-keep border-t border-[var(--line,var(--border))] pt-2 text-xs leading-[1.55] text-muted-foreground"
                 >
-                  {activeBotPackCopy.summary}
+                  {sanitizeBotSummaryDisplay(activeBotPackCopy.summary)}
                 </p>
               ) : null}
             </div>
@@ -1094,7 +1098,9 @@ export function BotWorkspace({
                     <div className="font-semibold text-foreground">
                       첫 대화 제안: {proposal.title}
                     </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">{proposal.summaryKo}</p>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      {sanitizeBotSummaryDisplay(proposal.summaryKo)}
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -1105,7 +1111,7 @@ export function BotWorkspace({
                     }
                     className={AF_BTN_ACTION}
                   >
-                    일시 정지 예약 추가
+                    멈춤 상태로 예약 추가
                   </button>
                 </div>
               );
@@ -1125,10 +1131,10 @@ export function BotWorkspace({
                   </span>
                   <span className="font-semibold text-foreground">
                     {activeBot.autonomyLevel === 0
-                      ? "매번 묻기 모드로 시작했습니다"
+                      ? "매번 확인 모드로 시작했습니다"
                       : activeBot.status === "paused"
-                        ? "봇이 일시 중지 상태입니다"
-                        : "일시 중지된 예약이 있습니다"}
+                        ? "이 봇이 멈춤 상태입니다"
+                        : "멈춤 상태인 예약이 있습니다"}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1140,7 +1146,7 @@ export function BotWorkspace({
                       onClick={() => onAutonomyChange(activeBot.botId, 1)}
                       className={AF_BTN_ACTION}
                     >
-                      자동 검토 켜기
+                      위험할 때만 확인 켜기
                     </button>
                   ) : null}
                   <button
@@ -1152,7 +1158,7 @@ export function BotWorkspace({
                     }}
                     className={AF_BTN_SECONDARY}
                   >
-                    승인 방식
+                    확인 기준
                   </button>
                   {activeBot.routines.length > 0 ? (
                     <button
@@ -1180,7 +1186,7 @@ export function BotWorkspace({
                       }
                       className={AF_BTN_SECONDARY}
                     >
-                      {activeBot.status === "paused" ? "다시 시작" : "일시 중지"}
+                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
                     </button>
                   ) : null}
                 </div>
@@ -1484,7 +1490,7 @@ export function BotWorkspace({
                             ) : null}
                           </div>
                           <div className="text-[13px] leading-relaxed text-foreground">
-                            <Markdown>{msg.content}</Markdown>
+                            <Markdown>{sanitizeBotSummaryDisplay(msg.content)}</Markdown>
                           </div>
                           {toolEvents.length > 0 ? (
                             <details
@@ -1504,7 +1510,7 @@ export function BotWorkspace({
                                     <span>{ev.status}</span>
                                     {ev.summary ? (
                                       <span className="truncate text-muted-foreground">
-                                        {ev.summary}
+                                        {sanitizeBotSummaryDisplay(ev.summary)}
                                       </span>
                                     ) : null}
                                   </div>
@@ -1556,7 +1562,7 @@ export function BotWorkspace({
                                 </div>
                                 {run.summary ? (
                                   <div className="text-[13px] leading-relaxed text-foreground">
-                                    <Markdown>{run.summary}</Markdown>
+                                    <Markdown>{sanitizeBotSummaryDisplay(run.summary)}</Markdown>
                                   </div>
                                 ) : (
                                   <p className="text-[11.5px] text-muted-foreground">
@@ -1692,11 +1698,11 @@ export function BotWorkspace({
                 </div>
                 {estopActive ? (
                   <ToneBadge tone="failed" glyph="lock">
-                    긴급 정지됨
+                    전체 봇 멈춤
                   </ToneBadge>
                 ) : activeBot.status === "paused" ? (
                   <ToneBadge tone="refusal" glyph="paused">
-                    일시 중지됨
+                    멈춤
                   </ToneBadge>
                 ) : null}
               </div>
@@ -1786,7 +1792,7 @@ export function BotWorkspace({
                     disabled={runPromptInputDisabled}
                     placeholder={
                       activeBot.status === "paused"
-                        ? "봇이 일시 중지되었습니다. /resume 으로 다시 활성화할 수 있습니다."
+                        ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
                         : "메시지를 입력하세요… (Enter 전송 · Shift+Enter 줄바꿈 · / 스킬)"
                     }
                     className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
@@ -1832,9 +1838,11 @@ export function BotWorkspace({
                 </div>
                 <div className="flex flex-wrap gap-3 text-[11px] text-muted-foreground">
                   <span>상태: {formatBotStatusKo(activeBot.status)}</span>
-                  <span>승인 방식: {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].title}</span>
+                  <span>확인 기준: {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].title}</span>
                   <span>최근 대화: {botRuns.length}건</span>
-                  {botRuns[0]?.summary ? <span>최근 요약: {botRuns[0].summary}</span> : null}
+                  {botRuns[0]?.summary ? (
+                    <span>최근 요약: {sanitizeBotSummaryDisplay(botRuns[0].summary)}</span>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -1970,8 +1978,8 @@ export function BotWorkspace({
                   <span>외부 입력 감지 · 승인 상한 제한됨</span>
                 </p>
                 <p className="mt-1 text-foreground/80">
-                  외부 입력 또는 반복 한계 감지로 그룹 대화가 중단되었습니다. 모든 외부 발송과
-                  프로젝트 위임은 실행 전 반드시 확인합니다.
+                  외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과
+                  프로젝트 작업 맡기기는 실행 전 반드시 확인합니다.
                 </p>
               </div>
             ) : null}
@@ -1993,7 +2001,7 @@ export function BotWorkspace({
                       <dd className="font-mono text-foreground">
                         {cond.id === "duplicate_edge" &&
                         activeRoom.activeChainStatus === "halted_loop"
-                          ? "중단됨"
+                          ? "종료됨"
                           : cond.limit}
                       </dd>
                     </div>
@@ -2113,7 +2121,7 @@ export function BotWorkspace({
                       </div>
                     ) : null}
                     <div className="truncate text-[11.5px] text-muted-foreground">
-                      역할: {activeBot.role}
+                      역할: {sanitizeBotSummaryDisplay(activeBot.role)}
                     </div>
                   </div>
                 </div>
@@ -2127,7 +2135,7 @@ export function BotWorkspace({
                       {t("bots.workspace.descriptionLabel")}
                     </p>
                     <p className="break-keep text-[11.5px] leading-[1.55] text-foreground/90">
-                      {activeBotPackCopy.summary}
+                      {sanitizeBotSummaryDisplay(activeBotPackCopy.summary)}
                     </p>
                   </div>
                 ) : null}
@@ -2135,12 +2143,12 @@ export function BotWorkspace({
                 <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
                   <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                     <StatusGlyph kind="shield" className="size-3.5" />
-                    <span>모델 · 스킬 · 승인</span>
+                    <span>모델 · 스킬 · 확인</span>
                   </p>
                   <dl className="kv text-[11px]">
                     <dt className="font-semibold text-muted-foreground">상태</dt>
                     <dd className="text-foreground">{formatBotStatusKo(activeBot.status)}</dd>
-                    <dt className="font-semibold text-muted-foreground">승인 방식</dt>
+                    <dt className="font-semibold text-muted-foreground">확인 기준</dt>
                     <dd className="text-foreground">
                       {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].title}
                     </dd>
@@ -2352,7 +2360,7 @@ export function BotWorkspace({
                         }
                         className={AF_BTN_SECONDARY}
                       >
-                        {activeBot.status === "paused" ? "다시 시작" : "일시 중지"}
+                        {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
                       </button>
                     ) : null}
                     {onDeleteBot ? (
@@ -2362,7 +2370,7 @@ export function BotWorkspace({
                         onClick={() => onDeleteBot(activeBot.botId)}
                         className={AF_BTN_DANGER}
                       >
-                        봇 보관
+                        봇 숨기기
                       </button>
                     ) : null}
                   </div>
@@ -2447,7 +2455,7 @@ export function BotWorkspace({
                 {activeBot.guards.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
                     <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                      작업 보호 규칙
+                      안전 규칙
                     </p>
                     <ul className="flex flex-col gap-1.5">
                       {activeBot.guards.map((g) => (
@@ -2487,7 +2495,7 @@ export function BotWorkspace({
                 ) : null}
 
                 <p className="px-1 text-[10.5px] text-muted-foreground">
-                  승인 방식 변경은 이 컴퓨터 로컬에서만 적용되며, 결제·삭제 작업은 항상 다시
+                  확인 기준 변경은 이 컴퓨터 로컬에서만 적용되며, 결제·삭제 작업은 항상 다시
                   확인합니다.
                 </p>
               </div>
@@ -2523,7 +2531,9 @@ export function BotWorkspace({
                               </ToneBadge>
                             </div>
                             {run.summary ? (
-                              <p className="text-[11px] text-muted-foreground">{run.summary}</p>
+                              <p className="text-[11px] text-muted-foreground">
+                                {sanitizeBotSummaryDisplay(run.summary)}
+                              </p>
                             ) : null}
                           </li>
                         );

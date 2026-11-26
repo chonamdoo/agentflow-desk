@@ -395,15 +395,11 @@ export function AfCardRow({
               disabled={busy}
               data-testid="af-action-pause"
               onClick={() =>
-                void executeAf(
-                  "pause",
-                  { project: projectId, run: card.run },
-                  "작업을 일시정지했습니다.",
-                )
+                void executeAf("pause", { project: projectId, run: card.run }, "작업을 멈췄습니다.")
               }
             >
               <Pause className="mr-1 size-3" />
-              일시정지
+              멈춤
             </Button>
           )}
 
@@ -417,12 +413,12 @@ export function AfCardRow({
               void executeAf(
                 "resume",
                 { project: projectId, run: card.run },
-                "작업을 재개했습니다.",
+                "작업을 다시 켰습니다.",
               )
             }
           >
             <Play className="mr-1 size-3" />
-            재개
+            다시 켜기
           </Button>
         )}
 
@@ -435,10 +431,10 @@ export function AfCardRow({
               variant="destructive"
               disabled={cancelBusy}
               data-testid="af-action-abort"
-              onClick={() => void executeAf(abort.op, abort.body, "작업 취소를 요청했습니다.")}
+              onClick={() => void executeAf(abort.op, abort.body, "작업 끝내기를 요청했습니다.")}
             >
               <XCircle className="mr-1 size-3" />
-              취소
+              작업 끝내기
             </Button>
           )}
 

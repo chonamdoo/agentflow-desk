@@ -129,7 +129,7 @@ public struct BoardView: View {
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
             }
             .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
+            .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
         }
         .padding(.top, AgentFlowSpace.u2)
     }

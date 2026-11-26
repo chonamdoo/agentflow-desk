@@ -8,12 +8,16 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
@@ -118,6 +122,23 @@ fun AgentFlowAppShell(
         }
     }
     val speak = rememberSpeaker()
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, homeViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> homeViewModel.setForeground(true)
+                Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
+                else -> Unit
+            }
+        }
+        homeViewModel.setForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            homeViewModel.setForeground(false)
+        }
+    }
 
     val snapshot = homeState.snapshot
     LaunchedEffect(snapshot) {
@@ -269,7 +290,8 @@ fun AgentFlowAppShell(
                     EvidenceListScreen(
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
-                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        authExpired = homeState.authExpired,
+                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
@@ -288,7 +310,8 @@ fun AgentFlowAppShell(
                         bots = threadBots,
                         rooms = rooms,
                         connected = connected,
-                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        authExpired = homeState.authExpired,
+                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenBot = { push(AppDestination.BotThread(it.botId)) },
@@ -353,6 +376,15 @@ fun AgentFlowAppShell(
                 entry<AppDestination.BotThread> { key ->
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
                     LaunchedEffect(bot?.botId, bot?.activeRunId) { bot?.let(botLiveViewModel::attach) }
+                    DisposableEffect(lifecycle, bot?.botId) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_START) {
+                                botLiveViewModel.reconnectIfDisconnected()
+                            }
+                        }
+                        lifecycle.addObserver(observer)
+                        onDispose { lifecycle.removeObserver(observer) }
+                    }
                     val finished = botLiveState.streamState.lastOutcome
                     LaunchedEffect(finished) {
                         if (finished != null && prefs.readAloud) {

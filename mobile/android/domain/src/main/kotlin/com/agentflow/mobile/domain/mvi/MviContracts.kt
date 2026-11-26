@@ -39,12 +39,13 @@ data class HomeUiState(
     val activeHost: HostProfile? = null,
     val vpnState: VpnTransportState = VpnTransportState(),
     val errorMessage: String? = null,
+    val authExpired: Boolean = false,
 )
 
 sealed interface HomeUiIntent {
     data object Refresh : HomeUiIntent
     data class SnapshotLoaded(val snapshot: DeskSnapshot) : HomeUiIntent
-    data class LoadFailed(val message: String) : HomeUiIntent
+    data class LoadFailed(val message: String, val authExpired: Boolean = false) : HomeUiIntent
     data class HostChanged(val host: HostProfile?, val vpn: VpnTransportState) : HomeUiIntent
     data class OpenBotLive(val botId: String) : HomeUiIntent
     data class SelectFilter(val filter: BoardFilter) : HomeUiIntent
@@ -61,13 +62,17 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
         when (intent) {
             HomeUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
             is HomeUiIntent.SnapshotLoaded -> Reduction(
-                state.copy(isLoading = false, snapshot = intent.snapshot, errorMessage = null),
+                state.copy(isLoading = false, snapshot = intent.snapshot, errorMessage = null, authExpired = false),
             )
             is HomeUiIntent.LoadFailed -> Reduction(
-                state.copy(isLoading = false, errorMessage = intent.message),
+                state.copy(isLoading = false, errorMessage = intent.message, authExpired = intent.authExpired),
             )
             is HomeUiIntent.HostChanged -> Reduction(
-                state.copy(activeHost = intent.host, vpnState = intent.vpn),
+                state.copy(
+                    activeHost = intent.host,
+                    vpnState = intent.vpn,
+                    authExpired = if (intent.host != state.activeHost) false else state.authExpired,
+                ),
             )
             is HomeUiIntent.OpenBotLive -> Reduction(state, listOf(HomeUiEffect.NavigateToBotLive(intent.botId)))
             is HomeUiIntent.SelectFilter -> Reduction(state.copy(filter = intent.filter))
@@ -131,7 +136,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                 if (intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion) {
                     Reduction(
                         state,
-                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 항상 허용 승격이 금지되어 있습니다", isRefusal = true)),
+                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 자동 실행 불가 (매번 확인 필수)", isRefusal = true)),
                     )
                 } else {
                     Reduction(

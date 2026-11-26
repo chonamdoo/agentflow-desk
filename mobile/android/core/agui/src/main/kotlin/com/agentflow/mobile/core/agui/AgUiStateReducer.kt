@@ -1,5 +1,12 @@
 package com.agentflow.mobile.core.agui
 
+import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -11,6 +18,7 @@ enum class AgUiConnectionStatus {
     FAILED,
 }
 
+@Immutable
 data class AgUiTextMessage(
     val messageId: String,
     val role: AgUiRole,
@@ -19,6 +27,7 @@ data class AgUiTextMessage(
     val updatedAt: Long,
 )
 
+@Immutable
 data class AgUiToolCall(
     val toolCallId: String,
     val toolCallName: String,
@@ -29,6 +38,7 @@ data class AgUiToolCall(
     val updatedAt: Long = 0L,
 )
 
+@Immutable
 data class AgUiActivity(
     val messageId: String,
     val activityType: String,
@@ -36,12 +46,14 @@ data class AgUiActivity(
     val updatedAt: Long,
 )
 
+@Immutable
 data class AgUiCustomRecord(
     val name: String,
     val value: JsonElement,
     val timestamp: Long,
 )
 
+@Immutable
 data class AgUiStreamState(
     val connectionStatus: AgUiConnectionStatus = AgUiConnectionStatus.IDLE,
     val threadId: String? = null,
@@ -50,13 +62,13 @@ data class AgUiStreamState(
     val lastOutcome: AgUiRunOutcome? = null,
     val activeInterrupt: AgUiInterrupt? = null,
     val lastError: String? = null,
-    val activeSteps: List<String> = emptyList(),
-    val completedSteps: List<String> = emptyList(),
-    val messages: List<AgUiTextMessage> = emptyList(),
-    val toolCalls: List<AgUiToolCall> = emptyList(),
+    val activeSteps: ImmutableList<String> = persistentListOf(),
+    val completedSteps: ImmutableList<String> = persistentListOf(),
+    val messages: ImmutableList<AgUiTextMessage> = persistentListOf(),
+    val toolCalls: ImmutableList<AgUiToolCall> = persistentListOf(),
     val sharedState: JsonObject = JsonObject(emptyMap()),
-    val activities: Map<String, AgUiActivity> = emptyMap(),
-    val customEvents: List<AgUiCustomRecord> = emptyList(),
+    val activities: ImmutableMap<String, AgUiActivity> = persistentMapOf(),
+    val customEvents: ImmutableList<AgUiCustomRecord> = persistentListOf(),
     val lastEventTimestamp: Long = 0L,
 )
 
@@ -94,7 +106,7 @@ object AgUiStateReducer {
                 val updatedActive = if (event.stepName in state.activeSteps) {
                     state.activeSteps
                 } else {
-                    state.activeSteps + event.stepName
+                    (state.activeSteps + event.stepName).toImmutableList()
                 }
                 state.copy(
                     threadId = event.threadId,
@@ -107,8 +119,8 @@ object AgUiStateReducer {
             is AgUiEvent.StepFinished -> state.copy(
                 threadId = event.threadId,
                 activeRunId = event.runId,
-                activeSteps = state.activeSteps.filterNot { it == event.stepName },
-                completedSteps = state.completedSteps + event.stepName,
+                activeSteps = state.activeSteps.filterNot { it == event.stepName }.toImmutableList(),
+                completedSteps = (state.completedSteps + event.stepName).toImmutableList(),
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -122,9 +134,9 @@ object AgUiStateReducer {
                     updatedAt = event.timestamp,
                 )
                 val updated = if (existing >= 0) {
-                    state.messages.toMutableList().apply { this[existing] = message }
+                    state.messages.toMutableList().apply { this[existing] = message }.toImmutableList()
                 } else {
-                    state.messages + message
+                    (state.messages + message).toImmutableList()
                 }
                 state.copy(messages = updated, lastEventTimestamp = event.timestamp)
             }
@@ -138,15 +150,15 @@ object AgUiStateReducer {
                             content = prev.content + event.delta,
                             updatedAt = event.timestamp,
                         )
-                    }
+                    }.toImmutableList()
                 } else {
-                    state.messages + AgUiTextMessage(
+                    (state.messages + AgUiTextMessage(
                         messageId = event.messageId,
                         role = AgUiRole.ASSISTANT,
                         content = event.delta,
                         completed = false,
                         updatedAt = event.timestamp,
-                    )
+                    )).toImmutableList()
                 }
                 state.copy(messages = updated, lastEventTimestamp = event.timestamp)
             }
@@ -157,7 +169,7 @@ object AgUiStateReducer {
                     state.messages.toMutableList().apply {
                         val prev = this[existing]
                         this[existing] = prev.copy(completed = true, updatedAt = event.timestamp)
-                    }
+                    }.toImmutableList()
                 } else {
                     state.messages
                 }
@@ -173,9 +185,9 @@ object AgUiStateReducer {
                 )
                 val existing = state.toolCalls.indexOfFirst { it.toolCallId == event.toolCallId }
                 val updated = if (existing >= 0) {
-                    state.toolCalls.toMutableList().apply { this[existing] = call }
+                    state.toolCalls.toMutableList().apply { this[existing] = call }.toImmutableList()
                 } else {
-                    state.toolCalls + call
+                    (state.toolCalls + call).toImmutableList()
                 }
                 state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
             }
@@ -189,14 +201,14 @@ object AgUiStateReducer {
                             argsBuffer = prev.argsBuffer + event.delta,
                             updatedAt = event.timestamp,
                         )
-                    }
+                    }.toImmutableList()
                 } else {
-                    state.toolCalls + AgUiToolCall(
+                    (state.toolCalls + AgUiToolCall(
                         toolCallId = event.toolCallId,
                         toolCallName = "unknown",
                         argsBuffer = event.delta,
                         updatedAt = event.timestamp,
-                    )
+                    )).toImmutableList()
                 }
                 state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
             }
@@ -207,7 +219,7 @@ object AgUiStateReducer {
                     state.toolCalls.toMutableList().apply {
                         val prev = this[existing]
                         this[existing] = prev.copy(completed = true, updatedAt = event.timestamp)
-                    }
+                    }.toImmutableList()
                 } else {
                     state.toolCalls
                 }
@@ -224,21 +236,25 @@ object AgUiStateReducer {
                             resultContent = event.content,
                             updatedAt = event.timestamp,
                         )
-                    }
+                    }.toImmutableList()
                 } else {
-                    state.toolCalls + AgUiToolCall(
+                    (state.toolCalls + AgUiToolCall(
                         toolCallId = event.toolCallId,
                         toolCallName = "tool",
                         completed = true,
                         resultContent = event.content,
                         updatedAt = event.timestamp,
-                    )
+                    )).toImmutableList()
                 }
                 state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
             }
 
             is AgUiEvent.StateSnapshot -> state.copy(
                 sharedState = event.snapshot,
+                activities = persistentMapOf(),
+                activeInterrupt = null,
+                activeSteps = persistentListOf(),
+                lastError = null,
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -272,7 +288,7 @@ object AgUiStateReducer {
                     updatedAt = event.timestamp,
                 )
                 state.copy(
-                    activities = updatedActivities,
+                    activities = updatedActivities.toImmutableMap(),
                     lastEventTimestamp = event.timestamp,
                 )
             }
@@ -296,17 +312,17 @@ object AgUiStateReducer {
                     updatedAt = event.timestamp,
                 )
                 state.copy(
-                    activities = updatedActivities,
+                    activities = updatedActivities.toImmutableMap(),
                     lastEventTimestamp = event.timestamp,
                 )
             }
 
             is AgUiEvent.Custom -> state.copy(
-                customEvents = state.customEvents + AgUiCustomRecord(
+                customEvents = (state.customEvents + AgUiCustomRecord(
                     name = event.name,
                     value = event.value,
                     timestamp = event.timestamp,
-                ),
+                )).toImmutableList(),
                 lastEventTimestamp = event.timestamp,
             )
         }

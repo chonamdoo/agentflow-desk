@@ -34,9 +34,12 @@ import com.agentflow.mobile.domain.repository.BiometricChallenge
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
 import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.EstopRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -264,7 +267,7 @@ class DomainUseCasesAndReducersTest {
         signerResult = Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다"))
         val cancelled = toggle.release(releaseStepOneConfirmed = true, prompt = "p", reason = "r")
         assertTrue(cancelled.isFailure)
-        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 정지를 유지"))
+        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 봇 멈춤을 유지"))
         assertNull(releasedWith)
 
         signerResult = Result.success("c2ln")
@@ -348,5 +351,38 @@ class DomainUseCasesAndReducersTest {
         assertEquals("", clearedComposer.input)
         assertNull(clearedComposer.errorMessage)
         assertEquals(listOf("m1", "m2", "m3"), appended.chatMessages.map { it.messageId })
+    }
+
+    @Test
+    fun connectManualIncludesPortInProfileIdSoDifferentPortsDoNotCollide() = runTest {
+        val saved = LinkedHashMap<String, HostProfile>()
+        val fakeRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow<List<HostProfile>>(emptyList())
+            override val activeProfile = MutableStateFlow<HostProfile?>(null)
+            override val vpnState = MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
+                saved[profile.id] = profile
+                profiles.value = saved.values.toList()
+                activeProfile.value = profile
+            }
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = saved[profileId]
+            override suspend fun removeProfile(profileId: String) { saved.remove(profileId) }
+            override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+            override suspend fun activeBearerToken(): String? = null
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+        }
+
+        val useCase = ConnectRemoteHostUseCase(fakeRepo)
+        val first = useCase.connectManual("Desk A", "127.0.0.1:4317", "tok_1").getOrThrow()
+        val second = useCase.connectManual("Desk B", "127.0.0.1:4318", "tok_2").getOrThrow()
+        val ipv6 = useCase.connectManual("Desk IPv6", "[::1]:4317", "tok_3").getOrThrow()
+
+        assertEquals("host-127-0-0-1-4317", first.id)
+        assertEquals("host-127-0-0-1-4318", second.id)
+        assertEquals("host---1-4317", ipv6.id)
+        assertEquals(3, saved.size)
     }
 }

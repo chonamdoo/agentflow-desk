@@ -105,6 +105,18 @@ fun BriefingScreen(
                     )
                 }
             }
+            is HomeContentState.AuthExpired -> {
+                item {
+                    EmptyStateCard(
+                        title = "다시 연결이 필요합니다",
+                        body = contentState.message,
+                        actionLabel = "기기 다시 연결",
+                        onAction = onOpenPairing,
+                        secondaryActionLabel = "다시 시도",
+                        onSecondaryAction = onRetry,
+                    )
+                }
+            }
             is HomeContentState.Unreachable -> {
                 item {
                     EmptyStateCard(

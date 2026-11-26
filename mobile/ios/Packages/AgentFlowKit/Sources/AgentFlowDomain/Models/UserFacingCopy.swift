@@ -18,9 +18,9 @@ public enum ApprovalMode: String, CaseIterable, Codable, Sendable, Equatable, Ha
 
     public var labelKo: String {
         switch self {
-        case .askEveryTime: return "매번 묻기"
-        case .autoReview: return "자동 검토"
-        case .doNotAsk: return "묻지 않음"
+        case .askEveryTime: return "매번 확인"
+        case .autoReview: return "위험할 때만 확인"
+        case .doNotAsk: return "바로 실행"
         }
     }
 }
@@ -37,7 +37,7 @@ public enum UserFacingCopy {
     public static let awaitingVerificationLabel = "변경 검증 대기"
     public static let openReportLabel = "보고서 열기"
     public static let needsConfirmationLabel = "확인 필요"
-    public static let diagnosticsSectionTitle = "진단"
+    public static let diagnosticsSectionTitle = "문제 해결 정보"
 
     public static func botRoleLabelKo(_ rawRole: String) -> String {
         switch rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -63,7 +63,7 @@ public enum UserFacingCopy {
         case "active", "running":
             return "진행 중"
         case "paused":
-            return "일시정지"
+            return "멈춤"
         case "idle":
             return "대기 중"
         case "closed", "archived":

@@ -24,6 +24,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -42,16 +43,18 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         }
         return runCatching {
             val snapRes = apiService.getSnapshot()
-            val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
-            val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
-            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
-
+            if (snapRes.code() == 401) {
+                throw UnauthorizedSessionException()
+            }
             if (!snapRes.isSuccessful) {
                 throw IllegalStateException("스냅샷 조회 실패 (HTTP ${snapRes.code()})")
             }
             val snapBody = snapRes.body()
                 ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
+            val botsRes = runCatching { apiService.getBots() }.getOrNull()
+            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
+            val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
+            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
             val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
             val approvals = approvalsRes?.body()?.approvals.orEmpty()
                 .filter { it.status == "pending" }
@@ -310,7 +313,7 @@ class EstopRepositoryImpl @Inject constructor(
         if (response.isSuccessful && body != null) {
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
         } else {
-            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 요청 실패"))
+            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 요청 실패"))
         }
     }
 
@@ -319,7 +322,7 @@ class EstopRepositoryImpl @Inject constructor(
         val response = apiService.requestEstopReleaseChallenge()
         val body = response.body()?.takeIf { response.isSuccessful && it.biometricChallengeId.isNotBlank() }
         body?.let { BiometricChallenge(it.biometricChallengeId, it.signingPayload) } ?: throw IllegalStateException(
-            estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 해제 확인을 받지 못했습니다"),
+            estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 확인을 받지 못했습니다"),
         )
     }
 
@@ -338,24 +341,24 @@ class EstopRepositoryImpl @Inject constructor(
             // The host's answer is the only proof: it reports estop=false once it actually released.
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
         } else {
-            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 해제 요청 실패"))
+            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 요청 실패"))
         }
     }
 
     private fun requireHost() {
         if (hostRepository.activeProfile.value == null) {
-            throw IllegalStateException("연결된 Desk 호스트가 없어 전체 정지 상태를 변경할 수 없습니다")
+            throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
         }
     }
 
     private fun estopFailure(httpCode: Int, code: String?, fallback: String): String = when (code) {
-        "estop_not_active" -> "전체 정지가 이미 해제돼 있습니다 ($code)"
+        "estop_not_active" -> "전체 봇 멈춤이 이미 해제돼 있습니다 ($code)"
         "release_challenge_mobile_only" -> "거부 — 해제는 페어링된 모바일 기기에서만 할 수 있습니다 ($code)"
-        "biometric_verification_required", "biometric_required" -> "거부 — 서명이 확인되지 않아 정지를 유지합니다 ($code)"
+        "biometric_verification_required", "biometric_required" -> "거부 — 서명이 확인되지 않아 멈춤을 유지합니다 ($code)"
         "biometric_key_missing" -> "거부 — 이 기기에 지문 인증 키가 등록돼 있지 않습니다. 설정에서 등록하세요 ($code)"
-        "release_challenge_required" -> "거부 — 서버가 준 해제 확인이 없어 정지를 유지합니다 ($code)"
+        "release_challenge_required" -> "거부 — 서버가 준 해제 확인이 없어 멈춤을 유지합니다 ($code)"
         "release_challenge_invalid" -> "거부 — 해제 확인이 만료됐거나 이미 쓰였습니다. 처음부터 다시 하세요 ($code)"
-        "desktop_owner_required" -> "거부 — 전체 정지 해제는 데스크톱 소유자 권한이 필요합니다 ($code)"
+        "desktop_owner_required" -> "거부 — 전체 봇 멈춤 해제는 데스크톱 소유자 권한이 필요합니다 ($code)"
         "mobile_readonly", "mobile_scope_denied" -> "거부 (읽기 전용 모바일 세션 · $code)"
         else -> if (httpCode == 403) "거부 ($fallback · HTTP 403)" else "$fallback (HTTP $httpCode)"
     }

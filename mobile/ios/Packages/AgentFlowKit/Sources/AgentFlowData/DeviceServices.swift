@@ -92,7 +92,7 @@ public actor ApprovalAlertService {
         case .publish: return "게시"
         case .credential: return "시크릿"
         case .shell: return "셸"
-        case .afDelegate: return "af 위임"
+        case .afDelegate: return "작업 맡기기"
         default: return actionClass.rawValue
         }
     }

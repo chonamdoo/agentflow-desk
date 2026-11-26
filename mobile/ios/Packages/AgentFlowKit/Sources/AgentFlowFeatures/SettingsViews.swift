@@ -56,7 +56,7 @@ public struct SettingsView: View {
 
     private static let desktopOnly: [(name: String, icon: String)] = [
         ("프로바이더와 모델", "bubble.left.and.bubble.right"),
-        ("승인 방식 기본값", "shield"),
+        ("확인 기준 기본값", "shield"),
         ("이미지 생성", "paintbrush"),
         ("네트워크 접근", "qrcode"),
         ("개발 설정", "gearshape"),
@@ -289,14 +289,14 @@ public struct CapabilitiesView: View {
                 Text("모바일은 데스크톱을 그대로 옮긴 것이 아니라 승인과 검토만 하는 원격 화면입니다.")
                     .font(AgentFlowFont.body).foregroundStyle(palette.fg2)
                 section("Face ID가 붙으면 열림", allowed: true, [
-                    ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 정지 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
+                    ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 봇 멈춤 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
                 ], palette: palette)
                 section("Face ID 없이도 됨", allowed: true, [
                     ("외부 전송 · 범위 밖에 쓰기", "승인"), ("산출물 검수 서명", "승인"), ("작업 조회 · 머지/승인 실행", "허용")
                 ], palette: palette)
                 section("영구 금지", allowed: false, [
                     ("인계 받기", "데스크톱 전용"), ("비밀 키 원문 보기", "차단"), ("원시 백업 내보내기", "차단"),
-                    ("승인 방식 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
+                    ("확인 기준 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
                 ], palette: palette)
             }
             .padding(AgentFlowSpace.u4)

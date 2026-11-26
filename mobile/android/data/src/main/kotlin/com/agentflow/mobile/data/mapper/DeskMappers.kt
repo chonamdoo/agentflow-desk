@@ -194,7 +194,7 @@ object DeskMappers {
                 cards += BoardCard(
                     id = "card:${project.id}:${card.key}",
                     title = card.title?.takeIf { it.isNotBlank() } ?: card.key,
-                    meta = listOfNotNull(project.id, card.provider, card.refused?.let { "보류됨" }).joinToString(" · "),
+                    meta = listOfNotNull(project.id, card.provider, card.refused?.let { "잠김" }).joinToString(" · "),
                     cardState = mapCardState(card.cardState),
                     waitingKind = WaitingKind.NONE,
                     source = "작업",

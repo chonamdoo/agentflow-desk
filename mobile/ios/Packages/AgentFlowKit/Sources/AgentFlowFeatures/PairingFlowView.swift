@@ -295,7 +295,7 @@ public struct PairingFlowView: View {
             ("인계 받기", "데스크톱 로컬 전용"),
             ("비밀 키 원문 보기", "차단"),
             ("원시 백업 내보내기", "차단"),
-            ("승인 방식·안전 규칙 편집", "금지")
+            ("확인 기준·안전 규칙 편집", "금지")
         ])
         Button("이 권한으로 연결") { connection.send(.scopeAccepted) }
             .buttonStyle(AchromaticPrimaryButtonStyle())
@@ -332,7 +332,7 @@ public struct PairingFlowView: View {
             permissionCard(
                 title: "Face ID",
                 badge: "필수",
-                detail: "결제와 영구 삭제 승인, 전체 정지 해제에 쓰입니다.",
+                detail: "결제와 영구 삭제 승인, 전체 봇 멈춤 해제에 쓰입니다.",
                 done: state.biometricRegistered,
                 actionTitle: "Face ID 등록",
                 action: onRegisterBiometrics,

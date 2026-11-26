@@ -62,7 +62,7 @@ class GenUiRepositoryImpl @Inject constructor(
         "block_not_found" -> "이 폼은 더 이상 열려 있지 않습니다 ($code)"
         "block_not_form" -> "보낼 수 있는 폼이 아닙니다 ($code)"
         "invalid_values" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
-        "E_ESTOP" -> "전체 정지 중이라 보낼 수 없습니다 ($code)"
+        "E_ESTOP" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
         else -> if (code != null) "보내지 못했습니다 (HTTP $httpCode · $code)" else "보내지 못했습니다 (HTTP $httpCode)"
     }
 }
@@ -296,7 +296,7 @@ class BotChatRepositoryImpl @Inject constructor(
 
     private fun chatFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly" -> "거부 — 보기만 권한으로는 봇에 메시지를 보낼 수 없습니다"
-        "E_ESTOP" -> "전체 정지 중이라 메시지를 보낼 수 없습니다"
+        "E_ESTOP" -> "전체 봇 멈춤 중이라 메시지를 보낼 수 없습니다"
         "bot_not_found" -> "이 봇을 찾을 수 없습니다"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
