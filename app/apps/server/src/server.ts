@@ -31,6 +31,12 @@ import {
 } from "./bots/runtime/bot-live-run";
 import { createHttpTextBotModelExecutor } from "./bots/runtime/http-text-executor";
 import { publishOneShotDelta } from "./bots/runtime/one-shot-delta-bus";
+import { ConnectorStore } from "./channels/connector-store";
+import { ConnectorSupervisor } from "./channels/connector-supervisor";
+import { ChannelInboundRouter } from "./channels/inbound-router";
+import { ChannelPairingStore } from "./channels/pairing-store";
+import { ConnectorRuntimeGate } from "./channels/runtime-gate";
+import { ConnectorOAuthFlowManager } from "./connectors/oauth-flow";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -539,6 +545,26 @@ async function startServerWithLock(
     appQaSha: opts.qa?.appQaSha,
     log,
   });
+  const channelPairingStore =
+    opts.channelPairingStore ??
+    new ChannelPairingStore({ filePath: join(paths.home, "channel-pairings.json") });
+  const connectorRuntimeGate = new ConnectorRuntimeGate({ db: database.client });
+  const connectorStore = new ConnectorStore(database.client);
+  const channelInboundRouter = new ChannelInboundRouter({
+    runtimeGate: connectorRuntimeGate,
+    pairingStore: channelPairingStore,
+    connectorStore,
+    gateway: opts.channelGateway,
+    triggerPipeline: botPlatform.triggerPipeline,
+  });
+  const connectorSupervisor = new ConnectorSupervisor({
+    store: connectorStore,
+    vault: botPlatform.connectorVault,
+    runtimeGate: connectorRuntimeGate,
+    inboundRouter: channelInboundRouter,
+    log,
+  });
+  const connectorOAuthManager = new ConnectorOAuthFlowManager();
   await qaRunner.reconcileOnStartup();
   const api = createApi({
     services,
@@ -557,10 +583,15 @@ async function startServerWithLock(
     isInboxReady: af.isInboxReady,
     startedAt,
     network: { network, tailscale, sessionCookie, tokenCookie, token: opts.token },
-    channelPairingStore: opts.channelPairingStore,
+    channelPairingStore,
     channelGateway: opts.channelGateway,
     deliverChannelPairingCode: opts.deliverChannelPairingCode,
     webhookIngress: opts.webhookIngress,
+    connectorStore,
+    connectorVault: botPlatform.connectorVault,
+    connectorSupervisor,
+    connectorRuntimeGate,
+    connectorOAuthManager,
     serverPort: () => port,
     log,
     shutdown: ({ stopRunner }) => {
@@ -709,6 +740,9 @@ async function startServerWithLock(
   const runner = await startHomeRunner({ serverOpts: opts, builtin, paths, runners, log });
 
   void services.afRuntime?.start(afStarted);
+  void connectorSupervisor.start().catch((error: unknown) => {
+    log(`connector supervisor start failed: ${String(error)}`);
+  });
 
   // Sessions in containers from before this start continue there, through new links.
   if (isAfdeskFeatureEnabled(flags, "dockerBackend")) void sandboxes.reattach();
@@ -732,6 +766,8 @@ async function startServerWithLock(
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      connectorSupervisor.stop();
+      connectorOAuthManager.dispose();
       botRunDriver.stop();
       botPlatform.subscriptions.abortAll("server_shutdown");
       try {

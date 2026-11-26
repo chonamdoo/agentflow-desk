@@ -57,6 +57,7 @@ import {
 } from "../../extensions";
 import { isExtensionNegotiatedValue } from "../../extensions/capability-gate";
 import type { McpExtensionMethodHandler } from "../../mcp/registry";
+import { ConnectorSecretVault, isConnectorVaultRef } from "../../security/connector-vault";
 import type { PinnedHttpTransport } from "../../security/pinned-https-stream";
 import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
 import { evaluateTestTamperGate } from "../../security/test-tamper-gate";
@@ -2988,6 +2989,7 @@ export interface BotPlatformWiring {
   readonly mediaSlotLedger: MediaSlotLedger;
   readonly mediaRegistry: MediaAdapterRegistry;
   readonly mediaJobPoller?: MediaJobPollerPort;
+  readonly connectorVault: ConnectorSecretVault;
   readonly nativeSkillServerIds: ReadonlySet<string>;
   readonly mcpExtensionDispatcher: McpExtensionMethodHandler;
   readonly promoteAndActivateStagedSkill: (input: {
@@ -3060,6 +3062,10 @@ export function createBotPlatformWiring(opts: {
   readonly onExtensionLog?: (record: McpLogRedactedRecord) => void;
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
+  const connectorVault = new ConnectorSecretVault({
+    homeDir: opts.homeDir,
+    secretStore: opts.secrets,
+  });
   const jail = createProcessJailSpawnPort({ vault: ports.vault, homeDir: opts.homeDir });
   const workflowRunner = createProductionWorkflowRunner({
     db: opts.db,
@@ -3366,43 +3372,56 @@ export function createBotPlatformWiring(opts: {
     });
     return discovered;
   };
-  const extractMcpConnectorEndpoint = (row: {
+  const extractMcpConnectorEndpoint = async (row: {
     readonly connector_id: string;
     readonly vault_ref: string | null;
-  }): BotPlatformMcpEndpointInput | null => {
+  }): Promise<BotPlatformMcpEndpointInput | null> => {
     const connectorId = row.connector_id.trim();
     if (!connectorId || connectorId === "desk") return null;
     if (row.vault_ref) {
-      const blob = ports.vault.get(row.vault_ref);
-      if (blob) {
+      let parsed: Record<string, unknown> | null = null;
+      if (isConnectorVaultRef(row.vault_ref)) {
         try {
-          const parsed = JSON.parse(blob.bytes.toString("utf8")) as Record<string, unknown>;
-          const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
-          if (/^https?:\/\//i.test(rawUrl)) {
-            const rawHeaders = parsed.headers;
-            const headers: Record<string, string> = {};
-            if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
-              for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
-                if (typeof v === "string") headers[k] = v;
-              }
-            }
-            const serverId =
-              typeof parsed.serverId === "string" && parsed.serverId.trim().length > 0
-                ? parsed.serverId.trim()
-                : connectorId;
-            return {
-              serverId,
-              url: rawUrl,
-              ...(Object.keys(headers).length > 0 ? { headers } : {}),
-              ...(typeof parsed.protocolVersion === "string"
-                ? { protocolVersion: parsed.protocolVersion as McpProtocolVersion }
-                : {}),
-            };
-          }
+          parsed = await connectorVault.getJson<Record<string, unknown>>(row.vault_ref);
         } catch (err) {
           console.warn(
-            `Invalid MCP connector vault payload for '${connectorId}': ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to unseal MCP connector vault payload for '${connectorId}': ${err instanceof Error ? err.message : String(err)}`,
           );
+        }
+      } else {
+        const blob = ports.vault.get(row.vault_ref);
+        if (blob) {
+          try {
+            parsed = JSON.parse(blob.bytes.toString("utf8")) as Record<string, unknown>;
+          } catch (err) {
+            console.warn(
+              `Invalid MCP connector vault payload for '${connectorId}': ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+      if (parsed) {
+        const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+        if (/^https?:\/\//i.test(rawUrl)) {
+          const rawHeaders = parsed.headers;
+          const headers: Record<string, string> = {};
+          if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
+            for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+              if (typeof v === "string") headers[k] = v;
+            }
+          }
+          const serverId =
+            typeof parsed.serverId === "string" && parsed.serverId.trim().length > 0
+              ? parsed.serverId.trim()
+              : connectorId;
+          return {
+            serverId,
+            url: rawUrl,
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            ...(typeof parsed.protocolVersion === "string"
+              ? { protocolVersion: parsed.protocolVersion as McpProtocolVersion }
+              : {}),
+          };
         }
       }
     }
@@ -3446,7 +3465,7 @@ export function createBotPlatformWiring(opts: {
     const seen = new Set<string>();
     const endpoints: BotPlatformMcpEndpointInput[] = [];
     for (const row of rows) {
-      const endpoint = extractMcpConnectorEndpoint(row);
+      const endpoint = await extractMcpConnectorEndpoint(row);
       if (!endpoint || seen.has(endpoint.serverId)) continue;
       seen.add(endpoint.serverId);
       endpoints.push(endpoint);
@@ -4338,6 +4357,7 @@ export function createBotPlatformWiring(opts: {
     mediaSlotLedger,
     mediaRegistry,
     ...(mediaJobPoller ? { mediaJobPoller } : {}),
+    connectorVault,
     nativeSkillServerIds: mcpNativeSkillServerIds,
     mcpExtensionDispatcher,
     promoteAndActivateStagedSkill,

@@ -1,0 +1,769 @@
+use std::sync::Arc;
+
+use desk_protocol::{
+    ConnectorGateState, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
+    ExternalConnectorStatus, HostMode, McpConnectorSummary, UnifiedConnectorsResponse,
+};
+use gpui::{
+    Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb,
+    rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    status_pill, top_highlight_hairline,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorSectionGroup {
+    Messenger,
+    EmailSocial,
+}
+
+#[derive(Clone)]
+pub struct ConnectionsPaneCallbacks {
+    pub on_refresh: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_wizard: Arc<dyn Fn(Option<ExternalConnectorKind>) + Send + Sync>,
+    pub on_test_connector: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_sync_connector: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_delete_connector: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+pub struct ConnectionsPane {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub connectors: Vec<ExternalConnectorStatus>,
+    pub mcp_connectors: Vec<McpConnectorSummary>,
+    pub gate: ConnectorGateState,
+    pub host_mode: HostMode,
+    pub estop_active: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub error_message: Option<String>,
+    pub status_banner: Option<String>,
+    scroll: ScrollHandle,
+    callbacks: ConnectionsPaneCallbacks,
+}
+
+impl Focusable for ConnectionsPane {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+pub fn connector_kind_group(kind: ExternalConnectorKind) -> ConnectorSectionGroup {
+    match kind {
+        ExternalConnectorKind::Slack
+        | ExternalConnectorKind::Telegram
+        | ExternalConnectorKind::Discord
+        | ExternalConnectorKind::Whatsapp => ConnectorSectionGroup::Messenger,
+        ExternalConnectorKind::Gmail
+        | ExternalConnectorKind::ImapSmtp
+        | ExternalConnectorKind::X
+        | ExternalConnectorKind::Threads
+        | ExternalConnectorKind::Linkedin => ConnectorSectionGroup::EmailSocial,
+    }
+}
+
+pub fn connector_kind_label(kind: ExternalConnectorKind) -> &'static str {
+    match kind {
+        ExternalConnectorKind::Slack => "Slack",
+        ExternalConnectorKind::Telegram => "Telegram",
+        ExternalConnectorKind::Discord => "Discord",
+        ExternalConnectorKind::Whatsapp => "WhatsApp",
+        ExternalConnectorKind::Gmail => "Gmail",
+        ExternalConnectorKind::ImapSmtp => "IMAP / SMTP",
+        ExternalConnectorKind::X => "X",
+        ExternalConnectorKind::Threads => "Threads",
+        ExternalConnectorKind::Linkedin => "LinkedIn",
+    }
+}
+
+pub fn transport_mode_label(mode: ConnectorTransportMode) -> &'static str {
+    mode.korean_badge()
+}
+
+pub fn connector_state_badge(state: ExternalConnectorState) -> (&'static str, StatusTone) {
+    match state {
+        ExternalConnectorState::Connected => ("연결됨", StatusTone::Done),
+        ExternalConnectorState::Reconnecting => ("다시 연결 중", StatusTone::Needs),
+        ExternalConnectorState::Paused => ("일시 중지", StatusTone::Refusal),
+        ExternalConnectorState::Error => ("오류", StatusTone::Failed),
+        ExternalConnectorState::Disconnected => ("미연결", StatusTone::Refusal),
+    }
+}
+
+pub fn is_connector_gate_blocked(
+    gate: &ConnectorGateState,
+    host_mode: HostMode,
+    estop_active: bool,
+) -> bool {
+    gate.blocked || estop_active || gate.estop || host_mode != HostMode::Normal
+}
+
+pub fn gate_block_reason(
+    gate: &ConnectorGateState,
+    host_mode: HostMode,
+    estop_active: bool,
+) -> Option<String> {
+    if !is_connector_gate_blocked(gate, host_mode, estop_active) {
+        return None;
+    }
+    if estop_active || gate.estop {
+        return Some(
+            "비상 중지(E-Stop)가 켜져 있어 외부 연결 수정·동기화·발송이 모두 잠겼습니다."
+                .to_string(),
+        );
+    }
+    if host_mode != HostMode::Normal || !gate.host_mode.is_empty() && gate.host_mode != "normal" {
+        return Some(
+            "호스트 안전 잠금(boot-hold) 상태에서는 외부 연결 작업이 차단됩니다."
+                .to_string(),
+        );
+    }
+    Some(
+        gate.code
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|c| format!("보안 게이트({c})에 의해 연결 작업이 잠겼습니다."))
+            .unwrap_or_else(|| "보안 게이트에 의해 연결 작업이 잠겼습니다.".to_string()),
+    )
+}
+
+impl ConnectionsPane {
+    pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            connectors: Vec::new(),
+            mcp_connectors: Vec::new(),
+            gate: ConnectorGateState::default(),
+            host_mode: HostMode::Normal,
+            estop_active: false,
+            loading: false,
+            busy: false,
+            error_message: None,
+            status_banner: None,
+            scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn apply_response(&mut self, resp: UnifiedConnectorsResponse, cx: &mut Context<Self>) {
+        self.connectors = resp.connectors;
+        self.mcp_connectors = resp.mcp_connectors;
+        self.gate = resp.gate;
+        self.loading = false;
+        self.busy = false;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    pub fn set_runtime_safety(
+        &mut self,
+        host_mode: HostMode,
+        estop_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_mode = host_mode;
+        self.estop_active = estop_active;
+        cx.notify();
+    }
+
+    fn render_gate_banner(
+        &self,
+        palette: &'static ThemePalette,
+    ) -> Option<gpui::Div> {
+        let reason = gate_block_reason(&self.gate, self.host_mode, self.estop_active)?;
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        Some(
+            div()
+                .w_full()
+                .max_w(px(860.0))
+                .relative()
+                .overflow_hidden()
+                .rounded(px(radius::XL))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(top_highlight_hairline(palette, false))
+                .child(icon_svg(IconName::Shield, 15.0, Hsla::from(danger_fg)))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(danger_fg)
+                                .child("외부 채널 연결이 안전 잠금 상태입니다"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(reason),
+                        ),
+                ),
+        )
+    }
+
+    fn render_connector_card(
+        &self,
+        ix: usize,
+        item: &ExternalConnectorStatus,
+        gate_blocked: bool,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let (state_label, state_tone) = connector_state_badge(item.state);
+        let controls_enabled = !gate_blocked && !self.busy;
+        let on_test = self.callbacks.on_test_connector.clone();
+        let on_sync = self.callbacks.on_sync_connector.clone();
+        let on_delete = self.callbacks.on_delete_connector.clone();
+        let on_reconfigure = self.callbacks.on_open_wizard.clone();
+        let id_test = item.id.clone();
+        let id_sync = item.id.clone();
+        let id_delete = item.id.clone();
+        let kind = item.kind;
+        let can_sync = matches!(
+            item.kind,
+            ExternalConnectorKind::Gmail | ExternalConnectorKind::ImapSmtp
+        );
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut meta_parts = vec![transport_mode_label(item.transport_mode).to_string()];
+        if let Some(acct) = item.account_label.as_deref().filter(|s| !s.is_empty()) {
+            meta_parts.push(acct.to_string());
+        }
+        if let Some(fp) = item.credential_fingerprint.as_deref().filter(|s| !s.is_empty()) {
+            meta_parts.push(format!("키 #{fp}"));
+        }
+        if item.bound_bot_count > 0 {
+            meta_parts.push(format!("연결 봇 {}개", item.bound_bot_count));
+        }
+
+        let mut card = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .px(px(16.0))
+            .py(px(13.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(format!(
+                                                "{} · {}",
+                                                connector_kind_label(item.kind),
+                                                item.label
+                                            )),
+                                    )
+                                    .child(status_pill(palette, "●", state_label, state_tone)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(meta_parts.join(" · ")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(can_sync, |row| {
+                                row.child(render_action_pill(
+                                    SharedString::from(format!("conn-sync-{ix}")),
+                                    "동기화",
+                                    controls_enabled,
+                                    palette,
+                                    move || on_sync(id_sync.clone()),
+                                ))
+                            })
+                            .child(render_action_pill(
+                                SharedString::from(format!("conn-test-{ix}")),
+                                "연결 확인",
+                                controls_enabled,
+                                palette,
+                                move || on_test(id_test.clone()),
+                            ))
+                            .child(render_action_pill(
+                                SharedString::from(format!("conn-edit-{ix}")),
+                                "재설정",
+                                controls_enabled,
+                                palette,
+                                move || on_reconfigure(Some(kind)),
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("conn-del-{ix}")))
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(danger_fg)
+                                    .when(controls_enabled, |d| {
+                                        d.cursor_pointer()
+                                            .on_click(move |_, _, _| on_delete(id_delete.clone()))
+                                    })
+                                    .when(!controls_enabled, |d| d.opacity(0.45))
+                                    .child("해제"),
+                            ),
+                    ),
+            );
+
+        if let Some(err) = item.last_error.as_deref().filter(|s| !s.is_empty()) {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .text_color(danger_fg)
+                    .child(format!("최근 오류: {err}")),
+            );
+        }
+
+        card
+    }
+
+    fn render_section(
+        &self,
+        title: &'static str,
+        subtitle: &'static str,
+        items: &[&ExternalConnectorStatus],
+        default_kind: ExternalConnectorKind,
+        gate_blocked: bool,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let on_add = self.callbacks.on_open_wizard.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
+        let mut section = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("conn-add-{title}")))
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .shadow(palette.lift_1())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .when(!gate_blocked && !self.busy, |d| {
+                                d.cursor_pointer()
+                                    .on_click(move |_, _, _| on_add(Some(default_kind)))
+                            })
+                            .child("+ 연결하기"),
+                    ),
+            );
+
+        if items.is_empty() {
+            section = section.child(
+                div()
+                    .w_full()
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("연결된 계정이 없습니다. 상단 '+ 연결하기'를 눌러 인바운드 포트 없이 안전하게 연결하세요."),
+            );
+        } else {
+            for (ix, item) in items.iter().enumerate() {
+                section = section.child(self.render_connector_card(ix, item, gate_blocked, palette));
+            }
+        }
+        section
+    }
+}
+
+fn render_action_pill(
+    id: SharedString,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg2))
+        .when(enabled, |d| {
+            d.cursor_pointer().on_click(move |_, _, _| on_click())
+        })
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(label)
+}
+
+impl Render for ConnectionsPane {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let gate_blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
+        let on_refresh = self.callbacks.on_refresh.clone();
+        let on_open_wizard = self.callbacks.on_open_wizard.clone();
+
+        let messenger_items: Vec<&ExternalConnectorStatus> = self
+            .connectors
+            .iter()
+            .filter(|c| connector_kind_group(c.kind) == ConnectorSectionGroup::Messenger)
+            .collect();
+        let email_social_items: Vec<&ExternalConnectorStatus> = self
+            .connectors
+            .iter()
+            .filter(|c| connector_kind_group(c.kind) == ConnectorSectionGroup::EmailSocial)
+            .collect();
+
+        let header = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("연결 · 채널"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.fg3))
+                            .child("메신저·이메일·소셜 계정을 아웃바운드 전용 연결로 안전하게 관리합니다. 외부 발송은 항상 소유자 미리보기 승인 후에만 실행됩니다."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(render_action_pill(
+                        SharedString::from("connections-refresh"),
+                        "새로고침",
+                        !self.loading,
+                        palette,
+                        move || on_refresh(),
+                    ))
+                    .child(
+                        div()
+                            .id("connections-new-wizard")
+                            .px(px(13.0))
+                            .py(px(7.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .shadow(palette.lift_1())
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .when(!gate_blocked && !self.busy, |d| {
+                                d.cursor_pointer().on_click(move |_, _, _| on_open_wizard(None))
+                            })
+                            .child("새 채널 연결"),
+                    ),
+            );
+
+        let mut scroll = div()
+            .id("connections-pane-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(px(24.0))
+            .py(px(22.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(18.0))
+            .child(header);
+
+        if let Some(banner) = self.render_gate_banner(palette) {
+            scroll = scroll.child(banner);
+        }
+
+        if let Some(err) = self.error_message.as_deref() {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(radius::LG))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(12.0))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
+
+        if let Some(msg) = self.status_banner.as_deref() {
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.active_border())
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.fg))
+                    .child(msg.to_string()),
+            );
+        }
+
+        scroll = scroll
+            .child(self.render_section(
+                "메신저 채널",
+                "인바운드 포트 없이 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
+                &messenger_items,
+                ExternalConnectorKind::Slack,
+                gate_blocked,
+                palette,
+            ))
+            .child(self.render_section(
+                "이메일 · 소셜",
+                "Gmail OAuth · IMAP/SMTP TLS · X · Threads · LinkedIn 연동 및 발송 미리보기 승인 게이트.",
+                &email_social_items,
+                ExternalConnectorKind::Gmail,
+                gate_blocked,
+                palette,
+            ));
+
+        let mut mcp_box = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("앱 커넥터 (MCP)"),
+            );
+        if self.mcp_connectors.is_empty() {
+            mcp_box = mcp_box.child(
+                div()
+                    .w_full()
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("봇별 MCP 커넥터가 아직 연결되지 않았습니다. 비밀 헤더는 금고에 암호화되어 보관됩니다."),
+            );
+        } else {
+            for mcp in &self.mcp_connectors {
+                mcp_box = mcp_box.child(
+                    div()
+                        .w_full()
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!(
+                                            "{}{}",
+                                            mcp.connector_id,
+                                            if mcp.verified_read_only { " (읽기 전용)" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!(
+                                            "봇 {} · {}",
+                                            mcp.bot_id,
+                                            if mcp.has_vault_ref { "금고 키 연결됨" } else { "헤더 없음" }
+                                        )),
+                                ),
+                        )
+                        .child(status_pill(palette, "🔒", "금고 보호됨", StatusTone::Done)),
+                );
+            }
+        }
+        scroll = scroll.child(mcp_box);
+
+        div()
+            .id("connections-pane-root")
+            .track_focus(&self.focus_handle)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(palette.bg))
+            .child(scroll)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_messengers_separately_from_email_and_social() {
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::Slack),
+            ConnectorSectionGroup::Messenger
+        );
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::Telegram),
+            ConnectorSectionGroup::Messenger
+        );
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::Discord),
+            ConnectorSectionGroup::Messenger
+        );
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::Gmail),
+            ConnectorSectionGroup::EmailSocial
+        );
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::ImapSmtp),
+            ConnectorSectionGroup::EmailSocial
+        );
+        assert_eq!(
+            connector_kind_group(ExternalConnectorKind::X),
+            ConnectorSectionGroup::EmailSocial
+        );
+    }
+
+    #[test]
+    fn gate_blocks_when_boot_hold_or_estop_active() {
+        let normal = ConnectorGateState {
+            blocked: false,
+            host_mode: "normal".to_string(),
+            estop: false,
+            code: None,
+        };
+        assert!(!is_connector_gate_blocked(&normal, HostMode::Normal, false));
+        assert!(is_connector_gate_blocked(&normal, HostMode::BootHold, false));
+        assert!(is_connector_gate_blocked(&normal, HostMode::Normal, true));
+        let msg = gate_block_reason(&normal, HostMode::BootHold, false).expect("reason");
+        assert!(msg.contains("boot-hold"));
+    }
+}

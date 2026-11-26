@@ -375,6 +375,13 @@ const routeTree = rootRoute.addChildren([
     botsRoute,
     botDetailRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
+    createRoute({
+      getParentRoute: () => shell,
+      path: "/settings/connections",
+      beforeLoad: () => {
+        throw redirect({ to: "/channels" });
+      },
+    }),
   ]),
   createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage }),
   factoryViewRoute,

@@ -62,6 +62,7 @@ import {
   createComputerSseResponse,
 } from "../bots-computer-stream";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
+import { ConnectorSecretVault } from "../security/connector-vault";
 import { assertDestinationAllowed } from "../security/ssrf-policy";
 
 export type BotsP45ActorKind = "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -2090,16 +2091,29 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
           400,
         );
       }
-      const configPayload = JSON.stringify({
+      const configPayloadObj = {
         serverId: connectorId,
         url,
         ...(headers ? { headers } : {}),
         ...(protocolVersion ? { protocolVersion } : {}),
-      });
-      const vaultPut = botPlatform.ports.vault.put(Buffer.from(configPayload, "utf8"));
-      const storedVaultRef = vaultPut.vaultRef.startsWith("vault:")
-        ? vaultPut.vaultRef
-        : `vault:${vaultPut.vaultRef}`;
+      };
+      const configPayload = JSON.stringify(configPayloadObj);
+      const connectorVault =
+        botPlatform.connectorVault ??
+        (deps.homeDir ? new ConnectorSecretVault({ homeDir: deps.homeDir }) : undefined);
+      let storedVaultRef: string;
+      if (connectorVault) {
+        const sealed = await connectorVault.putJson(
+          `mcp.${botId}.${connectorId}`,
+          configPayloadObj,
+        );
+        storedVaultRef = sealed.vaultRef;
+      } else {
+        const vaultPut = botPlatform.ports.vault.put(Buffer.from(configPayload, "utf8"));
+        storedVaultRef = vaultPut.vaultRef.startsWith("vault:")
+          ? vaultPut.vaultRef
+          : `vault:${vaultPut.vaultRef}`;
+      }
       const manifestSha =
         parsed.data.toolManifestSha256 ??
         createHash("sha256").update(configPayload, "utf8").digest("hex");

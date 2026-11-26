@@ -26,6 +26,8 @@ import {
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { BotConnectorBindings } from "../channels/bot-connector-bindings";
+import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
 import {
   orderSuggestions,
   type Suggestion,
@@ -524,6 +526,7 @@ export function BotWorkspace({
     readonly kind: "status" | "skills";
     readonly botId: string;
   } | null>(null);
+  const [availableConnectors, setAvailableConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
     boardSnapshot
@@ -728,6 +731,18 @@ export function BotWorkspace({
       controller.abort();
     };
   }, [selectedView, activeBotId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchUnifiedConnectors(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted && Array.isArray(res.connectors)) {
+          setAvailableConnectors(res.connectors);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
 
   const slashTrigger = useMemo(() => {
     const detected = detectTrigger(runPrompt, runPromptCaret);
@@ -1016,7 +1031,12 @@ export function BotWorkspace({
                 className="mt-4 flex w-full flex-col gap-2.5 text-left"
               >
                 {needsYouCards.map((card) => (
-                  <BotCardView key={card.cardId} card={card} onDispatchTicket={onDispatchTicket} />
+                  <BotCardView
+                    key={card.cardId}
+                    card={card}
+                    gateBlocked={estopActive}
+                    onDispatchTicket={onDispatchTicket}
+                  />
                 ))}
               </div>
             ) : null}
@@ -1716,6 +1736,7 @@ export function BotWorkspace({
                     <BotCardView
                       key={card.cardId}
                       card={card}
+                      gateBlocked={estopActive}
                       onDispatchTicket={onDispatchTicket}
                     />
                   ))}
@@ -2217,6 +2238,8 @@ export function BotWorkspace({
                     <dd className="text-foreground">{availableBotSkills.length}개 사용 가능</dd>
                   </dl>
                 </div>
+
+                <BotConnectorBindings botId={activeBot.botId} connectors={availableConnectors} />
 
                 <details
                   open={routinesDisclosureOpen}

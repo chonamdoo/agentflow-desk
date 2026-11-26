@@ -119,6 +119,7 @@ pub struct InboxPane {
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
     pub busy_item_id: Option<String>,
+    pub gate_blocked: bool,
     scroll_handle: UniformListScrollHandle,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
@@ -140,6 +141,7 @@ impl InboxPane {
             selected_item_id: None,
             error_message: None,
             busy_item_id: None,
+            gate_blocked: false,
             scroll_handle: UniformListScrollHandle::new(),
             on_decide,
             on_dismiss,
@@ -506,8 +508,8 @@ fn render_inbox_detail(
 ) -> impl IntoElement {
     let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
-    let can_decide = item.can_approve_deny() && !is_busy;
-    let can_dismiss = item.can_dismiss() && !is_busy;
+    let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
+    let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let prio_spec = priority_badge_spec(&item.priority);
     let (action_bg, action_fg) = primary_action_style(palette, true);
@@ -861,8 +863,8 @@ fn render_inbox_row(
     let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
     let is_selected = pane.selected_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
-    let can_decide = item.can_approve_deny() && !is_busy;
-    let can_dismiss = item.can_dismiss() && !is_busy;
+    let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
+    let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 
     let kind_spec = inbox_kind_spec(&item.kind);

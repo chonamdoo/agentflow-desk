@@ -6,14 +6,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
-    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
-    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
-    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
-    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
-    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
-    parse_af_abort_outcome,
+    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotApprovalCard,
+    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotPatchRequest, BotRunSummary,
+    BotSummary, ConnectionState, CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig,
+    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
+    ExternalConnectorStatus, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item,
+    ItemStatus, OAuthCompleteRequest, OAuthStartRequest, OAuthStartResponse,
+    OutboundSendPreviewInput, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform,
+    QaRequest, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SendExecuteRequest,
+    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    UnifiedConnectorsResponse, UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph,
+    WhenBusy, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -91,6 +94,18 @@ pub enum BackendMsg {
     NavigateHome,
     NavigateConfirm,
     NavigateSettings,
+    NavigateConnections,
+    OpenConnectWizard(Option<ExternalConnectorKind>),
+    CloseConnectWizard,
+    ConnectorsLoaded(Result<UnifiedConnectorsResponse, String>),
+    ConnectorUpserted(Result<ExternalConnectorStatus, String>),
+    ConnectorOAuthStarted(Result<OAuthStartResponse, String>),
+    ConnectorActionDone(Result<String, String>),
+    BotBindingsLoaded {
+        bot_id: String,
+        bindings: Vec<BotChannelBinding>,
+    },
+    BotApprovalCardsLoaded(Vec<BotApprovalCard>),
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
@@ -1020,9 +1035,265 @@ impl BackendController {
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.set_bots_estop(active).await {
-                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Ok(_) => {
+                    let _ = fetch_and_emit_connectors(&client, &tx).await;
+                    fetch_and_emit_bots(&client, &active_bot_slot, &tx).await
+                }
                 Err(err) => Err(err.to_string()),
             };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn refresh_connectors(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+        });
+    }
+
+    pub fn upsert_and_test_connector(&self, req: UpsertConnectorRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ConnectorUpserted(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.upsert_unified_connector(&req).await {
+                Ok(connector) => {
+                    let _ = client.test_unified_connector(&connector.id).await;
+                    let _ = fetch_and_emit_connectors(&client, &tx).await;
+                    let _ = tx.send(BackendMsg::ConnectorUpserted(Ok(connector))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::ConnectorUpserted(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn test_connector(&self, id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let msg = match client.test_unified_connector(&id).await {
+                Ok(res) if res.ok => Ok(format!(
+                    "연결 확인 성공{}",
+                    res.account_label
+                        .as_deref()
+                        .map(|a| format!(": {a}"))
+                        .unwrap_or_default()
+                )),
+                Ok(res) => Err(res
+                    .error
+                    .unwrap_or_else(|| "연결 확인에 실패했습니다.".to_string())),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
+        });
+    }
+
+    pub fn sync_connector(&self, id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let msg = match client.sync_connector(&id).await {
+                Ok(v) => {
+                    let count = v.get("fetchedCount").and_then(|c| c.as_u64()).unwrap_or(0);
+                    Ok(format!("동기화 완료 · 새 항목 {count}건"))
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
+        });
+    }
+
+    pub fn delete_connector(&self, id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let msg = match client.delete_unified_connector(&id).await {
+                Ok(()) => Ok("연결이 해제되었습니다.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
+        });
+    }
+
+    pub fn start_connector_oauth(&self, id: String, req: OAuthStartRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .start_connector_oauth(&id, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ConnectorOAuthStarted(res)).await;
+        });
+    }
+
+    pub fn complete_connector_oauth(&self, id: String, req: OAuthCompleteRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .complete_connector_oauth(&id, &req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.send(BackendMsg::ConnectorUpserted(res)).await;
+        });
+    }
+
+    pub fn upsert_bot_binding(
+        &self,
+        bot_id: String,
+        connector_id: String,
+        mode: BotChannelBindingMode,
+        owner_only_chat: bool,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let body = UpsertBotBindingRequest {
+                mode,
+                owner_only_chat: Some(owner_only_chat),
+                allowlist: None,
+            };
+            let res = client
+                .upsert_bot_channel_binding(&bot_id, &connector_id, &body)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(bindings) = client.list_bot_channel_bindings(&bot_id).await {
+                let _ = tx
+                    .send(BackendMsg::BotBindingsLoaded { bot_id, bindings })
+                    .await;
+            }
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx
+                .send(BackendMsg::BotsActionResult(res.map(|_| ())))
+                .await;
+        });
+    }
+
+    pub fn delete_bot_binding(&self, bot_id: String, connector_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .delete_bot_channel_binding(&bot_id, &connector_id)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(bindings) = client.list_bot_channel_bindings(&bot_id).await {
+                let _ = tx
+                    .send(BackendMsg::BotBindingsLoaded { bot_id, bindings })
+                    .await;
+            }
+            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
+    pub fn execute_outbound_send_approval(&self, card: BotApprovalCard) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = if let Some(preview) = card.send_preview.as_ref() {
+                let action_class = match card.descriptor.action_class.as_str() {
+                    "send" | "write_external" => Some(card.descriptor.action_class.clone()),
+                    _ => None,
+                };
+                let req = SendExecuteRequest {
+                    approval_id: card.approval_id.clone(),
+                    bot_id: card.bot_id.clone(),
+                    run_id: card.run_id.clone(),
+                    action_id: None,
+                    action_class,
+                    policy_epoch: card.policy_epoch,
+                    preview: OutboundSendPreviewInput::from(preview),
+                };
+                match client
+                    .decide_bot_approval(
+                        &card.approval_id,
+                        &card.payload_sha256,
+                        card.policy_epoch,
+                        "approve",
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => client
+                        .execute_connector_send(&preview.connector_id, &req)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                client
+                    .execute_bot_approval(
+                        &card.bot_id,
+                        &card.approval_id,
+                        Some(&card.payload_sha256),
+                        Some(card.policy_epoch),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn deny_bot_approval_card(&self, card: BotApprovalCard) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = client
+                .decide_bot_approval(
+                    &card.approval_id,
+                    &card.payload_sha256,
+                    card.policy_epoch,
+                    "deny",
+                    None,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
     }
@@ -1260,10 +1531,26 @@ async fn fetch_and_emit_bots(
         })
         .await;
 
+    if let Ok(cards) = client.list_bot_approvals().await {
+        let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
+    }
+
     if let Some(bot_id) = target_bot_id {
         fetch_and_emit_bot_scope(client, &bot_id, tx).await?;
     }
     Ok(())
+}
+
+async fn fetch_and_emit_connectors(
+    client: &DeskClient,
+    tx: &async_channel::Sender<BackendMsg>,
+) -> std::result::Result<(), String> {
+    let res = client
+        .list_unified_connectors()
+        .await
+        .map_err(|e| e.to_string());
+    let _ = tx.send(BackendMsg::ConnectorsLoaded(res.clone())).await;
+    res.map(|_| ())
 }
 
 async fn fetch_and_emit_bot_scope(
@@ -1271,16 +1558,19 @@ async fn fetch_and_emit_bot_scope(
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
-    let (runs_res, messages_res, walkthrough_res, genui_res) = tokio::join!(
+    let (runs_res, messages_res, walkthrough_res, genui_res, bindings_res, approvals_res) = tokio::join!(
         client.list_bot_runs(bot_id),
         client.list_bot_messages(bot_id),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
+        client.list_bot_channel_bindings(bot_id),
+        client.list_bot_approvals(),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
+    let bindings = bindings_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -1290,6 +1580,15 @@ async fn fetch_and_emit_bot_scope(
             genui_blocks,
         })
         .await;
+    let _ = tx
+        .send(BackendMsg::BotBindingsLoaded {
+            bot_id: bot_id.to_string(),
+            bindings,
+        })
+        .await;
+    if let Ok(cards) = approvals_res {
+        let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
+    }
     Ok(())
 }
 

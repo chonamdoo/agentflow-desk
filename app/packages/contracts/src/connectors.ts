@@ -1,0 +1,138 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { Sha256HexSchema } from "./bots/schemas";
+
+export const EXTERNAL_CONNECTOR_KINDS = [
+  "slack",
+  "telegram",
+  "discord",
+  "whatsapp",
+  "gmail",
+  "imap_smtp",
+  "x",
+  "threads",
+  "linkedin",
+] as const;
+
+export const ExternalConnectorKindSchema = z.enum(EXTERNAL_CONNECTOR_KINDS);
+export type ExternalConnectorKind = z.infer<typeof ExternalConnectorKindSchema>;
+
+export const CONNECTOR_TRANSPORT_MODES = [
+  "socket",
+  "polling",
+  "webhook",
+  "oauth_polling",
+  "imap_smtp",
+  "oauth_rest",
+] as const;
+
+export const ConnectorTransportModeSchema = z.enum(CONNECTOR_TRANSPORT_MODES);
+export type ConnectorTransportMode = z.infer<typeof ConnectorTransportModeSchema>;
+
+export const EXTERNAL_CONNECTOR_STATES = [
+  "connected",
+  "reconnecting",
+  "paused",
+  "disconnected",
+  "error",
+] as const;
+
+export const ExternalConnectorStateSchema = z.enum(EXTERNAL_CONNECTOR_STATES);
+export type ExternalConnectorState = z.infer<typeof ExternalConnectorStateSchema>;
+
+export const BOT_CHANNEL_BINDING_MODES = [
+  "read_only",
+  "draft_only",
+  "owner_chat",
+  "send_with_approval",
+] as const;
+
+export const BotChannelBindingModeSchema = z.enum(BOT_CHANNEL_BINDING_MODES);
+export type BotChannelBindingMode = z.infer<typeof BotChannelBindingModeSchema>;
+
+export const ChannelAllowlistRuleSchema = z
+  .object({
+    allowlistedSenders: z.array(z.string().min(1).max(160)).max(200).default([]),
+    allowlistedChannels: z.array(z.string().min(1).max(160)).max(200).default([]),
+    ownerOnlyChat: z.boolean().default(false),
+  })
+  .strict();
+export type ChannelAllowlistRule = z.infer<typeof ChannelAllowlistRuleSchema>;
+
+export const ExternalConnectorStatusSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    kind: ExternalConnectorKindSchema,
+    label: z.string().min(1).max(128),
+    transportMode: ConnectorTransportModeSchema,
+    state: ExternalConnectorStateSchema,
+    hasCredentials: z.boolean(),
+    credentialFingerprint: z.string().nullable(),
+    accountLabel: z.string().nullable(),
+    scopes: z.array(z.string()),
+    allowlist: ChannelAllowlistRuleSchema,
+    boundBotCount: z.number().int().nonnegative(),
+    lastInboundAt: z.string().nullable(),
+    lastOutboundAt: z.string().nullable(),
+    lastError: z.string().nullable(),
+    updatedAt: z.string(),
+  })
+  .strict();
+export type ExternalConnectorStatus = z.infer<typeof ExternalConnectorStatusSchema>;
+
+export const BotChannelBindingSchema = z
+  .object({
+    botId: z.string().min(1).max(128),
+    connectorId: z.string().min(1).max(128),
+    kind: ExternalConnectorKindSchema.optional(),
+    label: z.string().optional(),
+    mode: BotChannelBindingModeSchema,
+    ownerOnlyChat: z.boolean(),
+    allowlist: ChannelAllowlistRuleSchema,
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .strict();
+export type BotChannelBinding = z.infer<typeof BotChannelBindingSchema>;
+
+export const OutboundSendPreviewInputSchema = z
+  .object({
+    connectorId: z.string().min(1).max(128),
+    kind: ExternalConnectorKindSchema,
+    accountLabel: z.string().min(1).max(256),
+    recipientsOrTarget: z.array(z.string().min(1).max(320)).min(1).max(50),
+    subject: z.string().max(512).optional(),
+    bodyPreview: z.string().min(1).max(8_192),
+    attachmentCount: z.number().int().nonnegative().max(32).default(0),
+    attachmentSha256s: z.array(Sha256HexSchema).max(32).default([]),
+    threadId: z.string().min(1).max(256).optional(),
+  })
+  .strict();
+export type OutboundSendPreviewInput = z.infer<typeof OutboundSendPreviewInputSchema>;
+
+export const OutboundSendPreviewSchema = OutboundSendPreviewInputSchema.extend({
+  payloadSha256: Sha256HexSchema,
+}).strict();
+export type OutboundSendPreview = z.infer<typeof OutboundSendPreviewSchema>;
+
+export function computeOutboundSendPayloadSha256(input: OutboundSendPreviewInput): string {
+  const canonical = JSON.stringify([
+    input.connectorId,
+    input.kind,
+    input.accountLabel,
+    input.recipientsOrTarget,
+    input.subject ?? null,
+    input.bodyPreview,
+    input.attachmentSha256s,
+    input.threadId ?? null,
+  ]);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+export function buildOutboundSendPreview(input: OutboundSendPreviewInput): OutboundSendPreview {
+  const parsed = OutboundSendPreviewInputSchema.parse(input);
+  return OutboundSendPreviewSchema.parse({
+    ...parsed,
+    payloadSha256: computeOutboundSendPayloadSha256(parsed),
+  });
+}

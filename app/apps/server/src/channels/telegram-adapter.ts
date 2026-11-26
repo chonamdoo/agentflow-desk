@@ -34,6 +34,7 @@ export interface TelegramAdapterConfig {
   readonly webhookSecretToken?: string;
   readonly apiBaseUrl?: string;
   readonly mode?: "webhook" | "polling";
+  readonly initialUpdateOffset?: number;
   readonly transport?: MessengerHttpTransport;
   readonly now?: () => number;
 }
@@ -126,6 +127,61 @@ export class TelegramChannelAdapter implements MessengerConnector {
     this.transport = config.transport ?? createDefaultMessengerTransport();
     this.now = config.now ?? Date.now;
     this.credentialFingerprint = computeCredentialFingerprint(token);
+    if (
+      typeof config.initialUpdateOffset === "number" &&
+      Number.isInteger(config.initialUpdateOffset) &&
+      config.initialUpdateOffset >= 0
+    ) {
+      this.nextUpdateOffset = config.initialUpdateOffset;
+    }
+  }
+
+  getNextUpdateOffset(): number {
+    return this.nextUpdateOffset;
+  }
+
+  setNextUpdateOffset(offset: number): void {
+    if (Number.isInteger(offset) && offset >= 0) {
+      this.nextUpdateOffset = offset;
+    }
+  }
+
+  async testConnection(): Promise<{
+    readonly ok: boolean;
+    readonly accountLabel: string | null;
+    readonly error?: string;
+  }> {
+    try {
+      const response = await this.transport({
+        url: `${this.apiBaseUrl}/bot${this.botToken}/getMe`,
+        method: "GET",
+        headers: {},
+      });
+      const parsed = response.bodyText
+        ? (JSON.parse(response.bodyText) as Record<string, unknown>)
+        : {};
+      if (!response.ok || parsed.ok !== true) {
+        const desc =
+          typeof parsed.description === "string" ? parsed.description : `http_${response.status}`;
+        return {
+          ok: false,
+          accountLabel: null,
+          error: sanitizeSecretError(desc, [this.botToken, this.webhookSecretToken]),
+        };
+      }
+      const result = parsed.result as Record<string, unknown> | undefined;
+      const username = typeof result?.username === "string" ? `@${result.username}` : null;
+      return { ok: true, accountLabel: username ?? "Telegram Bot" };
+    } catch (error) {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: sanitizeSecretError(error instanceof Error ? error.message : String(error), [
+          this.botToken,
+          this.webhookSecretToken,
+        ]),
+      };
+    }
   }
 
   verifyWebhookSignature(input: MessengerWebhookInput): boolean {

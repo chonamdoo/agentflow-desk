@@ -32,10 +32,11 @@ const HEX_128_RE = /^[0-9a-fA-F]{128}$/;
 
 export interface DiscordAdapterConfig {
   readonly botToken: string;
-  readonly publicKeyHex: string;
+  readonly publicKeyHex?: string;
   readonly applicationId?: string;
   readonly apiBaseUrl?: string;
   readonly mode?: "webhook" | "socket";
+  readonly intents?: number;
   readonly maxSkewSeconds?: number;
   readonly transport?: MessengerHttpTransport;
   readonly now?: () => number;
@@ -89,8 +90,9 @@ export class DiscordChannelAdapter implements MessengerConnector {
   readonly signatureHeader = DEFAULT_PROVIDER_METADATA.discord.signatureHeader;
 
   private readonly botToken: string;
-  private readonly publicKey: KeyObject;
+  private readonly publicKey: KeyObject | undefined;
   private readonly apiBaseUrl: string;
+  private readonly intents: number;
   private readonly maxSkewSeconds: number;
   private readonly transport: MessengerHttpTransport;
   private readonly now: () => number;
@@ -109,9 +111,22 @@ export class DiscordChannelAdapter implements MessengerConnector {
         "Discord bot token must be at least 16 non-whitespace characters",
       );
     }
-    this.publicKey = buildEd25519PublicKey(config.publicKeyHex);
+    const mode = config.mode ?? (config.publicKeyHex ? "webhook" : "socket");
+    const rawKey = config.publicKeyHex?.trim();
+    if (rawKey && rawKey.length > 0) {
+      this.publicKey = buildEd25519PublicKey(rawKey);
+    } else if (mode === "webhook") {
+      throw new MessengerAdapterError(
+        400,
+        "invalid_discord_public_key",
+        "Discord webhook mode requires 64-hex-character Ed25519 publicKeyHex",
+      );
+    } else {
+      this.publicKey = undefined;
+    }
     this.botToken = botToken;
-    this.mode = config.mode ?? "webhook";
+    this.mode = mode;
+    this.intents = config.intents ?? (1 << 9) | (1 << 12) | (1 << 15);
     this.apiBaseUrl = assertHttpsApiBaseUrl(
       config.apiBaseUrl ?? DISCORD_DEFAULT_API_BASE,
       "Discord API base URL",
@@ -122,7 +137,16 @@ export class DiscordChannelAdapter implements MessengerConnector {
     this.credentialFingerprint = computeCredentialFingerprint(botToken);
   }
 
+  getGatewayIntents(): number {
+    return this.intents;
+  }
+
+  getBotTokenForGateway(): string {
+    return this.botToken;
+  }
+
   verifyWebhookSignature(input: MessengerWebhookInput): boolean {
+    if (!this.publicKey) return false;
     const headers = normalizeHeadersMap(input.headers);
     const sigHex = headers.get(this.signatureHeader);
     const timestamp = headers.get("x-signature-timestamp");
@@ -157,6 +181,10 @@ export class DiscordChannelAdapter implements MessengerConnector {
       );
     }
     const body = parseWebhookJsonBody(input.rawBody);
+    return this.normalizeInteractionObject(body);
+  }
+
+  normalizeInteractionObject(body: Readonly<Record<string, unknown>>): NormalizedInboundResult {
     const interactionType = typeof body.type === "number" ? body.type : -1;
     if (interactionType === 1) {
       return {
@@ -237,6 +265,17 @@ export class DiscordChannelAdapter implements MessengerConnector {
 
   normalizeGatewayDispatch(frame: Readonly<Record<string, unknown>>): NormalizedInboundResult {
     const eventName = typeof frame.t === "string" ? frame.t : "";
+    const d = frame.d as Record<string, unknown> | undefined;
+    if (eventName === "INTERACTION_CREATE") {
+      if (!d || typeof d !== "object") {
+        return {
+          kind: "ignored",
+          reason: "incomplete_discord_interaction",
+          rawEventType: "INTERACTION_CREATE",
+        };
+      }
+      return this.normalizeInteractionObject(d);
+    }
     if (eventName !== "MESSAGE_CREATE") {
       return {
         kind: "ignored",
@@ -244,7 +283,6 @@ export class DiscordChannelAdapter implements MessengerConnector {
         rawEventType: eventName || "unknown",
       };
     }
-    const d = frame.d as Record<string, unknown> | undefined;
     const author = d?.author as Record<string, unknown> | undefined;
     if (author?.bot === true) {
       return { kind: "ignored", reason: "bot_sender_ignored", rawEventType: "MESSAGE_CREATE" };
@@ -273,6 +311,69 @@ export class DiscordChannelAdapter implements MessengerConnector {
       replyTarget: { channelId: safeChannel },
       rawEventType: "MESSAGE_CREATE",
     };
+  }
+
+  async getGatewayBot(): Promise<{ readonly url: string; readonly shards?: number }> {
+    const response = await this.transport({
+      url: `${this.apiBaseUrl}/gateway/bot`,
+      method: "GET",
+      headers: {
+        authorization: `Bot ${this.botToken}`,
+      },
+    });
+    const parsed = response.bodyText
+      ? (JSON.parse(response.bodyText) as Record<string, unknown>)
+      : {};
+    if (!response.ok || typeof parsed.url !== "string" || !parsed.url) {
+      const msg =
+        typeof parsed.message === "string"
+          ? parsed.message
+          : `Discord /gateway/bot failed (${response.status})`;
+      const safeError = sanitizeSecretError(msg, [this.botToken]);
+      this.lastError = safeError;
+      throw new MessengerAdapterError(502, "discord_gateway_open_failed", safeError);
+    }
+    return {
+      url: parsed.url,
+      ...(typeof parsed.shards === "number" ? { shards: parsed.shards } : {}),
+    };
+  }
+
+  async testConnection(): Promise<{
+    readonly ok: boolean;
+    readonly accountLabel: string | null;
+    readonly error?: string;
+  }> {
+    try {
+      const response = await this.transport({
+        url: `${this.apiBaseUrl}/users/@me`,
+        method: "GET",
+        headers: {
+          authorization: `Bot ${this.botToken}`,
+        },
+      });
+      const parsed = response.bodyText
+        ? (JSON.parse(response.bodyText) as Record<string, unknown>)
+        : {};
+      if (!response.ok) {
+        const msg = typeof parsed.message === "string" ? parsed.message : `http_${response.status}`;
+        return {
+          ok: false,
+          accountLabel: null,
+          error: sanitizeSecretError(msg, [this.botToken]),
+        };
+      }
+      const username = typeof parsed.username === "string" ? parsed.username : null;
+      return { ok: true, accountLabel: username ?? "Discord Bot" };
+    } catch (error) {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: sanitizeSecretError(error instanceof Error ? error.message : String(error), [
+          this.botToken,
+        ]),
+      };
+    }
   }
 
   formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>> {

@@ -18,6 +18,7 @@ pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
 pub mod client;
+pub mod connectors;
 pub mod config;
 pub mod diff;
 pub mod discovery;
@@ -63,6 +64,13 @@ pub use bots::{
 };
 pub use client::DeskClient;
 pub use config::{AuthCredential, DeskConfig, SessionGate};
+pub use connectors::{
+    BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
+    ConnectorTestResult, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
+    ExternalConnectorStatus, McpConnectorSummary, OAuthCompleteRequest, OAuthStartRequest,
+    OAuthStartResponse, OutboundSendPreview, OutboundSendPreviewInput, SendExecuteRequest,
+    UnifiedConnectorsResponse, UpsertBotBindingRequest, UpsertConnectorRequest,
+};
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
     parse_diff_file, parse_diff_result, parse_unified_patch,

@@ -150,6 +150,7 @@ import {
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import { ConnectorStore } from "../channels/connector-store";
 import type { McpTokenStore } from "../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { PinnedHttpTransport } from "../security/pinned-https-stream";
@@ -2719,6 +2720,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           deps.db,
           rows.map((r) => r.approval_id),
         );
+        const sendPreviews = new ConnectorStore(deps.db, {
+          skipSchemaInit: true,
+        }).readSendPreviewsMap(rows.map((r) => r.approval_id));
         for (const row of rows) {
           const ticketMeta = ticketMetaByApprovalId.get(row.approval_id);
           const cardId = ticketMeta?.cardId ?? `apr:${row.approval_id}`;
@@ -2733,6 +2737,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             botName,
             createdAt: row.created_at,
           });
+          const sendPreview = sendPreviews.get(row.approval_id);
           const expiresAtIso = new Date(row.expires_at).toISOString();
 
           seenApprovalIds.add(row.approval_id);
@@ -2758,6 +2763,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             expiresAt: expiresAtIso,
             expiresAtMs: row.expires_at,
             summary,
+            ...(sendPreview ? { sendPreview } : {}),
           });
 
           if (row.status === "pending") {
@@ -2773,10 +2779,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               descriptor: {
                 tool: row.action_id,
                 actionClass: row.action_class,
-                target: row.run_id,
+                target: sendPreview ? sendPreview.recipientsOrTarget.join(", ") : row.run_id,
               },
               payloadSha256: row.payload_sha256,
               summary,
+              ...(sendPreview ? { sendPreview } : {}),
               policyEpoch: row.policy_epoch,
               expiresAt: expiresAtIso,
               actions: isSignoff
@@ -6362,6 +6369,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                     WHERE approval_id = ? AND bot_id = ? AND status = 'pending'`,
                 )
                 .run(actor.id, channel, approvalId, botId);
+              if (Number(upd.changes) === 1 && hasTable(db, "outbound_send_approvals")) {
+                new ConnectorStore(db, { skipSchemaInit: true }).markSendApprovalStatus(
+                  approvalId,
+                  "rejected",
+                );
+              }
               domainEffect = Number(upd.changes) === 1 ? "approval_denied" : "approval_unchanged";
               if (
                 domainEffect === "approval_denied" &&

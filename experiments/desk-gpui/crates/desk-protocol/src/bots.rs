@@ -556,6 +556,8 @@ pub struct BotApprovalCard {
     pub af_workflow_href: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub question_options: Vec<String>,
+    #[serde(default)]
+    pub send_preview: Option<crate::connectors::OutboundSendPreview>,
 }
 
 /// Single node in a bot architecture [`WalkthroughGraph`].

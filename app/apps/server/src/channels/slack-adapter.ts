@@ -33,7 +33,7 @@ const SLACK_SIGNATURE_RE = /^v0=([0-9a-fA-F]{64})$/;
 
 export interface SlackAdapterConfig {
   readonly botToken: string;
-  readonly signingSecret: string;
+  readonly signingSecret?: string;
   readonly appToken?: string;
   readonly apiBaseUrl?: string;
   readonly mode?: "webhook" | "socket";
@@ -88,7 +88,7 @@ export class SlackChannelAdapter implements MessengerConnector {
   readonly signatureHeader = DEFAULT_PROVIDER_METADATA.slack.signatureHeader;
 
   private readonly botToken: string;
-  private readonly signingSecret: string;
+  private readonly signingSecret: string | undefined;
   private readonly appToken: string | undefined;
   private readonly apiBaseUrl: string;
   private readonly maxSkewSeconds: number;
@@ -109,25 +109,36 @@ export class SlackChannelAdapter implements MessengerConnector {
         "Slack bot token must be at least 16 non-whitespace characters",
       );
     }
-    const signingSecret = config.signingSecret.trim();
-    if (Buffer.byteLength(signingSecret, "utf8") < MIN_CONNECTOR_SECRET_BYTES) {
+    const appToken = config.appToken?.trim();
+    const signingSecret = config.signingSecret?.trim();
+    const mode = config.mode ?? (appToken && !signingSecret ? "socket" : "webhook");
+    if (mode === "socket") {
+      if (!appToken?.startsWith("xapp-")) {
+        throw new MessengerAdapterError(
+          400,
+          "invalid_slack_app_token",
+          "Slack socket mode requires an xapp- appToken",
+        );
+      }
+      if (signingSecret && Buffer.byteLength(signingSecret, "utf8") < MIN_CONNECTOR_SECRET_BYTES) {
+        throw new MessengerAdapterError(
+          400,
+          "invalid_slack_signing_secret",
+          "Slack signingSecret must be at least 16 bytes when provided",
+        );
+      }
+    } else if (
+      !signingSecret ||
+      Buffer.byteLength(signingSecret, "utf8") < MIN_CONNECTOR_SECRET_BYTES
+    ) {
       throw new MessengerAdapterError(
         400,
         "invalid_slack_signing_secret",
         "Slack signingSecret must be at least 16 bytes",
       );
     }
-    const appToken = config.appToken?.trim();
-    const mode = config.mode ?? "webhook";
-    if (mode === "socket" && !appToken?.startsWith("xapp-")) {
-      throw new MessengerAdapterError(
-        400,
-        "invalid_slack_app_token",
-        "Slack socket mode requires an xapp- appToken",
-      );
-    }
     this.botToken = botToken;
-    this.signingSecret = signingSecret;
+    this.signingSecret = signingSecret && signingSecret.length > 0 ? signingSecret : undefined;
     this.appToken = appToken;
     this.mode = mode;
     this.apiBaseUrl = assertHttpsApiBaseUrl(
@@ -141,6 +152,7 @@ export class SlackChannelAdapter implements MessengerConnector {
   }
 
   verifyWebhookSignature(input: MessengerWebhookInput): boolean {
+    if (!this.signingSecret) return false;
     const headers = normalizeHeadersMap(input.headers);
     const tsRaw = headers.get("x-slack-request-timestamp");
     const sigRaw = headers.get(this.signatureHeader);
@@ -443,6 +455,82 @@ export class SlackChannelAdapter implements MessengerConnector {
       channelId: ticket.channelId,
       card: buildActionTicketCard(ticket, opts),
     });
+  }
+
+  async openSocketConnection(): Promise<string> {
+    if (!this.appToken) {
+      throw new MessengerAdapterError(
+        400,
+        "invalid_slack_app_token",
+        "Slack Socket Mode requires an xapp- appToken",
+      );
+    }
+    const response = await this.transport({
+      url: `${this.apiBaseUrl}/apps.connections.open`,
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Bearer ${this.appToken}`,
+      },
+      body: "",
+    });
+    const parsed = response.bodyText
+      ? (JSON.parse(response.bodyText) as Record<string, unknown>)
+      : {};
+    if (!response.ok || parsed.ok !== true || typeof parsed.url !== "string" || !parsed.url) {
+      const errCode = typeof parsed.error === "string" ? parsed.error : `http_${response.status}`;
+      const safeError = sanitizeSecretError(`Slack apps.connections.open failed: ${errCode}`, [
+        this.botToken,
+        this.signingSecret,
+        this.appToken,
+      ]);
+      this.lastError = safeError;
+      throw new MessengerAdapterError(502, "slack_socket_open_failed", safeError);
+    }
+    return parsed.url;
+  }
+
+  async testConnection(): Promise<{
+    readonly ok: boolean;
+    readonly accountLabel: string | null;
+    readonly error?: string;
+  }> {
+    try {
+      const response = await this.transport({
+        url: `${this.apiBaseUrl}/auth.test`,
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: `Bearer ${this.botToken}`,
+        },
+        body: "",
+      });
+      const parsed = response.bodyText
+        ? (JSON.parse(response.bodyText) as Record<string, unknown>)
+        : {};
+      if (!response.ok || parsed.ok !== true) {
+        const err = typeof parsed.error === "string" ? parsed.error : `http_${response.status}`;
+        return {
+          ok: false,
+          accountLabel: null,
+          error: sanitizeSecretError(err, [this.botToken, this.signingSecret, this.appToken]),
+        };
+      }
+      const team = typeof parsed.team === "string" ? parsed.team : null;
+      const user = typeof parsed.user === "string" ? parsed.user : null;
+      const accountLabel = team && user ? `${team} (${user})` : (team ?? user ?? "Slack Bot");
+      return { ok: true, accountLabel };
+    } catch (error) {
+      return {
+        ok: false,
+        accountLabel: null,
+        error: sanitizeSecretError(error instanceof Error ? error.message : String(error), [
+          this.botToken,
+          this.signingSecret,
+          this.appToken,
+        ]),
+      };
+    }
   }
 
   recordInboundSuccess(atIso: string): void {

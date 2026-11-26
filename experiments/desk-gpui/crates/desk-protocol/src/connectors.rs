@@ -1,0 +1,654 @@
+use reqwest::Method;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::client::{DeskClient, decode_json_response};
+use crate::error::DeskError;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalConnectorKind {
+    Slack,
+    Telegram,
+    Discord,
+    Whatsapp,
+    Gmail,
+    ImapSmtp,
+    X,
+    Threads,
+    Linkedin,
+}
+
+impl ExternalConnectorKind {
+    pub const ALL: [Self; 9] = [
+        Self::Slack,
+        Self::Telegram,
+        Self::Discord,
+        Self::Whatsapp,
+        Self::Gmail,
+        Self::ImapSmtp,
+        Self::X,
+        Self::Threads,
+        Self::Linkedin,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slack => "Slack",
+            Self::Telegram => "Telegram",
+            Self::Discord => "Discord",
+            Self::Whatsapp => "WhatsApp",
+            Self::Gmail => "Gmail",
+            Self::ImapSmtp => "IMAP / SMTP",
+            Self::X => "X (Twitter)",
+            Self::Threads => "Threads",
+            Self::Linkedin => "LinkedIn",
+        }
+    }
+
+    pub fn default_transport(self) -> ConnectorTransportMode {
+        match self {
+            Self::Slack | Self::Discord => ConnectorTransportMode::Socket,
+            Self::Telegram => ConnectorTransportMode::Polling,
+            Self::Whatsapp => ConnectorTransportMode::Webhook,
+            Self::Gmail => ConnectorTransportMode::OauthPolling,
+            Self::ImapSmtp => ConnectorTransportMode::ImapSmtp,
+            Self::X | Self::Threads | Self::Linkedin => ConnectorTransportMode::OauthRest,
+        }
+    }
+
+    pub fn is_messenger(self) -> bool {
+        matches!(
+            self,
+            Self::Slack | Self::Telegram | Self::Discord | Self::Whatsapp
+        )
+    }
+
+    pub fn is_oauth(self) -> bool {
+        matches!(self, Self::Gmail | Self::X | Self::Threads | Self::Linkedin)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorTransportMode {
+    Socket,
+    Polling,
+    Webhook,
+    OauthPolling,
+    ImapSmtp,
+    OauthRest,
+}
+
+impl ConnectorTransportMode {
+    pub fn korean_badge(self) -> &'static str {
+        match self {
+            Self::Socket => "아웃바운드 소켓 · 포트 개방 불필요",
+            Self::Polling => "롱폴링 · 포트 개방 불필요",
+            Self::Webhook => "클라우드 웹훅 전용",
+            Self::OauthPolling => "OAuth · 포트 개방 불필요",
+            Self::ImapSmtp => "앱 비밀번호 · TLS",
+            Self::OauthRest => "OAuth · 승인 후 게시",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalConnectorState {
+    Connected,
+    Reconnecting,
+    Paused,
+    #[default]
+    Disconnected,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotChannelBindingMode {
+    #[default]
+    ReadOnly,
+    DraftOnly,
+    OwnerChat,
+    SendWithApproval,
+}
+
+impl BotChannelBindingMode {
+    pub const ALL: [Self; 4] = [
+        Self::ReadOnly,
+        Self::DraftOnly,
+        Self::OwnerChat,
+        Self::SendWithApproval,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "읽기 전용",
+            Self::DraftOnly => "초안 전용",
+            Self::OwnerChat => "소유자 전용 대화",
+            Self::SendWithApproval => "승인 후 전송",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelAllowlistRule {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub allowlisted_senders: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub allowlisted_channels: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub owner_only_chat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalConnectorStatus {
+    pub id: String,
+    pub kind: ExternalConnectorKind,
+    pub label: String,
+    pub transport_mode: ConnectorTransportMode,
+    pub state: ExternalConnectorState,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub has_credentials: bool,
+    #[serde(default)]
+    pub credential_fingerprint: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub allowlist: ChannelAllowlistRule,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bound_bot_count: u64,
+    #[serde(default)]
+    pub last_inbound_at: Option<String>,
+    #[serde(default)]
+    pub last_outbound_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorGateState {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub blocked: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub host_mode: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub estop: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnectorSummary {
+    pub bot_id: String,
+    pub connector_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub verified_read_only: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub has_vault_ref: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedConnectorsResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub connectors: Vec<ExternalConnectorStatus>,
+    #[serde(default)]
+    pub gate: ConnectorGateState,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mcp_connectors: Vec<McpConnectorSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorTestResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertConnectorRequest {
+    pub id: String,
+    pub kind: ExternalConnectorKind,
+    pub label: String,
+    pub transport_mode: ConnectorTransportMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<ChannelAllowlistRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthStartRequest {
+    pub kind: ExternalConnectorKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_send_scope: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthStartResponse {
+    pub state: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_at: String,
+    pub mode: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthCompleteRequest {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChannelBinding {
+    pub bot_id: String,
+    pub connector_id: String,
+    #[serde(default)]
+    pub kind: Option<ExternalConnectorKind>,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub mode: BotChannelBindingMode,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub owner_only_chat: bool,
+    #[serde(default)]
+    pub allowlist: ChannelAllowlistRule,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertBotBindingRequest {
+    pub mode: BotChannelBindingMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_only_chat: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<ChannelAllowlistRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundSendPreview {
+    pub connector_id: String,
+    pub kind: ExternalConnectorKind,
+    pub account_label: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub recipients_or_target: Vec<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub body_preview: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub attachment_count: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub attachment_sha256s: Vec<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub payload_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundSendPreviewInput {
+    pub connector_id: String,
+    pub kind: ExternalConnectorKind,
+    pub account_label: String,
+    pub recipients_or_target: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body_preview: String,
+    pub attachment_count: u64,
+    pub attachment_sha256s: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+impl From<&OutboundSendPreview> for OutboundSendPreviewInput {
+    fn from(preview: &OutboundSendPreview) -> Self {
+        Self {
+            connector_id: preview.connector_id.clone(),
+            kind: preview.kind,
+            account_label: preview.account_label.clone(),
+            recipients_or_target: preview.recipients_or_target.clone(),
+            subject: preview.subject.clone(),
+            body_preview: preview.body_preview.clone(),
+            attachment_count: preview.attachment_count,
+            attachment_sha256s: preview.attachment_sha256s.clone(),
+            thread_id: preview.thread_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendExecuteRequest {
+    pub approval_id: String,
+    pub bot_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_class: Option<String>,
+    pub policy_epoch: u64,
+    pub preview: OutboundSendPreviewInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketIssueResponse {
+    ticket_id: String,
+    payload_sha256: String,
+    policy_epoch: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectorEnvelope {
+    connector: ExternalConnectorStatus,
+}
+
+#[derive(Debug, Deserialize)]
+struct BindingEnvelope {
+    binding: BotChannelBinding,
+}
+
+#[derive(Debug, Deserialize)]
+struct BindingsEnvelope {
+    #[serde(default)]
+    bindings: Vec<BotChannelBinding>,
+}
+
+impl DeskClient {
+    async fn connector_send_json<B, T>(
+        &self,
+        method: Method,
+        relative_path: &str,
+        body: Option<&B>,
+    ) -> Result<T, DeskError>
+    where
+        B: Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    {
+        let url = self.config().http_url(relative_path)?;
+        let mut req = self.authorized_request(method, url)?;
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(resp).await
+    }
+
+    pub async fn list_unified_connectors(&self) -> Result<UnifiedConnectorsResponse, DeskError> {
+        self.connector_send_json(Method::GET, "api/connectors", Option::<&()>::None)
+            .await
+    }
+
+    pub async fn upsert_unified_connector(
+        &self,
+        body: &UpsertConnectorRequest,
+    ) -> Result<ExternalConnectorStatus, DeskError> {
+        let env: ConnectorEnvelope = self
+            .connector_send_json(Method::POST, "api/connectors", Some(body))
+            .await?;
+        Ok(env.connector)
+    }
+
+    pub async fn delete_unified_connector(&self, id: &str) -> Result<(), DeskError> {
+        let path = format!("api/connectors/{}", urlencoding(id));
+        let _: Value = self
+            .connector_send_json(Method::DELETE, &path, Option::<&()>::None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn test_unified_connector(&self, id: &str) -> Result<ConnectorTestResult, DeskError> {
+        let path = format!("api/connectors/{}/test", urlencoding(id));
+        self.connector_send_json(Method::POST, &path, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn start_connector_oauth(
+        &self,
+        id: &str,
+        body: &OAuthStartRequest,
+    ) -> Result<OAuthStartResponse, DeskError> {
+        let path = format!("api/connectors/{}/oauth/start", urlencoding(id));
+        self.connector_send_json(Method::POST, &path, Some(body))
+            .await
+    }
+
+    pub async fn complete_connector_oauth(
+        &self,
+        id: &str,
+        body: &OAuthCompleteRequest,
+    ) -> Result<ExternalConnectorStatus, DeskError> {
+        let path = format!("api/connectors/{}/oauth/complete", urlencoding(id));
+        let env: ConnectorEnvelope = self
+            .connector_send_json(Method::POST, &path, Some(body))
+            .await?;
+        Ok(env.connector)
+    }
+
+    pub async fn sync_connector(&self, id: &str) -> Result<Value, DeskError> {
+        let path = format!("api/connectors/{}/sync", urlencoding(id));
+        self.connector_send_json(Method::POST, &path, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn list_bot_channel_bindings(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotChannelBinding>, DeskError> {
+        let path = format!("api/connectors/bots/{}/bindings", urlencoding(bot_id));
+        let env: BindingsEnvelope = self
+            .connector_send_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        Ok(env.bindings)
+    }
+
+    pub async fn upsert_bot_channel_binding(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+        body: &UpsertBotBindingRequest,
+    ) -> Result<BotChannelBinding, DeskError> {
+        let path = format!(
+            "api/connectors/bots/{}/bindings/{}",
+            urlencoding(bot_id),
+            urlencoding(connector_id)
+        );
+        let env: BindingEnvelope = self
+            .connector_send_json(Method::PUT, &path, Some(body))
+            .await?;
+        Ok(env.binding)
+    }
+
+    pub async fn delete_bot_channel_binding(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+    ) -> Result<(), DeskError> {
+        let path = format!(
+            "api/connectors/bots/{}/bindings/{}",
+            urlencoding(bot_id),
+            urlencoding(connector_id)
+        );
+        let _: Value = self
+            .connector_send_json(Method::DELETE, &path, Option::<&()>::None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn execute_connector_send(
+        &self,
+        connector_id: &str,
+        body: &SendExecuteRequest,
+    ) -> Result<Value, DeskError> {
+        let path = format!("api/connectors/{}/send-execute", urlencoding(connector_id));
+        self.connector_send_json(Method::POST, &path, Some(body))
+            .await
+    }
+
+    pub async fn decide_bot_approval(
+        &self,
+        approval_id: &str,
+        payload_sha256: &str,
+        policy_epoch: u64,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, DeskError> {
+        let issued: TicketIssueResponse = self
+            .connector_send_json(
+                Method::POST,
+                "api/bots/tickets/issue",
+                Some(&serde_json::json!({
+                    "kind": "approval",
+                    "approvalId": approval_id,
+                    "payloadSha256": payload_sha256,
+                    "policyEpoch": policy_epoch,
+                })),
+            )
+            .await?;
+        let mut dispatch_body = serde_json::json!({
+            "ticketId": issued.ticket_id,
+            "kind": "approval",
+            "action": action,
+            "approvalId": approval_id,
+            "payloadSha256": issued.payload_sha256,
+            "policyEpoch": issued.policy_epoch,
+        });
+        if let Some(msg) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            dispatch_body["reason"] = serde_json::Value::String(msg.to_string());
+        }
+        self.connector_send_json(
+            Method::POST,
+            "api/bots/tickets/dispatch",
+            Some(&dispatch_body),
+        )
+        .await
+    }
+}
+
+fn urlencoding(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unified_connectors_response_deserializes_with_no_raw_secrets() {
+        let raw = json!({
+            "connectors": [{
+                "id": "slack-primary",
+                "kind": "slack",
+                "label": "Slack Ops",
+                "transportMode": "socket",
+                "state": "connected",
+                "hasCredentials": true,
+                "credentialFingerprint": "sha256:abcd1234",
+                "accountLabel": "OpsTeam",
+                "scopes": ["chat:write"],
+                "allowlist": {
+                    "allowlistedSenders": ["U_OWNER"],
+                    "allowlistedChannels": ["C_OPS"],
+                    "ownerOnlyChat": true
+                },
+                "boundBotCount": 2,
+                "lastInboundAt": "2026-11-26T10:00:00.000Z",
+                "lastOutboundAt": null,
+                "lastError": null,
+                "updatedAt": "2026-11-26T10:00:00.000Z"
+            }],
+            "gate": {
+                "blocked": false,
+                "code": null,
+                "hostMode": "normal",
+                "estop": false
+            },
+            "mcpConnectors": [{
+                "botId": "bot-1",
+                "connectorId": "github",
+                "verifiedReadOnly": true,
+                "hasVaultRef": true
+            }]
+        });
+        let parsed: UnifiedConnectorsResponse = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.connectors.len(), 1);
+        assert_eq!(parsed.connectors[0].kind, ExternalConnectorKind::Slack);
+        assert_eq!(
+            parsed.connectors[0].transport_mode,
+            ConnectorTransportMode::Socket
+        );
+        assert_eq!(parsed.connectors[0].state, ExternalConnectorState::Connected);
+        assert_eq!(parsed.mcp_connectors.len(), 1);
+    }
+
+    #[test]
+    fn outbound_send_preview_round_trips_and_binds_payload_sha256() {
+        let raw = json!({
+            "connectorId": "gmail-primary",
+            "kind": "gmail",
+            "accountLabel": "owner@example.com",
+            "recipientsOrTarget": ["alice@example.com"],
+            "subject": "Quarterly Summary",
+            "bodyPreview": "Attached is the summary.",
+            "attachmentCount": 1,
+            "attachmentSha256s": ["a".repeat(64)],
+            "threadId": "thr_123",
+            "payloadSha256": "b".repeat(64)
+        });
+        let preview: OutboundSendPreview = serde_json::from_value(raw).unwrap();
+        assert_eq!(preview.kind, ExternalConnectorKind::Gmail);
+        assert_eq!(preview.recipients_or_target, vec!["alice@example.com"]);
+        assert_eq!(preview.subject.as_deref(), Some("Quarterly Summary"));
+        assert_eq!(preview.attachment_count, 1);
+        assert_eq!(preview.payload_sha256, "b".repeat(64));
+    }
+}

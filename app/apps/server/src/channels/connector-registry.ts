@@ -29,22 +29,52 @@ export const ConfigureTelegramSchema = z
 export const ConfigureSlackSchema = z
   .object({
     botToken: z.string().min(16).max(256),
-    signingSecret: z.string().min(16).max(256),
+    signingSecret: z.string().min(16).max(256).optional(),
     appToken: z.string().min(16).max(256).optional(),
     apiBaseUrl: z.string().url().optional(),
     mode: z.enum(["webhook", "socket"]).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const mode = val.mode ?? (val.appToken && !val.signingSecret ? "socket" : "webhook");
+    if (mode === "socket" && !val.appToken?.startsWith("xapp-")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["appToken"],
+        message: "Slack socket mode requires an xapp- appToken",
+      });
+    }
+    if (mode === "webhook" && !val.signingSecret) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["signingSecret"],
+        message: "Slack webhook mode requires signingSecret",
+      });
+    }
+  });
 
 export const ConfigureDiscordSchema = z
   .object({
     botToken: z.string().min(16).max(256),
-    publicKeyHex: z.string().regex(/^[0-9a-fA-F]{64}$/),
+    publicKeyHex: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/)
+      .optional(),
     applicationId: z.string().min(1).max(64).optional(),
     apiBaseUrl: z.string().url().optional(),
     mode: z.enum(["webhook", "socket"]).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const mode = val.mode ?? (val.publicKeyHex ? "webhook" : "socket");
+    if (mode === "webhook" && !val.publicKeyHex) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["publicKeyHex"],
+        message: "Discord webhook mode requires 64-hex-character publicKeyHex",
+      });
+    }
+  });
 
 export const ConfigureWhatsAppSchema = z
   .object({

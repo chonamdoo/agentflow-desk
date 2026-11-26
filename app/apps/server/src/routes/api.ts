@@ -31,9 +31,13 @@ import { BotStore } from "../bots/core/bot-store";
 import { parseProviderVaultRef } from "../bots/media/provider-secret";
 import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import type { ConnectorStore } from "../channels/connector-store";
+import type { ConnectorSupervisor } from "../channels/connector-supervisor";
 import type { ChannelGateway } from "../channels/gateway";
 import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/pairing-store";
+import type { ConnectorRuntimeGate } from "../channels/runtime-gate";
 import type { SignedWebhookIngress } from "../channels/webhook-ingress";
+import type { ConnectorOAuthFlowManager } from "../connectors/oauth-flow";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
@@ -48,6 +52,7 @@ import {
 } from "../realtime/bot-events";
 import type { InboxSnapshot } from "../realtime/hub";
 import { isRemoteRequest } from "../security";
+import { ConnectorSecretVault } from "../security/connector-vault";
 import type { AppServices } from "../services/container";
 import { badRequest, ServiceError } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
@@ -68,6 +73,7 @@ import { createBotsGenUiRoutes } from "./bots-genui";
 import { createBotsP45Routes } from "./bots-p45";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
+import { createConnectorsRoutes } from "./connectors";
 import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
 import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from "./github";
@@ -151,6 +157,11 @@ export interface ApiContext {
   channelGateway?: ChannelGateway;
   deliverChannelPairingCode?: PairingCodeDeliverySink;
   webhookIngress?: SignedWebhookIngress;
+  connectorStore?: ConnectorStore;
+  connectorVault?: ConnectorSecretVault;
+  connectorSupervisor?: ConnectorSupervisor;
+  connectorRuntimeGate?: ConnectorRuntimeGate;
+  connectorOAuthManager?: ConnectorOAuthFlowManager;
   serverPort?: () => number;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
@@ -197,6 +208,13 @@ export function createApi(ctx: ApiContext) {
   const channelPairingStore =
     ctx.channelPairingStore ??
     new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
+  const connectorVault =
+    ctx.connectorVault ??
+    ctx.botPlatform?.connectorVault ??
+    new ConnectorSecretVault({
+      homeDir: s.paths.home,
+      secretStore: s.secrets,
+    });
   // Captured QA images live under `<home>/qa-evidence` (or `AFDESK_QA_ARTIFACT_ROOT`). The root is
   // only enforced on submit, and only served from, when that directory exists on this host.
   const qaArtifactRoot =
@@ -478,6 +496,10 @@ export function createApi(ctx: ApiContext) {
         channelGatewayRoutes({
           pairingStore: channelPairingStore,
           gateway: ctx.channelGateway,
+          connectorStore: ctx.connectorStore,
+          connectorVault,
+          connectorSupervisor: ctx.connectorSupervisor,
+          runtimeGate: ctx.connectorRuntimeGate,
           webhookIngress: ctx.webhookIngress,
           db: ctx.botDb,
           flags: s.flags,
@@ -485,6 +507,18 @@ export function createApi(ctx: ApiContext) {
           resolveProjectPath,
           af: afInvokeFn,
           deliverPairingCode: ctx.deliverChannelPairingCode,
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/connectors",
+        createConnectorsRoutes({
+          db: ctx.botDb ?? s.db.$client,
+          vault: connectorVault,
+          store: ctx.connectorStore,
+          runtimeGate: ctx.connectorRuntimeGate,
+          supervisor: ctx.connectorSupervisor,
+          oauthManager: ctx.connectorOAuthManager,
           log: ctx.log,
         }),
       )
@@ -505,7 +539,7 @@ export function createApi(ctx: ApiContext) {
           log: ctx.log,
         }),
       )
-      .route("/webhooks", webhookIngressRoutes(ctx.webhookIngress))
+      .route("/webhooks", webhookIngressRoutes(ctx.webhookIngress, ctx.connectorRuntimeGate))
       .route("/search", searchRoutes(s))
       .route("/setup", setupRoutes(s))
       .route("/providers", providerRoutes(s))
