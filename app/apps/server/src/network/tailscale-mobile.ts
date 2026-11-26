@@ -25,6 +25,7 @@ import {
   type TailscaleStatus,
   type WsTicketResponse,
 } from "@codeden/contracts";
+import { matchesBearerBoundHost, normalizeHostHeader } from "../security";
 import { conflict, featureDisabledError } from "../services/errors";
 import type { AuthenticatedMobileSession } from "./ingress";
 import { HttpListener } from "./listener";
@@ -607,10 +608,11 @@ export class TailscaleMobileManager {
     }
 
     const grant = this.activeGrant;
-    const normalizedHost = input.requestHost.trim().toLowerCase();
+    const normalizedHost = normalizeHostHeader(input.requestHost, "https");
+    const normalizedBoundHost = normalizeHostHeader(grant.boundHost, "https");
     const valid =
       input.code.startsWith(PAIRING_CODE_PREFIX) &&
-      normalizedHost === grant.boundHost &&
+      normalizedHost === normalizedBoundHost &&
       input.env === grant.hostId &&
       hashesEqual(sha256Buf(input.code), grant.codeHash);
 
@@ -671,8 +673,8 @@ export class TailscaleMobileManager {
     if (!this.enabled || !token) return undefined;
     const session = this.store.verifySession(token);
     if (!session?.scope) return undefined;
-    const normalizedHost = requestHost.trim().toLowerCase();
-    if (!session.boundHost || session.boundHost.toLowerCase() !== normalizedHost) {
+    const normalizedHost = normalizeHostHeader(requestHost, "https");
+    if (!session.boundHost || normalizeHostHeader(session.boundHost, "https") !== normalizedHost) {
       return undefined;
     }
     return {
@@ -683,7 +685,7 @@ export class TailscaleMobileManager {
   }
 
   mintWsTicket(session: AuthenticatedMobileSession): WsTicketResponse {
-    const boundHost = (session.boundHost ?? "").trim().toLowerCase();
+    const boundHost = normalizeHostHeader(session.boundHost ?? "");
     if (!boundHost) {
       throw conflict("Tailscale mobile session has no bound host.", "tailscale_not_enabled");
     }
@@ -710,16 +712,20 @@ export class TailscaleMobileManager {
   consumeWsTicket(
     ticket: string | undefined,
     requestHost: string,
+    opts?: { readonly requireEnabled?: boolean; readonly scheme?: "http" | "https" },
   ): AuthenticatedMobileSession | undefined {
-    if (!this.enabled || !ticket?.startsWith(WS_TICKET_PREFIX)) return undefined;
+    const requireEnabled = opts?.requireEnabled ?? true;
+    if ((requireEnabled && !this.enabled) || !ticket?.startsWith(WS_TICKET_PREFIX)) {
+      return undefined;
+    }
     const hash = sha256Hex(ticket);
     const entry = this.wsTickets.get(hash);
     if (!entry) return undefined;
     this.wsTickets.delete(hash);
     const now = this.now();
     if (entry.expiresAt <= now) return undefined;
-    const normalizedHost = requestHost.trim().toLowerCase();
-    if (entry.boundHost.toLowerCase() !== normalizedHost) return undefined;
+    const scheme = opts?.scheme ?? "https";
+    if (!matchesBearerBoundHost(entry.boundHost, requestHost, scheme)) return undefined;
     const live = this.store.liveSessions().find((s) => s.id === entry.sessionId);
     if (!live) return undefined;
     return {
