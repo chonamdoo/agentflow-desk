@@ -4200,6 +4200,14 @@ fn main() -> Result<()> {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
 
+    let backend_for_signal = backend.clone();
+    let bench_for_signal = bench.clone();
+    let _termination_signal_guard = server_host::install_termination_signal_handler(move || {
+        bench_for_signal.lock().expect("bench").flush();
+        backend_for_signal.shutdown_managed_server();
+        backend_for_signal.shutdown();
+    })?;
+
     let (initial_server_error, initial_is_standalone) = match resolved {
         ResolvedConnection::Connected(conn) => {
             let is_standalone = conn.managed_pid.is_some();

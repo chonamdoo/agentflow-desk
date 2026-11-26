@@ -51,7 +51,8 @@ pub use diff::{
     parse_diff_file, parse_diff_result, parse_unified_patch,
 };
 pub use discovery::{
-    DiscoveredDesk, discover_local_desk, resolve_desk_home, resolve_desk_home_with,
+    DiscoveredDesk, ProcessIdentity, discover_local_desk, inspect_process, resolve_desk_home,
+    resolve_desk_home_with,
 };
 pub use error::DeskError;
 pub use genui::{
