@@ -89,7 +89,7 @@ function defaultAdapterForProvider(provider: HarnessProviderKind): HarnessTransp
     case "pi":
       return "pi_rpc";
     case "agy":
-      return "external_only";
+      return "acp_v1_standard";
   }
 }
 
@@ -98,7 +98,7 @@ function initialSupportState(
   adapter: HarnessTransportAdapterKind,
   unverifiedMapping?: boolean,
 ): HarnessSupportState {
-  if (provider === "agy" || adapter === "external_only") return "external_only_policy";
+  if (adapter === "external_only") return "external_only_policy";
   if (unverifiedMapping) return "unverified_no_mapping";
   if (provider === "pi" || adapter === "pi_rpc") return "unsupported";
   return "not_yet_received";

@@ -30,6 +30,8 @@ import {
   listClaudeUser,
   listCodexProject,
   listCodexUser,
+  loadedAgentSkills,
+  loadedAgy,
   loadedClaude,
   loadedCodex,
   type ProjectRef,
@@ -108,8 +110,6 @@ export class AgentConfigService {
     return { files, autoMemoryDir: project?.autoMemoryDir ?? null };
   }
 
-  // ------------------------------------------------------------------- MCP servers
-
   mcpList(projectId?: string): McpServerEntry[] {
     const project = projectId ? this.project(projectId) : null;
     const targets: Array<Pick<McpServerTarget, "provider" | "scope">> = [
@@ -171,8 +171,6 @@ export class AgentConfigService {
     }
   }
 
-  // ------------------------------------------------------------------- what's loaded
-
   loaded(sessionId: string): LoadedAgentConfig {
     const { session, project, cwd, gitRoot, files } = this.discover(sessionId);
     const home = this.deps.home;
@@ -184,7 +182,7 @@ export class AgentConfigService {
         scope: "user",
         name: "codeden",
         spec: { type: "http", url: proxy },
-        file: "CodeDen",
+        file: "AgentFlow",
         projectId: session.projectId,
       });
     }
@@ -233,8 +231,6 @@ export class AgentConfigService {
     );
   }
 
-  // ------------------------------------------------------------------- helpers
-
   /**
    * Skills that are switched on, then the provider's custom command files, in precedence order.
    * OpenCode's skills and commands are read on their own (no switches; its own precedence).
@@ -247,8 +243,18 @@ export class AgentConfigService {
   ): SlashCommand[] {
     const home = this.deps.home;
     if (provider === "opencode") return loadedOpenCodeCommands(home, cwd, gitRoot);
-    const custom = provider === "claude" ? loadedClaudeCommands(home, cwd, gitRoot) : [];
-    return [...skills.filter((s) => s.enabled).map(skillCommand), ...custom];
+    if (provider === "agy") return loadedAgy(home, cwd, gitRoot);
+    if (provider === "claude") {
+      return [
+        ...skills.filter((s) => s.enabled).map(skillCommand),
+        ...loadedClaudeCommands(home, cwd, gitRoot),
+      ];
+    }
+    if (provider === "codex") {
+      return skills.filter((s) => s.enabled).map(skillCommand);
+    }
+    if (provider === "fake") return [];
+    return loadedAgentSkills(provider, home, cwd, gitRoot);
   }
 
   /**

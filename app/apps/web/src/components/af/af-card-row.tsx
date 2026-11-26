@@ -319,7 +319,7 @@ export function AfCardRow({
                   : "text-[var(--human)]",
               )}
             >
-              PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
+              PR{matchingPr.merged || card.card_state === "MERGED" ? " 머지됨" : ""}
               {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
             </a>
           ) : (
@@ -331,7 +331,7 @@ export function AfCardRow({
                   : "text-[var(--human)]",
               )}
             >
-              PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
+              PR{matchingPr.merged || card.card_state === "MERGED" ? " 머지됨" : ""}
               {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
             </span>
           ))}

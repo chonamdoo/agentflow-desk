@@ -63,6 +63,7 @@ const FORK_HOW: Readonly<Record<ForkKind, string>> = {
   fork: "Forked from",
   handoff: "Handed off from",
   review: "Review of",
+  side_chat: "Side chat from",
 };
 
 /** Who writes the replies in a session's own threads. */
@@ -124,8 +125,6 @@ function redactionNote(count: number): string | null {
   return `_${values} redacted: anything that looked like a secret (a token, a key, a password) was replaced._`;
 }
 
-// ---------------------------------------------------------------- header
-
 function linkText(text: string): string {
   return oneLine(text).replace(/[[\]]/g, "\\$&");
 }
@@ -181,8 +180,6 @@ function header(src: TranscriptSource): string {
     `_Exported from CodeDen ${src.version} on ${utcTime(src.exportedAt.toISOString())}. Reasoning, tool output and diffs are left out._`,
   ].join("\n\n");
 }
-
-// ---------------------------------------------------------------- turns and threads
 
 /** What walking the threads needs: items by thread, the session's root, the ledger. */
 interface Walk {

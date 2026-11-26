@@ -83,6 +83,6 @@ function startRefusal(number: number, { author, checked }: AuthorTrust): string 
   const who = author ? `@${author}` : "an unknown author";
   const why = checked
     ? `${who}, who isn't a trusted author and has no write access to the repository`
-    : `${who}, who isn't a trusted author (CodeDen couldn't check their write access on GitHub)`;
+    : `${who}, who isn't a trusted author (AgentFlow couldn't check their write access on GitHub)`;
   return `Not started: issue #${number} was opened by ${why}, and this turn wasn't started by the user's own message, so only the user can decide to start work on it. Put it in their inbox instead: report_triage with decision "ready" and a short summary asks them "Should I take this on?". Don't call start_session for it again in this turn.`;
 }

@@ -318,71 +318,6 @@ describe("SetupService", () => {
     expect(other.check?.fix?.command).toBe("curl https://cursor.com/install -fsS | bash");
   });
 
-  it("checks Gemini CLI: its version and the login in its own settings, never the credentials", async () => {
-    const home = mkdtempSync(join(tmpdir(), "codeden-gemini-home-"));
-    mkdirSync(join(home, ".gemini"));
-    const settings = (selectedType: string) =>
-      writeFileSync(
-        join(home, ".gemini", "settings.json"),
-        JSON.stringify({ security: { auth: { selectedType } } }),
-      );
-    const run = async (version: string | null, env: NodeJS.ProcessEnv = {}) => {
-      const table: Record<string, Partial<ExecResult>> = version
-        ? { "gemini --version": { stdout: version } }
-        : {};
-      const status = await service(table, { userHome: home, env }).status();
-      return { status, check: status.checks.find((c) => c.id === "gemini") };
-    };
-
-    settings("oauth-personal");
-    writeFileSync(
-      join(home, ".gemini", "google_accounts.json"),
-      JSON.stringify({ active: "dev@example.com" }),
-    );
-    writeFileSync(join(home, ".gemini", "oauth_creds.json"), '{"refresh_token":"secret"}');
-    const signedIn = await run("0.68.0");
-    expect(signedIn.check).toMatchObject({
-      label: "Gemini CLI",
-      state: "ok",
-      version: "0.68.0",
-      loggedIn: true,
-      authMethod: "oauth-personal",
-      account: "dev@example.com",
-    });
-    expect(JSON.stringify(signedIn.check)).not.toContain("secret");
-    expect(signedIn.status.ready).toBe(true);
-
-    settings("gemini-api-key");
-    const unknown = await run("0.68.0");
-    expect(unknown.check).toMatchObject({ state: "warning", loggedIn: null });
-    expect(unknown.check?.fix).toEqual({ kind: "login", command: "/bin/gemini" });
-    expect((await run("0.68.0", { GEMINI_API_KEY: "k" })).check).toMatchObject({
-      state: "warning",
-      loggedIn: null,
-      authMethod: "gemini-api-key",
-    });
-
-    rmSync(join(home, ".gemini"), { recursive: true });
-    const signedOut = await run("0.69.0-preview.1");
-    expect(signedOut.check).toMatchObject({ state: "missing", installed: true, loggedIn: false });
-
-    const old = await run("0.67.0");
-    expect(old.check).toMatchObject({
-      state: "missing",
-      installed: true,
-      version: "0.67.0",
-      message: "Gemini CLI 0.67.0 is too old (needs 0.68.0+)",
-    });
-    expect(old.check?.fix).toEqual({
-      kind: "upgrade",
-      command: "npm install -g @google/gemini-cli@latest",
-    });
-
-    const missing = await run(null);
-    expect(missing.check).toMatchObject({ state: "missing", installed: false });
-    expect(missing.check?.fix?.command).toBe("npm install -g @google/gemini-cli");
-  });
-
   it("persists completion in settings and hands out login commands", () => {
     const setup = service({});
     setup.complete();
@@ -403,7 +338,7 @@ describe("SetupService", () => {
     });
   });
 
-  it("checks Antigravity (agy) without spawning under external_only_policy, tool ordering, and provider autoOrder", async () => {
+  it("checks Antigravity (agy) install, models login verification, tool ordering, and provider autoOrder", async () => {
     const home = mkdtempSync(join(tmpdir(), "codeden-agy-home-"));
     try {
       const run = async (
@@ -415,69 +350,66 @@ describe("SetupService", () => {
         return { status, check: status.checks.find((c) => c.id === "agy"), calls };
       };
 
-      const installed = await run({
-        "agy --version": { stdout: "agy 0.4.2" },
+      const signedIn = await run({
+        "agy --version": { stdout: "agy 1.5.17" },
+        "agy models": {
+          stdout: "ID\tName\ngemini-4-neon-high\tGemini 4 Neon (High)\n",
+        },
       });
-      expect(installed.status.checks.map((c) => c.id)).toEqual([
+      expect(signedIn.status.checks.map((c) => c.id)).toEqual([
         "claude",
         "codex",
         "agy",
         "opencode",
         "cursor",
-        "gemini",
         "gh",
         "git",
         "browser",
         "node",
       ]);
-      expect(installed.calls.some((call) => call.startsWith("agy"))).toBe(false);
-      expect(installed.check).toMatchObject({
+      expect(signedIn.check).toMatchObject({
         label: "Antigravity (agy)",
-        state: "warning",
+        state: "ok",
         installed: true,
-        version: "0.4.2",
-        loggedIn: null,
-        fix: null,
-        message: "External-only by policy (external_only_policy)",
+        version: "1.5.17",
+        loggedIn: true,
+        authMethod: "agy-cli",
+        message: "Signed in",
       });
-      expect(installed.status.ready).toBe(false);
+      expect(signedIn.status.ready).toBe(true);
 
-      const withEnvSecret = await run(
-        {
-          "agy --version": { stdout: "agy 0.4.2" },
-        },
-        { AGY_API_KEY: "super-secret-value-never-leaked" },
-      );
-      expect(withEnvSecret.calls.some((call) => call.startsWith("agy"))).toBe(false);
-      expect(withEnvSecret.check).toMatchObject({
-        state: "warning",
-        installed: true,
-        loggedIn: null,
-        authMethod: null,
-        fix: null,
+      const signedOut = await run({
+        "agy --version": { stdout: "agy 1.5.17" },
+        "agy models": { code: 1, stderr: "not logged in" },
       });
-      expect(JSON.stringify(withEnvSecret.check)).not.toContain("super-secret-value-never-leaked");
+      expect(signedOut.check).toMatchObject({
+        state: "missing",
+        installed: true,
+        loggedIn: false,
+        message: "Not signed in to Antigravity (agy)",
+      });
+      expect(signedOut.check?.fix).toEqual({ kind: "login", command: "/bin/agy acp --login" });
 
       mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
       writeFileSync(
         join(home, ".gemini", "antigravity-cli", "settings.json"),
-        JSON.stringify({ authMethod: "google-oauth" }),
+        JSON.stringify({ authMethod: "google-oauth", account: "dev@example.com" }),
       );
       const localInit = await run({
-        "agy --version": { stdout: "agy 0.4.2" },
+        "agy --version": { stdout: "agy 1.5.17" },
+        "agy models": { code: 0, stdout: "" },
       });
-      expect(localInit.calls.some((call) => call.startsWith("agy"))).toBe(false);
       expect(localInit.check).toMatchObject({
         state: "warning",
         installed: true,
         loggedIn: null,
         authMethod: "google-oauth",
-        fix: null,
+        account: "dev@example.com",
       });
+      expect(localInit.check?.fix).toEqual({ kind: "login", command: "/bin/agy acp --login" });
 
       rmSync(join(home, ".gemini"), { recursive: true, force: true });
       const missing = await run({});
-      expect(missing.calls.some((call) => call.startsWith("agy"))).toBe(false);
       expect(missing.check).toMatchObject({
         state: "missing",
         installed: false,
@@ -488,9 +420,14 @@ describe("SetupService", () => {
         },
       });
 
-      expect(autoOrder(["gemini", "opencode", "agy", "codex", "claude", "cursor", "grok"])).toEqual(
-        ["claude", "codex", "opencode", "cursor", "gemini", "grok", "agy"],
-      );
+      expect(autoOrder(["opencode", "agy", "codex", "claude", "cursor", "grok"])).toEqual([
+        "claude",
+        "codex",
+        "agy",
+        "opencode",
+        "cursor",
+        "grok",
+      ]);
     } finally {
       removeTree(home);
     }

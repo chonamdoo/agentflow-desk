@@ -32,10 +32,12 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSCameraUsageDescription</key>
+	<string>데스크톱에 표시된 기기 연결 QR을 읽습니다.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>AgentFlow uses Face ID to confirm high-risk financial or destructive approvals and 2-step E-Stop release.</string>
+	<string>결제·영구 삭제 승인과 전체 정지 해제를 Face ID로 확인합니다.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>AgentFlow connects to your local or Tailscale-linked AgentFlow Desk server.</string>
+	<string>같은 네트워크나 Tailnet의 AgentFlow Desk 서버에 연결합니다.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

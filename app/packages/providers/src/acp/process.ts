@@ -6,6 +6,7 @@ import {
   spawnWithEnvelope,
 } from "../util/execution-envelope";
 import type { AfScope } from "../util/scope";
+import type { AcpClientInfo } from "./extensions";
 import { type AcpInitializeResult, DEFAULT_ACP_PROTOCOL_VERSIONS } from "./protocol";
 import { AcpRpc, AcpRpcError, type AcpRpcHandlers } from "./rpc";
 
@@ -19,6 +20,7 @@ export interface StartAgentOptions extends AcpEnvPolicy {
   sessionId?: string;
   args: readonly string[];
   label: string;
+  clientInfo?: AcpClientInfo;
   authMethod?: string;
   authGuard?: () => Promise<string | undefined>;
   clientCapabilities?: Record<string, unknown>;
@@ -94,7 +96,11 @@ export async function startAgent(
       rpc.request<AcpInitializeResult>("initialize", {
         protocolVersion: requestedVersion,
         clientCapabilities: clientCapabilities(opts.clientCapabilities),
-        clientInfo: { name: "codeden", title: "CodeDen", version: CODEDEN_VERSION },
+        clientInfo: opts.clientInfo ?? {
+          name: "codeden",
+          title: "CodeDen",
+          version: CODEDEN_VERSION,
+        },
       }),
       timeout,
     ]);

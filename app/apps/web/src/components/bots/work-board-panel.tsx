@@ -163,7 +163,7 @@ export function WorkBoardPanel({
             진행 중 {projection.workingCount}
           </ToneBadge>
           <ToneBadge tone="needs" glyph="alert">
-            확인 필요 {projection.needsYouCount}
+            사람 승인 {projection.needsYouCount}
           </ToneBadge>
         </div>
         <input

@@ -1,0 +1,254 @@
+package com.agentflow.mobile.core.model
+
+/** One card of the board, read from the `af` projection (and bot approvals). Never decided on the client. */
+data class BoardCard(
+    val id: String,
+    val title: String,
+    val meta: String,
+    val cardState: CardState,
+    val waitingKind: WaitingKind,
+    val retryAtEpochMs: Long? = null,
+    val kindTag: String? = null,
+    val source: String = "af",
+    val projectId: String? = null,
+    val runId: String? = null,
+    val approvalId: String? = null,
+    val avatarSeed: String = id,
+)
+
+enum class BoardFilter(val kind: WaitingKind?, val labelKo: String) {
+    ALL(null, "전체"),
+    HUMAN(WaitingKind.HUMAN, "사람"),
+    PROVIDER_BACKOFF(WaitingKind.PROVIDER_BACKOFF, "프로바이더"),
+    CI(WaitingKind.CI, "CI"),
+    CONTROLLER(WaitingKind.CONTROLLER, "컨트롤러"),
+}
+
+data class BoardChip(val filter: BoardFilter, val count: Int)
+
+data class BoardView(
+    /** Cards that need a person or a decision; the board title counts these. */
+    val attention: List<BoardCard>,
+    /** provider_backoff cards: in-flight handling, never drawn as failures. */
+    val notFailures: List<BoardCard>,
+    val chips: List<BoardChip>,
+    val titleCount: Int,
+)
+
+object BoardProjection {
+    private val attentionStates = setOf(
+        CardState.NEEDS_YOU,
+        CardState.BLOCKED,
+        CardState.READY_TO_MERGE,
+        CardState.PR_OPEN,
+        CardState.ABORTING,
+    )
+
+    fun isAttention(card: BoardCard): Boolean =
+        card.waitingKind != WaitingKind.PROVIDER_BACKOFF &&
+            (card.waitingKind != WaitingKind.NONE || card.cardState in attentionStates)
+
+    fun project(cards: List<BoardCard>, filter: BoardFilter): BoardView {
+        val notFailures = cards.filter { it.waitingKind == WaitingKind.PROVIDER_BACKOFF }
+        val attention = cards.filter(::isAttention)
+        val chips = buildList {
+            add(BoardChip(BoardFilter.ALL, attention.size))
+            BoardFilter.entries.filter { it.kind != null }.forEach { chipFilter ->
+                val count = cards.count { it.waitingKind == chipFilter.kind }
+                if (count > 0) add(BoardChip(chipFilter, count))
+            }
+        }
+        val effectiveFilter = if (chips.any { it.filter == filter }) filter else BoardFilter.ALL
+        val shownAttention = if (effectiveFilter == BoardFilter.ALL) {
+            attention
+        } else {
+            attention.filter { it.waitingKind == effectiveFilter.kind }
+        }
+        val shownBackoff = when (effectiveFilter) {
+            BoardFilter.ALL, BoardFilter.PROVIDER_BACKOFF -> notFailures
+            else -> emptyList()
+        }
+        return BoardView(
+            attention = shownAttention,
+            notFailures = shownBackoff,
+            chips = chips,
+            titleCount = attention.size,
+        )
+    }
+
+    data class OngoingCounts(val working: Int, val needsYou: Int)
+
+    fun ongoingCounts(cards: List<BoardCard>): OngoingCounts = OngoingCounts(
+        working = cards.count { it.cardState == CardState.WORKING },
+        needsYou = cards.count { it.cardState == CardState.NEEDS_YOU },
+    )
+
+    /** Text of the persistent Android notification: `AgentFlow · 3개 실행 중 · 사람 승인 2`. */
+    fun ongoingText(working: Int, needsYou: Int): String =
+        "AgentFlow · ${working}개 실행 중 · 사람 승인 $needsYou"
+}
+
+data class ThreadBot(
+    val botId: String,
+    val displayName: String,
+    val subtitle: String,
+    val cardState: CardState,
+    val characterState: BotCharacterState,
+    val pendingCount: Int,
+)
+
+data class RoomSummary(
+    val roomId: String,
+    val name: String,
+    val mode: String,
+    val memberCount: Int,
+    val turnSeq: Int,
+    val maxHops: Int,
+    val chainStatus: String,
+) {
+    val detailLine: String
+        get() = if (chainStatus == "running" || mode == "coordinator") {
+            "$mode · hop $turnSeq/$maxHops"
+        } else {
+            "$mode · $memberCount 구성원"
+        }
+}
+
+enum class NotificationFilter(val labelKo: String) {
+    ALL("전체"),
+    UNREAD("안 읽음"),
+    ERROR("오류"),
+}
+
+data class NotificationEntry(
+    val id: String,
+    val title: String,
+    val kindTag: String,
+    val createdAtEpochMs: Long,
+    val isOpen: Boolean,
+    val isError: Boolean,
+    val cardState: CardState,
+    val sessionId: String? = null,
+)
+
+data class NotificationChip(val filter: NotificationFilter, val count: Int)
+
+data class NotificationView(
+    val entries: List<NotificationEntry>,
+    val chips: List<NotificationChip>,
+    val unreadCount: Int,
+)
+
+object NotificationProjection {
+    /** `lastReadEpochMs` is the device-local read cursor; an entry is unread when it is open and newer. */
+    fun isUnread(entry: NotificationEntry, lastReadEpochMs: Long): Boolean =
+        entry.isOpen && entry.createdAtEpochMs > lastReadEpochMs
+
+    fun project(
+        entries: List<NotificationEntry>,
+        filter: NotificationFilter,
+        lastReadEpochMs: Long,
+    ): NotificationView {
+        val sorted = entries.sortedByDescending { it.createdAtEpochMs }
+        val unread = sorted.count { isUnread(it, lastReadEpochMs) }
+        val errors = sorted.count { it.isError }
+        val chips = buildList {
+            add(NotificationChip(NotificationFilter.ALL, sorted.size))
+            if (unread > 0) add(NotificationChip(NotificationFilter.UNREAD, unread))
+            if (errors > 0) add(NotificationChip(NotificationFilter.ERROR, errors))
+        }
+        val effective = if (chips.any { it.filter == filter }) filter else NotificationFilter.ALL
+        val shown = when (effective) {
+            NotificationFilter.ALL -> sorted
+            NotificationFilter.UNREAD -> sorted.filter { isUnread(it, lastReadEpochMs) }
+            NotificationFilter.ERROR -> sorted.filter { it.isError }
+        }
+        return NotificationView(shown, chips, unread)
+    }
+
+    /** Fixed push body: no amounts, recipients or hashes. */
+    fun pushBody(botName: String, kindLabel: String): String = "$botName: $kindLabel 승인 필요"
+}
+
+data class EvidenceTarget(
+    val runId: String,
+    val projectId: String,
+    val title: String,
+    val cardState: CardState,
+    val sessionId: String?,
+    val headSha: String?,
+    val actions: List<AfActionRef>,
+)
+
+/** An action the ledger offers on a run. The client never builds argv; the server derives it from the projection. */
+data class AfActionRef(
+    val index: Int,
+    val op: String,
+    val label: String,
+)
+
+data class VisualEvidence(
+    val artifactId: String,
+    val kindLabel: String,
+    val sha256: String,
+    val capturedAt: String,
+)
+
+data class RunDoneFacts(
+    val afRunId: String,
+    val verified: Boolean,
+    val headCommitSha: String?,
+    val cardState: String,
+)
+
+data class EvidenceDetail(
+    val target: EvidenceTarget,
+    val files: List<RunDiffFile>,
+    val diffUnavailableReason: String?,
+    val visual: List<VisualEvidence>,
+    val runDone: RunDoneFacts?,
+)
+
+/** Counts read from the snapshot, written as plain sentences. This is an app-side tally, not an agent report. */
+object BriefingSummary {
+    fun lines(cards: List<BoardCard>, approvals: List<BotApprovalItem>, nowMs: Long): List<String> {
+        val needsYou = cards.count { it.cardState == CardState.NEEDS_YOU }
+        val ready = cards.count { it.cardState == CardState.READY_TO_MERGE }
+        val prOpen = cards.count { it.cardState == CardState.PR_OPEN }
+        val blocked = cards.count { it.cardState == CardState.BLOCKED }
+        val working = cards.count { it.cardState == CardState.WORKING }
+        val backoff = cards.count { it.waitingKind == WaitingKind.PROVIDER_BACKOFF }
+        return buildList {
+            if (needsYou > 0) add("사람 승인 ${needsYou}건이 기다립니다.")
+            approvals.filter { it.createdAtEpochMs > 0 }.minByOrNull { it.createdAtEpochMs }?.let {
+                val minutes = ((nowMs - it.createdAtEpochMs) / 60_000L).coerceAtLeast(0)
+                add("가장 오래 기다린 승인은 ${it.botDisplayName} 봇의 ${it.descriptor.toolName}이고 ${DurationLabel.minutes(minutes)}째입니다.")
+            }
+            if (ready > 0) add("머지 준비 ${ready}건.")
+            if (prOpen > 0) add("PR 열림 ${prOpen}건.")
+            if (blocked > 0) add("막힘 ${blocked}건.")
+            if (working > 0) add("실행 중 ${working}건.")
+            if (backoff > 0) add("프로바이더 한도로 재시도를 기다리는 run ${backoff}건은 실패가 아닙니다.")
+            if (isEmpty()) add("지금 처리할 항목이 없습니다.")
+        }
+    }
+}
+
+object DurationLabel {
+    fun minutes(total: Long): String = when {
+        total < 1 -> "1분 미만"
+        total < 60 -> "${total}분"
+        total < 60 * 24 -> "${total / 60}시간"
+        else -> "${total / (60 * 24)}일"
+    }
+}
+
+/** Decides which pending approvals still need an alert. The server stays the source of what is pending. */
+object ApprovalAlertPolicy {
+    fun newApprovals(approvals: List<BotApprovalItem>, alreadyNotified: Set<String>): List<BotApprovalItem> =
+        approvals.filter { it.approvalId !in alreadyNotified }
+
+    /** Keep only ids that are still pending, so a re-opened approval can alert again. */
+    fun retain(approvals: List<BotApprovalItem>, notified: Set<String>): Set<String> =
+        notified.intersect(approvals.map { it.approvalId }.toSet())
+}

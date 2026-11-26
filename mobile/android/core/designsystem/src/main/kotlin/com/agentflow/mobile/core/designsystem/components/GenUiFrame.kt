@@ -10,65 +10,84 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.GenUiFormField
 import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiLayout
+
+/** Values of a form block, hoisted so the keyboard-anchored 보내기 bar and a bottom sheet can share them. */
+@Composable
+fun rememberGenUiFormValues(blockId: String, fields: List<GenUiFormField>): SnapshotStateMap<String, String> =
+    remember(blockId) {
+        mutableStateMapOf<String, String>().apply { fields.forEach { put(it.id, it.value) } }
+    }
 
 @Composable
 fun GenUiFrame(
     result: GenUiGateResult,
-    onFormSubmitted: (blockId: String, values: Map<String, String>) -> Unit = { _, _ -> },
+    formValues: SnapshotStateMap<String, String>? = null,
     onOptionSelected: (blockId: String, optionId: String) -> Unit = { _, _ -> },
     onToggleChanged: (blockId: String, toggleId: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onOpenFormSheet: ((blockId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     when (result) {
         is GenUiGateResult.DegradedToProse -> {
             BotProseCard(
                 modifier = modifier,
-                headerLabel = "에이전트 UI 차단 → 평문 전환 (${result.requestedType} · ${result.reasonKo})",
+                headerLabel = "에이전트 UI를 평문으로 바꿨습니다 (${result.requestedType} · ${result.reasonKo})",
                 text = result.plainText,
             )
         }
 
         is GenUiGateResult.Allowed -> {
-            AllowedGenUiContainer(
-                result = result,
-                onFormSubmitted = onFormSubmitted,
-                onOptionSelected = onOptionSelected,
-                onToggleChanged = onToggleChanged,
-                modifier = modifier,
-            )
+            BandedFrame(result.botDisplayName, modifier = modifier) {
+                if (result.title.isNotBlank() && result.kind != GenUiAllowedKind.FORM) {
+                    Text(result.title, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg)
+                }
+                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet)
+            }
         }
     }
 }
 
+/** The band and the "…봇이 그린 화면" label mark everything a bot drew; app-drawn surfaces never carry them. */
 @Composable
-private fun AllowedGenUiContainer(
-    result: GenUiGateResult.Allowed,
-    onFormSubmitted: (String, Map<String, String>) -> Unit,
-    onOptionSelected: (String, String) -> Unit,
-    onToggleChanged: (String, String, Boolean) -> Unit,
+fun BandedFrame(
+    botName: String,
     modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(16.dp)
+    val bandColor = tokens.agentHue(BotIdentity.of(botName).hue)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -77,179 +96,200 @@ private fun AllowedGenUiContainer(
             .background(tokens.s1, shape)
             .border(1.dp, tokens.line2, shape),
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .fillMaxHeight()
-                .background(tokens.agent1),
-        )
+        Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(bandColor))
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "이 영역은 ${result.botDisplayName}가 그렸습니다 · ${result.kind.labelKo}",
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.fg3,
-            )
-            if (result.title.isNotBlank()) {
-                Text(
-                    text = result.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.fg,
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(DsIcons.Layers, null, tint = tokens.fg3, modifier = Modifier.size(16.dp))
+                Text("$botName 봇이 그린 화면", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
+            content()
+        }
+    }
+}
 
-            when (result.kind) {
-                GenUiAllowedKind.FORM -> {
-                    val values = remember(result.id) {
-                        mutableStateMapOf<String, String>().apply {
-                            result.payload.fields.forEach { put(it.id, it.value) }
-                        }
-                    }
-                    result.payload.fields.forEach { field ->
-                        OutlinedTextField(
-                            value = values[field.id].orEmpty(),
-                            onValueChange = { values[field.id] = it },
-                            label = { Text(field.label) },
-                            placeholder = { Text(field.placeholder) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    Text(
-                        text = "보내면 바로 실행되지 않고 앱의 승인 게이트로 올라갑니다.",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg3,
-                    )
-                    PrimaryActionButton(
-                        label = "보내기",
-                        onClick = { onFormSubmitted(result.id, values.toMap()) },
-                    )
-                }
-
-                GenUiAllowedKind.SELECT_LIST -> {
-                    result.payload.options.forEach { option ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(tokens.s2)
-                                .border(1.dp, tokens.line, RoundedCornerShape(8.dp))
-                                .clickable { onOptionSelected(result.id, option.id) }
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(option.title, style = MaterialTheme.typography.labelLarge, color = tokens.fg)
-                            Text(option.subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                        }
-                    }
-                }
-
-                GenUiAllowedKind.PROGRESS_GROUP -> {
-                    result.payload.progressItems.forEach { item ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(item.label, style = MaterialTheme.typography.labelLarge, color = tokens.fg)
-                                Text(item.detail, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                            }
-                            LinearProgressIndicator(
-                                progress = { item.fraction.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = tokens.running,
-                                trackColor = tokens.sunk,
-                            )
-                        }
-                    }
-                }
-
-                GenUiAllowedKind.DATA_TABLE -> {
-                    if (result.payload.tableHeaders.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            result.payload.tableHeaders.forEach { header ->
-                                Text(
-                                    text = header,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = tokens.fg3,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-                    result.payload.tableRows.forEach { row ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(tokens.sunk, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            row.forEach { cell ->
-                                Text(
-                                    text = cell,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = tokens.fg,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                GenUiAllowedKind.PREVIEW_CARD -> {
-                    Column(
+@Composable
+fun GenUiFormFields(
+    fields: List<GenUiFormField>,
+    values: SnapshotStateMap<String, String>,
+    modifier: Modifier = Modifier,
+    lastImeDone: Boolean = true,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        fields.forEachIndexed { index, field ->
+            Text(field.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            BasicTextField(
+                value = values[field.id].orEmpty(),
+                onValueChange = { values[field.id] = it },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleMedium.copy(color = tokens.fg),
+                cursorBrush = SolidColor(tokens.fg),
+                keyboardOptions = KeyboardOptions(
+                    imeAction = if (index == fields.lastIndex && lastImeDone) ImeAction.Done else ImeAction.Next,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                decorationBox = { inner ->
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(tokens.s2, RoundedCornerShape(10.dp))
-                            .border(1.dp, tokens.line, RoundedCornerShape(10.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .heightIn(min = 52.dp)
+                            .background(tokens.sunk, RoundedCornerShape(12.dp))
+                            .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (result.payload.previewLive) {
-                            Text("실시간 미리보기", style = MaterialTheme.typography.labelSmall, color = tokens.done)
+                        if ((values[field.id] ?: "").isEmpty() && field.placeholder.isNotEmpty()) {
+                            Text(field.placeholder, style = MaterialTheme.typography.titleMedium, color = tokens.fg4)
                         }
-                        Text(
-                            text = result.payload.previewTitle.orEmpty(),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tokens.fg,
-                        )
-                        Text(
-                            text = result.payload.previewSubtitle.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
-                        )
-                        result.payload.previewUrl?.let { url ->
-                            Text(text = url, style = MaterialTheme.typography.labelSmall, color = tokens.running)
-                        }
+                        inner()
                     }
-                }
+                },
+            )
+        }
+    }
+}
 
-                GenUiAllowedKind.TOGGLE_GROUP -> {
-                    result.payload.toggles.forEach { toggle ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(toggle.label, style = MaterialTheme.typography.labelLarge, color = tokens.fg)
-                                Text(toggle.schedule, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                            }
-                            Switch(
-                                checked = toggle.enabled,
-                                onCheckedChange = { checked -> onToggleChanged(result.id, toggle.id, checked) },
-                            )
-                        }
+@Composable
+private fun AllowedBody(
+    result: GenUiGateResult.Allowed,
+    formValues: SnapshotStateMap<String, String>?,
+    onOptionSelected: (String, String) -> Unit,
+    onToggleChanged: (String, String, Boolean) -> Unit,
+    onOpenFormSheet: ((String) -> Unit)?,
+) {
+    val tokens = AgentFlowTokens.colors
+    when (result.kind) {
+        GenUiAllowedKind.FORM -> {
+            val fields = result.payload.fields
+            val values = formValues ?: rememberGenUiFormValues(result.id, fields)
+            if (onOpenFormSheet != null && GenUiLayout.formPlacement(fields.size) == com.agentflow.mobile.core.model.GenUiFormPlacement.BOTTOM_SHEET) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .background(tokens.s2, RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) { onOpenFormSheet(result.id) }
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(result.title.ifBlank { "정보 입력" }, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(
+                        "${fields.size}개 항목 · ${GenUiLayout.filledCount(fields, values)}개 채움",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
+            } else {
+                GenUiFormFields(fields, values)
+            }
+        }
+
+        GenUiAllowedKind.SELECT_LIST -> {
+            result.payload.options.forEach { option ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(tokens.s2)
+                        .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) { onOptionSelected(result.id, option.id) }
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(option.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                }
+            }
+        }
+
+        GenUiAllowedKind.PROGRESS_GROUP -> ProgressRows(result)
+
+        GenUiAllowedKind.DATA_TABLE -> {
+            if (result.payload.tableHeaders.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    result.payload.tableHeaders.forEach { header ->
+                        Text(header, style = MaterialTheme.typography.labelMedium, color = tokens.fg3, modifier = Modifier.weight(1f))
                     }
                 }
+            }
+            result.payload.tableRows.forEach { row ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(tokens.sunk, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    row.forEach { cell ->
+                        Text(cell, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        GenUiAllowedKind.PREVIEW_CARD -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tokens.s2, RoundedCornerShape(12.dp))
+                    .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (result.payload.previewLive) {
+                    Text("실시간 미리보기", style = MaterialTheme.typography.labelMedium, color = tokens.done)
+                }
+                Text(result.payload.previewTitle.orEmpty(), style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                Text(result.payload.previewSubtitle.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                result.payload.previewUrl?.let { url ->
+                    Text(url, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.running)
+                }
+            }
+        }
+
+        GenUiAllowedKind.TOGGLE_GROUP -> {
+            result.payload.toggles.forEach { toggle ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(toggle.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(toggle.schedule, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                    }
+                    DsSwitch(checked = toggle.enabled, onCheckedChange = { onToggleChanged(result.id, toggle.id, it) })
+                }
+            }
+        }
+    }
+}
+
+/** Name and bar only: narrow screens drop the avatar, the bar still says what is how far along. */
+@Composable
+private fun ProgressRows(result: GenUiGateResult.Allowed) {
+    val tokens = AgentFlowTokens.colors
+    result.payload.progressItems.forEach { item ->
+        val done = item.fraction >= 1f
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(item.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                Text(
+                    item.detail,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg3,
+                )
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(tokens.s3)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(item.fraction.coerceIn(0f, 1f))
+                        .height(4.dp)
+                        .background(if (done) tokens.done else tokens.agentHue(AgentHueSlot.SLOT_2)),
+                )
             }
         }
     }

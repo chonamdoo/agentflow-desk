@@ -2,6 +2,7 @@ import type { UpdateStatus } from "@codeden/contracts";
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, Loader2, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import {
   dismissUpdate,
   updateDismissed,
@@ -45,6 +46,7 @@ function Bar({
   actions?: ReactNode;
   onClose?: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="@container shrink-0 px-3 pt-2">
       <div
@@ -72,7 +74,7 @@ function Bar({
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Dismiss"
+            aria-label={t("update.dismiss")}
             className="absolute top-1.5 right-1.5 @[40rem]:static"
             onClick={onClose}
           >
@@ -96,6 +98,7 @@ const Code = ({ children }: { children: ReactNode }) => (
 export function UpdateBanner() {
   const { data } = useUpdates();
   const actions = useUpdateActions();
+  const { t } = useI18n();
   const phase = useHandoverStore((s) => s.phase);
   const handoverTarget = useHandoverStore((s) => s.target);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -116,28 +119,26 @@ export function UpdateBanner() {
     case "updated":
       return (
         <Bar tone="done" state="updated" onClose={() => setHidden(view.key)}>
-          <span className="font-medium">AgentFlow updated to {view.version}.</span>{" "}
-          <span className="text-muted-foreground">
-            Running sessions carry on where they left off.
-          </span>
+          <span className="font-medium">{t("update.updatedTitle", { version: view.version })}</span>{" "}
+          <span className="text-muted-foreground">{t("update.updatedSub")}</span>
         </Bar>
       );
     case "handover":
       return (
         <Bar tone="busy" state="restarting">
-          Updating AgentFlow to {view.version}... restarting. This page reloads when it is back.
+          {t("update.handover", { version: view.version })}
         </Bar>
       );
     case "timeout":
       return (
         <Bar tone="warn" state="timeout" onClose={() => setHidden(view.key)}>
-          Update installed. Restart AgentFlow to finish: <Code>{data.restartCommand}</Code>
+          {t("update.restartPrompt")} <Code>{data.restartCommand}</Code>
         </Bar>
       );
     case "installing":
       return (
         <Bar tone="busy" state="installing">
-          <span className="font-medium">Installing AgentFlow {view.version}...</span>{" "}
+          <span className="font-medium">{t("update.installing", { version: view.version })}</span>{" "}
           <span className="truncate text-muted-foreground" data-testid="update-progress">
             {data.progress}
           </span>
@@ -152,12 +153,12 @@ export function UpdateBanner() {
           actions={
             canUpdate(data) && (
               <Button size="xs" onClick={install} disabled={actions.install.isPending}>
-                Retry
+                {t("update.retry")}
               </Button>
             )
           }
         >
-          Couldn't update to {view.version}: {data.installError}
+          {t("update.failed", { version: view.version, error: data.installError ?? "" })}
         </Bar>
       );
     case "installed":
@@ -168,15 +169,15 @@ export function UpdateBanner() {
           onClose={() => setHidden(view.key)}
           actions={
             <Button size="xs" onClick={() => actions.restart.mutate()}>
-              Restart now
+              {t("update.restartNow")}
             </Button>
           }
         >
-          AgentFlow {view.version} is installed and starts the next time you open AgentFlow.
+          {t("update.installedNextOpen", { version: view.version })}
         </Bar>
       ) : (
         <Bar tone="done" state="installed" onClose={() => setHidden(view.key)}>
-          Update installed. Restart AgentFlow to finish: <Code>{data.restartCommand}</Code>
+          {t("update.restartPrompt")} <Code>{data.restartCommand}</Code>
         </Bar>
       );
     case "available":
@@ -189,24 +190,24 @@ export function UpdateBanner() {
             actions={
               <>
                 <Button size="xs" variant="ghost" onClick={() => setNotesOpen(true)}>
-                  What's new
+                  {t("update.whatsNew")}
                 </Button>
                 {canUpdate(data) && (
                   <Button size="xs" onClick={install} disabled={actions.install.isPending}>
-                    Update now
+                    {t("update.updateNow")}
                   </Button>
                 )}
                 <Button size="xs" variant="ghost" onClick={later}>
-                  Later
+                  {t("update.later")}
                 </Button>
               </>
             }
           >
-            <span className="font-medium">AgentFlow {view.version} is available.</span>{" "}
+            <span className="font-medium">{t("update.available", { version: view.version })}</span>{" "}
             <span className="text-muted-foreground">
               {data.source === "source"
-                ? "You're running from source: pull and rebuild to update."
-                : `You're on ${data.current}. Updating takes a moment and restarts AgentFlow.`}
+                ? t("update.fromSource")
+                : t("update.onVersion", { current: data.current })}
             </span>
             {requestError && (
               <span className="ml-1 text-status-failed">{requestError.message}</span>

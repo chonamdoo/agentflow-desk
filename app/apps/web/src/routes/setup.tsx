@@ -15,14 +15,16 @@ import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { stt, tts } from "@/lib/voice/engines";
 
-const STEPS = ["Check your tools", "Voice & notifications", "First project"];
+const STEP_KEYS = ["setup.step.tools", "setup.step.extras", "setup.step.project"] as const;
 
 function Extras() {
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const readAloudId = useId();
   const browserStt = stt.supported;
   return (
@@ -31,17 +33,15 @@ function Extras() {
         <div className="wrow">
           <Mic className="ic size-5" aria-hidden="true" />
           <div className="min-w-0">
-            <div className="t-ui font-medium text-foreground">Dictation</div>
+            <div className="t-ui font-medium text-foreground">{t("setup.dictation")}</div>
             <div className="t-2xs ink3 mt-0.5">
-              {browserStt
-                ? "Your browser supports speech to text. Press Ctrl Shift M in the composer."
-                : "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings."}
+              {browserStt ? t("setup.dictationSupported") : t("setup.dictationUnsupported")}
             </div>
           </div>
           <span
             className={cn("t-2xs shrink-0 font-medium", browserStt ? "text-[var(--done)]" : "ink4")}
           >
-            {browserStt ? "Available" : "Unavailable"}
+            {browserStt ? t("setup.available") : t("setup.unavailable")}
           </span>
         </div>
         <LocalWhisperCard recommended={!browserStt} />
@@ -49,10 +49,10 @@ function Extras() {
           <Volume2 className="ic size-5" aria-hidden="true" />
           <div className="min-w-0">
             <div id={`${readAloudId}-label`} className="t-ui font-medium text-foreground">
-              Read final messages aloud
+              {t("setup.readAloudTitle")}
             </div>
             <div id={`${readAloudId}-hint`} className="t-2xs ink3 mt-0.5">
-              When a turn completes and you're in another tab.
+              {t("setup.readAloudHint")}
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-3">
@@ -60,9 +60,9 @@ function Extras() {
               size="xs"
               variant="outline"
               disabled={!tts.supported}
-              onClick={() => tts.speak("Hi! I'll read agent summaries like this.")}
+              onClick={() => tts.speak(t("setup.testSpeech"))}
             >
-              Test
+              {t("setup.test")}
             </Button>
             <Switch
               aria-labelledby={`${readAloudId}-label`}
@@ -74,10 +74,7 @@ function Extras() {
         </div>
         <NotificationsRow />
       </div>
-      <p className="t-2xs ink3 max-w-[62ch]">
-        All four can be changed later in Settings. Turning them on here keeps you notified the
-        moment an agent needs you.
-      </p>
+      <p className="t-2xs ink3 max-w-[62ch]">{t("setup.extrasFootnote")}</p>
     </div>
   );
 }
@@ -85,6 +82,7 @@ function Extras() {
 /** First-run setup (§14): from `npx codeden` to a first session in under a minute. */
 export function SetupPage() {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [step, setStep] = useState(0);
@@ -126,7 +124,7 @@ export function SetupPage() {
       const settings = await client.updateSettings({ setup: { completed: true, completedAt } });
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings } : s));
     } catch (error) {
-      toast.error("Setup wasn't saved", {
+      toast.error(t("setup.saveError"), {
         description: error instanceof Error ? error.message : String(error),
       });
     }
@@ -151,18 +149,15 @@ export function SetupPage() {
             <div className="wiz-mark">
               <Logo className="size-10" />
             </div>
-            <h1 className="t-display mt-6">Welcome to AgentFlow</h1>
-            <p className="t-body ink3 mx-auto mt-3 max-w-[44ch]">
-              We'll reuse what's already set up on this machine. Nothing to type if you're already
-              signed in.
-            </p>
+            <h1 className="t-display mt-6">{t("setup.welcomeTitle")}</h1>
+            <p className="t-body ink3 mx-auto mt-3 max-w-[44ch]">{t("setup.welcomeSubtitle")}</p>
           </div>
 
           <ol className="step mb-7 flex-wrap gap-y-2" data-testid="setup-stepper">
-            {STEPS.map((label, i) => {
+            {STEP_KEYS.map((key, i) => {
               const stepState = i < step ? "done" : i === step ? "now" : "next";
               return (
-                <li key={label} className="flex items-center">
+                <li key={key} className="flex items-center">
                   <button
                     type="button"
                     data-s={stepState}
@@ -176,9 +171,9 @@ export function SetupPage() {
                     <span className="step-n">
                       {i < step ? <Check className="size-3.5" strokeWidth={2.5} /> : i + 1}
                     </span>
-                    <span>{label}</span>
+                    <span>{t(key)}</span>
                   </button>
-                  {i < STEPS.length - 1 && <span className="step-l" aria-hidden="true" />}
+                  {i < STEP_KEYS.length - 1 && <span className="step-l" aria-hidden="true" />}
                 </li>
               );
             })}
@@ -189,14 +184,14 @@ export function SetupPage() {
           {step === 1 && <Extras />}
           {step === 2 && (
             <ProjectSourcePicker
-              submitLabel="Add project & finish"
+              submitLabel={t("setup.addProjectFinish")}
               onCreated={(id) => void finish(id)}
             />
           )}
 
           <div className="mt-6 flex items-center justify-between gap-3.5">
             <Button variant="ghost" className="text-muted-foreground" onClick={() => void finish()}>
-              Skip setup
+              {t("setup.skip")}
             </Button>
             {step < 2 ? (
               <Button
@@ -204,17 +199,17 @@ export function SetupPage() {
                 onClick={() => void next()}
               >
                 {waitingForSdk
-                  ? "Installing Claude Code support…"
+                  ? t("setup.installingClaude")
                   : step === 0 && claudeInstalled && sdk?.state === "failed"
-                    ? "Continue anyway"
+                    ? t("setup.continueAnyway")
                     : step === 1 || ready
-                      ? "Continue"
-                      : "Waiting for a provider…"}{" "}
+                      ? t("setup.continue")
+                      : t("setup.waitingProvider")}{" "}
                 {waitingForSdk ? <Loader2 className="animate-spin" /> : <ArrowRight />}
               </Button>
             ) : (
               <Button variant="outline" onClick={() => void finish()}>
-                I'll add a project later
+                {t("setup.addLater")}
               </Button>
             )}
           </div>

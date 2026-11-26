@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   isEverydaySession,
+  isSideChatSession,
   type McpServerConfig,
   type Project,
   type Session,
@@ -404,7 +405,9 @@ export class SessionLauncher {
           providerId: effectiveSession.provider,
           options,
           input,
-          ...(isEverydaySession(effectiveSession) ? { checkpoints: false } : {}),
+          ...(isEverydaySession(effectiveSession) || isSideChatSession(effectiveSession)
+            ? { checkpoints: false }
+            : {}),
         },
         START_TIMEOUT_MS,
       );
@@ -492,7 +495,7 @@ export class SessionLauncher {
       systemPrompt: this.systemPrompt(session, project),
       // The orchestrator and PMs never write project code (§11.2). Agent sessions at the
       // `read_only` level carry it in `autonomy`, so it can change live.
-      readOnly: session.role !== "agent",
+      readOnly: session.role !== "agent" || isSideChatSession(session),
       codedenHome: this.deps.home,
       artifactsDir: this.deps.artifacts?.sessionDir(session.id),
       mcpServers,
@@ -509,17 +512,22 @@ export class SessionLauncher {
    * compaction; the others get CodeDen's prompt unchanged.
    */
   private systemPrompt(session: Session, project: Project | null): string {
-    const base = isEverydaySession(session)
-      ? buildEverydaySystemPrompt(session)
-      : codedenSystemPrompt(session, project);
+    const base =
+      isEverydaySession(session) && !isSideChatSession(session)
+        ? buildEverydaySystemPrompt(session)
+        : codedenSystemPrompt(session, project);
+    const sideChatContext = isSideChatSession(session)
+      ? (this.deps.repo.find(session.id)?.startMeta?.sideChatContext ?? null)
+      : null;
+    const withSideContext = sideChatContext ? `${base}\n\n${sideChatContext}` : base;
     const settings = this.deps.tokenSaver?.();
-    if (!settings) return base;
+    if (!settings) return withSideContext;
     const provider = runnerForSession(this.deps, session.id)
       .providers()
       .find((p) => p.id === session.provider);
-    if (!provider?.capabilities.systemPrompt) return base;
+    if (!provider?.capabilities.systemPrompt) return withSideContext;
     const note = tokenSaverNote(tokenSaverLevel(settings, session.role, session.projectId));
-    return note ? `${base}\n\n${note}` : base;
+    return note ? `${withSideContext}\n\n${note}` : withSideContext;
   }
 
   /** A fork's workspace plan while its worktree doesn't exist yet (`ForkStart`). */
@@ -590,6 +598,9 @@ export class SessionLauncher {
     req: WorkspaceRequest,
     fork?: LaunchFork,
   ): Promise<PreparedWorkspace> {
+    if (isSideChatSession(session)) {
+      return plain(session.cwd);
+    }
     if (isEverydaySession(session)) {
       return plain(ensureEverydayWorkspace(this.deps.home));
     }

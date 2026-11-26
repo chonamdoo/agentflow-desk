@@ -8,6 +8,7 @@ import {
   HandoffSessionRequest,
   type HandoffSessionResponse,
   isEverydaySession,
+  isSideChatSession,
   ListSessionsQuery,
   PromoteSessionRequest,
   type PromoteSessionResponse,
@@ -18,6 +19,8 @@ import {
   SendMessageRequest,
   type SessionTranscriptExport,
   StartSessionRequest,
+  StartSideChatRequest,
+  type StartSideChatResponse,
   SteerRequest,
   ThreadItemsQuery,
   type ToolOutputResponse,
@@ -244,6 +247,15 @@ export function sessionRoutes(
         const body: ReviewSessionResponse = await s.sessions.review(id, c.req.valid("json"));
         return c.json(body);
       })
+      .post("/:id/side-chat", jsonBody(StartSideChatRequest), async (c) => {
+        const id = c.req.param("id");
+        const req = c.req.valid("json");
+        if (req.question) {
+          assertNoPlaintextSecrets({ text: req.question });
+        }
+        const body: StartSideChatResponse = await s.sessions.sideChat(id, req);
+        return c.json(body);
+      })
       .post("/:id/promote", jsonBody(PromoteSessionRequest), async (c) => {
         const id = c.req.param("id");
         const req = c.req.valid("json");
@@ -283,7 +295,7 @@ export function sessionRoutes(
       .post("/:id/archive", jsonBody(ArchiveSessionRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
-        if (isEverydaySession(session)) {
+        if (isEverydaySession(session) || isSideChatSession(session)) {
           if (ACTIVE_SESSION_STATUSES.includes(session.status) || session.status === "idle") {
             await s.sessions.stop(id);
           }

@@ -2,37 +2,60 @@ package com.agentflow.mobile.data.mapper
 
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
-import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.BudgetRow
 import com.agentflow.mobile.core.model.CardState
-import com.agentflow.mobile.core.model.DeskSnapshot
-import com.agentflow.mobile.core.model.DiffLineKind
-import com.agentflow.mobile.core.model.EstopState
-import com.agentflow.mobile.core.model.ProjectIssueSummary
-import com.agentflow.mobile.core.model.ProjectSummary
-import com.agentflow.mobile.core.model.RunDiffFile
-import com.agentflow.mobile.core.model.RunDiffLine
-import com.agentflow.mobile.core.model.SessionSummary
+import com.agentflow.mobile.core.model.DurationLabel
+import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.IncidentDraftRow
+import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.LimitLevel
+import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.ThreadBot
+import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.IncidentDraftDto
+import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
-import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.UsageReportDto
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 object DeskMappers {
     fun mapBot(dto: BotDto): BotSummary {
         val cardState = mapCardState(dto.state)
+        val seed = dto.avatarSeed ?: dto.botId
         return BotSummary(
             botId = dto.botId,
             slug = dto.slug.ifBlank { dto.botId },
             displayName = dto.displayName.ifBlank { dto.slug.ifBlank { dto.botId } },
-            role = dto.role.ifBlank { "worker" },
+            role = dto.role.orEmpty().ifBlank { "worker" },
             cardState = cardState,
-            characterState = mapCharacterState(cardState),
-            hueSlot = AgentHueSlot.fromSeed(dto.avatarSeed ?: dto.botId),
+            characterState = mapCharacterState(cardState, estopped = false),
+            hueSlot = BotIdentity.of(seed).hue,
             policyEpoch = dto.policyEpoch,
+            identitySeed = seed,
         )
     }
 
@@ -53,30 +76,12 @@ object DeskMappers {
                 reversible = dto.reversible,
                 tainted = dto.tainted,
             ),
-            botProseNote = "봇 ${dto.botName.ifBlank { dto.botId }} 요청 (판정 입력은 위 검증 요약 기준)",
-            createdAtEpochMs = System.currentTimeMillis(),
+            botProseNote = "",
+            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: 0L,
             expiresAtEpochMs = dto.expiresAtMs,
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
         )
     }
-
-    fun mapProject(dto: ProjectDto): ProjectSummary = ProjectSummary(
-        projectId = dto.id,
-        name = dto.name.ifBlank { dto.id },
-        path = dto.path,
-        branch = dto.defaultBranch,
-        cardState = CardState.IDLE,
-        activeRunCount = 0,
-        needsYouCount = 0,
-    )
-
-    fun mapSession(dto: SessionDto): SessionSummary = SessionSummary(
-        sessionId = dto.id,
-        projectId = dto.projectId,
-        title = dto.title.ifBlank { dto.id },
-        cardState = mapCardState(dto.status),
-        gitSha = "HEAD",
-    )
 
     fun mapCardState(raw: String): CardState = when (raw.trim().uppercase()) {
         "QUEUED" -> CardState.QUEUED
@@ -92,178 +97,271 @@ object DeskMappers {
         else -> CardState.IDLE
     }
 
-    fun mapCharacterState(cardState: CardState): BotCharacterState = when (cardState) {
-        CardState.WORKING -> BotCharacterState.WORKING
-        CardState.NEEDS_YOU -> BotCharacterState.NEEDS_YOU
-        CardState.BLOCKED -> BotCharacterState.BLOCKED
-        CardState.PAUSED -> BotCharacterState.PAUSED
-        CardState.READY_TO_MERGE, CardState.MERGED -> BotCharacterState.DONE
-        CardState.QUEUED -> BotCharacterState.QUEUED
-        CardState.PR_OPEN -> BotCharacterState.HUMAN_CONTROL
-        CardState.ABORTING, CardState.CANCELLED -> BotCharacterState.ERROR
-        CardState.IDLE -> BotCharacterState.IDLE
+    fun mapCharacterState(cardState: CardState, estopped: Boolean): BotCharacterState = when {
+        estopped -> BotCharacterState.ESTOPPED
+        else -> when (cardState) {
+            CardState.WORKING -> BotCharacterState.WORKING
+            CardState.NEEDS_YOU -> BotCharacterState.NEEDS_YOU
+            CardState.BLOCKED -> BotCharacterState.BLOCKED
+            CardState.PAUSED -> BotCharacterState.PAUSED
+            CardState.READY_TO_MERGE, CardState.MERGED -> BotCharacterState.READY_TO_MERGE
+            CardState.PR_OPEN -> BotCharacterState.HUMAN_CONTROL
+            CardState.ABORTING, CardState.CANCELLED -> BotCharacterState.CANCELLED
+            CardState.QUEUED, CardState.IDLE -> BotCharacterState.IDLE
+        }
     }
 
-    fun disconnectedPreviewSnapshot(): DeskSnapshot = DeskSnapshot(
-        serverVersion = "0.7.10",
-        generatedAt = "미연결 · 로컬 미리보기",
-        estop = EstopState(active = false, containmentGrade = "D · seatbelt"),
-        bots = listOf(
-            BotSummary(
-                botId = "bot-research",
-                slug = "research-watch",
-                displayName = "Research & Watch",
-                role = "모니터링 · 초안 작성",
-                cardState = CardState.WORKING,
-                characterState = BotCharacterState.WORKING,
-                hueSlot = AgentHueSlot.SLOT_1,
-                policyEpoch = 7,
-                activeRunId = "run_71b2",
-                activeRunSummary = "AG-UI 스트림 대기 중 (호스트 연결 시 실시간 전환)",
-                pendingApprovalCount = 1,
-                sealedDeliverableCount = 3,
-            ),
-            BotSummary(
-                botId = "bot-finance",
-                slug = "finance-recon",
-                displayName = "Finance Recon",
-                role = "청구서 대조",
+    /** Board cards come from the `af` projection plus pending bot approvals; nothing is derived on the phone. */
+    fun mapBoard(
+        af: AfStateDto?,
+        approvals: List<BotApprovalItem>,
+        nowMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): List<BoardCard> {
+        val cards = mutableListOf<BoardCard>()
+        approvals.forEach { item ->
+            val remainingMin = ((item.expiresAtEpochMs - nowMs) / 60_000L).coerceAtLeast(0)
+            val biometric = if (item.descriptor.actionClass.requiresBiometric) " · 지문 인증 필수" else ""
+            val waited = if (item.createdAtEpochMs > 0) {
+                " · ${DurationLabel.minutes(((nowMs - item.createdAtEpochMs) / 60_000L).coerceAtLeast(0))} 대기"
+            } else {
+                ""
+            }
+            val ttl = if (item.expiresAtEpochMs > 0) "TTL ${remainingMin}분" else "TTL 없음"
+            cards += BoardCard(
+                id = "approval:${item.approvalId}",
+                title = "${item.descriptor.toolName} → ${item.descriptor.target}",
+                meta = "$ttl$biometric$waited",
                 cardState = CardState.NEEDS_YOU,
-                characterState = BotCharacterState.NEEDS_YOU,
-                hueSlot = AgentHueSlot.SLOT_2,
-                policyEpoch = 7,
-                activeRunId = "run_91c4",
-                activeRunSummary = "pay.invoice 승인 대기 중",
-                pendingApprovalCount = 1,
-            ),
-            BotSummary(
-                botId = "bot-release",
-                slug = "release-guard",
-                displayName = "Release Guard",
-                role = "검증 · 병합 준비",
-                cardState = CardState.READY_TO_MERGE,
-                characterState = BotCharacterState.DONE,
-                hueSlot = AgentHueSlot.SLOT_6,
-                policyEpoch = 7,
-                activeRunId = "run_40a1",
-                activeRunSummary = "검증 영수증 봉인 완료",
-                sealedDeliverableCount = 2,
-            ),
-        ),
-        approvals = listOf(
-            BotApprovalItem(
-                approvalId = "appr_01J9N",
-                botId = "bot-finance",
-                botDisplayName = "Finance Recon",
-                runId = "run_91c4",
-                actionId = "act_pay_420k",
-                descriptor = ActionDescriptor(
-                    toolName = "pay.invoice",
-                    actionClass = ActionClass.FINANCIAL,
-                    target = "Vendor A",
-                    payloadSha256 = "90fe12a8c013",
-                    policyEpoch = 7,
-                    reversible = false,
-                    tainted = false,
-                    amountDisplay = "₩420,000",
-                    afVerb = "af act --approve appr_01J9N",
-                ),
-                botProseNote = "11월 청구서 1건 결제 요청입니다. 공급사 계좌 확인을 마쳤습니다.",
-                createdAtEpochMs = System.currentTimeMillis() - 60_000L,
-                expiresAtEpochMs = System.currentTimeMillis() + 240_000L,
-            ),
-            BotApprovalItem(
-                approvalId = "appr_01J9P",
-                botId = "bot-research",
-                botDisplayName = "Research & Watch",
-                runId = "run_71b2",
-                actionId = "act_publish_draft",
-                descriptor = ActionDescriptor(
-                    toolName = "store.publish",
-                    actionClass = ActionClass.WRITE_EXTERNAL,
-                    target = "써니 베이커리",
-                    payloadSha256 = "7c1e4d9a3b01",
-                    policyEpoch = 7,
-                    reversible = true,
-                    tainted = false,
-                    afVerb = "af act --approve appr_01J9P",
-                ),
-                botProseNote = "가게 소개 초안과 픽업 안내 문구를 외부 페이지에 게시할 준비가 됐습니다.",
-                createdAtEpochMs = System.currentTimeMillis() - 120_000L,
-                expiresAtEpochMs = System.currentTimeMillis() + 600_000L,
-            ),
-        ),
-        projects = listOf(
-            ProjectSummary(
-                projectId = "proj-agentflow",
-                name = "agentflow",
-                path = "~/workspace/agentflow",
-                branch = "origin/main",
-                cardState = CardState.WORKING,
-                activeRunCount = 2,
-                needsYouCount = 1,
-                issues = listOf(
-                    ProjectIssueSummary(
-                        issueId = "AF-214",
-                        title = "Tailscale 모바일 페어링 및 AG-UI 스트림 연동",
-                        cardState = CardState.WORKING,
-                        runId = "run_71b2",
-                        delegatedBotName = "Research & Watch",
-                    ),
-                    ProjectIssueSummary(
-                        issueId = "AF-219",
-                        title = "결제 승인 카드 생체 인증 경계 검증",
-                        cardState = CardState.NEEDS_YOU,
-                        runId = "run_91c4",
-                        delegatedBotName = "Finance Recon",
-                    ),
-                ),
-            ),
-            ProjectSummary(
-                projectId = "proj-mobile",
-                name = "agentflow-mobile",
-                path = "~/workspace/agentflow/mobile/android",
-                branch = "origin/main",
-                cardState = CardState.READY_TO_MERGE,
-                activeRunCount = 0,
-                needsYouCount = 0,
-                issues = listOf(
-                    ProjectIssueSummary(
-                        issueId = "AF-225",
-                        title = "Android 디자인 토큰 v2 및 Navigation 3 전환",
-                        cardState = CardState.READY_TO_MERGE,
-                        runId = "run_40a1",
-                        delegatedBotName = "Release Guard",
-                    ),
-                ),
-            ),
-        ),
-        sessions = listOf(
-            SessionSummary(
-                sessionId = "run_40a1",
-                projectId = "proj-agentflow",
-                title = "Tailscale Serve 페어링 교환 및 AG-UI 어댑터 검증",
-                cardState = CardState.READY_TO_MERGE,
-                gitSha = "22ee0630",
-                sealedSha256 = "e4b8c901f2d7a319",
-                verifiedScope = listOf("core:agui 17-event reducer", "Tailscale 100.64.0.0/10 gate"),
-                unverifiedScope = listOf("실기기 생체 센서 수동 QA"),
-                botSummaryProse = "변경된 2개 파일에 대해 단위 테스트와 JSON Patch 회귀 검증을 마쳤습니다.",
-                diffs = listOf(
-                    RunDiffFile(
-                        path = "mobile/android/core/agui/AgUiStateReducer.kt",
-                        additions = 3,
-                        deletions = 1,
-                        lines = listOf(
-                            RunDiffLine(41, DiffLineKind.CONTEXT, "is AgUiEvent.StateDelta -> {"),
-                            RunDiffLine(42, DiffLineKind.DELETE, "    state.copy(sharedState = state.sharedState)"),
-                            RunDiffLine(42, DiffLineKind.ADD, "    val patched = JsonPatchApplier.apply(state.sharedState, event.delta)"),
-                            RunDiffLine(43, DiffLineKind.ADD, "    state.copy(sharedState = patched, lastEventTimestamp = event.timestamp)"),
-                            RunDiffLine(44, DiffLineKind.CONTEXT, "}", reviewNote = "RFC 6902 포인터 검증 및 __proto__ 세그먼트 차단 적용"),
-                        ),
-                    ),
-                ),
-            ),
-        ),
+                waitingKind = WaitingKind.HUMAN,
+                kindTag = "approval",
+                runId = item.runId.ifBlank { null },
+                approvalId = item.approvalId,
+                avatarSeed = item.botId,
+            )
+        }
+        af?.projects.orEmpty().forEach { project ->
+            val titlesByRun = project.cards.mapNotNull { card -> card.run?.let { it to card } }.toMap()
+            project.runs.forEach { run ->
+                val waiting = run.waiting
+                val kind = WaitingKind.fromWire(waiting?.kind)
+                val retryAt = waiting?.retryAt?.let(::normalizeEpochMs)
+                val title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run
+                val meta = when {
+                    kind == WaitingKind.PROVIDER_BACKOFF && retryAt != null ->
+                        "retry_at ${formatClock(retryAt, zone)} · retries ${waiting?.retries ?: 0}"
+                    else -> buildString {
+                        append(project.id).append(" · ").append(run.run)
+                        run.attempt?.takeIf { it.n > 0 }?.let { append(" · ").append(it.task).append(" #").append(it.n) }
+                    }
+                }
+                cards += BoardCard(
+                    id = "run:${project.id}:${run.run}",
+                    title = title,
+                    meta = meta,
+                    cardState = mapCardState(run.cardState),
+                    waitingKind = kind,
+                    retryAtEpochMs = retryAt,
+                    kindTag = run.actions.firstOrNull()?.op,
+                    projectId = project.id,
+                    runId = run.run,
+                    avatarSeed = "${project.id}/${run.run}",
+                )
+            }
+            project.cards.filter { it.run == null }.forEach { card ->
+                cards += BoardCard(
+                    id = "card:${project.id}:${card.key}",
+                    title = card.title?.takeIf { it.isNotBlank() } ?: card.key,
+                    meta = listOfNotNull(project.id, card.provider, card.refused?.let { "refused $it" }).joinToString(" · "),
+                    cardState = mapCardState(card.cardState),
+                    waitingKind = WaitingKind.NONE,
+                    projectId = project.id,
+                    avatarSeed = "${project.id}/${card.key}",
+                )
+            }
+        }
+        return cards
+    }
+
+    fun mapThreadBots(bots: List<BotSummary>, approvals: List<BotApprovalItem>, estopped: Boolean): List<ThreadBot> =
+        bots.map { bot ->
+            val pending = approvals.count { it.botId == bot.botId }
+            val state = if (estopped) CardState.BLOCKED else bot.cardState
+            ThreadBot(
+                botId = bot.botId,
+                displayName = bot.displayName,
+                subtitle = bot.role,
+                cardState = if (pending > 0) CardState.NEEDS_YOU else state,
+                characterState = mapCharacterState(if (pending > 0) CardState.NEEDS_YOU else state, estopped),
+                pendingCount = pending,
+            )
+        }
+
+    fun mapRoom(dto: RoomDto): RoomSummary = RoomSummary(
+        roomId = dto.roomId,
+        name = dto.name.ifBlank { dto.roomId },
+        mode = dto.mode,
+        memberCount = dto.memberCount,
+        turnSeq = dto.turnSeq,
+        maxHops = dto.maxHops,
+        chainStatus = dto.activeChainStatus,
     )
+
+    private val errorKinds = setOf("run_failed", "cleanup_failed", "attach_failed")
+
+    fun mapNotification(dto: InboxItemDto): NotificationEntry {
+        val state = when (dto.kind) {
+            "approval", "question", "conflict", "spec_approval", "triage", "setup_change" -> CardState.NEEDS_YOU
+            "pr_review" -> CardState.READY_TO_MERGE
+            "run_failed", "attach_failed" -> CardState.BLOCKED
+            "cleanup_failed" -> CardState.ABORTING
+            else -> CardState.IDLE
+        }
+        return NotificationEntry(
+            id = dto.id,
+            title = dto.title.ifBlank { dto.kind },
+            kindTag = dto.kind,
+            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: 0L,
+            isOpen = dto.status == "open",
+            isError = dto.notify == "failure" || dto.kind in errorKinds,
+            cardState = state,
+            sessionId = dto.sessionId,
+        )
+    }
+
+    fun mapEvidenceTargets(af: AfStateDto?, sessions: List<SessionDto>): List<EvidenceTarget> {
+        val out = mutableListOf<EvidenceTarget>()
+        af?.projects.orEmpty().forEach { project ->
+            val titlesByRun = project.cards.mapNotNull { card -> card.run?.let { it to card } }.toMap()
+            project.runs.forEach { run ->
+                out += EvidenceTarget(
+                    runId = run.run,
+                    projectId = project.id,
+                    title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run,
+                    cardState = mapCardState(run.cardState),
+                    sessionId = sessions.firstOrNull { it.afRun == run.run }?.id,
+                    headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() },
+                    actions = run.actions.mapIndexedNotNull { index, action ->
+                        if (action.op.isBlank()) null else AfActionRef(index, action.op, action.label ?: action.decision ?: action.op)
+                    },
+                )
+            }
+        }
+        return out
+    }
+
+    /** Maps an `af` exit code to the outcome the button states show. Never optimistic: 0 and 4 are the only accepted codes. */
+    fun mapAfExit(approvalId: String, code: Int, timedOut: Boolean): ApprovalOutcome {
+        val exit = if (timedOut) AfExitCode.BUSY else AfExitCode.fromCode(code)
+        val accepted = exit == AfExitCode.OK || exit == AfExitCode.ACCEPTED_CLEANUP_PENDING
+        val detail = when (exit) {
+            AfExitCode.OK -> "접수됨 · 다음 스냅샷 대기"
+            AfExitCode.ACCEPTED_CLEANUP_PENDING -> "접수됐으나 정리·원장 기록이 남았습니다 · 다음 스냅샷 대기"
+            AfExitCode.BUSY -> "busy · 잠시 후 다시"
+            AfExitCode.REFUSED -> "거부 — 요청한 일은 하지 않았습니다"
+            AfExitCode.IO_OR_CORRUPT -> "오류 — 입출력 또는 손상 (종료 코드 ${exit.code})"
+            AfExitCode.CONFIG_ERROR -> "설정 오류 (종료 코드 78)"
+        }
+        return ApprovalOutcome(approvalId, accepted, exit, awaitingSnapshot = accepted, detail = detail)
+    }
+
+    fun mapUsage(
+        report: UsageReportDto,
+        limits: RateLimitsDto?,
+        budgets: BudgetsDto?,
+    ): UsageSnapshot {
+        val dayCount = report.days.size
+        val totalsByDay = DoubleArray(dayCount)
+        val providerSeries = report.series["provider"].orEmpty()
+        providerSeries.forEach { series ->
+            series.dailyCostUsd.forEachIndexed { index, cost -> if (index < dayCount) totalsByDay[index] += cost }
+        }
+        val lastDays = report.days.takeLast(14)
+        val lastCosts = totalsByDay.toList().takeLast(14)
+        val subscription = report.billing.values.any { it == "subscription" }
+        val rangeLabel = if (report.days.isEmpty()) "" else "${shortMonthDay(report.days.first())} – ${shortMonthDay(report.days.last())} · ${report.timezone}"
+        return UsageSnapshot(
+            rangeLabel = rangeLabel,
+            timezone = report.timezone,
+            totalCostUsd = report.totals.costUsd,
+            perDayUsd = if (dayCount > 0) report.totals.costUsd / dayCount else 0.0,
+            estimatedCostUsd = report.totals.estimatedCostUsd,
+            billingLabel = if (subscription) "구독 로그인" else "API 결제",
+            isApiEquivalent = subscription,
+            dailyCostUsd = lastCosts,
+            dailyLabels = lastDays.map(::shortSlashDate),
+            windows = limits?.windows.orEmpty().map { window ->
+                LimitWindowRow(
+                    label = window.label.ifBlank { "${window.provider} · ${window.windowId}" },
+                    usedPercent = window.usedPercent?.toInt(),
+                    level = when (window.status) {
+                        "limited" -> LimitLevel.LIMITED
+                        "warning" -> LimitLevel.WARNING
+                        else -> LimitLevel.OK
+                    },
+                    resetsAtEpochMs = parseInstantMs(window.resetsAt),
+                    stale = window.stale,
+                )
+            },
+            budgets = budgets?.budgets.orEmpty().filter { it.budget.enabled }.map { status ->
+                BudgetRow(
+                    label = status.budget.projectId ?: "전체 프로젝트",
+                    periodLabel = (if (status.budget.period == "monthly") "달" else "하루") +
+                        " · ${status.budget.warnAtPercent}%에서 알림",
+                    warnAtPercent = status.budget.warnAtPercent,
+                    level = when (status.state) {
+                        "exceeded" -> BudgetLevel.EXCEEDED
+                        "warning" -> BudgetLevel.WARNING
+                        else -> BudgetLevel.OK
+                    },
+                    spentUsd = status.spentUsd,
+                    limitUsd = status.budget.limitUsd,
+                )
+            },
+        )
+    }
+
+    fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview = IncidentOverview(
+        shareable = dto.drafts.map { mapDraft(it, private = false) },
+        privateDrafts = dto.privateDrafts.map { mapDraft(it, private = true) },
+        unobservedCount = dto.unobserved.size,
+        envOnlyCount = dto.envOnly.size,
+        publishSupported = dto.publishSupported,
+    )
+
+    private fun mapDraft(dto: IncidentDraftDto, private: Boolean): IncidentDraftRow = IncidentDraftRow(
+        draftId = dto.draftId,
+        contractId = dto.contractId,
+        reasonCode = dto.reasonCode,
+        ownerRepoLabel = when (dto.ownerRepo) {
+            "core" -> "agentflow-core"
+            "desk" -> "agentflow-desk"
+            "both" -> "agentflow-core · desk"
+            else -> dto.ownerRepo
+        },
+        occurrenceCount = dto.uniqueOccurrenceCount,
+        statusLabel = when {
+            dto.linkedIssue != null -> "이슈 연결"
+            dto.status == "confirmed" -> "확인됨"
+            dto.status == "investigating" -> "조사 중"
+            else -> "미분류"
+        },
+        linkedIssue = dto.linkedIssue,
+        isPrivate = private,
+    )
+
+    fun parseInstantMs(raw: String?): Long? =
+        raw?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+
+    /** The projection reports epoch milliseconds; tolerate seconds so a unit mismatch never shows 1970. */
+    fun normalizeEpochMs(value: Long): Long = if (value in 1..99_999_999_999L) value * 1000L else value
+
+    private fun formatClock(epochMs: Long, zone: ZoneId): String =
+        DateTimeFormatter.ofPattern("HH:mm", Locale.KOREA).format(Instant.ofEpochMilli(epochMs).atZone(zone))
+
+    private fun shortMonthDay(isoDate: String): String =
+        runCatching { LocalDate.parse(isoDate).let { "${it.monthValue}월 ${it.dayOfMonth}" } }.getOrDefault(isoDate)
+
+    private fun shortSlashDate(isoDate: String): String =
+        runCatching { LocalDate.parse(isoDate).let { "${it.monthValue}/${it.dayOfMonth}" } }.getOrDefault(isoDate)
 }

@@ -1,8 +1,14 @@
-import type { ForkOrigin, Session, SessionChecks } from "@codeden/contracts";
+import {
+  type ForkOrigin,
+  isSideChatSession,
+  type Session,
+  type SessionChecks,
+} from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Brain, ChevronDown, FoldVertical } from "lucide-react";
+import { Brain, ChevronDown, FoldVertical, MessageSquareText } from "lucide-react";
 import type { ReactNode } from "react";
 import { ProviderMark } from "@/components/common/bits";
+import { StatusDot } from "@/components/common/status-dot";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { AuthoritySummary } from "@/components/ui/design-system";
@@ -11,7 +17,9 @@ import { SessionCostText } from "@/components/usage/session-cost";
 import { useCompactSession } from "@/lib/compact-session";
 import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
 import { ago, compact, duration, statusLabel } from "@/lib/format";
-import { useSession } from "@/lib/queries";
+import { useI18n } from "@/lib/i18n";
+import { useSession, useSnapshotData } from "@/lib/queries";
+import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useVoiceStore } from "@/stores/voice";
 import { LoadedConfig } from "./loaded-config";
@@ -165,8 +173,22 @@ function ContextWindow({ session }: { session: Session }) {
 }
 
 export function DetailsPanel({ session }: { session: Session }) {
+  const { t } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
   const setMuted = useVoiceStore((s) => s.setMuted);
+  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const sideChats = useSnapshotData(
+    (s) =>
+      s.sessions
+        .filter(
+          (candidate) =>
+            isSideChatSession(candidate) &&
+            candidate.forkedFrom?.sessionId === session.id &&
+            !candidate.archivedAt,
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [],
+  );
 
   return (
     <div className="h-full space-y-4 overflow-y-auto p-4 scroll-thin">
@@ -263,6 +285,41 @@ export function DetailsPanel({ session }: { session: Session }) {
       <div className="rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]">
         <ContextWindow session={session} />
       </div>
+
+      {sideChats.length > 0 && (
+        <section
+          aria-label={t("sideChat.plural")}
+          data-testid="details-side-chats"
+          className="space-y-2 rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-2xs font-medium tracking-wider text-muted-foreground uppercase">
+              <MessageSquareText className="size-3.5" />
+              {t("sideChat.plural")}
+            </h3>
+            <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+              {sideChats.length}
+            </span>
+          </div>
+          <ul className="space-y-1">
+            {sideChats.map((sc) => (
+              <li key={sc.id}>
+                <button
+                  type="button"
+                  onClick={() => openSideChat(session.id, sc.id)}
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--s2,var(--accent))]"
+                >
+                  <StatusDot status={sc.status} />
+                  <span className="min-w-0 flex-1 truncate">{sc.title ?? sc.purpose}</span>
+                  <span className="shrink-0 text-3xs text-muted-foreground">
+                    {ago(sc.updatedAt)}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <details
         className="group rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] shadow-[var(--lift-1)]"

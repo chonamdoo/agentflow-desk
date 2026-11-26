@@ -85,20 +85,19 @@ afterEach(async () => {
 });
 
 describe("execution envelope scope governance", () => {
-  it("classifies all known providers into scoped, unscoped, or external tiers", () => {
+  it("classifies all known providers into scoped or unscoped tiers", () => {
     expect(SCOPE_TIER_BY_PROVIDER).toEqual({
       claude: "scoped",
       codex: "scoped",
-      gemini: "unscoped",
+      agy: "unscoped",
       cursor: "unscoped",
       grok: "unscoped",
       opencode: "unscoped",
       "generic-acp": "unscoped",
-      agy: "external",
     });
     expect(scopeTierForProvider("claude")).toBe("scoped");
     expect(scopeTierForProvider("codex")).toBe("scoped");
-    expect(scopeTierForProvider("agy")).toBe("external");
+    expect(scopeTierForProvider("agy")).toBe("unscoped");
     expect(scopeTierForProvider("unknown-provider")).toBe("unscoped");
   });
 
@@ -109,19 +108,21 @@ describe("execution envelope scope governance", () => {
     expect(() => assertScopeSupported("claude", "scoped", scope)).not.toThrow();
     expect(() => assertScopeSupported("codex", "scoped", scope)).not.toThrow();
     expect(() => assertScopeSupported("opencode", "unscoped", undefined)).not.toThrow();
-    expect(() => assertScopeSupported("agy", "external", undefined)).toThrow(ProviderSessionError);
-    expect(() => assertScopeSupported("AGY", "unscoped", undefined)).toThrow(ProviderSessionError);
+    expect(() => assertScopeSupported("agy", "unscoped", undefined)).not.toThrow();
+    expect(() => assertScopeSupported("external-only-test", "external", undefined)).toThrow(
+      ProviderSessionError,
+    );
     expect(() => assertScopeSupported("unknown-provider", "scoped", scope)).toThrow(
       ProviderSessionError,
     );
 
     for (const [providerId, tier] of [
-      ["gemini", "unscoped"],
+      ["agy", "unscoped"],
       ["cursor", "unscoped"],
       ["grok", "unscoped"],
       ["opencode", "unscoped"],
       ["generic-acp", "unscoped"],
-      ["agy", "external"],
+      ["external-only-test", "external"],
       ["custom-acp", "unscoped"],
     ] as const) {
       let caught: unknown;
@@ -134,7 +135,6 @@ describe("execution envelope scope governance", () => {
       expect(caught).toMatchObject({ code: "unsupported", kind: "setup" });
     }
 
-    expect(() => assertScopeSupported("gemini", "scoped", scope)).toThrow(ProviderSessionError);
     expect(() => assertScopeSupported("agy", "scoped", scope)).toThrow(ProviderSessionError);
   });
 
@@ -319,19 +319,19 @@ describe("execution envelope executable resolution and spawning", () => {
       }),
     ).toThrow(ProviderSessionError);
 
-    for (const agyId of ["agy", "AGY"]) {
+    for (const externalId of ["external-agent"]) {
       expect(() =>
         asExecutablePath({
-          providerId: agyId,
-          tier: "unscoped",
-          executable: { kind: "native", path: "/usr/bin/agy" },
+          providerId: externalId,
+          tier: "external",
+          executable: { kind: "native", path: "/usr/bin/external" },
         }),
       ).toThrow(ProviderSessionError);
       expect(() =>
         spawnWithEnvelope(
           {
-            providerId: agyId,
-            tier: "unscoped",
+            providerId: externalId,
+            tier: "external",
             executable: { kind: "native", path: process.execPath },
           },
           ["-e", "process.exit(0)"],
@@ -340,8 +340,8 @@ describe("execution envelope executable resolution and spawning", () => {
       expect(() =>
         spawnPreparedProcess(
           {
-            providerId: agyId,
-            tier: "unscoped",
+            providerId: externalId,
+            tier: "external",
             executable: { kind: "native", path: process.execPath },
           },
           { command: process.execPath, args: ["-e", "process.exit(0)"], env: {} },
@@ -355,7 +355,7 @@ describe("execution envelope executable resolution and spawning", () => {
     expect(() =>
       spawnWithEnvelope(
         {
-          providerId: "gemini",
+          providerId: "agy",
           executable: { kind: "native", path: process.execPath },
           afScope: makeScope(dir),
         },

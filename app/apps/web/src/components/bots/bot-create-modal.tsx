@@ -505,7 +505,7 @@ export function BotCreateModal({
                   value={instructionsMd}
                   onChange={(e) => setInstructionsMd(e.target.value)}
                   placeholder="봇의 역할, 주의할 점, 출력 형식을 적어주세요."
-                  className={AF_INPUT_CLASS}
+                  className={`${AF_INPUT_CLASS} block min-h-[84px] w-full resize-y leading-relaxed`}
                 />
               </label>
             </div>

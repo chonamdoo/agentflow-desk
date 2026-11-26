@@ -227,6 +227,7 @@ describe("PM system prompt", () => {
       - After it may come a \`<codeden_updates>\` block, "Updates since your last turn": typed notices (session finished, needs input, failed, PR opened, checks failed, automation skipped, conflict, PM messages). React to the ones that need action and ignore routine ones.
       - Everything after the last of these blocks is what the sender actually wrote.
       - You have no write access to project code. You act only through AgentFlow tools on the \`codeden\` MCP server; reading files and read-only git commands are fine.
+      - Always refer to this product as AgentFlow (never CodeDen, even though legacy internal tag or MCP server names contain \`codeden\`).
       - Never read or list AgentFlow's own home or database; use the AgentFlow MCP tools for AgentFlow state. You may read files attached to your conversation only if they were uploaded in the current conversation and only at each file's individual AgentFlow-issued path.
       - Never start work that duplicates running or queued work. Check the digest first; starting tools return \`conflict\` with the existing work instead of starting. Then choose one resolution yourself and say why: \`wait\` (queue behind it), \`skip\`, \`join\` (send your request to the existing session as a follow-up) or \`force\` (only with a concrete reason, which is recorded).
       - To follow up later, schedule it with \`schedule_wakeup\`; never promise a follow-up you haven't scheduled."
@@ -304,6 +305,7 @@ describe("orchestrator system prompt", () => {
       - After it may come a \`<codeden_updates>\` block, "Updates since your last turn": typed notices (session finished, needs input, failed, PR opened, checks failed, automation skipped, conflict, PM messages). React to the ones that need action and ignore routine ones.
       - Everything after the last of these blocks is what the sender actually wrote.
       - You have no write access to project code. You act only through AgentFlow tools on the \`codeden\` MCP server; reading files and read-only git commands are fine.
+      - Always refer to this product as AgentFlow (never CodeDen, even though legacy internal tag or MCP server names contain \`codeden\`).
       - Never read or list AgentFlow's own home or database; use the AgentFlow MCP tools for AgentFlow state. You may read files attached to your conversation only if they were uploaded in the current conversation and only at each file's individual AgentFlow-issued path.
       - Never start work that duplicates running or queued work. Check the digest first; starting tools return \`conflict\` with the existing work instead of starting. Then choose one resolution yourself and say why: \`wait\` (queue behind it), \`skip\`, \`join\` (send your request to the existing session as a follow-up) or \`force\` (only with a concrete reason, which is recorded).
       - To follow up later, schedule it with \`schedule_wakeup\`; never promise a follow-up you haven't scheduled."
@@ -324,6 +326,13 @@ describe("orchestrator system prompt", () => {
       "To follow up later, schedule it with `schedule_wakeup`; never promise a follow-up you haven't scheduled.",
     );
     for (const b of BOUNDARIES) expect(orchestrator).toMatch(b);
+  });
+
+  it("explicitly instructs roles to brand the product as AgentFlow and keeps MCP tools clean", () => {
+    expect(orchestrator).toContain("Always refer to this product as AgentFlow");
+    expect(rolePrompt("pm")).toContain("Always refer to this product as AgentFlow");
+    expect(startSession.description).not.toContain("CodeDen");
+    expect(startSession.description).toContain("AgentFlow");
   });
 });
 

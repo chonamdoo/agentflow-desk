@@ -1,9 +1,12 @@
+import type { UiLanguage } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Keyboard, Moon, Settings, SlidersHorizontal, Sun } from "lucide-react";
+import { Keyboard, Languages, Moon, Settings, SlidersHorizontal, Sun } from "lucide-react";
 import { StatusDot } from "@/components/common/status-dot";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { runnerStatusText } from "@/lib/runner-status";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
@@ -12,10 +15,12 @@ import { useUiStore } from "@/stores/ui";
 
 function IconButton({
   label,
+  testId,
   children,
   onClick,
 }: {
   label: string;
+  testId?: string;
   children: React.ReactNode;
   onClick?: () => void;
 }) {
@@ -28,6 +33,7 @@ function IconButton({
           className="shrink-0 text-muted-foreground"
           onClick={onClick}
           aria-label={label}
+          data-testid={testId}
         >
           {children}
         </Button>
@@ -44,9 +50,16 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   const preference = useThemeStore((s) => s.preference);
   const toggleTheme = useThemeStore((s) => s.toggle);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
+  const { lang, setLanguage, t } = useI18n();
+  const { update } = useSettings();
   const dark = resolveTheme(preference) === "dark";
 
   const { tone, label, detail } = runnerStatusText(socket, runner);
+  const handleToggleLanguage = () => {
+    const next: UiLanguage = lang === "en" ? "ko" : "en";
+    setLanguage(next);
+    update({ appearance: { language: next } });
+  };
 
   return (
     <div
@@ -78,10 +91,20 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
           <span className="sr-only">{label}</span>
         </div>
       )}
-      <IconButton label="Keyboard shortcuts" onClick={() => openShortcuts(true)}>
+      <IconButton label={t("footer.shortcuts")} onClick={() => openShortcuts(true)}>
         <Keyboard />
       </IconButton>
-      <IconButton label={dark ? "Light theme" : "Dark theme"} onClick={toggleTheme}>
+      <IconButton
+        label={t("footer.language")}
+        testId="sidebar-language-toggle"
+        onClick={handleToggleLanguage}
+      >
+        <Languages />
+      </IconButton>
+      <IconButton
+        label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
+        onClick={toggleTheme}
+      >
         {dark ? <Sun /> : <Moon />}
       </IconButton>
       <Tooltip>
@@ -90,7 +113,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             variant="ghost"
             size="icon-sm"
             className="shrink-0 text-muted-foreground"
-            aria-label="Agent configuration"
+            aria-label={t("footer.agentConfig")}
             asChild
           >
             <Link to="/agents">
@@ -98,7 +121,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             </Link>
           </Button>
         </TooltipTrigger>
-        <TooltipContent>Agent configuration</TooltipContent>
+        <TooltipContent>{t("footer.agentConfig")}</TooltipContent>
       </Tooltip>
       <Tooltip>
         <TooltipTrigger asChild>
@@ -106,7 +129,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             variant="ghost"
             size="icon-sm"
             className="shrink-0 text-muted-foreground"
-            aria-label="Settings"
+            aria-label={t("footer.settings")}
             asChild
           >
             <Link to="/settings/$section" params={{ section: "general" }}>
@@ -114,7 +137,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
             </Link>
           </Button>
         </TooltipTrigger>
-        <TooltipContent>Settings</TooltipContent>
+        <TooltipContent>{t("footer.settings")}</TooltipContent>
       </Tooltip>
     </div>
   );

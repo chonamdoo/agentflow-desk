@@ -1,0 +1,171 @@
+package com.agentflow.mobile.domain
+
+import com.agentflow.mobile.core.agui.AgUiActivity
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.ActionButtonReducer
+import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.mvi.BriefingReducer
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.ConnectionReducer
+import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
+import com.agentflow.mobile.domain.mvi.ConnectionUiState
+import com.agentflow.mobile.domain.mvi.PairingCodeFormat
+import com.agentflow.mobile.domain.mvi.PairingFailure
+import com.agentflow.mobile.domain.mvi.PairingStep
+import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
+import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ScreenReducersTest {
+    private val payload = PairingPayload(
+        primaryBaseUrl = "https://m5-studio.tail8f2.ts.net",
+        tailscaleHost = "m5-studio.tail8f2.ts.net",
+        lanHost = null,
+        pairingCodeOrToken = "7k2-9qd-xxxx",
+        environmentId = "env-1",
+        scope = "mobile:readonly",
+        serverVersion = "1.0.0",
+        agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        isExchangeCode = true,
+    )
+    private val pending = PendingPairingConfirmation(rawPayload = "afdesk-pair://v1", payload = payload)
+
+    @Test
+    fun comparisonCodeGroupsFirstSixCharacters() {
+        assertEquals("7K2 — 9QD", PairingCodeFormat.comparison("7k2-9qd-xxxx"))
+        assertNull(PairingCodeFormat.comparison("ab12"))
+        assertEquals("7K2 — 9QD", pending.comparisonCode)
+    }
+
+    @Test
+    fun pairingWalksHostScopeRegisterPermissionsDone() {
+        var state = ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.ENTRY)
+        state = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmQrSummary).state
+        assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
+        state = ConnectionReducer.reduce(state, ConnectionUiIntent.CodesMatch).state
+        assertEquals(PairingStep.SCOPE, state.pairingStep)
+        val confirm = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmPendingPairing)
+        assertEquals(PairingStep.REGISTERING, confirm.state.pairingStep)
+        assertEquals(1, confirm.effects.size)
+        state = ConnectionReducer.reduce(confirm.state, ConnectionUiIntent.PairingSucceeded).state
+        assertEquals(PairingStep.PERMISSIONS, state.pairingStep)
+        state = ConnectionReducer.reduce(state, ConnectionUiIntent.FinishPairing).state
+        assertEquals(PairingStep.DONE, state.pairingStep)
+    }
+
+    @Test
+    fun scannedPayloadStaysOnQrStepUntilTheUserConfirmsTheSummary() {
+        val state = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.IncomingPairingDeepLink(
+                "afdesk-pair://v1?url=https://m5-studio.tail8f2.ts.net&code=7K29QDXXXX&env=e1&scope=mobile:rw",
+            ),
+        ).state
+        assertEquals(PairingStep.ENTRY, state.pairingStep)
+        assertEquals("mobile:rw", state.pendingPairingConfirmation?.payload?.scope)
+    }
+
+    @Test
+    fun failedDecisionReleasesThePendingLock() {
+        val base = com.agentflow.mobile.domain.mvi.InboxUiState(pendingApprovalIds = setOf("a1", "a2"))
+        val next = com.agentflow.mobile.domain.mvi.InboxReducer.reduce(
+            base,
+            com.agentflow.mobile.domain.mvi.InboxUiIntent.DecisionFailed("a1", "네트워크 오류"),
+        )
+        assertEquals(setOf("a2"), next.state.pendingApprovalIds)
+        assertEquals(1, next.effects.size)
+    }
+
+    @Test
+    fun differentCodeStopsWithoutCallingTheServer() {
+        val result = ConnectionReducer.reduce(
+            ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.HOST_CONFIRM),
+            ConnectionUiIntent.CodesDiffer,
+        )
+        assertEquals(PairingStep.FAILED, result.state.pairingStep)
+        assertEquals(PairingFailureReason.CODE_MISMATCH, result.state.pairingFailure?.reason)
+        assertTrue(result.effects.isEmpty())
+        assertNull(result.state.pendingPairingConfirmation)
+    }
+
+    @Test
+    fun serverFailureReasonSurvivesAndRestartClearsIt() {
+        val failed = ConnectionReducer.reduce(
+            ConnectionUiState(pairingStep = PairingStep.REGISTERING, isBusy = true),
+            ConnectionUiIntent.PairingFailed(PairingFailure(PairingFailureReason.TICKET_EXPIRED, "pairing_code_burned")),
+        ).state
+        assertEquals(PairingStep.FAILED, failed.pairingStep)
+        assertFalse(failed.isBusy)
+        assertEquals(PairingFailureReason.TICKET_EXPIRED, failed.pairingFailure?.reason)
+        val restarted = ConnectionReducer.reduce(failed, ConnectionUiIntent.RestartPairing).state
+        assertEquals(PairingStep.ENTRY, restarted.pairingStep)
+        assertNull(restarted.pairingFailure)
+    }
+
+    @Test
+    fun actionButtonNeverShowsSuccessBeforeTheServerAnswers() {
+        var state: ActionButtonState = ActionButtonReducer.submit(ActionButtonState.Idle)
+        assertEquals(ActionButtonState.Submitting, state)
+        assertEquals(ActionButtonState.Submitting, ActionButtonReducer.submit(state))
+
+        val accepted = ApprovalOutcome("a", true, AfExitCode.OK, true, "접수됨")
+        state = ActionButtonReducer.outcome(accepted)
+        assertTrue(state is ActionButtonState.Accepted)
+        assertEquals(ActionButtonState.Idle, ActionButtonReducer.onSnapshot(state))
+
+        val busy = ApprovalOutcome("a", false, AfExitCode.BUSY, false, "busy · 잠시 후 다시")
+        val refused = ActionButtonReducer.outcome(busy) as ActionButtonState.Refused
+        assertEquals(AfExitCode.BUSY, refused.exitCode)
+        assertEquals(refused, ActionButtonReducer.onSnapshot(refused))
+    }
+
+    @Test
+    fun briefingSendsOnlyNonBlankInputToAnExistingSession() {
+        val typed = BriefingReducer.edit(BriefingUiState(), "주간 리포트 만들어 줘")
+        assertTrue(BriefingReducer.canSend(typed, "sess-1"))
+        assertFalse(BriefingReducer.canSend(typed, null))
+        assertFalse(BriefingReducer.canSend(BriefingReducer.edit(typed, "  "), "sess-1"))
+        assertFalse(BriefingReducer.canSend(BriefingReducer.sending(typed), "sess-1"))
+        val done = BriefingReducer.sent(typed, "queued")
+        assertEquals("", done.input)
+        assertTrue(done.resultMessage!!.contains("턴이 끝나면"))
+        val failed = BriefingReducer.failed(typed, "403")
+        assertTrue(failed.resultIsError)
+        assertEquals("주간 리포트 만들어 줘", failed.input)
+    }
+
+    @Test
+    fun genUiActivitiesGoThroughThePolicyGate() {
+        val allowed = AgUiActivity(
+            messageId = "m1",
+            activityType = "GENUI",
+            content = Json.parseToJsonElement(
+                """{"componentType":"form","title":"가게 정보","payload":{"fields":[{"id":"n","label":"이름"}]}}""",
+            ).jsonObject,
+            updatedAt = 1,
+        )
+        val forbidden = AgUiActivity(
+            messageId = "m2",
+            activityType = "GENUI",
+            content = Json.parseToJsonElement("""{"componentType":"authority_chrome","title":"x"}""").jsonObject,
+            updatedAt = 2,
+        )
+        val other = AgUiActivity("m3", "PROGRESS", Json.parseToJsonElement("{}").jsonObject, 3)
+        val results = GenUiActivityMapper.evaluate("마케팅", listOf(allowed, forbidden, other))
+        assertEquals(2, results.size)
+        assertTrue(results[0] is GenUiGateResult.Allowed)
+        assertTrue(results[1] is GenUiGateResult.DegradedToProse)
+    }
+}

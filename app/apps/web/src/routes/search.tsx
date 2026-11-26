@@ -19,6 +19,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { ago } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import {
   canSearchTranscripts,
@@ -34,10 +35,10 @@ import { PageHeader } from "./page-header";
 
 const PAGE = 50;
 const ALL = "all";
-const ROLES: { value: Role; label: string }[] = [
-  { value: "agent", label: "Agents" },
-  { value: "pm", label: "PMs" },
-  { value: "orchestrator", label: "Orchestrator" },
+const ROLES: { value: Role; labelKey: MessageKey }[] = [
+  { value: "agent", labelKey: "search.roleAgents" },
+  { value: "pm", labelKey: "search.rolePms" },
+  { value: "orchestrator", labelKey: "search.roleOrchestrator" },
 ];
 
 const SEARCHABLE_LOCATIONS = [
@@ -65,6 +66,7 @@ function HitBadge({ children }: { children: string }) {
 function HitRow({ hit }: { hit: TranscriptSearchHit }) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
+  const { t } = useI18n();
   const locationLabel = hitKindLabel(hit);
   return (
     <Link
@@ -76,15 +78,15 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
       <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
         {session && <StatusDot status={session.status} />}
         <span className="min-w-0 truncate font-semibold text-foreground">
-          {session ? (session.title ?? session.purpose) : "Session"}
+          {session ? (session.title ?? session.purpose) : t("search.sessionFallback")}
         </span>
         {project && (
           <span className="min-w-0 truncate font-mono text-3xs text-muted-foreground">
             {project.name}
           </span>
         )}
-        <HitBadge>{(session && roleBadge(session.role)) ?? "Agent"}</HitBadge>
-        {session?.archivedAt && <HitBadge>Archived</HitBadge>}
+        <HitBadge>{(session && roleBadge(session.role)) ?? t("search.agentFallback")}</HitBadge>
+        {session?.archivedAt && <HitBadge>{t("search.archived")}</HitBadge>}
         <span
           className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
           title={hit.ts}
@@ -104,6 +106,7 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
 }
 
 function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
+  const { t } = useI18n();
   const { hits, query, error, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
   const [locationState, setLocationState] = useState<{ q: string; value: string }>({
@@ -116,9 +119,8 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   if (!q.trim()) {
     return (
       <div className="space-y-4">
-        <EmptyState icon={<TextSearch />} title="Search every transcript" className="py-16">
-          Find what was asked, answered or run in any session, archived ones included: a message, a
-          command, a file path.
+        <EmptyState icon={<TextSearch />} title={t("search.emptyTitle")} className="py-16">
+          {t("search.emptyBody")}
         </EmptyState>
         <div
           className="flex flex-wrap items-center justify-center gap-1.5"
@@ -135,14 +137,14 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   }
   if (!canSearchTranscripts(q)) {
     return (
-      <EmptyState icon={<TextSearch />} title="Keep typing" className="py-16">
-        Search needs a word of at least 3 characters.
+      <EmptyState icon={<TextSearch />} title={t("search.keepTypingTitle")} className="py-16">
+        {t("search.keepTypingBody")}
       </EmptyState>
     );
   }
   if (error) {
     return (
-      <EmptyState icon={<SearchX />} title="Couldn't search transcripts" className="py-16">
+      <EmptyState icon={<SearchX />} title={t("search.errorTitle")} className="py-16">
         {error.message}
       </EmptyState>
     );
@@ -160,13 +162,12 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
     );
   }
   if (hits.length === 0 && !hasMore) {
+    const filtered = Boolean(
+      filters.projectId || filters.role || filters.includeArchived === false,
+    );
     return (
-      <EmptyState icon={<SearchX />} title="No matches" className="py-16">
-        Nothing in{" "}
-        {filters.projectId || filters.role || filters.includeArchived === false
-          ? "these sessions"
-          : "any transcript"}{" "}
-        contains every word of “{query}”.
+      <EmptyState icon={<SearchX />} title={t("search.noMatchesTitle")} className="py-16">
+        {filtered ? t("search.noMatchesFiltered", { query }) : t("search.noMatchesAll", { query })}
       </EmptyState>
     );
   }
@@ -189,7 +190,7 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
           data-testid="search-location-chips"
         >
           <FilterChip pressed={activeLocation === ALL} onClick={() => setLocationFilter(ALL)}>
-            All locations · {hits.length}
+            {t("search.allLocations", { count: hits.length })}
           </FilterChip>
           {[...locationCounts.entries()].map(([label, count]) => (
             <FilterChip
@@ -211,7 +212,7 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
         <div className="flex justify-center pt-4">
           <Button variant="outline" size="sm" onClick={loadMore} disabled={loadingMore}>
             {loadingMore && <Loader2 className="animate-spin" />}
-            {hits.length === 0 ? "Search older transcripts" : "Load more"}
+            {hits.length === 0 ? t("search.olderTranscripts") : t("search.loadMore")}
           </Button>
         </div>
       )}
@@ -236,17 +237,18 @@ function Filters({
   onChange: (next: TranscriptSearchFilters) => void;
 }) {
   const projects = useSnapshotData((s) => s.projects, []);
+  const { t } = useI18n();
   return (
     <div className="mb-4 flex flex-wrap items-center gap-2">
       <Select
         value={filters.projectId ?? ALL}
         onValueChange={(v) => onChange({ ...filters, projectId: v === ALL ? undefined : v })}
       >
-        <SelectTrigger size="sm" className="w-44" aria-label="Project">
+        <SelectTrigger size="sm" className="w-44" aria-label={t("search.projectAria")}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={ALL}>All projects</SelectItem>
+          <SelectItem value={ALL}>{t("search.allProjects")}</SelectItem>
           {projects.map((p) => (
             <SelectItem key={p.id} value={p.id}>
               {p.name}
@@ -258,14 +260,14 @@ function Filters({
         value={filters.role ?? ALL}
         onValueChange={(v) => onChange({ ...filters, role: v === ALL ? undefined : (v as Role) })}
       >
-        <SelectTrigger size="sm" className="w-36" aria-label="Role">
+        <SelectTrigger size="sm" className="w-36" aria-label={t("search.roleAria")}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={ALL}>All roles</SelectItem>
+          <SelectItem value={ALL}>{t("search.allRoles")}</SelectItem>
           {ROLES.map((r) => (
             <SelectItem key={r.value} value={r.value}>
-              {r.label}
+              {t(r.labelKey)}
             </SelectItem>
           ))}
         </SelectContent>
@@ -277,7 +279,7 @@ function Filters({
           onCheckedChange={(includeArchived) => onChange({ ...filters, includeArchived })}
         />
         <label htmlFor="search-archived" className="text-xs text-muted-foreground">
-          Archived sessions
+          {t("search.archivedSessions")}
         </label>
       </span>
     </div>
@@ -286,6 +288,7 @@ function Filters({
 
 export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const navigate = useNavigate();
+  const { t } = useI18n();
   const [text, setText] = useState(q);
   const textRef = useRef(text);
   textRef.current = text;
@@ -305,11 +308,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
 
   return (
     <>
-      <PageHeader
-        icon={<TextSearch />}
-        title="Search transcripts"
-        meta="Messages, replies, commands and file paths across every session, newest first"
-      />
+      <PageHeader icon={<TextSearch />} title={t("search.title")} meta={t("search.meta")} />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
         <div className="mx-auto w-full max-w-3xl px-4 py-5 sm:px-6 sm:py-6">
           <div className="relative mb-3.5">
@@ -319,8 +318,8 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               type="search"
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="webhook retry, prisma migrate, src/cart…"
-              aria-label="Search transcripts"
+              placeholder={t("search.placeholder")}
+              aria-label={t("search.title")}
               className="h-11 rounded-[var(--r-md,9px)] border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--muted))] pr-16 pl-10 text-sm"
             />
             <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2">

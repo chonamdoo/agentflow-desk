@@ -1,53 +1,57 @@
 import type { Project, Role, SettingsPatch, TokenSaverLevel } from "@codeden/contracts";
 import { useClient } from "@/lib/api";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const INHERIT = "inherit";
-const LEVELS: { value: TokenSaverLevel; label: string }[] = [
-  { value: "off", label: "Off" },
-  { value: "lite", label: "Lite" },
-  { value: "full", label: "Full" },
-  { value: "ultra", label: "Ultra" },
+const LEVELS: { value: TokenSaverLevel; labelKey: MessageKey }[] = [
+  { value: "off", labelKey: "settings.tokenSaver.off" },
+  { value: "lite", labelKey: "settings.tokenSaver.lite" },
+  { value: "full", labelKey: "settings.tokenSaver.full" },
+  { value: "ultra", labelKey: "settings.tokenSaver.ultra" },
 ];
-const ROLES: { role: Role; label: string }[] = [
-  { role: "orchestrator", label: "Orchestrator" },
-  { role: "pm", label: "Project managers" },
-  { role: "agent", label: "Agent sessions" },
+const ROLES: { role: Role; labelKey: MessageKey }[] = [
+  { role: "orchestrator", labelKey: "settings.tokenSaver.roleOrchestrator" },
+  { role: "pm", labelKey: "settings.tokenSaver.rolePm" },
+  { role: "agent", labelKey: "settings.tokenSaver.roleAgent" },
 ];
 
 /** Providers whose system prompt holds for the whole conversation (`capabilities.systemPrompt`). */
 function useCoveredProviders(): string {
+  const { t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const names = providers.filter((p) => p.capabilities.systemPrompt).map((p) => p.displayName);
-  return names.length > 0 ? names.join(", ") : "none of the loaded providers";
+  return names.length > 0 ? names.join(", ") : t("settings.tokenSaver.noneLoaded");
 }
 
 /** Settings > General: the token saver's global level and per-role defaults (#602). */
 export function TokenSaverSettingsSection() {
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const covered = useCoveredProviders();
   const ts = settings.tokenSaver;
+  const levelOptions = LEVELS.map((l) => ({ value: l.value, label: t(l.labelKey) }));
   return (
     <SettingsSection
-      title="Token saver"
-      description={`Adds a short note to each session's system prompt: answer tersely, write the least code, search narrowly. Exact technical terms and the words not, never, no and only are kept, and security warnings, irreversible steps and text that leaves the session stay in full sentences. Lite is the mildest; Full and Ultra cut more prose. It never relaxes AgentFlow's own rules. Sessions get it on providers whose system prompt holds for the whole conversation (${covered}), whoever started them: you, project managers, the orchestrator, the factory or automations. It applies to sessions started or resumed after a change. Projects can override it in their settings.`}
+      title={t("settings.tokenSaver.title")}
+      description={t("settings.tokenSaver.desc", { covered })}
     >
-      <SettingRow label="Default level" stacked>
+      <SettingRow label={t("settings.tokenSaver.defaultLevel")} stacked>
         <Segmented<TokenSaverLevel>
           value={ts.default}
           onChange={(level) => update({ tokenSaver: { default: level } })}
-          options={LEVELS}
+          options={levelOptions}
         />
       </SettingRow>
-      {ROLES.map(({ role, label }) => (
-        <SettingRow key={role} label={label} stacked>
+      {ROLES.map(({ role, labelKey }) => (
+        <SettingRow key={role} label={t(labelKey)} stacked>
           <Segmented<TokenSaverLevel | typeof INHERIT>
             value={ts.roles[role] ?? INHERIT}
             onChange={(v) =>
               update({ tokenSaver: { roles: { [role]: v === INHERIT ? null : v } } })
             }
-            options={[{ value: INHERIT, label: "Default" }, ...LEVELS]}
+            options={[{ value: INHERIT, label: t("settings.tokenSaver.default") }, ...levelOptions]}
           />
         </SettingRow>
       ))}
@@ -58,6 +62,7 @@ export function TokenSaverSettingsSection() {
 /** Project page > Settings: this project's token saver level, or the global one (#602). */
 export function ProjectTokenSaverRow({ project }: { project: Project }) {
   const client = useClient();
+  const { t } = useI18n();
   const level = useSnapshotData(
     (s) => s.settings.tokenSaver.projects[project.id]?.level,
     undefined,
@@ -66,16 +71,17 @@ export function ProjectTokenSaverRow({ project }: { project: Project }) {
     void client.updateSettings({
       tokenSaver: { projects: { [project.id]: v === INHERIT ? null : { level: v } } },
     } as SettingsPatch);
+  const levelOptions = LEVELS.map((l) => ({ value: l.value, label: t(l.labelKey) }));
   return (
     <SettingRow
-      label="Token saver"
-      help="Default: the level from Settings → General → Token saver for each role. Applies to sessions started or resumed after a change."
+      label={t("settings.tokenSaver.title")}
+      help={t("settings.tokenSaver.projectHelp")}
       stacked
     >
       <Segmented<TokenSaverLevel | typeof INHERIT>
         value={level ?? INHERIT}
         onChange={set}
-        options={[{ value: INHERIT, label: "Default" }, ...LEVELS]}
+        options={[{ value: INHERIT, label: t("settings.tokenSaver.default") }, ...levelOptions]}
       />
     </SettingRow>
   );

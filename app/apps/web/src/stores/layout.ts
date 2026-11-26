@@ -1,7 +1,15 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type RightTab = "diff" | "files" | "browser" | "terminal" | "github" | "details" | "thread";
+export type RightTab =
+  | "diff"
+  | "files"
+  | "browser"
+  | "terminal"
+  | "github"
+  | "details"
+  | "thread"
+  | "side-chat";
 
 export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
@@ -25,6 +33,7 @@ interface LayoutState {
    * it at that item instead of the end.
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
+  sideChat: { parentSessionId: string; sessionId: string } | null;
   drawerOpen: boolean;
   drawerHeight: number;
   expandedProjects: Record<string, boolean>;
@@ -34,6 +43,8 @@ interface LayoutState {
   toggleRight: (open?: boolean) => void;
   openRightTab: (tab: RightTab) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
+  openSideChat: (parentSessionId: string, sessionId: string) => void;
+  closeSideChat: () => void;
   setDrawerHeight: (h: number) => void;
   toggleDrawer: (open?: boolean) => void;
   toggleProject: (id: string, open?: boolean) => void;
@@ -50,6 +61,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightWidth: RIGHT.default,
       rightTab: "diff",
       childThread: null,
+      sideChat: null,
       drawerOpen: false,
       drawerHeight: DRAWER.default,
       expandedProjects: { "p-storefront": true, "p-billing": true },
@@ -69,6 +81,18 @@ export const useLayoutStore = create<LayoutState>()(
           rightOpen: true,
           rightSheetOpen: true,
         }),
+      openSideChat: (parentSessionId, sessionId) =>
+        set({
+          sideChat: { parentSessionId, sessionId },
+          rightTab: "side-chat",
+          rightOpen: true,
+          rightSheetOpen: true,
+        }),
+      closeSideChat: () =>
+        set((s) => ({
+          sideChat: null,
+          ...(s.rightTab === "side-chat" ? { rightTab: "diff" } : {}),
+        })),
       setDrawerHeight: (h) => set({ drawerHeight: clamp(h, DRAWER.min, DRAWER.max) }),
       toggleDrawer: (open) => set((s) => ({ drawerOpen: open ?? !s.drawerOpen })),
       toggleProject: (id, open) =>
@@ -78,7 +102,7 @@ export const useLayoutStore = create<LayoutState>()(
     }),
     {
       name: "codeden.layout",
-      partialize: ({ childThread: _c, rightSheetOpen: _s, ...rest }) => rest,
+      partialize: ({ childThread: _c, sideChat: _sc, rightSheetOpen: _s, ...rest }) => rest,
     },
   ),
 );

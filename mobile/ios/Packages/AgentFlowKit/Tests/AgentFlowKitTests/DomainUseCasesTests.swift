@@ -28,7 +28,8 @@ private final class StubInboxRepository: InboxRepository, @unchecked Sendable {
     func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,
-        biometricAttested: Bool
+        biometricAttested: Bool,
+        denialReason: String?
     ) async throws -> ApprovalOutcome {
         lastSubmittedBiometric = biometricAttested
         return ApprovalOutcome(
@@ -50,7 +51,7 @@ private final class StubEstopRepository: EstopRepository, @unchecked Sendable {
         return current
     }
 
-    func releaseEstop(confirmationToken: String) async throws -> EstopState {
+    func releaseEstop() async throws -> EstopState {
         current = EstopState(active: false, estopEpoch: current.estopEpoch + 1, reason: nil)
         return current
     }
@@ -248,14 +249,17 @@ final class DomainUseCasesTests: XCTestCase {
         XCTAssertTrue(engaged.active)
         XCTAssertEqual(engaged.estopEpoch, 1)
 
+        let deniedBio = StubBiometrics(result: .failure(.biometricFailed("취소됨")))
+        let deniedHalt = GlobalHaltUseCase(repository: estopRepo, biometrics: deniedBio)
         do {
-            _ = try await halt.release(confirmationToken: "WRONG")
-            XCTFail("Expected invalid confirmation phrase to fail")
+            _ = try await deniedHalt.release()
+            XCTFail("Face ID가 거절되면 해제하지 않아야 합니다")
         } catch let error as DomainError {
-            XCTAssertEqual(error, .invalidInput("Type RELEASE to confirm emergency stop release."))
+            XCTAssertEqual(error, .biometricFailed("취소됨"))
         }
+        XCTAssertTrue(estopRepo.current.active)
 
-        let released = try await halt.release(confirmationToken: "RELEASE")
+        let released = try await halt.release()
         XCTAssertFalse(released.active)
         XCTAssertEqual(bio.callCount, 1)
 

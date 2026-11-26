@@ -359,9 +359,9 @@ describe("Status badges, waiting chips, and buttons", () => {
       </div>,
     );
     expect(container.querySelectorAll('[data-slot="badge"]')).toHaveLength(11);
-    expect(screen.getByText("확인 필요")).toBeTruthy();
-    expect(screen.getByText("병합 준비")).toBeTruthy();
-    expect(screen.getByText("취소 접수·정리 중")).toBeTruthy();
+    expect(screen.getByText("사람 승인")).toBeTruthy();
+    expect(screen.getByText("머지 준비")).toBeTruthy();
+    expect(screen.getByText("중단 처리 중")).toBeTruthy();
   });
 
   it("renders all 5 waiting.kind chips including backoff resume time", () => {
@@ -379,7 +379,7 @@ describe("Status badges, waiting chips, and buttons", () => {
       </div>,
     );
     expect(screen.getByText("14:32 재개")).toBeTruthy();
-    expect(screen.getByText("공급자 한도")).toBeTruthy();
+    expect(screen.getByText("프로바이더 한도")).toBeTruthy();
   });
 
   it("supports non-optimistic pending buttons and toggleable filter chips", () => {
@@ -535,7 +535,7 @@ describe("FSM, Halt, Empty, and Ambient primitives", () => {
     const { rerender } = render(
       <GlobalHaltControl active={false} onTrigger={onTrigger} onRelease={onRelease} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /전역 정지/ }));
+    fireEvent.click(screen.getByRole("button", { name: /전체 정지/ }));
     expect(onTrigger).toHaveBeenCalledTimes(1);
 
     rerender(<GlobalHaltControl active onTrigger={onTrigger} onRelease={onRelease} />);

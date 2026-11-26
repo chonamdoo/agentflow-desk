@@ -10,7 +10,6 @@ import type { ProviderSession } from "../src/adapter";
 import { ClaudeAdapter } from "../src/claude/adapter";
 import type { ClaudeSdkModule } from "../src/claude/sdk";
 import { CodexAdapter } from "../src/codex/adapter";
-import { GeminiAdapter } from "../src/gemini/adapter";
 import { OpenCodeAdapter } from "../src/opencode/adapter";
 import { OpenCodeServer } from "../src/opencode/server";
 import * as locations from "../src/util/known-locations";
@@ -247,16 +246,6 @@ describe("cold CLI discovery", () => {
     );
     expect(executables).toEqual([current, current]);
     expect(launched().slice(2)).toEqual(["old version", "current version"]);
-  });
-
-  it("uses a supported Gemini copy from a cold session and learns its model list", async () => {
-    const fixture = path.join("fake-gemini", "gemini.mjs");
-    installCli(oldBin, "gemini", "old", "0.36.0", fixture);
-    installCli(newBin, "gemini", "current", "0.68.0", fixture);
-    const adapter = new GeminiAdapter();
-    sessions.push(await adapter.openSession(sessionOptions()));
-    expect(launched()).toEqual(["old version", "current version", "current start"]);
-    expect(adapter.models().map((model) => model.id)).toContain("gemini-3-pro-preview");
   });
 
   it("shares legacy discovery across simultaneous starts and excludes probes from the worker log", async () => {

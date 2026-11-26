@@ -242,32 +242,40 @@ fn cli_check_scope_enforces_three_tiers() {
         .expect("run check-scope");
     assert!(ok_scoped.status.success());
 
-    let bad_scoped = Command::new(bin_path())
-        .args(["check-scope", "--provider", "gemini", "--scoped"])
-        .output()
-        .expect("run check-scope gemini");
-    assert!(!bad_scoped.status.success());
-    let err_json = json::parse(String::from_utf8_lossy(&bad_scoped.stderr).trim()).expect("json");
-    assert_eq!(
-        err_json
-            .as_object()
-            .and_then(|m| m.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("unsupported")
-    );
-
-    let bad_external = Command::new(bin_path())
+    let ok_agy_unscoped = Command::new(bin_path())
         .args(["check-scope", "--provider", "agy"])
         .output()
-        .expect("run check-scope agy");
-    assert!(!bad_external.status.success());
-    let agy_json = json::parse(String::from_utf8_lossy(&bad_external.stderr).trim()).expect("json");
+        .expect("run check-scope agy unscoped");
+    assert!(ok_agy_unscoped.status.success());
+
+    let bad_agy_scoped = Command::new(bin_path())
+        .args(["check-scope", "--provider", "agy", "--scoped"])
+        .output()
+        .expect("run check-scope agy scoped");
+    assert!(!bad_agy_scoped.status.success());
+    let agy_json =
+        json::parse(String::from_utf8_lossy(&bad_agy_scoped.stderr).trim()).expect("json");
     assert_eq!(
         agy_json
             .as_object()
             .and_then(|m| m.get("code"))
             .and_then(JsonValue::as_str),
         Some("unsupported")
+    );
+
+    let retired_gemini = Command::new(bin_path())
+        .args(["check-scope", "--provider", "gemini", "--scoped"])
+        .output()
+        .expect("run check-scope gemini");
+    assert!(!retired_gemini.status.success());
+    let err_json =
+        json::parse(String::from_utf8_lossy(&retired_gemini.stderr).trim()).expect("json");
+    assert_eq!(
+        err_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("unknown_provider")
     );
 }
 
@@ -347,10 +355,10 @@ fn cli_resolve_harness_and_frame_rpc() {
     let harness_json =
         json::parse(String::from_utf8_lossy(&harness_out.stdout).trim()).expect("json");
     let harness_obj = harness_json.as_object().expect("object");
-    assert_eq!(harness_obj.get("spawnable"), Some(&JsonValue::Bool(false)));
+    assert_eq!(harness_obj.get("spawnable"), Some(&JsonValue::Bool(true)));
     assert_eq!(
         harness_obj.get("kind").and_then(JsonValue::as_str),
-        Some("external")
+        Some("provider")
     );
 
     let mut rpc_child = Command::new(bin_path())

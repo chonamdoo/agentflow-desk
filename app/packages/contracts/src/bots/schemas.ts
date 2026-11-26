@@ -101,6 +101,7 @@ export const GuardKeySchema = z.string().regex(GUARD_KEY_RE);
 export const HarnessIdSchema = z.enum([
   "claude-code",
   "codex",
+  "agy",
   "gemini",
   "grok",
   "ollama",

@@ -1,0 +1,214 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+/// 사용량 — 읽기 전용. Figures come straight from the Desk usage endpoints.
+public struct UsageView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let store: UsageStore
+
+    public init(store: UsageStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let error = state.errorMessage {
+                    RefusalNoticeBanner(title: "사용량을 불러오지 못했습니다", detail: error)
+                }
+                if let usage = state.overview {
+                    Text(Self.rangeLabel(usage))
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("API 환산 비용")
+                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                        Text(UsageFormat.usd(usage.totalCostUsd))
+                            .font(AgentFlowFont.display).foregroundStyle(palette.fg)
+                        Text("\(UsageFormat.usd(usage.averagePerDayUsd))/일" + (usage.billedBySubscription ? " · 구독 로그인" : ""))
+                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        if usage.billedBySubscription {
+                            Text("구독 로그인이라 이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.")
+                                .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+
+                    SectionHeading(text: "지난 \(usage.dailyUsd.count)일")
+                    VStack(alignment: .leading, spacing: 8) {
+                        chart(usage, palette: palette)
+                        HStack {
+                            Text(usage.dailyLabels.first ?? "").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                            Spacer(minLength: 0)
+                            Text(usage.dailyLabels.last ?? "").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+
+                    SectionHeading(text: "구독 한도")
+                    if usage.limits.isEmpty {
+                        EmptyStateCard(title: "한도 정보가 없습니다", detail: "관측된 프로바이더 한도가 없습니다.")
+                    }
+                    ForEach(usage.limits) { window in
+                        row(title: window.label, trailing: window.usedPercent.map { "\($0)%" } ?? "—",
+                            fraction: Double(window.usedPercent ?? 0) / 100,
+                            caption: window.resetsAt.map { "재개 \(BoardCard.clock($0))" }, palette: palette)
+                    }
+
+                    SectionHeading(text: "예산")
+                    if usage.budgets.isEmpty {
+                        EmptyStateCard(title: "예산이 없습니다", detail: "예산은 데스크톱에서 설정합니다.")
+                    }
+                    ForEach(usage.budgets) { budget in
+                        row(title: budget.scopeName,
+                            trailing: "\(UsageFormat.usd(budget.spentUsd)) / \(UsageFormat.usd(budget.limitUsd))",
+                            fraction: budget.fraction,
+                            caption: "\(budget.periodLabelKo) · \(budget.state.labelKo)", palette: palette)
+                    }
+                } else if state.isLoading {
+                    ProgressView().frame(maxWidth: .infinity)
+                }
+                Text("읽기 전용입니다. 예산과 한도는 데스크톱에서만 바꿉니다.")
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .refreshable { store.send(.load) }
+        .screenBackground(palette)
+        .navigationTitle("사용량")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+
+    /// "11월 7 – 12월 6 · UTC" from the report's `YYYY-MM-DD` range.
+    private static func rangeLabel(_ usage: UsageOverview) -> String {
+        func part(_ raw: String) -> String {
+            let pieces = raw.split(separator: "-")
+            guard pieces.count == 3, let month = Int(pieces[1]), let day = Int(pieces[2]) else { return raw }
+            return "\(month)월 \(day)"
+        }
+        return "\(part(usage.rangeFrom)) – \(part(usage.rangeTo)) · \(usage.timezone)"
+    }
+
+    private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
+        let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
+        return HStack(alignment: .bottom, spacing: 3) {
+            ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(palette.running)
+                    .frame(height: max(2, 72 * value / maxValue))
+            }
+        }
+        .frame(height: 76, alignment: .bottom)
+        .accessibilityHidden(true)
+    }
+
+    private func row(title: String, trailing: String, fraction: Double, caption: String?, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                Text(trailing).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.s3)
+                    Capsule().fill(palette.fg3).frame(width: proxy.size.width * min(max(fraction, 0), 1))
+                }
+            }
+            .frame(height: 4)
+            if let caption {
+                Text(caption).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .agentFlowCard()
+    }
+}
+
+/// 장애 접수: drafts from the incident intake. Approval and public sending stay on the desktop.
+public struct IncidentsView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let store: IncidentsStore
+
+    public init(store: IncidentsStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let error = state.errorMessage {
+                    RefusalNoticeBanner(title: "장애 접수를 불러오지 못했습니다", detail: error)
+                }
+                if let overview = state.overview {
+                    Text("공유 초안 \(overview.sharedDrafts.count) · 민감 \(overview.privateDrafts.count)")
+                        .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                    InlineNotice(
+                        tone: .needs,
+                        icon: "lock",
+                        title: "이 기기에서는 초안을 읽을 수만 있습니다",
+                        detail: "승인과 공용 발송은 데스크톱에서만 됩니다."
+                    )
+                    SectionHeading(text: "공유 가능 초안")
+                    if overview.sharedDrafts.isEmpty {
+                        EmptyStateCard(title: "공유 가능 초안이 없습니다", detail: "접수된 장애 초안이 생기면 여기에 나옵니다.")
+                    }
+                    ForEach(overview.sharedDrafts) { draft in draftRow(draft, palette: palette) }
+                    if !overview.privateDrafts.isEmpty {
+                        SectionHeading(text: "민감 · 비공개")
+                        ForEach(overview.privateDrafts) { draft in draftRow(draft, palette: palette) }
+                    }
+                    if overview.unobservedCount + overview.envOnlyCount > 0 {
+                        Text("미관측 \(overview.unobservedCount) · 환경 한정 \(overview.envOnlyCount)")
+                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                    }
+                } else if state.isLoading {
+                    ProgressView().frame(maxWidth: .infinity)
+                }
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .refreshable { store.send(.load) }
+        .screenBackground(palette)
+        .navigationTitle("장애 접수")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+
+    private func draftRow(_ draft: IncidentDraftRow, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(draft.id).font(AgentFlowFont.monoSmall.weight(.semibold)).foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                if draft.isPrivate {
+                    Text("전송 차단")
+                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .foregroundStyle(palette.failed)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule(style: .continuous).fill(palette.failed.opacity(0.14)))
+                        .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: 1))
+                } else {
+                    KindTag(draft.statusLabelKo)
+                }
+            }
+            Text("\(draft.contractId) · \(draft.reasonCode)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+            Text("\(draft.ownerRepo) · 발생 \(draft.occurrenceCount)건").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+}

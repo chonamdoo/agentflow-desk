@@ -4,6 +4,7 @@ import {
   type Item,
   type ItemOf,
   type ItemRecord,
+  isSideChatSession,
   type ListSessionsQuery,
   type NewEvent,
   type Session,
@@ -100,6 +101,7 @@ export type StoredStartMeta = SessionStartMeta & {
    * keeps it, and the next start sends it first, with the message that starts it.
    */
   handoffBrief?: UserInput | null;
+  sideChatContext?: string | null;
   /**
    * The session was started or resumed on a provider that keeps its conversations out of its own
    * apps' history (`capabilities.vendorHistory`). When a runner starts, its sweep archives such
@@ -359,7 +361,7 @@ export class SessionRepo {
       .orderBy(asc(sessions.createdAt))
       .all()
       .map(rowToSession)
-      .filter((s) => s.projectId === projectId);
+      .filter((s) => s.projectId === projectId && !isSideChatSession(s));
     const runRows = this.db
       .select()
       .from(automationRuns)

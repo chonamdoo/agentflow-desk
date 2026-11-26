@@ -22,6 +22,8 @@ import {
   type SessionDetail,
   type StartSessionRequest,
   type StartSessionResponse,
+  type StartSideChatRequest,
+  type StartSideChatResponse,
   type UpdateSessionRequest,
   type UserInput,
   type WorkspaceRequest,
@@ -71,6 +73,7 @@ import type { Answerer, QuestionBroker } from "./questions";
 import { applyPendingConfig, updateSession } from "./reconfigure";
 import type { SessionRepo, StoredStartMeta } from "./repo";
 import { planReview } from "./review";
+import { planSideChat } from "./side-chat";
 import { startWorkspace } from "./start-workspace";
 
 export interface SessionServiceDeps extends RunnerDeps {
@@ -364,6 +367,18 @@ export class SessionService {
     const plan = await planReview({ repo, projects, runner: this.runnerOf(id) }, id, req);
     repo.create(plan.session, plan.meta);
     this.launchInBackground(plan.session.id, undefined, plan.start.workspace, plan.start.fork);
+    return { sessionId: plan.session.id };
+  }
+
+  /**
+   * Start a lightweight, read-only side chat beside any non-side-chat session without creating
+   * a git worktree or mutating `af` state (`side-chat.ts`).
+   */
+  async sideChat(id: string, req: StartSideChatRequest): Promise<StartSideChatResponse> {
+    const { repo, projects } = this.deps;
+    const plan = await planSideChat({ repo, projects, runner: this.runnerOf(id) }, id, req);
+    repo.create(plan.session, plan.meta);
+    this.launchInBackground(plan.session.id, plan.input, plan.workspace);
     return { sessionId: plan.session.id };
   }
 
@@ -718,8 +733,6 @@ export class SessionService {
     return mine.length;
   }
 
-  // ---------------------------------------------------------------- internals
-
   isAfSession(session: Session): boolean {
     return Boolean(
       this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
@@ -931,7 +944,7 @@ export class SessionService {
     const fallback = autoOrder(enabled)[0];
     if (fallback) return fallback;
     const offlineFallback = autoOrder(
-      ["claude", "codex", "opencode", "cursor", "gemini"].filter((id) => !disabled.has(id)),
+      ["claude", "codex", "agy", "opencode", "cursor"].filter((id) => !disabled.has(id)),
     )[0];
     if (!offlineFallback) {
       throw badRequest(

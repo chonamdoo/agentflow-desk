@@ -1,7 +1,15 @@
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { applyLocale, useLocaleStore } from "@/stores/locale";
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  useLocaleStore.setState({ language: "en" });
+  applyLocale("en");
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem("agentflow.locale");
+  }
+});
 
 // `findBy*` and `waitFor` wait up to 5 s (not 1 s): a busy machine renders slowly.
 configure({ asyncUtilTimeout: 5_000 });

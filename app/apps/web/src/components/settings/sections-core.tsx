@@ -1,4 +1,4 @@
-import type { Role } from "@codeden/contracts";
+import type { Role, UiLanguage } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
 import type { CSSProperties } from "react";
 import { ProviderMark } from "@/components/common/bits";
@@ -9,6 +9,7 @@ import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 import { useEnabledProviders, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
@@ -25,10 +26,11 @@ export function GeneralSettings() {
   const afState = useSnapshotData((s) => s.af, undefined);
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
+  const { lang, setLanguage, t } = useI18n();
   return (
     <>
-      <SettingsSection title="Appearance">
-        <SettingRow label="Theme" help="Dark is the default; light mirrors it.">
+      <SettingsSection title={t("settings.general.appearance")}>
+        <SettingRow label={t("settings.general.theme")} help={t("settings.general.themeHelp")}>
           <Segmented<ThemePreference>
             value={preference}
             onChange={(v) => {
@@ -36,26 +38,43 @@ export function GeneralSettings() {
               update({ appearance: { theme: v } });
             }}
             options={[
-              { value: "dark", label: "Dark" },
-              { value: "light", label: "Light" },
-              { value: "system", label: "System" },
+              { value: "dark", label: t("settings.general.themeDark") },
+              { value: "light", label: t("settings.general.themeLight") },
+              { value: "system", label: t("settings.general.themeSystem") },
+            ]}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t("settings.general.language")}
+          help={t("settings.general.languageHelp")}
+        >
+          <Segmented<UiLanguage>
+            testId="language-selector"
+            value={lang}
+            onChange={(v) => {
+              setLanguage(v);
+              update({ appearance: { language: v } });
+            }}
+            options={[
+              { value: "en", label: t("settings.general.languageEn") },
+              { value: "ko", label: t("settings.general.languageKo") },
             ]}
           />
         </SettingRow>
       </SettingsSection>
       <SettingsSection
-        title="Follow-up prompts"
-        description="Suggested next prompts appear as chips when a turn completes."
+        title={t("settings.general.followupsTitle")}
+        description={t("settings.general.followupsDesc")}
       >
-        <SettingRow label="Show follow-up chips">
+        <SettingRow label={t("settings.general.followupsShow")}>
           <Switch
             checked={settings.followups.enabled}
             onCheckedChange={(v) => update({ followups: { enabled: v } })}
           />
         </SettingRow>
         <SettingRow
-          label="Send on click"
-          help="Off: a click fills the composer so you can edit first."
+          label={t("settings.general.followupsSend")}
+          help={t("settings.general.followupsSendHelp")}
         >
           <Switch
             checked={settings.followups.sendOnClick}
@@ -64,12 +83,12 @@ export function GeneralSettings() {
         </SettingRow>
       </SettingsSection>
       <SettingsSection
-        title="Agent sessions"
-        description="What AgentFlow does by itself to keep agent sessions going."
+        title={t("settings.general.sessionsTitle")}
+        description={t("settings.general.sessionsDesc")}
       >
         <SettingRow
-          label="Pass on pull request feedback"
-          help="In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. The project manager follows up on work it started."
+          label={t("settings.general.prFeedback")}
+          help={t("settings.general.prFeedbackHelp")}
         >
           <Switch
             checked={settings.sessions.prFeedback}
@@ -77,8 +96,8 @@ export function GeneralSettings() {
           />
         </SettingRow>
         <SettingRow
-          label="Retry after passing failures"
-          help="When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session."
+          label={t("settings.general.autoRetry")}
+          help={t("settings.general.autoRetryHelp")}
         >
           <Switch
             checked={settings.sessions.autoRetry}
@@ -88,10 +107,10 @@ export function GeneralSettings() {
       </SettingsSection>
       <TokenSaverSettingsSection />
       <AgentEnvironmentSettings />
-      <SettingsSection title="Background work">
+      <SettingsSection title={t("settings.general.backgroundTitle")}>
         <SettingRow
-          label="Automations"
-          help="Master switch. Each automation is still off until you enable it."
+          label={t("settings.general.automations")}
+          help={t("settings.general.automationsHelp")}
         >
           <Switch
             checked={settings.automations.enabled}
@@ -99,11 +118,11 @@ export function GeneralSettings() {
           />
         </SettingRow>
         <SettingRow
-          label="Global factory kill switch"
+          label={t("settings.general.killSwitch")}
           help={
             settings.factory.killSwitch
-              ? "On: no project's factory loop runs."
-              : "Stops every project's factory loop and all factory sessions at once."
+              ? t("settings.general.killSwitchOnHelp")
+              : t("settings.general.killSwitchOffHelp")
           }
         >
           <KillSwitchButton scope="global" on={settings.factory.killSwitch} size="xs" />
@@ -111,31 +130,34 @@ export function GeneralSettings() {
         <UpdateModeSetting />
       </SettingsSection>
       <SettingsSection
-        title="Worktrees"
-        description="Archiving a session removes its worktree unless it has uncommitted changes. Branches and checkpoints are kept, and a cleaned-up worktree is recreated when you message the session again."
+        title={t("settings.general.worktreesTitle")}
+        description={t("settings.general.worktreesDesc")}
       >
         <SettingRow
-          label="Clean up inactive worktrees"
-          help="Skips sessions with an open pull request and worktrees with uncommitted changes."
+          label={t("settings.general.worktreesCleanup")}
+          help={t("settings.general.worktreesCleanupHelp")}
         >
           <Switch
             checked={settings.worktrees.cleanup}
             onCheckedChange={(v) => update({ worktrees: { cleanup: v } })}
           />
         </SettingRow>
-        <SettingRow label="Inactive for" help="Days without activity before cleanup.">
+        <SettingRow
+          label={t("settings.general.inactiveFor")}
+          help={t("settings.general.inactiveForHelp")}
+        >
           <div className="flex items-baseline gap-2 text-xs text-muted-foreground">
             <NumberField
               min={1}
               max={365}
-              aria-label="Days before cleanup"
+              aria-label={t("settings.general.daysBeforeCleanup")}
               disabled={!settings.worktrees.cleanup}
               value={settings.worktrees.afterDays}
               onChange={(afterDays) => update({ worktrees: { afterDays } })}
               wrapperClassName="w-20"
               className="h-8 text-xs"
             />
-            days
+            {t("settings.general.days")}
           </div>
         </SettingRow>
       </SettingsSection>

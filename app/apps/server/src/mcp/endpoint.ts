@@ -180,7 +180,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
     const verified = deps.tokens.verify(bearerOf(request));
     const claims = verified && (opts.accept?.(verified) ?? true) ? verified : undefined;
     if (!claims) {
-      return jsonRpcError(401, "Missing or invalid CodeDen session token", {
+      return jsonRpcError(401, "Missing or invalid AgentFlow session token", {
         "www-authenticate": 'Bearer realm="codeden"',
       });
     }
@@ -226,7 +226,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
           },
         },
         instructions:
-          "CodeDen tools: report progress, ask the user, share images, drive the session browser, generate images, suggest follow-ups and finish.",
+          "AgentFlow tools: report progress, ask the user, share images, drive the session browser, generate images, suggest follow-ups and finish.",
       },
     );
 

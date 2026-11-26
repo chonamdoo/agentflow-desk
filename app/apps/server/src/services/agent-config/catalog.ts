@@ -1,5 +1,7 @@
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import type { AgentConfigFile } from "@codeden/contracts";
+import type { AgentConfigFile, SlashCommand } from "@codeden/contracts";
+import { agyConfigDir } from "@codeden/providers";
 import { isInside } from "../files/path-guard";
 import {
   type ConfigRoot,
@@ -8,6 +10,7 @@ import {
   fileEntry,
   filesUnder,
   nestedMemoryFiles,
+  skillCommandsIn,
   skillsIn,
   subagentsIn,
 } from "./discovery";
@@ -37,8 +40,6 @@ const memoryRoot = (p: ProjectRef): ConfigRoot => ({
   dir: p.autoMemoryDir,
   projectId: p.id,
 });
-
-// ------------------------------------------------------------------------------ listing
 
 /** Claude's user-level files: CLAUDE.md, rules, skills, subagents. */
 export function listClaudeUser(home: string): AgentConfigFile[] {
@@ -147,25 +148,44 @@ function codexUserSkills(home: string): DiscoveredSkill[] {
 
 /** Every provider's user skills, plus the project's (the Skills tab's switches). */
 export function listSkills(home: string, project: ProjectRef | null): DiscoveredSkill[] {
+  const h = homeRoot(home);
   const r = project ? projectRoot(project) : null;
+  const claudeSkills = uniqueByKey(
+    [
+      ...skillsIn(h, join(home, ".claude", "skills"), "claude", "user"),
+      ...(project && r
+        ? skillsIn(r, join(project.path, ".claude", "skills"), "claude", "project")
+        : []),
+      ...skillsIn(h, join(home, ".agents", "skills"), "claude", "user"),
+      ...(project && r
+        ? skillsIn(r, join(project.path, ".agents", "skills"), "claude", "project")
+        : []),
+    ],
+    (s) => `${s.scope}:${s.name}`,
+  );
   return [
-    ...skillsIn(homeRoot(home), join(home, ".claude", "skills"), "claude", "user"),
+    ...claudeSkills,
     ...codexUserSkills(home),
     ...(project && r
-      ? [
-          ...skillsIn(r, join(project.path, ".claude", "skills"), "claude", "project"),
-          ...skillsIn(r, join(project.path, ".agents", "skills"), "codex", "project"),
-        ]
+      ? skillsIn(r, join(project.path, ".agents", "skills"), "codex", "project")
       : []),
   ];
 }
-
-// ------------------------------------------------------------------------------ loaded
 
 export interface LoadedFiles {
   memory: AgentConfigFile[];
   skills: DiscoveredSkill[];
   subagents: AgentConfigFile[];
+}
+
+function uniqueByKey<T>(items: T[], key: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const k = key(item);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 /** Dedupe by absolute path (case-insensitively on Windows and macOS), keeping the first. */
@@ -237,12 +257,22 @@ export function loadedClaude(
     );
   }
   const upToRepo = gitRoot ? dirsFromRootTo(gitRoot, cwd).reverse() : [cwd];
-  const skills = [
+  const claudeSkills = [
     ...skillsIn(h, join(home, ".claude", "skills"), "claude", "user"),
     ...upToRepo.flatMap((d) =>
       skillsIn(rootFor(d, h, r), join(d, ".claude", "skills"), "claude", "project"),
     ),
   ];
+  const sharedAgentSkills = [
+    ...skillsIn(h, join(home, ".agents", "skills"), "claude", "user"),
+    ...upToRepo.flatMap((d) =>
+      skillsIn(rootFor(d, h, r), join(d, ".agents", "skills"), "claude", "project"),
+    ),
+  ];
+  const skills = uniqueByKey(
+    unique([...claudeSkills, ...sharedAgentSkills], (s) => s.file.absolutePath),
+    (s) => s.name,
+  );
   const subagents = [
     ...subagentsIn(h, join(home, ".claude", "agents"), "claude", "user"),
     ...upToRepo.flatMap((d) =>
@@ -251,7 +281,7 @@ export function loadedClaude(
   ];
   return {
     memory: unique(memory, (f) => f.absolutePath),
-    skills: unique(skills, (s) => s.file.absolutePath),
+    skills,
     subagents: unique(subagents, (f) => f.absolutePath),
   };
 }
@@ -298,6 +328,50 @@ export function loadedCodex(
     skills: unique(skills, (s) => s.file.absolutePath),
     subagents: unique(subagents, (f) => f.absolutePath),
   };
+}
+
+/**
+ * Skills loaded for the `agy` provider: its own user and builtin skill folders plus shared
+ * `~/.agents/skills` and `<cwd..gitRoot>/.agents/skills` (first of a name wins).
+ */
+export function loadedAgy(home: string, cwd: string, gitRoot: string | null): SlashCommand[] {
+  const upToRepo = gitRoot ? dirsFromRootTo(gitRoot, cwd).reverse() : [cwd];
+  const agyDir = agyConfigDir(home, home === homedir() ? process.env : {});
+  const skillDirs = [
+    ...new Set([
+      ...upToRepo.map((d) => join(d, ".agents", "skills")),
+      join(agyDir, "skills"),
+      join(agyDir, "builtin", "skills"),
+      join(home, ".agents", "skills"),
+    ]),
+  ];
+  return uniqueByKey(
+    skillDirs.flatMap((d) => skillCommandsIn(d, "agy")),
+    (s) => s.name,
+  );
+}
+
+/**
+ * Shared `.agents/skills` discovery fallback for providers without a provider-specific catalog
+ * (`cursor`, `grok`, etc.): `<cwd..gitRoot>/.agents/skills`, then `~/.agents/skills`.
+ */
+export function loadedAgentSkills(
+  provider: string,
+  home: string,
+  cwd: string,
+  gitRoot: string | null,
+): SlashCommand[] {
+  const upToRepo = gitRoot ? dirsFromRootTo(gitRoot, cwd).reverse() : [cwd];
+  const skillDirs = [
+    ...new Set([
+      ...upToRepo.map((d) => join(d, ".agents", "skills")),
+      join(home, ".agents", "skills"),
+    ]),
+  ];
+  return uniqueByKey(
+    skillDirs.flatMap((d) => skillCommandsIn(d, provider)),
+    (s) => s.name,
+  );
 }
 
 /** Address files inside the project checkout relative to it, anything else relative to home. */

@@ -1,0 +1,322 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
+
+/// 설정. Only settings that exist as real behaviour are shown; desktop-only ones stay visible but locked.
+public struct SettingsView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let connection: ConnectionStore
+    private let onOpenUsage: () -> Void
+    private let onOpenIncidents: () -> Void
+    private let onOpenCapabilities: () -> Void
+    private let onOpenResultCodes: () -> Void
+    private let onOpenDesignReference: (DesignReference) -> Void
+    private let onPair: () -> Void
+    @State private var notificationsAuthorized: Bool?
+    @State private var faceIdAvailable = false
+    @State private var confirmingDisconnect = false
+    @AppStorage(DevicePreferences.readAloudKey) private var readAloud = false
+    @AppStorage(DevicePreferences.quietEnabledKey) private var quietEnabled = true
+    @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
+    @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
+    @State private var editingQuietHours = false
+
+    public init(
+        connection: ConnectionStore,
+        onOpenUsage: @escaping () -> Void,
+        onOpenIncidents: @escaping () -> Void,
+        onOpenCapabilities: @escaping () -> Void,
+        onOpenResultCodes: @escaping () -> Void,
+        onOpenDesignReference: @escaping (DesignReference) -> Void,
+        onPair: @escaping () -> Void
+    ) {
+        self.connection = connection
+        self.onOpenUsage = onOpenUsage
+        self.onOpenIncidents = onOpenIncidents
+        self.onOpenCapabilities = onOpenCapabilities
+        self.onOpenResultCodes = onOpenResultCodes
+        self.onOpenDesignReference = onOpenDesignReference
+        self.onPair = onPair
+    }
+
+    private static let desktopOnly = ["프로바이더와 모델", "자율성 기본값", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키"]
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = connection.state
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                SectionHeading(text: "이 기기")
+                group([
+                    AnyView(valueRow("알림", detail: "결정이 기다릴 때만 보냅니다", value: notificationsAuthorized.map { $0 ? "허용됨" : "꺼짐" } ?? "확인 중", palette: palette)),
+                    AnyView(valueRow("Face ID", detail: "결제·영구 삭제 승인과 정지 해제에 필요합니다", value: faceIdAvailable ? "사용 가능" : "사용 불가", palette: palette)),
+                    AnyView(
+                        Toggle(isOn: $readAloud) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("읽어 주기").font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                            }
+                        }
+                        .frame(minHeight: 52)
+                        .accessibilityIdentifier("read-aloud-toggle")
+                    ),
+                    AnyView(
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("조용한 시간").font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                Button { editingQuietHours = true } label: {
+                                    Text(QuietHours(startMinute: quietStart, endMinute: quietEnd).summary)
+                                        .font(AgentFlowFont.monoSmall)
+                                        .foregroundStyle(palette.fg3)
+                                        .frame(minHeight: 28, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("조용한 시간 범위 바꾸기")
+                                .accessibilityIdentifier("quiet-hours-row")
+                            }
+                            Spacer(minLength: 0)
+                            Toggle("조용한 시간", isOn: $quietEnabled).labelsHidden()
+                        }
+                        .frame(minHeight: 52)
+                    )
+                ], palette: palette)
+
+                SectionHeading(text: "연결")
+                if let profile = state.activeProfile {
+                    group([
+                        AnyView(valueRow("호스트", detail: profile.label, value: connectionStatus(state), palette: palette)),
+                        AnyView(valueRow("권한 범위", detail: nil, value: profile.scope.designLabel, palette: palette))
+                    ], palette: palette)
+                    DeviceListSection(connection: connection)
+                    Button("연결 해제") { confirmingDisconnect = true }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    Text("이 기기를 데스크톱에서 떼어 냅니다.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                } else {
+                    EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.", actionTitle: "기기 연결", action: onPair)
+                }
+
+                SectionHeading(text: "보기")
+                navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)
+                navRow("장애 접수", subtitle: "초안 읽기", action: onOpenIncidents, palette: palette)
+                navRow("모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities, palette: palette)
+
+                SectionHeading(text: "데스크톱에서만")
+                group(Self.desktopOnly.map { name in
+                    AnyView(
+                        HStack {
+                            Text(name).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
+                            Spacer(minLength: 0)
+                            Image(systemName: "lock.fill").font(.system(size: 12)).foregroundStyle(palette.fg4)
+                        }
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("\(name), 데스크톱에서만 바꿀 수 있습니다")
+                    )
+                }, palette: palette)
+                Text("기기를 바꾸는 설정이라 모바일에서는 잠가 둡니다.")
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+
+                SectionHeading(text: "정보")
+                navRow("결과 코드", subtitle: "af 종료 코드 0·1·2·3·4·78", action: onOpenResultCodes, palette: palette)
+                SectionHeading(text: "디자인 기준")
+                ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
+                    navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
+                }
+                Text("AgentFlow Mobile \(Self.versionString)")
+                    .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .screenBackground(palette)
+        .navigationTitle("설정")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+        .sheet(isPresented: $editingQuietHours) { quietHoursSheet }
+        .confirmationDialog("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
+            Button("연결 해제", role: .destructive) { connection.send(.disconnectThisDevice) }
+            Button("취소", role: .cancel) {}
+        }
+        .task {
+            notificationsAuthorized = await NotificationPermission.isAuthorized()
+            #if canImport(LocalAuthentication)
+            var error: NSError?
+            faceIdAvailable = LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+            #endif
+        }
+    }
+
+    private var quietHours: QuietHours {
+        QuietHours(isEnabled: quietEnabled, startMinute: quietStart, endMinute: quietEnd)
+    }
+
+    private func timeBinding(_ minutes: Binding<Int>) -> Binding<Date> {
+        Binding(
+            get: {
+                Calendar.current.date(bySettingHour: minutes.wrappedValue / 60, minute: minutes.wrappedValue % 60, second: 0, of: Date()) ?? Date()
+            },
+            set: { date in
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                minutes.wrappedValue = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+            }
+        )
+    }
+
+    private var quietHoursSheet: some View {
+        NavigationStack {
+            Form {
+                Toggle("조용한 시간 사용", isOn: $quietEnabled)
+                DatePicker("시작", selection: timeBinding($quietStart), displayedComponents: .hourAndMinute)
+                    .disabled(!quietEnabled)
+                DatePicker("끝", selection: timeBinding($quietEnd), displayedComponents: .hourAndMinute)
+                    .disabled(!quietEnabled)
+                Section(footer: Text("이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.")) { EmptyView() }
+            }
+            .navigationTitle("조용한 시간")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("완료") { editingQuietHours = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private static var versionString: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+    }
+
+    private func connectionStatus(_ state: ConnectionState) -> String {
+        if state.isCheckingHealth { return "확인 중" }
+        if state.health?.ok == true { return "연결됨" }
+        return "연결 안 됨"
+    }
+
+    private func group(_ rows: [AnyView], palette: AgentFlowPalette) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                row.padding(.horizontal, AgentFlowSpace.u3)
+                if index < rows.count - 1 { Divider().overlay(palette.line2) }
+            }
+        }
+        .agentFlowCard()
+    }
+
+    private func valueRow(_ title: String, detail: String?, value: String, palette: AgentFlowPalette) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
+            }
+            Spacer(minLength: 0)
+            Text(value).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+        }
+        .frame(minHeight: 52)
+    }
+
+    private func navRow(_ title: String, subtitle: String, action: @escaping () -> Void, palette: AgentFlowPalette) -> some View {
+        Button(action: action) { NavRowLabel(title: title, subtitle: subtitle) }
+            .buttonStyle(.plain)
+            .agentFlowCard()
+    }
+}
+
+/// 모바일 능력 경계: what opens with Face ID, what needs none, what is never allowed.
+public struct CapabilitiesView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text("모바일은 데스크톱을 그대로 옮긴 것이 아니라 승인과 검토만 하는 원격 화면입니다.")
+                    .font(AgentFlowFont.body).foregroundStyle(palette.fg2)
+                section("Face ID가 붙으면 열림", allowed: true, [
+                    ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 정지 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
+                ], palette: palette)
+                section("Face ID 없이도 됨", allowed: true, [
+                    ("외부 전송 · 범위 밖에 쓰기", "승인"), ("산출물 검수 서명", "승인"), ("af 읽기 · af act", "허용")
+                ], palette: palette)
+                section("영구 금지", allowed: false, [
+                    ("인계 받기", "데스크톱 전용"), ("시크릿 원문 보기", "차단"), ("원시 백업 API", "403"),
+                    ("자율 등급 · guard 편집", "금지"), ("음성 승인", "금지")
+                ], palette: palette)
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .screenBackground(palette)
+        .navigationTitle("모바일 능력 경계")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+
+    private func section(_ title: String, allowed: Bool, _ rows: [(String, String)], palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            SectionHeading(text: title)
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    HStack(spacing: AgentFlowSpace.u3) {
+                        Image(systemName: allowed ? "checkmark" : "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(allowed ? palette.done : palette.failed)
+                            .accessibilityHidden(true)
+                        Text(row.0).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        KindTag(row.1)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: 48)
+                    if index < rows.count - 1 { Divider().overlay(palette.line2) }
+                }
+            }
+            .agentFlowCard()
+        }
+    }
+}
+
+/// 결과 코드: button states and the `af` exit-code legend.
+public struct ResultCodesView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                InlineNotice(
+                    tone: .needs,
+                    icon: "network",
+                    title: "낙관적 표시 금지",
+                    detail: "모바일은 네트워크 왕복이 끼므로 이 상태가 데스크톱보다 자주 보입니다. 서버가 답하기 전에는 완료로 표시하지 않습니다."
+                )
+                SectionHeading(text: "종료 코드")
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    ForEach(AfExitCode.allCases, id: \.self) { code in
+                        ExitCodeBadge(exitCode: code)
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .screenBackground(palette)
+        .navigationTitle("결과 코드")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+}

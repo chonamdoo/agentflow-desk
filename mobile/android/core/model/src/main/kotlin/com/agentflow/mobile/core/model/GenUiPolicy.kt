@@ -14,7 +14,11 @@ enum class GenUiAllowedKind(val wireType: String, val labelKo: String) {
     companion object {
         fun fromWire(raw: String): GenUiAllowedKind? {
             val normalized = raw.trim().lowercase()
-            return entries.firstOrNull { it.wireType == normalized }
+            return when (normalized) {
+                "choice_list" -> SELECT_LIST
+                "table" -> DATA_TABLE
+                else -> entries.firstOrNull { it.wireType == normalized }
+            }
         }
     }
 }
@@ -34,6 +38,8 @@ enum class GenUiForbiddenKind(val wireType: String, val reasonKo: String) {
             "confirm_button" to APPROVAL_BUTTON,
             "status_badge" to STATUS_BADGE,
             "card_state" to STATUS_BADGE,
+            "card_state_badge" to STATUS_BADGE,
+            "authority_chrome" to GATE_RESULT,
             "cost_metric" to COST_OR_TOKEN_METRIC,
             "token_metric" to COST_OR_TOKEN_METRIC,
             "cost_summary" to COST_OR_TOKEN_METRIC,
@@ -192,4 +198,32 @@ object GenUiPolicyGate {
         }
         return parts.joinToString("\n").ifBlank { request.componentType }
     }
+}
+
+enum class GenUiFormPlacement { INLINE_WITH_KEYBOARD_BAR, BOTTOM_SHEET }
+
+/** Turns a filled form into the prompt text sent to the bot's existing run verb. */
+object GenUiFormPrompt {
+    fun compose(title: String, fields: List<GenUiFormField>, values: Map<String, String>): String =
+        buildString {
+            append(title.ifBlank { "폼 응답" })
+            fields.forEach { field ->
+                val value = (values[field.id] ?: field.value).trim()
+                if (value.isNotEmpty()) append("\n- ").append(field.label).append(": ").append(value)
+            }
+        }
+}
+
+object GenUiLayout {
+    /** Up to three fields stay in the thread with 보내기 anchored above the keyboard; longer forms open in a sheet. */
+    const val INLINE_FORM_MAX_FIELDS = 3
+
+    fun formPlacement(fieldCount: Int): GenUiFormPlacement =
+        if (fieldCount <= INLINE_FORM_MAX_FIELDS) GenUiFormPlacement.INLINE_WITH_KEYBOARD_BAR else GenUiFormPlacement.BOTTOM_SHEET
+
+    fun filledCount(fields: List<GenUiFormField>, values: Map<String, String>): Int =
+        fields.count { (values[it.id] ?: it.value).isNotBlank() }
+
+    fun missingRequired(fields: List<GenUiFormField>, values: Map<String, String>): List<GenUiFormField> =
+        fields.filter { it.required && (values[it.id] ?: it.value).isBlank() }
 }

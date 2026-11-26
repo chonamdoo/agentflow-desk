@@ -184,6 +184,8 @@ public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
     public let kind: String
     public let decision: String
     public let decidedBy: String
+    /// Forwarded to the agent with a denial (`RuntimeResponse.message`); nil omits the key.
+    public let message: String?
 }
 
 public struct ResolveInboxRequestDTO: Encodable, Sendable {
@@ -252,15 +254,6 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
     public let projects: [ProjectDTO]?
 }
 
-public struct OrchestratorPromptRequestDTO: Encodable, Sendable {
-    public let text: String
-}
-
-public struct OrchestratorPromptResponseDTO: Decodable, Sendable {
-    public let id: String?
-    public let text: String?
-}
-
 public struct BotRunPromptRequestDTO: Encodable, Sendable {
     public let prompt: String
 }
@@ -313,10 +306,7 @@ enum DtoMapper {
             tainted: dto.tainted ?? false,
             policyEpoch: dto.policyEpoch ?? 1,
             createdAt: createdAt,
-            expiresAt: expiresAt,
-            narrowerOptionLabel: actionClass == .send || actionClass == .writeExternal
-                ? "Allow once (narrow scope)"
-                : nil
+            expiresAt: expiresAt
         )
     }
 
@@ -340,8 +330,7 @@ enum DtoMapper {
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600),
-            narrowerOptionLabel: "Allow once"
+            expiresAt: createdAt.addingTimeInterval(3600)
         )
     }
 

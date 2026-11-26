@@ -1,4 +1,4 @@
-import type { Project, Session } from "@codeden/contracts";
+import { isSideChatSession, type Project, type Session } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { Link } from "@tanstack/react-router";
 import { Archive, Bot, ChevronRight, GripVertical, House, Plus } from "lucide-react";
@@ -114,7 +114,9 @@ export function ProjectGroup({
   const pm = sessions
     .filter((s) => s.role === "pm" && !s.archivedAt)
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
-  const agents = sortSessions(sessions.filter((s) => s.role === "agent" && !s.archivedAt));
+  const agents = sortSessions(
+    sessions.filter((s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s)),
+  );
   // Counted by the server: the snapshot carries only the recently archived sessions.
   const archived = useSnapshotData((s) => s.archivedSessionCounts[project.id] ?? 0, 0);
   const attachedCardSessionIds = new Set(

@@ -64,10 +64,6 @@ function makeSetupStatus(
         kind: "install",
         command: "curl cursor.sh",
       }),
-      check("gemini", "Gemini CLI", stateOf("gemini", "warning"), {
-        kind: "login",
-        command: "gemini",
-      }),
       check("gh", "GitHub CLI", stateOf("gh", "ok")),
       check("git", "git identity", stateOf("git", "ok")),
       check("browser", "Browser for agents", stateOf("browser", "ok")),
@@ -96,7 +92,7 @@ describe("AgyLogo and provider logo registry", () => {
 });
 
 describe("SetupChecklist primary vs optional providers", () => {
-  it("renders claude, codex, and agy in main setup-checklist and keeps non-ok opencode/cursor/gemini collapsed in setup-optional-providers", async () => {
+  it("renders claude, codex, and agy in main setup-checklist and keeps non-ok opencode/cursor collapsed in setup-optional-providers", async () => {
     const client = createMockClient();
     vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus());
 
@@ -114,17 +110,13 @@ describe("SetupChecklist primary vs optional providers", () => {
 
     expect(mainList.querySelector('[data-check="opencode"]')).toBeNull();
     expect(mainList.querySelector('[data-check="cursor"]')).toBeNull();
-    expect(mainList.querySelector('[data-check="gemini"]')).toBeNull();
 
     const optionalDetails = screen.getByTestId("setup-optional-providers") as HTMLDetailsElement;
     expect(optionalDetails.open).toBe(false);
-    expect(optionalDetails.textContent).toContain(
-      "Optional providers (OpenCode, Cursor, Gemini CLI)",
-    );
-    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("3");
+    expect(optionalDetails.textContent).toContain("Optional providers (OpenCode, Cursor)");
+    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("2");
     expect(optionalDetails.querySelector('[data-check="opencode"]')).not.toBeNull();
     expect(optionalDetails.querySelector('[data-check="cursor"]')).not.toBeNull();
-    expect(optionalDetails.querySelector('[data-check="gemini"]')).not.toBeNull();
 
     const installBtn = within(
       optionalDetails.querySelector('[data-check="opencode"]') as HTMLElement,
@@ -135,29 +127,27 @@ describe("SetupChecklist primary vs optional providers", () => {
 
   it("promotes optional providers to setup-checklist when state is ok", async () => {
     const client = createMockClient();
-    vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus({ gemini: "ok" }));
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus({ cursor: "ok" }));
 
     renderWithClient(<SetupChecklist />, client);
 
     const mainList = await screen.findByTestId("setup-checklist");
-    await within(mainList).findByText("Gemini CLI");
+    await within(mainList).findByText("Cursor");
 
-    expect(mainList.querySelector('[data-check="gemini"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="cursor"]')).not.toBeNull();
     expect(mainList.querySelector('[data-check="opencode"]')).toBeNull();
-    expect(mainList.querySelector('[data-check="cursor"]')).toBeNull();
 
     const optionalDetails = screen.getByTestId("setup-optional-providers") as HTMLDetailsElement;
     expect(optionalDetails.open).toBe(false);
-    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("2");
-    expect(optionalDetails.querySelector('[data-check="gemini"]')).toBeNull();
+    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("1");
+    expect(optionalDetails.querySelector('[data-check="cursor"]')).toBeNull();
     expect(optionalDetails.querySelector('[data-check="opencode"]')).not.toBeNull();
-    expect(optionalDetails.querySelector('[data-check="cursor"]')).not.toBeNull();
   });
 
   it("omits setup-optional-providers when all optional providers are ok", async () => {
     const client = createMockClient();
     vi.spyOn(client, "getSetupStatus").mockResolvedValue(
-      makeSetupStatus({ opencode: "ok", cursor: "ok", gemini: "ok" }),
+      makeSetupStatus({ opencode: "ok", cursor: "ok" }),
     );
 
     renderWithClient(<SetupChecklist />, client);
@@ -166,7 +156,6 @@ describe("SetupChecklist primary vs optional providers", () => {
     await within(mainList).findByText("OpenCode");
     expect(mainList.querySelector('[data-check="opencode"]')).not.toBeNull();
     expect(mainList.querySelector('[data-check="cursor"]')).not.toBeNull();
-    expect(mainList.querySelector('[data-check="gemini"]')).not.toBeNull();
     expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
   });
 

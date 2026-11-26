@@ -1,0 +1,159 @@
+package com.agentflow.mobile.data.mapper
+
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BoardFilter
+import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.core.network.dto.AfActionDto
+import com.agentflow.mobile.core.network.dto.AfCardDto
+import com.agentflow.mobile.core.network.dto.AfProjectStateDto
+import com.agentflow.mobile.core.network.dto.AfRunDto
+import com.agentflow.mobile.core.network.dto.AfStateDto
+import com.agentflow.mobile.core.network.dto.AfWaitingDto
+import com.agentflow.mobile.core.network.dto.IncidentDraftDto
+import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import java.time.ZoneOffset
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DeskMappersTest {
+    private val now = 1_700_000_000_000L
+
+    private val approval = BotApprovalItem(
+        approvalId = "appr-1",
+        botId = "bot-fin",
+        botDisplayName = "Finance Recon",
+        runId = "run_91c4",
+        actionId = "act-1",
+        descriptor = ActionDescriptor(
+            toolName = "pay.invoice",
+            actionClass = ActionClass.FINANCIAL,
+            target = "Vendor A",
+            payloadSha256 = "a".repeat(64),
+            policyEpoch = 7,
+            reversible = false,
+            tainted = false,
+        ),
+        botProseNote = "",
+        createdAtEpochMs = now - 11 * 60_000L,
+        expiresAtEpochMs = now + 5 * 60_000L,
+    )
+
+    private val af = AfStateDto(
+        projects = listOf(
+            AfProjectStateDto(
+                id = "agentflow-core",
+                cards = listOf(AfCardDto(key = "k1", title = "#142 게이트 통과", run = "run_142", cardState = "READY_TO_MERGE")),
+                runs = listOf(
+                    AfRunDto(
+                        run = "run_142",
+                        cardState = "READY_TO_MERGE",
+                        actions = listOf(AfActionDto(op = "approve")),
+                        waiting = AfWaitingDto(kind = "ci"),
+                    ),
+                    AfRunDto(
+                        run = "run_brief",
+                        cardState = "WORKING",
+                        waiting = AfWaitingDto(kind = "provider_backoff", retryAt = now, retries = 2),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    @Test
+    fun boardCombinesPendingApprovalsAndLedgerRuns() {
+        val cards = DeskMappers.mapBoard(af, listOf(approval), now, ZoneOffset.UTC)
+        val pay = cards.first { it.approvalId == "appr-1" }
+        assertEquals("pay.invoice → Vendor A", pay.title)
+        assertEquals("TTL 5분 · 지문 인증 필수 · 11분 대기", pay.meta)
+        assertEquals(CardState.NEEDS_YOU, pay.cardState)
+        assertEquals(WaitingKind.HUMAN, pay.waitingKind)
+
+        val merge = cards.first { it.runId == "run_142" }
+        assertEquals("#142 게이트 통과", merge.title)
+        assertEquals(CardState.READY_TO_MERGE, merge.cardState)
+        assertEquals("approve", merge.kindTag)
+
+        val backoff = cards.first { it.runId == "run_brief" }
+        assertEquals(WaitingKind.PROVIDER_BACKOFF, backoff.waitingKind)
+        assertEquals("retry_at 22:13 · retries 2", backoff.meta)
+    }
+
+    @Test
+    fun boardTitleCountsDecisionsNotBackoff() {
+        val cards = DeskMappers.mapBoard(af, listOf(approval), now, ZoneOffset.UTC)
+        val view = BoardProjection.project(cards, BoardFilter.ALL)
+        assertEquals(2, view.titleCount)
+        assertEquals(1, view.notFailures.size)
+    }
+
+    @Test
+    fun emptyLedgerGivesEmptyBoardNotSampleData() {
+        assertTrue(DeskMappers.mapBoard(null, emptyList(), now).isEmpty())
+    }
+
+    @Test
+    fun afExitCodesMapToServerAuthoredOutcomes() {
+        val ok = DeskMappers.mapAfExit("a", 0, timedOut = false)
+        assertTrue(ok.accepted)
+        assertTrue(ok.awaitingSnapshot)
+        val busy = DeskMappers.mapAfExit("a", 3, timedOut = false)
+        assertFalse(busy.accepted)
+        assertEquals("busy · 잠시 후 다시", busy.detail)
+        assertEquals(AfExitCode.BUSY, DeskMappers.mapAfExit("a", 0, timedOut = true).exitCode)
+        assertEquals(AfExitCode.CONFIG_ERROR, DeskMappers.mapAfExit("a", 78, timedOut = false).exitCode)
+        assertTrue(DeskMappers.mapAfExit("a", 4, timedOut = false).accepted)
+        assertFalse(DeskMappers.mapAfExit("a", 2, timedOut = false).accepted)
+    }
+
+    @Test
+    fun epochUnitsAreNormalisedAndInstantsParsed() {
+        assertEquals(1_700_000_000_000L, DeskMappers.normalizeEpochMs(1_700_000_000L))
+        assertEquals(1_700_000_000_000L, DeskMappers.normalizeEpochMs(1_700_000_000_000L))
+        assertEquals(1_700_000_000_000L, DeskMappers.parseInstantMs("2023-11-14T22:13:20Z"))
+        assertNull(DeskMappers.parseInstantMs("not a date"))
+        assertNull(DeskMappers.parseInstantMs(null))
+    }
+
+    @Test
+    fun threadBotsReflectPendingApprovalsAndEstop() {
+        val bot = BotSummary(
+            botId = "bot-fin", slug = "fin", displayName = "Finance Recon", role = "finance",
+            cardState = CardState.WORKING, characterState = BotCharacterState.WORKING,
+            hueSlot = AgentHueSlot.SLOT_1, policyEpoch = 7,
+        )
+        val normal = DeskMappers.mapThreadBots(listOf(bot), listOf(approval), estopped = false).single()
+        assertEquals(1, normal.pendingCount)
+        assertEquals(CardState.NEEDS_YOU, normal.cardState)
+        val halted = DeskMappers.mapThreadBots(listOf(bot), emptyList(), estopped = true).single()
+        assertEquals(CardState.BLOCKED, halted.cardState)
+        assertEquals(BotCharacterState.ESTOPPED, halted.characterState)
+    }
+
+    @Test
+    fun incidentsKeepPrivateDraftsApartAndCountUnobserved() {
+        val overview = DeskMappers.mapIncidents(
+            IncidentsOverviewDto(
+                drafts = listOf(IncidentDraftDto(draftId = "drf_1", ownerRepo = "core", linkedIssue = "agentflow-core#12", uniqueOccurrenceCount = 12)),
+                privateDrafts = listOf(IncidentDraftDto(draftId = "drf_2")),
+                publishSupported = false,
+            ),
+        )
+        assertEquals("이슈 연결", overview.shareable.single().statusLabel)
+        assertEquals("agentflow-core", overview.shareable.single().ownerRepoLabel)
+        assertTrue(overview.privateDrafts.single().isPrivate)
+        assertFalse(overview.publishSupported)
+        assertEquals(0, overview.unobservedCount)
+    }
+}

@@ -12,20 +12,32 @@ import {
 } from "../src";
 
 describe("provider registry", () => {
-  it("lists the built-in providers with honest capabilities and excludes external-only agy", () => {
+  it("lists the built-in providers with honest capabilities including agy and without retired gemini", () => {
     expect(listProviders().map((p) => p.id)).toEqual([
       "claude",
       "codex",
+      "agy",
       "opencode",
       "cursor",
-      "gemini",
       "grok",
     ]);
-    expect(getProvider("agy")).toBeUndefined();
+    expect(getProvider("gemini")).toBeUndefined();
     const claude = getProvider("claude");
     const codex = getProvider("codex");
     expect(claude?.capabilities()).toMatchObject({ subagents: true, planMode: true, steer: true });
     expect(codex?.capabilities()).toMatchObject({ subagents: true, planMode: false, steer: true });
+    const agy = getProvider("agy");
+    expect(agy?.displayName).toBe("Antigravity (agy)");
+    expect(agy).toBeInstanceOf(AcpFlavorAdapter);
+    expect(agy?.capabilities()).toMatchObject({
+      resume: true,
+      userQuestions: true,
+      planMode: true,
+      steer: false,
+      readOnly: true,
+      oneShot: true,
+      liveAutonomy: true,
+    });
     expect(getProvider("opencode")?.capabilities()).toMatchObject({
       subagents: true,
       planMode: false,
@@ -34,15 +46,6 @@ describe("provider registry", () => {
     });
     expect(getProvider("cursor")?.capabilities()).toMatchObject({
       subagents: false,
-      planMode: true,
-      steer: false,
-      readOnly: true,
-      liveAutonomy: true,
-    });
-    const gemini = getProvider("gemini");
-    expect(gemini?.displayName).toBe("Gemini CLI");
-    expect(gemini?.capabilities()).toMatchObject({
-      userQuestions: false,
       planMode: true,
       steer: false,
       readOnly: true,
@@ -84,11 +87,12 @@ describe("provider registry", () => {
       }),
     ).toThrow(/already registered/);
 
-    expect(() => registry.register(new AgyAdapter())).toThrow(ProviderSessionError);
+    const agyAdapter = new AgyAdapter();
+    registry.register(agyAdapter);
+    expect(registry.get("agy")).toBe(agyAdapter);
     for (const reservedId of [
       "claude",
       "codex",
-      "gemini",
       "grok",
       "cursor",
       "opencode",

@@ -68,6 +68,14 @@ describe("foldDigest", () => {
     expect(folded.text).toBe("What now?");
   });
 
+  it("folds trailing status and updates when a leading slash command was placed first", () => {
+    const folded = foldDigest(`/review src/app.ts\n\n${digest}\n\n${tagged(updates)}`);
+    expect(folded.status).toBe(digest);
+    expect(folded.updates).toBe(updates);
+    expect(folded.text).toBe("/review src/app.ts");
+    expect(folded.wake).toBe(false);
+  });
+
   it("leaves ordinary messages alone and spots automatic wake-ups", () => {
     expect(foldDigest("Fix the flaky test")).toEqual({
       status: null,

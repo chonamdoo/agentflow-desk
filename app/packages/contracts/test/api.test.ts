@@ -17,6 +17,7 @@ import {
   type InboxItem,
   type InboxItemKind,
   inboxWaitsOnYou,
+  isSideChatSession,
   ListSessionsQuery,
   LoginCommandResponse,
   LoginToolId,
@@ -31,13 +32,17 @@ import {
   RunnerConnectionStatus,
   SESSION_LOOKUP_MAX,
   SendMessageRequest,
+  Session,
   SessionSnapshot,
   SessionSnapshotQuery,
   SessionTranscriptExport,
   SetupCheck,
   SetupToolId,
+  SIDE_CHAT_QUESTION_MAX,
   StartSessionRequest,
   StartSessionResponse,
+  StartSideChatRequest,
+  StartSideChatResponse,
   ThreadItemsQuery,
   UiClientMessage,
   UiServerMessage,
@@ -224,42 +229,38 @@ describe("api schemas", () => {
     ).toBe("cursor");
   });
 
-  it("round-trips Gemini CLI's setup check and sign-in command", () => {
-    expect(SetupToolId.options).toContain("gemini");
+  it("round-trips Antigravity (agy) setup check and sign-in command and omits retired gemini", () => {
+    expect(SetupToolId.options).toContain("agy");
+    expect(SetupToolId.options).not.toContain("gemini");
     const check = roundTrip(SetupCheck, {
-      id: "gemini",
-      label: "Gemini CLI",
+      id: "agy",
+      label: "Antigravity (agy)",
       state: "ok",
       installed: true,
-      version: "0.68.0",
-      executablePath: "/usr/local/bin/gemini",
+      version: "1.5.17",
+      executablePath: "/usr/local/bin/agy",
       loggedIn: true,
-      authMethod: "oauth-personal",
+      authMethod: "agy-cli",
       account: "dev@example.com",
       loginExpiresAt: null,
       message: "Signed in",
       fix: null,
       durationMs: 120,
     });
-    expect(check.authMethod).toBe("oauth-personal");
-    // Gemini CLI has no login command: run on its own, it asks how to sign in.
+    expect(check.authMethod).toBe("agy-cli");
     expect(
-      roundTrip(LoginCommandResponse, { tool: "gemini", command: "gemini", args: [] }),
-    ).toEqual({ tool: "gemini", command: "gemini", args: [] });
+      roundTrip(LoginCommandResponse, {
+        tool: "agy",
+        command: "agy",
+        args: ["acp", "--login"],
+      }),
+    ).toEqual({ tool: "agy", command: "agy", args: ["acp", "--login"] });
   });
 
   it("round-trips OpenCode's setup check, sign-in command and provider info", () => {
     expect(SetupToolId.options).toContain("opencode");
     expect(SetupToolId.options).toContain("agy");
-    expect(LoginToolId.options).toEqual([
-      "claude",
-      "codex",
-      "agy",
-      "opencode",
-      "cursor",
-      "gemini",
-      "gh",
-    ]);
+    expect(LoginToolId.options).toEqual(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
     expect(
       roundTrip(LoginCommandResponse, {
         tool: "agy",
@@ -544,6 +545,35 @@ describe("api schemas", () => {
 
   it("defaults setup to not completed", () => {
     expect(defaultSettings().setup).toEqual({ completed: false, completedAt: null });
+  });
+
+  it("round-trips side-chat requests, responses, and session fork kind", () => {
+    expect(roundTrip(StartSideChatRequest, {})).toEqual({});
+    expect(
+      roundTrip(StartSideChatRequest, { question: "What does this do?", turnId: "t1" }),
+    ).toEqual({
+      question: "What does this do?",
+      turnId: "t1",
+    });
+    expect(
+      StartSideChatRequest.safeParse({ question: "x".repeat(SIDE_CHAT_QUESTION_MAX + 1) }).success,
+    ).toBe(false);
+    expect(roundTrip(StartSideChatResponse, { sessionId: "s-side" })).toEqual({
+      sessionId: "s-side",
+    });
+    const sideSession = Session.parse({
+      ...sampleSession,
+      forkedFrom: {
+        sessionId: "s-parent",
+        kind: "side_chat",
+        title: "Parent",
+        turnId: null,
+        turnNumber: null,
+        checkpoint: null,
+      },
+    });
+    expect(isSideChatSession(sideSession)).toBe(true);
+    expect(isSideChatSession(sampleSession)).toBe(false);
   });
 });
 

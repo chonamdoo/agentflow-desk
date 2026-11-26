@@ -588,4 +588,66 @@ describe("realtime runner status", () => {
       expect(afterRekey.inbox[0].projectId).toBe("af-a");
     }
   });
+
+  it("invalidates session slash commands when commands are reported or session leaves starting", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const first = snapshot.sessions[0];
+    if (!first) throw new Error("Missing session in mock snapshot");
+    const startingSession: Session = {
+      ...first,
+      id: "sess-cmd-refresh",
+      status: "starting",
+      rootThreadId: null,
+    };
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: startingSession.id,
+          ts: new Date().toISOString(),
+          type: "session.created",
+          payload: { session: startingSession },
+        },
+        {
+          seq: snapshot.seq + 2,
+          sessionId: startingSession.id,
+          ts: new Date().toISOString(),
+          type: "session.updated",
+          payload: {
+            session: { ...startingSession, status: "running", rootThreadId: "thread-1" },
+          },
+        },
+        {
+          seq: snapshot.seq + 3,
+          sessionId: startingSession.id,
+          ts: new Date().toISOString(),
+          type: "agent.session.updated",
+          payload: {
+            type: "session.updated",
+            commands: [{ name: "compact", description: "Compact", builtin: true }],
+          },
+        },
+      ],
+    });
+
+    await expect
+      .poll(
+        () =>
+          invalidateSpy.mock.calls.filter(
+            (args) =>
+              JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey) ===
+              JSON.stringify(["commands", "sess-cmd-refresh"]),
+          ).length,
+      )
+      .toBeGreaterThanOrEqual(2);
+  });
 });

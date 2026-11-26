@@ -48,6 +48,7 @@ export function scopesOverlap(a: WorkScope, b: WorkScope): boolean {
 export function findConflicts(candidate: WorkCandidate, existing: WorkSummary[]): WorkSummary[] {
   const kind = workKind(candidate.workKey);
   return existing.filter((w) => {
+    if (workKind(w.workKey) === "side-chat") return false;
     if (w.projectId !== candidate.scope.projectId) return false;
     if (w.workKey === candidate.workKey) return true;
     return workKind(w.workKey) === kind && scopesOverlap(candidate.scope, w.scope);

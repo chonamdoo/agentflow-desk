@@ -199,6 +199,7 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(palette.actionInk)
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                     .fill(palette.action.opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.35))
@@ -218,6 +219,7 @@ public struct SurfaceSecondaryButtonStyle: ButtonStyle {
             .foregroundStyle(palette.fg)
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                     .fill(configuration.isPressed ? palette.s3 : palette.s2)

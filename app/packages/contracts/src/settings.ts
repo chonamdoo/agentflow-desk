@@ -114,6 +114,10 @@ export const AfProgressSettings = z.object({
 });
 export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
 
+/** UI display language for AgentFlow Desk. */
+export const UiLanguage = z.enum(["en", "ko"]);
+export type UiLanguage = z.infer<typeof UiLanguage>;
+
 /**
  * User settings persisted in `<home>/settings.json` (non-secret; API keys live in the OS
  * keychain). Every field has a default, so `Settings.parse({})` yields a complete object and
@@ -124,6 +128,7 @@ export const Settings = z.object({
   appearance: z
     .object({
       theme: z.enum(["system", "dark", "light"]).default("dark"),
+      language: UiLanguage.default("en"),
     })
     .prefault({}),
   /** Default autonomy level (§11.2), overridable per project and session. */

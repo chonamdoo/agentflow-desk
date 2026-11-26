@@ -194,7 +194,6 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         agy: "agy acp --login",
         opencode: "opencode auth login",
         cursor: "agent login",
-        gemini: "gemini",
         gh: "gh auth login",
       }[tool];
       const [bin = tool, ...args] = command.split(" ");

@@ -1,0 +1,103 @@
+import { Link } from "@tanstack/react-router";
+import { ArrowUpRight, Lock, MessageSquareText, X } from "lucide-react";
+import { EmptyState } from "@/components/common/bits";
+import { StatusDot } from "@/components/common/status-dot";
+import { SessionComposer } from "@/components/composer/composer";
+import { Transcript } from "@/components/thread/transcript";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { statusLabel } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
+import { activeTurn } from "@/lib/transcript/reducer";
+
+export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
+  const { t } = useI18n();
+  const { session, loading } = useSessionLookup(sessionId);
+  const { transcript, isLoading, error } = useTranscript(sessionId);
+  const earlier = useEarlierTurns(sessionId);
+  const threadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
+  const running = Boolean(transcript && threadId && activeTurn(transcript, threadId));
+  const hasItems = Boolean(
+    transcript && threadId && (transcript.threads[threadId]?.itemIds.length ?? 0) > 0,
+  );
+
+  return (
+    <div className="flex h-full flex-col" data-testid="side-chat-panel">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
+          <MessageSquareText className="size-3.5" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {session && <StatusDot status={session.status} />}
+            <span className="truncate text-[13px] font-medium">
+              {session?.title ?? t("sideChat.title")}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
+            <Lock className="size-2.5" />
+            <span>{t("sideChat.readOnly")}</span>
+            {session && <span>· {statusLabel[session.status]}</span>}
+          </div>
+        </div>
+        <Button
+          asChild
+          variant="ghost"
+          size="xs"
+          className="shrink-0 gap-1 text-2xs text-muted-foreground"
+        >
+          <Link to="/sessions/$sessionId" params={{ sessionId }}>
+            {t("sideChat.openInMainView")}
+            <ArrowUpRight className="size-3" />
+          </Link>
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="shrink-0 text-muted-foreground"
+          onClick={onClose}
+          aria-label={t("sideChat.close")}
+        >
+          <X className="size-3.5" />
+        </Button>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col">
+        {error ? (
+          <EmptyState
+            icon={<MessageSquareText />}
+            title={t("sideChat.loadError")}
+            className="flex-1"
+          >
+            {error.message}
+          </EmptyState>
+        ) : hasItems && transcript && threadId ? (
+          <Transcript
+            transcript={transcript}
+            threadId={threadId}
+            sessionId={sessionId}
+            earlier={earlier}
+            contentClassName="max-w-none px-4 pt-4"
+          />
+        ) : loading || isLoading ? (
+          <div className="space-y-3 p-4">
+            <Skeleton className="ml-auto h-8 w-2/3 rounded-xl" />
+            <Skeleton className="h-4 w-3/4" />
+            <Skeleton className="h-4 w-1/2" />
+          </div>
+        ) : (
+          <EmptyState icon={<MessageSquareText />} title={t("sideChat.title")} className="flex-1">
+            {t("sideChat.emptyBody")}
+          </EmptyState>
+        )}
+      </div>
+
+      {session && (
+        <div className="border-t border-border pt-2">
+          <SessionComposer session={session} running={running} allowSideChat={false} compact />
+        </div>
+      )}
+    </div>
+  );
+}

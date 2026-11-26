@@ -7,16 +7,20 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 object BiometricAuthGate {
+    /** True only when a strong biometric (fingerprint, face) is enrolled on this device. */
+    fun isStrongAvailable(context: android.content.Context): Boolean =
+        BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+
     fun authenticate(
         activity: FragmentActivity,
         title: String,
         subtitle: String,
         onResult: (Boolean) -> Unit,
     ) {
-        val manager = BiometricManager.from(activity)
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+        // Money, irreversible delete, halt release and Diff open require a biometric: a PIN or pattern never counts.
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        if (!isStrongAvailable(activity)) {
             onResult(false)
             return
         }
@@ -46,6 +50,7 @@ object BiometricAuthGate {
             .setTitle(title)
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(authenticators)
+            .setNegativeButtonText("취소")
             .build()
         prompt.authenticate(info)
     }

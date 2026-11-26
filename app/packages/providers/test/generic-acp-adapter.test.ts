@@ -308,17 +308,7 @@ describe("GenericAcpAdapter", () => {
   });
 
   it("rejects reserved ids and agy commands/symlinks and only reports resume from sessionCapabilities when resumeMethod=resume", async () => {
-    for (const id of [
-      "claude",
-      "codex",
-      "gemini",
-      "grok",
-      "cursor",
-      "opencode",
-      "agy",
-      "fake",
-      "AGY",
-    ]) {
+    for (const id of ["claude", "codex", "grok", "cursor", "opencode", "agy", "fake", "AGY"]) {
       expect(
         () =>
           new GenericAcpAdapter({

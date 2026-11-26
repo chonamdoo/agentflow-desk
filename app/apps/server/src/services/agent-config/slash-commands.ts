@@ -120,23 +120,28 @@ export function mergeSlashCommands(
   for (const entry of discovered) {
     if (COMMAND_NAME.test(entry.name) && !files.has(entry.name)) files.set(entry.name, entry);
   }
-  // No report, or an empty one, says nothing about what exists: the files are the list.
   if (!reported || reported.length === 0) return [...files.values()].sort(byName);
-  return winningCommands(reported)
-    .filter((c) => COMMAND_NAME.test(c.name))
-    .map((c) => {
-      const own = reportedCommand(c, provider);
-      const file = files.get(c.name);
-      if (c.builtin === true || !file) return own;
-      const argumentHint = file.argumentHint ?? own.argumentHint;
-      return {
-        ...file,
-        kind: c.kind ?? file.kind,
-        description: file.description || own.description,
-        ...(argumentHint ? { argumentHint } : {}),
-      };
-    })
-    .sort(byName);
+  const merged = new Map<string, SlashCommand>();
+  for (const c of winningCommands(reported)) {
+    if (!COMMAND_NAME.test(c.name)) continue;
+    const own = reportedCommand(c, provider);
+    const file = files.get(c.name);
+    if (c.builtin === true || !file) {
+      merged.set(c.name, own);
+      continue;
+    }
+    const argumentHint = file.argumentHint ?? own.argumentHint;
+    merged.set(c.name, {
+      ...file,
+      kind: c.kind ?? file.kind,
+      description: file.description || own.description,
+      ...(argumentHint ? { argumentHint } : {}),
+    });
+  }
+  for (const [name, file] of files) {
+    if (!merged.has(name)) merged.set(name, file);
+  }
+  return [...merged.values()].sort(byName);
 }
 
 /**

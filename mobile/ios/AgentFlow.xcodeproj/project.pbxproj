@@ -12,7 +12,6 @@
 		87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */ = {isa = PBXBuildFile; productRef = 76724C86DDD8207897CE1B12 /* AgentFlowData */; };
 		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
 		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
-		EAE3D026061EA417AFC44E7E /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91236003260653C775EAD54 /* RootTabView.swift */; };
 		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
 		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
 /* End PBXBuildFile section */
@@ -22,7 +21,6 @@
 		775053CE7D14D16ED31EC4D6 /* AgentFlowKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentFlowKit; path = Packages/AgentFlowKit; sourceTree = SOURCE_ROOT; };
 		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		E91236003260653C775EAD54 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
 		F95A439A647FD4DC462744BE /* AgentFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentFlowApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -73,7 +71,6 @@
 				F95A439A647FD4DC462744BE /* AgentFlowApp.swift */,
 				D56FD297B09256535331A0AE /* Assets.xcassets */,
 				5FB9FC63A5577140B446B4AC /* Info.plist */,
-				E91236003260653C775EAD54 /* RootTabView.swift */,
 			);
 			path = AgentFlowApp;
 			sourceTree = "<group>";
@@ -158,7 +155,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */,
-				EAE3D026061EA417AFC44E7E /* RootTabView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -3,7 +3,6 @@ export type HarnessKind = "provider" | "local_endpoint" | "external";
 export type BotHarnessId =
   | "claude-code"
   | "codex"
-  | "gemini"
   | "grok"
   | "cursor"
   | "agy"
@@ -11,12 +10,11 @@ export type BotHarnessId =
   | "ollama"
   | "lmstudio";
 
-export type LegacyHarnessId = "claude_cli" | "codex_cli" | "gemini_cli";
+export type LegacyHarnessId = "claude_cli" | "codex_cli";
 
 export type KnownProviderRegistryId =
   | "claude"
   | "codex"
-  | "gemini"
   | "grok"
   | "cursor"
   | "agy"
@@ -47,13 +45,6 @@ export const HARNESS_MAPPINGS: readonly HarnessMappingEntry[] = Object.freeze([
     spawnable: true,
   }),
   Object.freeze({
-    harness: "gemini",
-    providerId: "gemini",
-    aliases: Object.freeze(["gemini_cli"]),
-    kind: "provider",
-    spawnable: true,
-  }),
-  Object.freeze({
     harness: "grok",
     providerId: "grok",
     aliases: Object.freeze([]),
@@ -71,8 +62,8 @@ export const HARNESS_MAPPINGS: readonly HarnessMappingEntry[] = Object.freeze([
     harness: "agy",
     providerId: "agy",
     aliases: Object.freeze([]),
-    kind: "external",
-    spawnable: false,
+    kind: "provider",
+    spawnable: true,
   }),
   Object.freeze({
     harness: "opencode",

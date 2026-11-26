@@ -83,7 +83,12 @@ export function commandOf(state: Pick<AcpToolCall, "rawInput" | "title">): strin
   const command = (input as Record<string, unknown> | undefined)?.command;
   if (Array.isArray(command)) return command.map(String).join(" ");
   if (typeof command === "string") return command;
-  const cmd = str(input, "cmd") ?? str(input, "script");
+  const cmd =
+    str(input, "cmd") ??
+    str(input, "script") ??
+    str(input, "CommandLine") ??
+    str(input, "command_line") ??
+    str(input, "commandLine");
   return cmd ?? (state.title ?? "").replace(/^`(.*)`$/s, "$1");
 }
 

@@ -311,13 +311,13 @@ describe("live bot model execution", () => {
     }
   });
 
-  it("rejects agy fail-closed with external_only_policy and never invokes provider.oneShot", async () => {
+  it("executes agy bot runs via provider.oneShot and rejects retired gemini harness with unsupported_harness", async () => {
     const env = createTestEnv();
     try {
       const bot = env.botStore.createBot({
         botId: "bot-agy-check",
         slug: "agy-check",
-        displayName: "Agy Policy Bot",
+        displayName: "Agy Live Bot",
         kind: "specialist",
         role: "coding",
         soulSha256: sha256Hex("soul-agy"),
@@ -325,54 +325,65 @@ describe("live bot model execution", () => {
         execTier: 1,
       }).bot;
 
-      const { runner, calls } = createFakeRunner({ providerIds: ["claude", "agy"] });
+      const { runner, calls } = createFakeRunner({
+        providerIds: ["claude", "agy"],
+        onOneShot: async (req) => `ok:${req.providerId}:${req.model ?? "default"}`,
+      });
       const executor = createRunnerBotModelExecutor(runner);
       expect(executor).toBeDefined();
+
+      expect(
+        await executor?.execute({
+          bot,
+          binding: {
+            harness: "agy",
+            model: "gemini-4-neon-high",
+            authMode: "host_cli_login",
+            endpoint: null,
+          },
+          prompt: "Run task",
+        }),
+      ).toBe("ok:agy:gemini-4-neon-high");
+      expect(calls).toHaveLength(1);
 
       let caught: unknown;
       try {
         await executor?.execute({
           bot,
           binding: {
-            harness: "agy",
-            model: "agy-pro",
+            harness: "gemini",
+            model: "gemini-2.5-pro",
             authMode: "host_cli_login",
             endpoint: null,
           },
-          prompt: "Run task",
+          prompt: "Legacy retired harness",
         });
       } catch (err) {
         caught = err;
       }
       expect(caught).toBeInstanceOf(BotModelExecutionError);
-      expect((caught as BotModelExecutionError).code).toBe("external_only_policy");
-      expect((caught as Error).message).toContain("external_only_policy");
-      expect(calls).toHaveLength(0);
+      expect((caught as BotModelExecutionError).code).toBe("unsupported_harness");
 
       const { runner: agyOnlyRunner, calls: agyOnlyCalls } = createFakeRunner({
         providerIds: ["agy"],
+        onOneShot: async () => "Agy deliverable summary",
       });
       const agyRun = await executeBotRunLive({
         db: env.db,
         botId: bot.botId,
-        prompt: "Should not run on agy",
+        prompt: "Run on agy",
         actorId: "local-human",
         vault: env.vault,
         modelExecutor: createRunnerBotModelExecutor(agyOnlyRunner),
       });
-      expect(agyRun.ok).toBe(false);
-      if (!agyRun.ok) {
-        expect(agyRun.status).toBe(502);
-        expect(agyRun.code).toBe("external_only_policy");
-        expect(agyRun.message).toContain("external_only_policy");
-      }
-      expect(agyOnlyCalls).toHaveLength(0);
+      expect(agyRun.ok).toBe(true);
+      expect(agyOnlyCalls).toHaveLength(1);
     } finally {
       env.close();
     }
   });
 
-  it("maps harnesses (gemini, grok, cursor, acp, no-binding) and rejects unsupported local endpoints", async () => {
+  it("maps harnesses (agy, grok, cursor, acp, no-binding) and rejects unsupported local endpoints", async () => {
     const env = createTestEnv();
     try {
       const bot = env.botStore.createBot({
@@ -387,7 +398,7 @@ describe("live bot model execution", () => {
       }).bot;
 
       const { runner, calls } = createFakeRunner({
-        providerIds: ["agy", "gemini", "grok", "cursor", "opencode"],
+        providerIds: ["agy", "grok", "cursor", "opencode"],
         onOneShot: async (req) => `ok:${req.providerId}:${req.model ?? "default"}`,
       });
       const executor = createRunnerBotModelExecutor(runner);
@@ -396,10 +407,15 @@ describe("live bot model execution", () => {
       expect(
         await executor?.execute({
           bot,
-          binding: { harness: "gemini", model: "gemini-2.5-pro", authMode: "none", endpoint: null },
+          binding: {
+            harness: "agy",
+            model: "gemini-4-neon-high",
+            authMode: "none",
+            endpoint: null,
+          },
           prompt: "p1",
         }),
-      ).toBe("ok:gemini:gemini-2.5-pro");
+      ).toBe("ok:agy:gemini-4-neon-high");
 
       expect(
         await executor?.execute({
@@ -431,15 +447,9 @@ describe("live bot model execution", () => {
           binding: null,
           prompt: "p5",
         }),
-      ).toBe("ok:gemini:default");
+      ).toBe("ok:agy:default");
 
-      expect(calls.map((c) => c.providerId)).toEqual([
-        "gemini",
-        "grok",
-        "cursor",
-        "opencode",
-        "gemini",
-      ]);
+      expect(calls.map((c) => c.providerId)).toEqual(["agy", "grok", "cursor", "opencode", "agy"]);
 
       await expect(
         executor?.execute({

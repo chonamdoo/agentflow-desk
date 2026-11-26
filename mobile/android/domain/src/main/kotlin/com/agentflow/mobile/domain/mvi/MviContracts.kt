@@ -4,16 +4,19 @@ import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.repository.PairingFailureReason
 
 data class Reduction<S, E>(
     val state: S,
@@ -26,6 +29,7 @@ interface MviReducer<S, I, E> {
 
 data class HomeUiState(
     val isLoading: Boolean = false,
+    val filter: BoardFilter = BoardFilter.ALL,
     val snapshot: DeskSnapshot? = null,
     val activeHost: HostProfile? = null,
     val vpnState: VpnTransportState = VpnTransportState(),
@@ -38,13 +42,12 @@ sealed interface HomeUiIntent {
     data class LoadFailed(val message: String) : HomeUiIntent
     data class HostChanged(val host: HostProfile?, val vpn: VpnTransportState) : HomeUiIntent
     data class OpenBotLive(val botId: String) : HomeUiIntent
-    data class OpenSessionDiff(val sessionId: String) : HomeUiIntent
+    data class SelectFilter(val filter: BoardFilter) : HomeUiIntent
     data object OpenGlobalHalt : HomeUiIntent
 }
 
 sealed interface HomeUiEffect {
     data class NavigateToBotLive(val botId: String) : HomeUiEffect
-    data class NavigateToSessionDiff(val sessionId: String) : HomeUiEffect
     data object ShowGlobalHaltSheet : HomeUiEffect
 }
 
@@ -62,7 +65,7 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                 state.copy(activeHost = intent.host, vpnState = intent.vpn),
             )
             is HomeUiIntent.OpenBotLive -> Reduction(state, listOf(HomeUiEffect.NavigateToBotLive(intent.botId)))
-            is HomeUiIntent.OpenSessionDiff -> Reduction(state, listOf(HomeUiEffect.NavigateToSessionDiff(intent.sessionId)))
+            is HomeUiIntent.SelectFilter -> Reduction(state.copy(filter = intent.filter))
             HomeUiIntent.OpenGlobalHalt -> Reduction(state, listOf(HomeUiEffect.ShowGlobalHaltSheet))
         }
 }
@@ -85,6 +88,8 @@ sealed interface InboxUiIntent {
     data class RequestDecision(val item: BotApprovalItem, val scope: ApprovalScopeChoice) : InboxUiIntent
     data class DecisionSubmitted(val approvalId: String) : InboxUiIntent
     data class DecisionCompleted(val outcome: ApprovalOutcome) : InboxUiIntent
+    /** The request never got an answer (network error): release the pending lock so the buttons recover. */
+    data class DecisionFailed(val approvalId: String, val message: String) : InboxUiIntent
 }
 
 sealed interface InboxUiEffect {
@@ -128,6 +133,10 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
             is InboxUiIntent.DecisionSubmitted -> Reduction(
                 state.copy(pendingApprovalIds = state.pendingApprovalIds + intent.approvalId),
             )
+            is InboxUiIntent.DecisionFailed -> Reduction(
+                state.copy(pendingApprovalIds = state.pendingApprovalIds - intent.approvalId),
+                listOf(InboxUiEffect.ShowMessage(intent.message, isRefusal = false)),
+            )
             is InboxUiIntent.DecisionCompleted -> {
                 val nextAwaiting = if (intent.outcome.accepted) {
                     state.awaitingSnapshotIds + intent.outcome.approvalId
@@ -142,7 +151,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                     ),
                     listOf(
                         InboxUiEffect.ShowMessage(
-                            message = intent.outcome.detail,
+                            message = if (intent.outcome.accepted) "접수했습니다" else intent.outcome.detail,
                             isRefusal = intent.outcome.exitCode.isRefusal,
                         ),
                     ),
@@ -190,7 +199,32 @@ data class PendingPairingConfirmation(
 
     val willSwitchActiveHost: Boolean
         get() = activeProfile != null && activeProfile.baseUrl != payload.primaryBaseUrl
+
+    /** First six characters of the exchange code the desktop shows next to its QR, grouped as `7K2 — 9QD`. */
+    val comparisonCode: String?
+        get() = if (payload.isExchangeCode) PairingCodeFormat.comparison(payload.pairingCodeOrToken) else null
 }
+
+object PairingCodeFormat {
+    fun comparison(code: String): String? {
+        val compact = code.filter { it.isLetterOrDigit() }.uppercase()
+        if (compact.length < 6) return null
+        return "${compact.substring(0, 3)} — ${compact.substring(3, 6)}"
+    }
+}
+
+enum class PairingStep(val indexLabel: String?) {
+    /** QR / link / pasted payload not read yet. */
+    ENTRY(null),
+    HOST_CONFIRM("1 / 4"),
+    SCOPE("3 / 4"),
+    REGISTERING("3 / 4"),
+    PERMISSIONS("4 / 4"),
+    DONE(null),
+    FAILED(null),
+}
+
+data class PairingFailure(val reason: PairingFailureReason, val detail: String)
 
 data class ConnectionUiState(
     val profiles: List<HostProfile> = emptyList(),
@@ -201,6 +235,9 @@ data class ConnectionUiState(
     val manualTokenInput: String = "",
     val pairingInput: String = "",
     val pendingPairingConfirmation: PendingPairingConfirmation? = null,
+    val hostPreview: HostPreview? = null,
+    val pairingStep: PairingStep = PairingStep.ENTRY,
+    val pairingFailure: PairingFailure? = null,
     val lastProbe: HostProbeResult? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
@@ -218,8 +255,16 @@ sealed interface ConnectionUiIntent {
     data class UpdateManualToken(val value: String) : ConnectionUiIntent
     data class UpdatePairingInput(val value: String) : ConnectionUiIntent
     data class IncomingPairingDeepLink(val rawPayload: String) : ConnectionUiIntent
+    data object ConfirmQrSummary : ConnectionUiIntent
+    data class HostPreviewLoaded(val preview: HostPreview) : ConnectionUiIntent
+    data object CodesMatch : ConnectionUiIntent
+    data object CodesDiffer : ConnectionUiIntent
     data object ConfirmPendingPairing : ConnectionUiIntent
     data object DismissPendingPairing : ConnectionUiIntent
+    data class PairingFailed(val failure: PairingFailure) : ConnectionUiIntent
+    data object PairingSucceeded : ConnectionUiIntent
+    data object FinishPairing : ConnectionUiIntent
+    data object RestartPairing : ConnectionUiIntent
     data object BeginWork : ConnectionUiIntent
     data class ProbeCompleted(val result: HostProbeResult) : ConnectionUiIntent
     data class OperationSucceeded(val message: String) : ConnectionUiIntent
@@ -276,6 +321,9 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                                     existingProfile = existing,
                                     activeProfile = state.activeProfile,
                                 ),
+                                pairingStep = PairingStep.ENTRY,
+                                hostPreview = null,
+                                pairingFailure = null,
                                 errorMessage = null,
                                 statusMessage = null,
                             ),
@@ -283,6 +331,25 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     }
                 }
             }
+            ConnectionUiIntent.ConfirmQrSummary ->
+                if (state.pendingPairingConfirmation == null) Reduction(state) else Reduction(state.copy(pairingStep = PairingStep.HOST_CONFIRM))
+            is ConnectionUiIntent.HostPreviewLoaded -> Reduction(state.copy(hostPreview = intent.preview))
+            ConnectionUiIntent.CodesMatch ->
+                if (state.pendingPairingConfirmation == null) {
+                    Reduction(state)
+                } else {
+                    Reduction(state.copy(pairingStep = PairingStep.SCOPE))
+                }
+            ConnectionUiIntent.CodesDiffer -> Reduction(
+                state.copy(
+                    pendingPairingConfirmation = null,
+                    pairingStep = PairingStep.FAILED,
+                    pairingFailure = PairingFailure(
+                        PairingFailureReason.CODE_MISMATCH,
+                        "사용자가 코드가 다르다고 확인해 연결을 중단했습니다",
+                    ),
+                ),
+            )
             ConnectionUiIntent.ConfirmPendingPairing -> {
                 val pending = state.pendingPairingConfirmation
                 if (pending == null) {
@@ -291,6 +358,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     Reduction(
                         state.copy(
                             pendingPairingConfirmation = null,
+                            pairingStep = PairingStep.REGISTERING,
                             isBusy = true,
                             errorMessage = null,
                             statusMessage = null,
@@ -300,14 +368,36 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 }
             }
             ConnectionUiIntent.DismissPendingPairing -> Reduction(
-                state.copy(pendingPairingConfirmation = null),
+                state.copy(pendingPairingConfirmation = null, pairingStep = PairingStep.ENTRY),
+            )
+            is ConnectionUiIntent.PairingFailed -> Reduction(
+                state.copy(
+                    isBusy = false,
+                    pendingPairingConfirmation = null,
+                    pairingStep = PairingStep.FAILED,
+                    pairingFailure = intent.failure,
+                ),
+            )
+            ConnectionUiIntent.PairingSucceeded -> Reduction(
+                state.copy(isBusy = false, pairingStep = PairingStep.PERMISSIONS, pairingFailure = null, pairingInput = ""),
+            )
+            ConnectionUiIntent.FinishPairing -> Reduction(state.copy(pairingStep = PairingStep.DONE))
+            ConnectionUiIntent.RestartPairing -> Reduction(
+                state.copy(
+                    pendingPairingConfirmation = null,
+                    pairingStep = PairingStep.ENTRY,
+                    hostPreview = null,
+                    pairingFailure = null,
+                    pairingInput = "",
+                    errorMessage = null,
+                ),
             )
             ConnectionUiIntent.BeginWork -> Reduction(state.copy(isBusy = true, errorMessage = null, statusMessage = null))
             is ConnectionUiIntent.ProbeCompleted -> Reduction(
                 state.copy(
                     isBusy = false,
                     lastProbe = intent.result,
-                    statusMessage = if (intent.result.reachable) "호스트 응답 확인 (${intent.result.latencyMs}ms)" else null,
+                    statusMessage = if (intent.result.reachable) "호스트가 응답했습니다 (${intent.result.latencyMs}ms)" else null,
                     errorMessage = if (intent.result.reachable) null else intent.result.errorMessage,
                 ),
             )

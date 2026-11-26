@@ -1,5 +1,6 @@
 import { Box, File, Folder, Lock, SquareSlash } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
 
@@ -81,6 +82,8 @@ export function SuggestionMenu({
   items,
   active,
   isSlash = false,
+  commandGroupLabel,
+  skillGroupLabel,
   onHover,
   onPick,
 }: {
@@ -89,9 +92,14 @@ export function SuggestionMenu({
   items: Suggestion[];
   active: number;
   isSlash?: boolean;
+  commandGroupLabel?: string;
+  skillGroupLabel?: string;
   onHover: (i: number) => void;
   onPick: (s: Suggestion) => void;
 }) {
+  const { t } = useI18n();
+  const commandsHeading = commandGroupLabel ?? t("composer.commandsGroup");
+  const skillsHeading = skillGroupLabel ?? t("composer.skillsGroup");
   const orderedItems = useMemo(() => orderSuggestions(items), [items]);
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -117,10 +125,10 @@ export function SuggestionMenu({
       >
         {orderedItems.length === 0 && (
           <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
-            <p>No matches</p>
+            <p>{t("composer.noMatches")}</p>
             {isSlash && (
               <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
-                Manage commands and skills in Settings › Agents.
+                {t("composer.manageSkillsHint")}
               </p>
             )}
           </div>
@@ -166,7 +174,7 @@ export function SuggestionMenu({
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
                     {disabled ? (
-                      <Lock className="size-3.5 shrink-0 text-[var(--fg4,var(--muted-foreground))]" />
+                      <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
                     ) : (
                       <Icon
                         className={cn(
@@ -190,7 +198,12 @@ export function SuggestionMenu({
                     <span
                       id={`${optionId}-description`}
                       title={detailText}
-                      className="line-clamp-2 pl-5 text-xs leading-[1.45] text-[var(--fg3,var(--muted-foreground))]"
+                      className={cn(
+                        "line-clamp-2 pl-5 text-xs leading-[1.45]",
+                        disabled
+                          ? "text-[var(--needs,var(--status-waiting))]"
+                          : "text-[var(--fg3,var(--muted-foreground))]",
+                      )}
                     >
                       {detailText}
                     </span>
@@ -255,21 +268,21 @@ export function SuggestionMenu({
             <>
               {commandEntries.length > 0 && (
                 <fieldset
-                  aria-label="명령어"
+                  aria-label={commandsHeading}
                   className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
                 >
                   <div
                     aria-hidden="true"
                     className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground"
                   >
-                    명령어
+                    {commandsHeading}
                   </div>
                   {commandEntries.map(({ item, index }) => renderRow(item, index))}
                 </fieldset>
               )}
               {skillEntries.length > 0 && (
                 <fieldset
-                  aria-label="스킬"
+                  aria-label={skillsHeading}
                   className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
                 >
                   <div
@@ -279,7 +292,7 @@ export function SuggestionMenu({
                       commandEntries.length > 0 ? "pt-2.5" : "pt-1.5",
                     )}
                   >
-                    스킬
+                    {skillsHeading}
                   </div>
                   {skillEntries.map(({ item, index }) => renderRow(item, index))}
                 </fieldset>

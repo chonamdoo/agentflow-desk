@@ -59,6 +59,22 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
+    public func delete(
+        baseURL: URL,
+        path: String,
+        bearerToken: String? = nil
+    ) async throws {
+        let request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "DELETE",
+            queryItems: [],
+            bearerToken: bearerToken,
+            bodyData: nil
+        )
+        _ = try await send(request)
+    }
+
     private func buildRequest(
         baseURL: URL,
         path: String,
@@ -102,6 +118,19 @@ public final class AgentFlowAPIClient: Sendable {
     }
 
     private func execute<Response: Decodable & Sendable>(_ request: URLRequest) async throws -> Response {
+        let data = try await send(request)
+        return try decode(Response.self, from: data)
+    }
+
+    private func decode<Response: Decodable>(_ type: Response.Type, from data: Data) throws -> Response {
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+        }
+    }
+
+    private func send(_ request: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
@@ -129,10 +158,6 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.networkFailure("HTTP \(http.statusCode)")
         }
 
-        do {
-            return try decoder.decode(Response.self, from: data)
-        } catch {
-            throw DomainError.networkFailure("Failed to decode response: \(error.localizedDescription)")
-        }
+        return data
     }
 }

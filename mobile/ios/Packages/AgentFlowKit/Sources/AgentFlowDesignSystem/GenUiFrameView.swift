@@ -1,127 +1,210 @@
 import AgentFlowDomain
 import SwiftUI
 
+/// Renders a bot-drawn UI block inside the banded frame. Blocks that fail the gate (approval
+/// buttons, state badges, cost figures, gate results, authority chrome) become plain prose.
 public struct GenUiFrameView: View {
+    /// Forms with more fields than this open in a sheet instead of inline.
+    public static let inlineFieldLimit = 3
+
     @Environment(\.colorScheme) private var colorScheme
     private let block: GenUiBlock
+    private let isSubmitted: Bool
+    private let isSending: Bool
     private let onSubmitForReview: ([String: String]) -> Void
 
     @State private var fieldValues: [String: String]
     @State private var selectedOptionIds: Set<String>
+    @State private var isSheetPresented = false
+    @FocusState private var focusedField: String?
 
     public init(
         block: GenUiBlock,
+        isSubmitted: Bool = false,
+        isSending: Bool = false,
         onSubmitForReview: @escaping ([String: String]) -> Void = { _ in }
     ) {
         self.block = block
+        self.isSubmitted = isSubmitted
+        self.isSending = isSending
         self.onSubmitForReview = onSubmitForReview
-        let initialFields = Dictionary(uniqueKeysWithValues: block.fields.map { ($0.id, $0.value) })
-        self._fieldValues = State(initialValue: initialFields)
-        self._selectedOptionIds = State(
-            initialValue: Set(block.options.filter(\.selected).map(\.id))
-        )
+        self._fieldValues = State(initialValue: Dictionary(uniqueKeysWithValues: block.fields.map { ($0.id, $0.value) }))
+        self._selectedOptionIds = State(initialValue: Set(block.options.filter(\.selected).map(\.id)))
     }
 
     public var body: some View {
-        let decision = GenUiGateEvaluator.evaluate(block)
-        switch decision {
+        switch GenUiGateEvaluator.evaluate(block) {
         case .fallbackToPlainText(let reason, let plainText):
             BotProseCard(
                 agentName: block.agentName,
                 text: plainText,
-                fallbackNotice: "Blocked UI block (\(reason)) — downgraded to plain text"
+                fallbackNotice: "허용되지 않는 UI(\(reason))라 평문으로 바꿨습니다."
             )
         case .allowed(let kind):
             allowedFrame(kind: kind)
         }
     }
 
+    private var filledCount: Int {
+        block.fields.filter { !(fieldValues[$0.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }.count
+    }
+
+    private var isLongForm: Bool {
+        block.fields.count > Self.inlineFieldLimit
+    }
+
     @ViewBuilder
     private func allowedFrame(kind: GenUiAllowedKind) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let band = palette.agentColor(index: BotVisualIdentity.derived(from: block.agentName).hueIndex)
         HStack(spacing: 0) {
-            Rectangle()
-                .fill(palette.agentColor(index: BotVisualIdentity.derived(from: block.agentName).hueIndex))
-                .frame(width: 3)
-
+            Rectangle().fill(band).frame(width: 3)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fg3)
-                    Text("Rendered by \(block.agentName) · agent UI")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                    Spacer(minLength: 0)
-                    Text(kind.rawValue)
-                        .font(AgentFlowFont.monoSmall)
-                        .foregroundStyle(palette.fg4)
+                Text("\(block.agentName) 봇이 그린 화면")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+
+                if kind == .form && isLongForm {
+                    longFormRow(palette: palette)
+                } else {
+                    content(for: kind, palette: palette)
                 }
-
-                Text(block.title)
-                    .font(AgentFlowFont.title)
-                    .foregroundStyle(palette.fg)
-
-                if let subtitle = block.subtitle {
-                    Text(subtitle)
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg2)
-                }
-
-                content(for: kind, palette: palette)
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(
-            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .fill(palette.s2)
-        )
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
         .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .strokeBorder(palette.line2, lineWidth: 1)
-        )
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+        .sheet(isPresented: $isSheetPresented) {
+            formSheet(palette: palette)
+        }
+        .toolbar {
+            if kind == .form && !isLongForm && focusedField != nil {
+                ToolbarItem(placement: .keyboard) {
+                    Text("보내면 승인 카드로 올라갑니다")
+                        .font(AgentFlowFont.xxs)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                ToolbarItem(placement: .keyboard) {
+                    Spacer()
+                }
+                ToolbarItem(placement: .keyboard) {
+                    Button(block.submitLabel ?? "보내기") {
+                        focusedField = nil
+                        onSubmitForReview(fieldValues)
+                    }
+                    .font(AgentFlowFont.ui.weight(.bold))
+                    .disabled(isSubmitted || isSending)
+                }
+            }
+        }
+    }
+
+    private func longFormRow(palette: AgentFlowPalette) -> some View {
+        Button {
+            isSheetPresented = true
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(block.title)
+                        .font(AgentFlowFont.title)
+                        .foregroundStyle(palette.fg)
+                    Text("\(block.fields.count)개 항목 · \(filledCount)개 채움")
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg3)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up")
+                    .foregroundStyle(palette.fg3)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func formSheet(palette: AgentFlowPalette) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    Text("\(block.agentName) 봇이 그린 화면")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                    fieldList(palette: palette)
+                }
+                .padding(AgentFlowSpace.u4)
+            }
+            .background(palette.bg.ignoresSafeArea())
+            .navigationTitle(block.title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 6) {
+                    submitButton
+                        .accessibilityIdentifier("form-submit")
+                    Text("보내면 승인 카드로 올라갑니다")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                .padding(AgentFlowSpace.u4)
+                .background(.ultraThinMaterial)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var submitButton: some View {
+        ResultButton(
+            title: block.submitLabel ?? "보내기",
+            phase: isSubmitted ? .accepted : (isSending ? .working("보내는 중") : .idle)
+        ) {
+            focusedField = nil
+            isSheetPresented = false
+            onSubmitForReview(fieldValues)
+        }
+    }
+
+    private func fieldList(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            ForEach(block.fields) { field in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(field.label)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                    TextField(
+                        field.label,
+                        text: Binding(
+                            get: { fieldValues[field.id] ?? field.value },
+                            set: { fieldValues[field.id] = $0 }
+                        ),
+                        prompt: Text(field.placeholder).foregroundStyle(palette.fg4)
+                    )
+                    .foregroundStyle(palette.fg)
+                    .focused($focusedField, equals: field.id)
+                    .textFieldStyle(.plain)
+                    .disabled(isSubmitted || isSending)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.sunk))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                            .strokeBorder(focusedField == field.id ? palette.done : palette.line2, lineWidth: 1)
+                    )
+                    .foregroundStyle(palette.fg)
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private func content(for kind: GenUiAllowedKind, palette: AgentFlowPalette) -> some View {
         switch kind {
         case .form:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                ForEach(block.fields) { field in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(field.label)
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                        TextField(
-                            field.placeholder,
-                            text: Binding(
-                                get: { fieldValues[field.id] ?? field.value },
-                                set: { fieldValues[field.id] = $0 }
-                            )
-                        )
-                        .textFieldStyle(.plain)
-                        .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                .fill(palette.s1)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                .strokeBorder(palette.line2, lineWidth: 1)
-                        )
-                        .foregroundStyle(palette.fg)
-                    }
-                }
-                Text("Submitting routes to an AgentFlow approval card; agents cannot self-execute.")
-                    .font(AgentFlowFont.xxxs)
-                    .foregroundStyle(palette.fg3)
-                Button(block.submitLabel ?? "Send to Review") {
-                    onSubmitForReview(fieldValues)
-                }
-                .buttonStyle(AchromaticPrimaryButtonStyle())
-            }
+            fieldList(palette: palette)
 
         case .choiceList:
             VStack(spacing: AgentFlowSpace.u2) {
@@ -132,42 +215,43 @@ public struct GenUiFrameView: View {
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(option.title)
-                                    .font(AgentFlowFont.ui)
-                                    .foregroundStyle(palette.fg)
-                                Text(option.subtitle)
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg3)
+                                Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                             }
                             Spacer(minLength: 0)
                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(isSelected ? palette.fg : palette.fg4)
                         }
                         .padding(AgentFlowSpace.u2)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                .fill(isSelected ? palette.s3 : palette.s1)
-                        )
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
                     }
                     .buttonStyle(.plain)
                 }
             }
 
         case .progressGroup:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            // No avatars: on a narrow screen the name and bar alone carry the progress.
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(block.progressItems) { item in
-                    VStack(alignment: .leading, spacing: 4) {
+                    let done = item.fraction >= 1
+                    VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text(item.label)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg2)
+                            Text(item.label).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
                             Spacer(minLength: 0)
-                            Text("\(Int(item.fraction * 100))%")
+                            Text(done ? "완료" : "\(Int(item.fraction * 100))%")
                                 .font(AgentFlowFont.monoSmall)
-                                .foregroundStyle(palette.fg3)
+                                .foregroundStyle(done ? palette.done : palette.fg3)
                         }
-                        ProgressView(value: item.fraction)
-                            .tint(palette.running)
+                        GeometryReader { proxy in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(palette.s3)
+                                Capsule()
+                                    .fill(done ? palette.done : palette.running)
+                                    .frame(width: proxy.size.width * item.fraction)
+                            }
+                        }
+                        .frame(height: 4)
                     }
                 }
             }
@@ -175,8 +259,8 @@ public struct GenUiFrameView: View {
         case .table:
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    ForEach(block.columns, id: \.self) { col in
-                        Text(col)
+                    ForEach(block.columns, id: \.self) { column in
+                        Text(column)
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -196,17 +280,12 @@ public struct GenUiFrameView: View {
             }
 
         case .previewCard:
-            VStack(alignment: .leading, spacing: 4) {
-                Text(block.plainTextFallback)
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.fg2)
-            }
-            .padding(AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                    .fill(palette.s1)
-            )
+            Text(block.plainTextFallback)
+                .font(AgentFlowFont.body)
+                .foregroundStyle(palette.fg2)
+                .padding(AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
 
         case .toggleGroup:
             VStack(spacing: AgentFlowSpace.u2) {
@@ -215,21 +294,13 @@ public struct GenUiFrameView: View {
                         isOn: Binding(
                             get: { selectedOptionIds.contains(option.id) },
                             set: { on in
-                                if on {
-                                    selectedOptionIds.insert(option.id)
-                                } else {
-                                    selectedOptionIds.remove(option.id)
-                                }
+                                if on { selectedOptionIds.insert(option.id) } else { selectedOptionIds.remove(option.id) }
                             }
                         )
                     ) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(option.title)
-                                .font(AgentFlowFont.ui)
-                                .foregroundStyle(palette.fg)
-                            Text(option.subtitle)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
+                            Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                            Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                         }
                     }
                     .tint(palette.fg)

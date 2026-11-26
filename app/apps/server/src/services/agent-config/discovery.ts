@@ -1,11 +1,20 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  type Dirent,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { basename, join } from "node:path";
-import type {
-  AgentConfigFile,
-  AgentConfigKind,
-  AgentConfigProvider,
-  AgentConfigScope,
-  AgentSkill,
+import {
+  type AgentConfigFile,
+  type AgentConfigKind,
+  type AgentConfigProvider,
+  type AgentConfigScope,
+  type AgentSkill,
+  oneLineDescription,
+  type SlashCommand,
 } from "@codeden/contracts";
 import { frontMatter, toRelative } from "./paths";
 
@@ -70,12 +79,40 @@ export function existing(root: ConfigRoot, absolutePath: string, meta: Meta): Ag
   return entry.exists ? [entry] : [];
 }
 
-/** Every `*.md` (or `ext`) file under `dir`, recursively, sorted. */
+type EntryKind = "file" | "dir" | "linked-dir" | undefined;
+
+function entryKind(dir: string, entry: Dirent): EntryKind {
+  if (entry.isFile()) return "file";
+  if (entry.isDirectory()) return "dir";
+  if (!entry.isSymbolicLink()) return undefined;
+  try {
+    const stat = statSync(join(dir, entry.name));
+    if (stat.isFile()) return "file";
+    if (stat.isDirectory()) return "linked-dir";
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Every `*.md` (or `ext`) file under `dir`, recursively, sorted. Follows symlinks without loops. */
 export function filesUnder(dir: string, ext = ".md"): string[] {
   const out: string[] = [];
+  const seenDirs = new Set<string>();
   const walk = (d: string, depth: number) => {
     if (depth > 8) return;
-    let entries: import("node:fs").Dirent[];
+    const real = safeRealpath(d);
+    if (seenDirs.has(real)) return;
+    seenDirs.add(real);
+    let entries: Dirent[];
     try {
       entries = readdirSync(d, { withFileTypes: true });
     } catch {
@@ -83,37 +120,69 @@ export function filesUnder(dir: string, ext = ".md"): string[] {
     }
     for (const e of entries) {
       const full = join(d, e.name);
-      if (e.isDirectory()) walk(full, depth + 1);
-      else if (e.isFile() && e.name.toLowerCase().endsWith(ext)) out.push(full);
+      const kind = entryKind(d, e);
+      if (kind === "dir" || kind === "linked-dir") walk(full, depth + 1);
+      else if (kind === "file" && e.name.toLowerCase().endsWith(ext)) out.push(full);
     }
   };
   walk(dir, 0);
   return out.sort();
 }
 
-/** Skills in a skills folder: `<dir>/<name>/SKILL.md`. */
+function skillFolderNames(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => {
+        if (e.name.startsWith(".")) return false;
+        const kind = entryKind(dir, e);
+        return kind === "dir" || kind === "linked-dir";
+      })
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Skills in a skills folder: `<dir>/<name>/SKILL.md` (following symlinked skill dirs safely). */
 export function skillsIn(
   root: ConfigRoot,
   dir: string,
   provider: AgentConfigProvider,
   scope: AgentConfigScope,
 ): DiscoveredSkill[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
-      .map((e) => e.name)
-      .sort();
-  } catch {
-    return [];
-  }
-  return names.flatMap((name) => {
+  return skillFolderNames(dir).flatMap((name) => {
     const file = join(dir, name, "SKILL.md");
     if (!existsSync(file)) return [];
     const fm = frontMatter(file);
     const meta = { provider, kind: "skill" as const, scope, name: fm.name ?? name };
     const entry = fileEntry(root, file, { ...meta, description: fm.description });
+    if (!entry.exists) return [];
     return [{ provider, scope, name: meta.name, description: fm.description, file: entry }];
+  });
+}
+
+/** Skills in a skills folder as `/` commands for any provider (`<dir>/<name>/SKILL.md`). */
+export function skillCommandsIn(dir: string, provider: string): SlashCommand[] {
+  return skillFolderNames(dir).flatMap((name) => {
+    const file = join(dir, name, "SKILL.md");
+    if (!existsSync(file)) return [];
+    try {
+      if (!statSync(file).isFile()) return [];
+    } catch {
+      return [];
+    }
+    const fm = frontMatter(file);
+    const id = fm.name ?? name;
+    if (!/^\S+$/.test(id)) return [];
+    return [
+      {
+        name: id,
+        description: oneLineDescription(fm.description ?? ""),
+        kind: "skill",
+        provider,
+      },
+    ];
   });
 }
 

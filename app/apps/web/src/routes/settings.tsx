@@ -35,6 +35,7 @@ import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
 import { Logo } from "@/components/shell/logo";
 import { isMockMode } from "@/lib/api";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -43,8 +44,9 @@ import { PageHeader } from "./page-header";
 function About() {
   // The server's version (the web bundle's constant may be older after a relabelled build).
   const version = useSnapshot().data?.serverVersion ?? CODEDEN_VERSION;
+  const { t } = useI18n();
   return (
-    <SettingsSection title="About">
+    <SettingsSection title={t("settings.about.title")}>
       {/* A narrow card (a phone, a squeezed column): the logo above the text, which keeps the width. */}
       <div className="@container">
         <div className="flex flex-col items-start gap-3 p-5 @[30rem]:flex-row @[30rem]:items-center @[30rem]:gap-4">
@@ -57,18 +59,16 @@ function About() {
               </span>
             </div>
             <p className="mt-0.5 text-[13px] text-muted-foreground">
-              A local-first harness for coding agents. Open source under the MIT license. No
-              accounts, no telemetry.
+              {t("settings.about.tagline")}
             </p>
             <p className="mt-1 text-2xs text-muted-foreground">
-              Built on CodeDen (Copyright © 2026 Leon van Zyl, MIT) and agentFlow (MIT). See{" "}
-              <code className="font-mono">THIRD_PARTY_NOTICES.txt</code> for third-party notices.
+              {t("settings.about.noticesBefore")}{" "}
+              <code className="font-mono">THIRD_PARTY_NOTICES.txt</code>{" "}
+              {t("settings.about.noticesAfter")}
             </p>
             <UpdateCheck />
             {isMockMode && (
-              <p className="mt-1 text-2xs text-status-waiting">
-                Running against the built-in mock server.
-              </p>
+              <p className="mt-1 text-2xs text-status-waiting">{t("settings.about.mockBanner")}</p>
             )}
           </div>
         </div>
@@ -77,42 +77,90 @@ function About() {
   );
 }
 
-const SECTIONS: { id: string; label: string; icon: LucideIcon; render: () => ReactNode }[] = [
-  { id: "general", label: "General", icon: Settings2, render: () => <GeneralSettings /> },
-  { id: "providers", label: "Providers", icon: Bot, render: () => <ProviderSettings /> },
-  { id: "autonomy", label: "Autonomy", icon: ShieldCheck, render: () => <AutonomySettings /> },
-  { id: "github", label: "GitHub", icon: GitPullRequest, render: () => <GithubSettings /> },
-  { id: "voice", label: "Voice", icon: Mic, render: () => <VoiceSettings /> },
-  { id: "images", label: "Image generation", icon: ImageIcon, render: () => <ImageSettings /> },
-  { id: "utility", label: "Utility model", icon: Cpu, render: () => <UtilitySettings /> },
-  {
-    id: "notifications",
-    label: "Notifications",
-    icon: Bell,
-    render: () => <NotificationSettings />,
-  },
-  { id: "network", label: "Network access", icon: Smartphone, render: () => <NetworkSettings /> },
-  ...(platform.capabilities.osIntegration
-    ? [{ id: "desktop", label: "App", icon: AppWindow, render: () => <DesktopSettings /> }]
-    : []),
-  {
-    id: "shortcuts",
-    label: "Keyboard shortcuts",
-    icon: Keyboard,
-    render: () => <SettingsShortcuts />,
-  },
-  { id: "about", label: "About", icon: Info, render: () => <About /> },
-];
+const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: () => ReactNode }[] =
+  [
+    {
+      id: "general",
+      labelKey: "settings.nav.general",
+      icon: Settings2,
+      render: () => <GeneralSettings />,
+    },
+    {
+      id: "providers",
+      labelKey: "settings.nav.providers",
+      icon: Bot,
+      render: () => <ProviderSettings />,
+    },
+    {
+      id: "autonomy",
+      labelKey: "settings.nav.autonomy",
+      icon: ShieldCheck,
+      render: () => <AutonomySettings />,
+    },
+    {
+      id: "github",
+      labelKey: "settings.nav.github",
+      icon: GitPullRequest,
+      render: () => <GithubSettings />,
+    },
+    { id: "voice", labelKey: "settings.nav.voice", icon: Mic, render: () => <VoiceSettings /> },
+    {
+      id: "images",
+      labelKey: "settings.nav.images",
+      icon: ImageIcon,
+      render: () => <ImageSettings />,
+    },
+    {
+      id: "utility",
+      labelKey: "settings.nav.utility",
+      icon: Cpu,
+      render: () => <UtilitySettings />,
+    },
+    {
+      id: "notifications",
+      labelKey: "settings.nav.notifications",
+      icon: Bell,
+      render: () => <NotificationSettings />,
+    },
+    {
+      id: "network",
+      labelKey: "settings.nav.network",
+      icon: Smartphone,
+      render: () => <NetworkSettings />,
+    },
+    ...(platform.capabilities.osIntegration
+      ? [
+          {
+            id: "desktop",
+            labelKey: "settings.nav.desktop" as const,
+            icon: AppWindow,
+            render: () => <DesktopSettings />,
+          },
+        ]
+      : []),
+    {
+      id: "shortcuts",
+      labelKey: "settings.nav.shortcuts",
+      icon: Keyboard,
+      render: () => <SettingsShortcuts />,
+    },
+    { id: "about", labelKey: "settings.nav.about", icon: Info, render: () => <About /> },
+  ];
 
 export function SettingsPage({ section }: { section: string }) {
   const active = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
   const navigate = useNavigate();
+  const { t } = useI18n();
   return (
     <>
-      <PageHeader icon={<Settings2 />} title="Settings" meta={active?.label} />
+      <PageHeader
+        icon={<Settings2 />}
+        title={t("settings.title")}
+        meta={active ? t(active.labelKey) : undefined}
+      />
       <div className="shrink-0 border-b border-border px-4 py-2 md:hidden">
         <select
-          aria-label="Settings section"
+          aria-label={t("settings.sectionPicker")}
           className="in h-10 px-3 text-[13px]"
           value={active?.id}
           onChange={(e) =>
@@ -122,14 +170,14 @@ export function SettingsPage({ section }: { section: string }) {
         >
           {SECTIONS.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.label}
+              {t(s.labelKey)}
             </option>
           ))}
         </select>
       </div>
       <div className="set min-h-0 flex-1 max-md:flex max-md:flex-col">
         <nav
-          aria-label="Settings sections"
+          aria-label={t("settings.sectionNav")}
           className="set-rail hidden space-y-0.5 md:block"
           data-testid="settings-rail"
         >
@@ -149,7 +197,7 @@ export function SettingsPage({ section }: { section: string }) {
                 )}
               >
                 <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
-                <span>{s.label}</span>
+                <span>{t(s.labelKey)}</span>
               </Link>
             );
           })}
@@ -159,14 +207,14 @@ export function SettingsPage({ section }: { section: string }) {
             className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
           >
             <SlidersHorizontal className="size-4 shrink-0" />
-            <span>Agent configuration</span>
+            <span>{t("settings.nav.agentConfig")}</span>
           </Link>
           <Link
             to="/setup"
             className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
           >
             <Sparkles className="size-4 shrink-0" />
-            <span>First-run setup</span>
+            <span>{t("settings.nav.firstRunSetup")}</span>
           </Link>
         </nav>
         <div className="set-body min-h-0 flex-1 scroll-thin">

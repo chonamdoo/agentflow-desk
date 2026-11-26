@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { AGENT_TABS, type AgentTab } from "./agent-tabs";
@@ -28,6 +29,7 @@ function revealTab(el: HTMLButtonElement | null) {
 /** Agent configuration (§12.4): each provider's native files, edited in place. */
 export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: string | null }) {
   const navigate = useNavigate();
+  const { t } = useI18n();
   const projects = useSnapshotData((s) => s.projects, []);
   // `?project=global` keeps "Global only" selected; no param means the first project.
   const scope =
@@ -48,8 +50,8 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
     <>
       <PageHeader
         icon={<DsIcon name="controller" />}
-        title="Agent configuration"
-        meta="Native files are the source of truth — edits show up in the CLI too"
+        title={t("agents.title")}
+        meta={t("agents.meta")}
         actions={
           <Select
             value={scope ?? "global"}
@@ -59,7 +61,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="global">Global only</SelectItem>
+              <SelectItem value="global">{t("agents.globalOnly")}</SelectItem>
               {projects.map((p) => (
                 <SelectItem key={p.id} value={p.id}>
                   {p.name}
@@ -74,22 +76,22 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
           className="flex shrink-0 items-center gap-0.5 border-b border-line px-4 scroll-thin max-md:overflow-x-auto sm:px-6"
           data-testid="agents-tab-strip"
         >
-          {AGENT_TABS.map((t) => {
-            const active = tab === t.id;
+          {AGENT_TABS.map((item) => {
+            const active = tab === item.id;
             return (
               <button
-                key={t.id}
+                key={item.id}
                 ref={active ? revealTab : undefined}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => go({ tab: t.id })}
+                onClick={() => go({ tab: item.id })}
                 style={active ? { boxShadow: "inset 0 -2px 0 var(--ember)" } : undefined}
                 className={cn(
                   "shrink-0 px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
                   active ? "font-semibold text-fg" : "font-normal text-fg3",
                 )}
               >
-                {t.label}
+                {t(`agents.tab.${item.id}`)}
               </button>
             );
           })}
@@ -114,7 +116,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
           )}
         </div>
         <footer className="flex h-7 shrink-0 items-center border-t border-line bg-s1 px-4 font-mono text-3xs text-fg4 sm:px-6">
-          Native files edited in place · diff before save, backup before overwrite
+          {t("agents.footer")}
         </footer>
       </div>
     </>

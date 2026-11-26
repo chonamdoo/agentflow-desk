@@ -1,0 +1,288 @@
+import AgentFlowData
+import AgentFlowDomain
+import Factory
+import Foundation
+import Observation
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
+
+public typealias BoardStore = MviStore<BoardState, BoardIntent, BoardEffect>
+public typealias InboxStore = MviStore<InboxState, InboxIntent, InboxEffect>
+public typealias BotsStore = MviStore<BotsState, BotsIntent, BotsEffect>
+public typealias ConnectionStore = MviStore<ConnectionState, ConnectionIntent, ConnectionEffect>
+public typealias HaltStore = MviStore<GlobalHaltState, GlobalHaltIntent, GlobalHaltEffect>
+public typealias OrchestratorStore = MviStore<OrchestratorState, OrchestratorIntent, OrchestratorEffect>
+public typealias NotificationsStore = MviStore<NotificationsState, NotificationsIntent, NotificationsEffect>
+public typealias UsageStore = MviStore<UsageState, UsageIntent, UsageEffect>
+public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, IncidentsEffect>
+public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
+
+/// Every screen store, wired to the live Desk repositories. Stores only mirror what the server
+/// answers: no outcome is decided on the device.
+@MainActor
+public final class AppStores {
+    public let board: BoardStore
+    public let inbox: InboxStore
+    public let bots: BotsStore
+    public let connection: ConnectionStore
+    public let halt: HaltStore
+    public let orchestrator: OrchestratorStore
+    public let notifications: NotificationsStore
+    public let usage: UsageStore
+    public let incidents: IncidentsStore
+    public let evidence: EvidenceStore
+
+    private let biometrics: any BiometricAuthenticator
+    #if canImport(UserNotifications)
+    private let alertDelegate = ForegroundAlertDelegate()
+    #endif
+
+    public init() {
+        let container = Container.shared
+        let projectRepo = container.projectRepository()
+        let inboxRepo = container.inboxRepository()
+        let botRepo = container.botRepository()
+        let connectionRepo = container.connectionRepository()
+        let estopRepo = container.estopRepository()
+        let boardRepo = container.boardRepository()
+        let notificationRepo = container.notificationRepository()
+        let usageRepo = container.usageRepository()
+        let incidentRepo = container.incidentRepository()
+        let evidenceRepo = container.evidenceRepository()
+        let deviceRepo = container.deviceRepository()
+        let biometrics = container.biometricAuthenticator()
+        self.biometrics = biometrics
+        let readStore = ReadNotificationStore()
+        let approvalAlerts = ApprovalAlertService()
+        #if canImport(UserNotifications)
+        UNUserNotificationCenter.current().delegate = alertDelegate
+        #endif
+
+        let loadApprovals = LoadPendingApprovalsUseCase(repository: inboxRepo)
+        let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
+        let pairRemoteHost = PairRemoteHostUseCase(repository: connectionRepo)
+        let haltUseCase = GlobalHaltUseCase(repository: estopRepo, biometrics: biometrics)
+
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchBoard:
+                    do { dispatch(.loaded(try await boardRepo.fetchBoard())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                }
+            }
+        }
+        self.board = board
+
+        self.inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchApprovals:
+                    do {
+                        let approvals = try await loadApprovals.execute()
+                        dispatch(.loaded(approvals))
+                        await approvalAlerts.observe(approvals)
+                    } catch {
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                case .executeDecision(let approval, let decision, let reason):
+                    do {
+                        dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
+                    } catch {
+                        dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
+                    }
+                }
+            }
+        }
+
+        self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchBots:
+                    do { dispatch(.loaded(try await botRepo.fetchBots())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                case .fetchRooms:
+                    do { dispatch(.roomsLoaded(try await botRepo.fetchRooms())) } catch { dispatch(.detailFailed("룸을 불러오지 못했습니다: \(error.localizedDescription)")) }
+                case .fetchDeliverables(let botId):
+                    do { dispatch(.deliverablesLoaded(try await botRepo.fetchDeliverables(botId: botId))) } catch { dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)")) }
+                case .fetchRunDiff(let runId):
+                    do { dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId))) } catch { dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)")) }
+                case .dispatchPrompt(let botId, let prompt, let tag):
+                    do {
+                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt), tag: tag))
+                    } catch {
+                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription, tag: tag))
+                    }
+                }
+            }
+        }
+
+        self.connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .loadConnectionState:
+                    let profiles = await connectionRepo.loadProfiles()
+                    let active = await connectionRepo.activeProfile()
+                    let vpn = await connectionRepo.currentVpnStatus()
+                    dispatch(.loaded(profiles: profiles, activeId: active?.id, vpn: vpn))
+                case .pairURI(let uri):
+                    do {
+                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel)))
+                    } catch {
+                        dispatch(.pairingFailed(error.localizedDescription))
+                    }
+                case .activateProfile(let id):
+                    do {
+                        let profile = try await connectionRepo.selectProfile(id: id)
+                        do { dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile))) } catch { dispatch(.healthFailed(error.localizedDescription)) }
+                    } catch {
+                        dispatch(.profileActionFailed("호스트를 선택하지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .removeProfile(let id):
+                    do { try await connectionRepo.deleteProfile(id: id) } catch { dispatch(.profileActionFailed("호스트를 지우지 못했습니다: \(error.localizedDescription)")) }
+                case .probeHealth(let profile):
+                    do { dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile))) } catch { dispatch(.healthFailed(error.localizedDescription)) }
+                case .fetchDevices:
+                    do { dispatch(.devicesLoaded(try await deviceRepo.fetchDevices())) } catch { dispatch(.devicesFailed(error.localizedDescription)) }
+                case .revokeDevice(let id):
+                    do {
+                        try await deviceRepo.revokeDevice(id: id)
+                        dispatch(.deviceRevoked(id))
+                    } catch {
+                        dispatch(.devicesFailed(error.localizedDescription))
+                    }
+                case .disconnectCurrent(let profileId):
+                    do {
+                        if let current = try await deviceRepo.fetchDevices().first(where: \.isCurrent) {
+                            try await deviceRepo.revokeDevice(id: current.id)
+                        }
+                        try await connectionRepo.deleteProfile(id: profileId)
+                        dispatch(.disconnected(profileId))
+                    } catch {
+                        dispatch(.devicesFailed("연결을 해제하지 못했습니다: \(error.localizedDescription)"))
+                    }
+                }
+            }
+        }
+
+        self.halt = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchEstop:
+                    do { dispatch(.updated(try await estopRepo.fetchEstopState())) } catch { dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)")) }
+                case .engageEstop(let reason):
+                    do { dispatch(.updated(try await haltUseCase.engage(reason: reason))) } catch { dispatch(.failed(error.localizedDescription)) }
+                case .releaseEstop:
+                    do { dispatch(.updated(try await haltUseCase.release())) } catch { dispatch(.failed(error.localizedDescription)) }
+                }
+            }
+        }
+
+        self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .sendPrompt(let prompt):
+                    do { dispatch(.responseReceived(try await projectRepo.sendOrchestratorPrompt(prompt))) } catch { dispatch(.sendFailed(error.localizedDescription)) }
+                }
+            }
+        }
+
+        self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .restoreReadIds:
+                    dispatch(.readIdsRestored(readStore.load()))
+                case .fetchNotifications:
+                    do { dispatch(.loaded(try await notificationRepo.fetchNotifications())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                case .persistReadIds(let ids):
+                    readStore.save(ids)
+                }
+            }
+        }
+
+        self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchUsage:
+                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                }
+            }
+        }
+
+        self.incidents = IncidentsStore(initialState: IncidentsState(), reducer: IncidentsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchIncidents:
+                    do { dispatch(.loaded(try await incidentRepo.fetchIncidents())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                }
+            }
+        }
+
+        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchEvidence(let project, let run, let state, let title):
+                    let prs = await MainActor.run { board.state.pullRequests }
+                    do {
+                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
+                    } catch {
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                case .runAction(let project, let run, let action):
+                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(error.localizedDescription)) }
+                }
+            }
+        }
+    }
+
+    private static var deviceLabel: String {
+        #if canImport(UIKit)
+        return "iPhone · AgentFlow"
+        #else
+        return "AgentFlow"
+        #endif
+    }
+
+    /// One authoritative refresh of everything the tabs show.
+    public func refreshAll() {
+        connection.send(.load)
+        board.send(.load)
+        inbox.send(.load)
+        bots.send(.load)
+        notifications.send(.load)
+        halt.send(.refresh)
+    }
+
+    public func authenticate(reason: String) async -> Bool {
+        if case .success = await biometrics.authenticate(reason: reason) { return true }
+        return false
+    }
+
+    /// Step 4 of pairing: a real Face ID check on this device.
+    public func registerBiometrics() {
+        Task { [biometrics, connection] in
+            let result = await biometrics.authenticate(reason: "Face ID를 이 기기의 승인 인증으로 등록합니다")
+            if case .success = result {
+                connection.send(.biometricRegistration(true))
+            } else {
+                connection.send(.biometricRegistration(false))
+            }
+        }
+    }
+
+    public func requestNotificationPermission() {
+        Task { [connection] in
+            connection.send(.notificationsResolved(await NotificationPermission.request()))
+        }
+    }
+}
+
+extension AppStores {
+    /// Re-read what the tabs show; connection and device state are loaded once per launch.
+    public func refreshData() {
+        board.send(.load)
+        inbox.send(.load)
+        bots.send(.load)
+        notifications.send(.load)
+        halt.send(.refresh)
+    }
+}

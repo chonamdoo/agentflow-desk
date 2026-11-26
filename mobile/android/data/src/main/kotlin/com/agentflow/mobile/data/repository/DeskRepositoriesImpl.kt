@@ -20,6 +20,7 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -35,38 +36,47 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
 
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         if (hostRepository.activeProfile.value == null) {
-            return Result.success(DeskMappers.disconnectedPreviewSnapshot())
+            return Result.failure(HostNotConnectedException())
         }
         return runCatching {
             val snapRes = apiService.getSnapshot()
             val botsRes = runCatching { apiService.getBots() }.getOrNull()
             val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
             val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
+            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
 
             if (!snapRes.isSuccessful) {
-                throw IllegalStateException("스냅숏 조회 실패 (HTTP ${snapRes.code()})")
+                throw IllegalStateException("스냅샷 조회 실패 (HTTP ${snapRes.code()})")
             }
             val snapBody = snapRes.body()
-                ?: throw IllegalStateException("스냅숏 본문이 비어 있습니다")
+                ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
             val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
-            val approvals = approvalsRes?.body()?.approvals.orEmpty().map { dto ->
-                DeskMappers.mapApproval(dto, cardsById[dto.approvalId])
-            }
-            val bots = botsRes?.body()?.bots.orEmpty().map(DeskMappers::mapBot)
+            val approvals = approvalsRes?.body()?.approvals.orEmpty()
+                .filter { it.status == "pending" }
+                .map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
             val status = statusRes?.body()
+            val estopActive = status?.estop ?: approvalsRes?.body()?.estop ?: false
+            val bots = botsRes?.body()?.bots.orEmpty().map { dto ->
+                DeskMappers.mapBot(dto).let { bot ->
+                    bot.copy(characterState = DeskMappers.mapCharacterState(bot.cardState, estopActive))
+                }
+            }
 
             DeskSnapshot(
-                serverVersion = snapBody.serverVersion.ifBlank { "0.7.10" },
+                serverVersion = snapBody.serverVersion,
                 generatedAt = snapBody.generatedAt,
                 estop = EstopState(
-                    active = status?.estop ?: approvalsRes?.body()?.estop ?: false,
+                    active = estopActive,
                     containmentGrade = status?.guaranteeGrade ?: "D · seatbelt",
                     updatedAtEpochMs = System.currentTimeMillis(),
                 ),
                 bots = bots,
                 approvals = approvals,
-                projects = snapBody.projects.map(DeskMappers::mapProject),
-                sessions = snapBody.sessions.map(DeskMappers::mapSession),
+                rooms = roomsRes?.body()?.rooms.orEmpty().map(DeskMappers::mapRoom),
+                boardCards = DeskMappers.mapBoard(snapBody.af, approvals, System.currentTimeMillis()),
+                notifications = snapBody.inbox.map(DeskMappers::mapNotification),
+                evidence = DeskMappers.mapEvidenceTargets(snapBody.af, snapBody.sessions),
+                orchestratorSessionId = snapBody.roleSessions?.orchestrator,
             )
         }
     }
@@ -137,7 +147,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     accepted = true,
                     exitCode = AfExitCode.OK,
                     awaitingSnapshot = true,
-                    detail = "접수됨 · 다음 스냅숏 대기",
+                    detail = "접수됨 · 다음 스냅샷 대기",
                 )
             } else {
                 val errorDetail = parseErrorDetail(dispatchResponse.errorBody()?.string())
@@ -247,7 +257,7 @@ class EstopRepositoryImpl @Inject constructor(
 
     override suspend fun setGlobalHalt(active: Boolean, reason: String): Result<EstopState> {
         if (hostRepository.activeProfile.value == null) {
-            return Result.failure(IllegalStateException("연결된 Desk 호스트가 없어 전역 정지 상태를 변경할 수 없습니다"))
+            return Result.failure(IllegalStateException("연결된 Desk 호스트가 없어 전체 정지 상태를 변경할 수 없습니다"))
         }
         return runCatching {
             val response = apiService.setBotEstop(EstopRequestDto(active = active, reason = reason))
@@ -258,9 +268,9 @@ class EstopRepositoryImpl @Inject constructor(
                     updatedAtEpochMs = System.currentTimeMillis(),
                 )
             } else if (response.code() == 403) {
-                throw IllegalStateException("거부 — 전역 정지 해제는 데스크톱 소유자 권한이 필요합니다 (HTTP 403)")
+                throw IllegalStateException("거부 — 전체 정지 해제는 데스크톱 소유자 권한이 필요합니다 (HTTP 403)")
             } else {
-                throw IllegalStateException("전역 정지 요청 실패 (HTTP ${response.code()})")
+                throw IllegalStateException("전체 정지 요청 실패 (HTTP ${response.code()})")
             }
         }
     }

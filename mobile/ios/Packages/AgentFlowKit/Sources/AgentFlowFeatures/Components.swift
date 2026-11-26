@@ -1,0 +1,123 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+/// Small uppercase-free section heading used above grouped cards.
+struct SectionHeading: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Text(text)
+            .font(AgentFlowFont.xxs.weight(.semibold))
+            .foregroundStyle(palette.fg3)
+            .padding(.top, AgentFlowSpace.u2)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// Mono key/value rows inside one card.
+struct KeyValueCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let rows: [(String, String)]
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(spacing: 6) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
+                    Text(row.0)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .frame(width: 112, alignment: .leading)
+                    Text(row.1)
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+}
+
+/// Honest empty / disconnected state shown when the server has nothing (or cannot be reached).
+struct EmptyStateCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    let detail: String
+    var actionTitle: String?
+    var action: (() -> Void)?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text(title)
+                .font(AgentFlowFont.title)
+                .foregroundStyle(palette.fg)
+            Text(detail)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .padding(.top, 4)
+            }
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+}
+
+/// Navigation-row style card (chevron on the right).
+struct NavRowLabel: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    var subtitle: String?
+    var monoSubtitle: Bool = false
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(monoSubtitle ? AgentFlowFont.monoSmall : AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.fg4)
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+}
+
+extension View {
+    func screenBackground(_ palette: AgentFlowPalette) -> some View {
+        background(palette.bg.ignoresSafeArea())
+    }
+}
+
+extension View {
+    /// Raw-address entry: no auto-capitalisation or correction.
+    @ViewBuilder
+    func urlInputTraits() -> some View {
+        #if os(iOS)
+        self.textInputAutocapitalization(.never).autocorrectionDisabled()
+        #else
+        self.autocorrectionDisabled()
+        #endif
+    }
+}

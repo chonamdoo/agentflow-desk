@@ -1,4 +1,10 @@
-import type { ProjectStatus, Session, Snapshot, WorkSummary } from "@codeden/contracts";
+import {
+  isSideChatSession,
+  type ProjectStatus,
+  type Session,
+  type Snapshot,
+  type WorkSummary,
+} from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { isActive } from "./format";
@@ -27,7 +33,13 @@ export function sessionWork(s: Session): WorkSummary {
 /** Running and queued agent work from the live snapshot (fallback while the digest loads). */
 export function snapshotWork(snap: Snapshot, projectId: string): WorkSummary[] {
   return snap.sessions
-    .filter((s) => s.projectId === projectId && s.role === "agent" && isActive(s.status))
+    .filter(
+      (s) =>
+        s.projectId === projectId &&
+        s.role === "agent" &&
+        !isSideChatSession(s) &&
+        isActive(s.status),
+    )
     .map(sessionWork);
 }
 
@@ -68,23 +80,25 @@ export interface FoldedMessage {
 
 const STATUS_RE = /^\s*<codeden_status\b[^>]*>[\s\S]*?<\/codeden_status>\s*/;
 const UPDATES_RE = /^<codeden_updates\b[^>]*>([\s\S]*?)<\/codeden_updates>\s*/;
+const TRAILING_UPDATES_RE = /\s*<codeden_updates\b[^>]*>([\s\S]*?)<\/codeden_updates>\s*$/;
+const TRAILING_STATUS_RE = /\s*<codeden_status\b[^>]*>[\s\S]*?<\/codeden_status>\s*$/;
 const UPDATES_HEAD = "Updates since your last turn:";
 const WAKE_PREFIX = "Automatic wake-up for the updates above.";
 
 /**
  * Split a role-session user message into the injected status, updates and the real text.
  * The server wraps both injected blocks in tags; messages sent before the updates had tags
- * fall back to `legacyUpdatesEnd`.
+ * fall back to `legacyUpdatesEnd`. Leading slash commands place the injected blocks at the end.
  */
 export function foldDigest(raw: string): FoldedMessage {
   let rest = raw;
   let status: string | null = null;
+  let updates: string | null = null;
   const match = STATUS_RE.exec(rest);
   if (match) {
     status = match[0].trim();
     rest = rest.slice(match[0].length);
   }
-  let updates: string | null = null;
   const tagged = UPDATES_RE.exec(rest);
   if (tagged) {
     updates = (tagged[1] ?? "").trim();
@@ -93,6 +107,18 @@ export function foldDigest(raw: string): FoldedMessage {
     const end = legacyUpdatesEnd(rest);
     updates = rest.slice(0, end).trim();
     rest = rest.slice(end);
+  }
+  if (status === null && updates === null) {
+    const trailingUpdates = TRAILING_UPDATES_RE.exec(rest);
+    if (trailingUpdates) {
+      updates = (trailingUpdates[1] ?? "").trim();
+      rest = rest.slice(0, trailingUpdates.index);
+    }
+    const trailingStatus = TRAILING_STATUS_RE.exec(rest);
+    if (trailingStatus) {
+      status = trailingStatus[0].trim();
+      rest = rest.slice(0, trailingStatus.index);
+    }
   }
   const text = rest.trim();
   return { status, updates, text, wake: text.startsWith(WAKE_PREFIX) };

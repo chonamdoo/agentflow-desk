@@ -31,17 +31,17 @@ public enum CardState: String, CaseIterable, Codable, Sendable, Equatable, Hasha
 
     public var localizedLabelKo: String {
         switch self {
-        case .queued: return "대기열"
-        case .working: return "작동 중"
-        case .needsYou: return "당신 차례"
+        case .queued: return "대기 중"
+        case .working: return "실행 중"
+        case .needsYou: return "사람 승인"
         case .blocked: return "막힘"
         case .paused: return "일시정지"
-        case .readyToMerge: return "병합 준비"
+        case .readyToMerge: return "머지 준비"
         case .prOpen: return "PR 열림"
-        case .merged: return "병합됨"
-        case .aborting: return "취소 접수 · 정리 중"
+        case .merged: return "머지됨"
+        case .aborting: return "중단 처리 중"
         case .cancelled: return "취소됨"
-        case .idle: return "유휴"
+        case .idle: return "쉬는 중"
         }
     }
 

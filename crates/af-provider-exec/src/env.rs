@@ -83,7 +83,7 @@ fn is_allowed_exact_ci(key: &str) -> bool {
         6 => &["AF_RUN", "EDITOR", "OLDPWD", "TMPDIR", "VISUAL", "WINDIR"],
         7 => &["APPDATA", "COMSPEC", "DISPLAY", "LOGNAME", "PATHEXT"],
         8 => &[
-            "CLICOLOR", "HOMEPATH", "LANGUAGE", "NODE_ENV", "NO_COLOR", "USERNAME",
+            "AGY_HOME", "CLICOLOR", "HOMEPATH", "LANGUAGE", "NODE_ENV", "NO_COLOR", "USERNAME",
         ],
         9 => &["AF_RUN_ID", "COLORTERM", "HOMEDRIVE", "PNPM_HOME"],
         10 => &["AF_CARD_ID", "CODEX_HOME", "SYSTEMROOT", "VOLTA_HOME"],
