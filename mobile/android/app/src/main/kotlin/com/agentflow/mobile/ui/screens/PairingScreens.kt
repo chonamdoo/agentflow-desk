@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
@@ -296,7 +297,7 @@ private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions
         DsCard {
             KeyValueRow("호스트", hostOf(payload))
             (state.hostPreview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
-            KeyValueRow("범위", payload.scope)
+            KeyValueRow("범위", PrimaryUiLabels.mobileScopeLabelKo(payload.scope))
             if (payload.isExchangeCode) KeyValueRow("티켓", "1회용 · 30초 뒤 만료")
         }
         NoticeBox(
@@ -377,23 +378,23 @@ private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
     }
 }
 
-/** Scope shown on the pairing screen and again from 설정. The scope itself is set by the desktop QR, not chosen here. */
 @Composable
 fun ScopeCards(scope: String) {
     val tokens = AgentFlowTokens.colors
-    val readonly = scope.contains("readonly")
+    val currentLabel = PrimaryUiLabels.mobileScopeLabelKo(scope)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOf(
-            Triple("승인·검토", "mobile:rw", "승인 대기를 보고 승인·거절할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
-            Triple("보기만", "mobile:readonly", "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다."),
-        ).forEach { (title, wire, body) ->
-            val current = (wire == "mobile:readonly") == readonly
-            DsCard {
+            Triple("승인·검토", "승인 가능", "확인 대기를 보고 승인·거절할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
+            Triple("읽기·쓰기", "대화·작업 요청", "상태 조회와 확인 결정은 물론 봇 대화와 작업 요청을 보낼 수 있습니다."),
+            Triple("보기만", "읽기 전용", "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다."),
+        ).forEach { (title, summary, body) ->
+            val current = title == currentLabel
+            DsCard(selected = current) {
                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     if (current) StatusPill("현재", StatusTone.DONE)
                 }
-                Text(wire, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
+                Text(summary, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
         }
@@ -542,13 +543,12 @@ private fun PairedHeader(
                 false -> " · 지문 인증 미등록"
                 null -> ""
             }
-            Text("권한 ${it.scope}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            Text("권한 ${PrimaryUiLabels.mobileScopeLabelKo(it.scope)}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         }
     }
 }
 
-private fun hostLabel(host: HostProfile): String =
-    host.baseUrl.substringAfter("://").substringBefore(":").substringBefore(".").ifBlank { host.displayName }
+private fun hostLabel(host: HostProfile): String = UiFormat.hostLabel(host.baseUrl, host.displayName)
 
 @Composable
 private fun FailureReasons(active: PairingFailureReason, detail: String) {

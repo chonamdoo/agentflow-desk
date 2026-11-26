@@ -1,6 +1,9 @@
 package com.agentflow.mobile.core.designsystem.components
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,19 +17,23 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.style.TextAlign
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
@@ -43,7 +50,6 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
     }
 }
 
-/** Filled achromatic button, 48dp minimum hit height. */
 @Composable
 fun PrimaryActionButton(
     label: String,
@@ -53,10 +59,24 @@ fun PrimaryActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (enabled && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "primary-btn-scale",
+    )
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 52.dp),
+        interactionSource = interactionSource,
+        modifier = modifier
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+            }
+            .heightIn(min = 52.dp),
         shape = ButtonShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
@@ -77,10 +97,23 @@ fun SecondaryActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (enabled && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "secondary-btn-scale",
+    )
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
+        interactionSource = interactionSource,
         modifier = modifier
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+            }
             .heightIn(min = 52.dp)
             .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
         shape = ButtonShape,
@@ -103,10 +136,24 @@ fun DangerActionButton(
     icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (enabled && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "danger-btn-scale",
+    )
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 52.dp),
+        interactionSource = interactionSource,
+        modifier = modifier
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+            }
+            .heightIn(min = 52.dp),
         shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(

@@ -16,6 +16,11 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
@@ -172,6 +177,26 @@ interface AgentFlowApiService {
         @Path("blockId") blockId: String,
         @Body request: GenUiSubmitRequestDto,
     ): Response<GenUiSubmitResponseDto>
+
+    @GET("/api/bots/{botId}/messages")
+    suspend fun getBotMessages(
+        @Path("botId") botId: String,
+        @Query("conversationId") conversationId: String? = null,
+        @Query("afterSeq") afterSeq: Int? = null,
+        @Query("limit") limit: Int? = null,
+    ): Response<BotChatMessagesResponseDto>
+
+    @POST("/api/bots/{botId}/messages")
+    suspend fun sendBotMessage(
+        @Path("botId") botId: String,
+        @Body request: BotChatSendRequestDto,
+    ): Response<BotChatSendResponseDto>
+
+    @POST("/api/bots/{botId}/runs")
+    suspend fun startBotRun(
+        @Path("botId") botId: String,
+        @Body request: BotRunPromptRequestDto,
+    ): Response<BotRunPromptResponseDto>
 
     @GET("/api/mobile/devices")
     suspend fun getMobileDevices(): Response<MobileDevicesResponseDto>

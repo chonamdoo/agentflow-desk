@@ -133,6 +133,17 @@ object PrimaryUiLabels {
         "ops" -> "운영 봇"
         else -> role.trim()
     }
+
+    fun mobileScopeLabelKo(scope: String): String = when (scope.trim().lowercase()) {
+        "mobile:readonly", "readonly" -> "보기만"
+        "mobile:rw", "rw" -> "읽기·쓰기"
+        "mobile:standard", "standard", "" -> "승인·검토"
+        else -> when {
+            scope.contains("readonly", ignoreCase = true) -> "보기만"
+            scope.contains("rw", ignoreCase = true) -> "읽기·쓰기"
+            else -> "승인·검토"
+        }
+    }
 }
 
 @Serializable

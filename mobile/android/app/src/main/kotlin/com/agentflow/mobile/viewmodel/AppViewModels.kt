@@ -1,6 +1,13 @@
 package com.agentflow.mobile.viewmodel
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableMap
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -72,6 +79,8 @@ import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
@@ -238,6 +247,7 @@ class InboxViewModel @Inject constructor(
 class BotLiveViewModel @Inject constructor(
     private val observeBotLiveRun: ObserveBotLiveRunUseCase,
     private val genUi: GenUiRepository,
+    private val botChat: BotChatRepository,
 ) : ViewModel() {
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
@@ -248,25 +258,25 @@ class BotLiveViewModel @Inject constructor(
     /** Ids of approvals the host created from a submitted form; the shell refreshes the board when one arrives. */
     val submittedApprovals: Flow<String> = submittedChannel.receiveAsFlow()
 
-    private val mutableForms = MutableStateFlow<Map<String, FormSubmitState>>(emptyMap())
-    val formStates: StateFlow<Map<String, FormSubmitState>> = mutableForms.asStateFlow()
+    private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
+    val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
 
     /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
         if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
-        mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Submitting)
+        mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Submitting)).toImmutableMap()
         val submitted = block.payload.fields.associate { field -> field.id to (values[field.id] ?: field.value).trim() }
             .filterValues { it.isNotEmpty() }
         viewModelScope.launch {
             genUi.submit(botId, block.blockId, submitted)
                 .onSuccess {
-                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Accepted(it.approvalId))
+                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Accepted(it.approvalId))).toImmutableMap()
                     submittedChannel.trySend(it.approvalId)
                     effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
                 }
                 .onFailure {
                     val message = it.message ?: "봇에 보내지 못했습니다"
-                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Failed(message))
+                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
                     effectChannel.trySend(message)
                 }
         }
@@ -275,14 +285,35 @@ class BotLiveViewModel @Inject constructor(
     private val mutableState = MutableStateFlow(BotLiveUiState())
     val state: StateFlow<BotLiveUiState> = mutableState.asStateFlow()
 
+    private val mutableComposerState = MutableStateFlow(BotChatComposerState())
+    val composerState: StateFlow<BotChatComposerState> = mutableComposerState.asStateFlow()
+
     private var streamJob: Job? = null
+    private var historyJob: Job? = null
 
     fun attach(bot: BotSummary) {
         if (mutableState.value.bot?.botId == bot.botId && streamJob?.isActive == true) {
             mutableState.value = BotLiveReducer.reduce(mutableState.value, BotLiveUiIntent.BotLoaded(bot)).state
             return
         }
-        mutableState.value = BotLiveUiState(bot = bot)
+        mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
+        mutableComposerState.value = BotChatComposerState()
+        historyJob?.cancel()
+        historyJob = viewModelScope.launch {
+            botChat.loadMessages(bot.botId)
+                .onSuccess { thread ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.HistoryLoaded(thread.conversationId, thread.messages),
+                    ).state
+                }
+                .onFailure { error ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
+                    ).state
+                }
+        }
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             observeBotLiveRun(bot.botId, bot.activeRunId).collect { streamState ->
@@ -300,7 +331,42 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    fun editChatInput(text: String) {
+        mutableComposerState.value = BotChatComposerReducer.edit(mutableComposerState.value, text)
+    }
+
+    fun sendChatMessage(botId: String) {
+        val composer = mutableComposerState.value
+        val trimmed = composer.input.trim()
+        if (trimmed.isEmpty() || composer.isSending) return
+        val conversationId = mutableState.value.conversationId
+        mutableComposerState.value = BotChatComposerReducer.sending(composer)
+        viewModelScope.launch {
+            botChat.sendMessage(botId, trimmed, conversationId)
+                .onSuccess { result ->
+                    val appended = listOfNotNull(result.userMessage, result.assistantMessage)
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.ChatMessagesAppended(
+                            conversationId = result.conversationId,
+                            appended = appended,
+                        ),
+                    ).state
+                    mutableComposerState.value = BotChatComposerReducer.sent()
+                    if (result.hasPendingApproval || !result.linkedRunId.isNullOrBlank()) {
+                        submittedChannel.trySend(result.linkedRunId ?: "chat-update")
+                    }
+                }
+                .onFailure { error ->
+                    val message = error.message ?: "메시지를 보내지 못했습니다"
+                    mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
+                    effectChannel.trySend(message)
+                }
+        }
+    }
+
     override fun onCleared() {
+        historyJob?.cancel()
         streamJob?.cancel()
         super.onCleared()
     }
@@ -318,6 +384,8 @@ class ConnectionViewModel @Inject constructor(
     private val effectChannel = Channel<ConnectionUiEffect>(Channel.BUFFERED)
     val effects: Flow<ConnectionUiEffect> = effectChannel.receiveAsFlow()
 
+    private var lastAutoProbedHostUrl: String? = null
+
     init {
         viewModelScope.launch {
             combine(
@@ -328,6 +396,13 @@ class ConnectionViewModel @Inject constructor(
                 Triple(profiles, active, vpn)
             }.collect { (profiles, active, vpn) ->
                 dispatch(ConnectionUiIntent.ProfilesUpdated(profiles, active, vpn))
+                val activeUrl = active?.baseUrl
+                if (active != null && activeUrl != lastAutoProbedHostUrl) {
+                    lastAutoProbedHostUrl = activeUrl
+                    probeProfile(active, markBusy = false)
+                } else if (active == null) {
+                    lastAutoProbedHostUrl = null
+                }
             }
         }
     }
@@ -358,7 +433,7 @@ class ConnectionViewModel @Inject constructor(
                 bearerToken = current.manualTokenInput,
             ).onSuccess { profile ->
                 dispatch(ConnectionUiIntent.OperationSucceeded("${profile.displayName} (${profile.transportKind.labelKo}) 연결 저장됨"))
-                probeActiveHost()
+                probeProfile(profile, markBusy = false)
             }.onFailure { error ->
                 dispatch(ConnectionUiIntent.OperationFailed(error.message ?: "호스트 저장 실패"))
             }
@@ -393,9 +468,9 @@ class ConnectionViewModel @Inject constructor(
                 is ConnectionUiEffect.ExecutePairing -> {
                     viewModelScope.launch {
                         connectRemoteHost.connectParsedPairingPayload(effect.payload, deviceLabel)
-                            .onSuccess {
+                            .onSuccess { profile ->
                                 dispatch(ConnectionUiIntent.PairingSucceeded)
-                                probeActiveHost()
+                                probeProfile(profile, markBusy = false)
                             }
                             .onFailure { error ->
                                 val failure = if (error is PairingFailedException) {
@@ -418,7 +493,7 @@ class ConnectionViewModel @Inject constructor(
             val switched = hostRepository.switchActiveHost(profileId)
             if (switched != null) {
                 dispatch(ConnectionUiIntent.OperationSucceeded("${switched.displayName} 전환 완료"))
-                probeActiveHost()
+                probeProfile(switched, markBusy = false)
             } else {
                 dispatch(ConnectionUiIntent.OperationFailed("선택한 호스트를 찾을 수 없습니다"))
             }
@@ -433,12 +508,17 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun probeActiveHost() {
-        val active = mutableState.value.activeProfile ?: return
-        dispatch(ConnectionUiIntent.BeginWork)
+        val active = hostRepository.activeProfile.value ?: mutableState.value.activeProfile ?: return
+        probeProfile(active, markBusy = false)
+    }
+
+    private fun probeProfile(profile: HostProfile, markBusy: Boolean) {
+        if (markBusy) dispatch(ConnectionUiIntent.BeginWork)
+        lastAutoProbedHostUrl = profile.baseUrl
         viewModelScope.launch {
             val token = hostRepository.activeBearerToken()
-            val result = hostRepository.probeHost(active.baseUrl, token)
-            dispatch(ConnectionUiIntent.ProbeCompleted(result))
+            val result = hostRepository.probeHost(profile.baseUrl, token)
+            dispatch(ConnectionUiIntent.ProbeCompleted(result, hostUrl = profile.baseUrl))
         }
     }
 }
@@ -523,10 +603,13 @@ class EvidenceViewModel @Inject constructor(
     private val imageRepository: EvidenceImageRepository,
 ) : ViewModel() {
 
+    @Stable
     sealed interface ImageState {
+        @Immutable
         data object Loading : ImageState
-        /** `sha256` is what this phone computed over the received bytes; it equals the recorded hash, or the image is not shown. */
+        @Immutable
         data class Loaded(val bitmap: ImageBitmap, val sha256: String) : ImageState
+        @Immutable
         data class Failed(val message: String) : ImageState
     }
 

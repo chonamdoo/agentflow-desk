@@ -110,6 +110,11 @@ class AppNavigationContractTest {
             listOf("worker", "coordinator", "coding_coordinator", "research", "finance", "ops").forEach {
                 add(PrimaryUiLabels.botRoleLabelKo(it))
             }
+            listOf("mobile:standard", "mobile:rw", "mobile:readonly").forEach {
+                val localized = PrimaryUiLabels.mobileScopeLabelKo(it)
+                assertFalse("Raw wire scope leaked: $localized", localized.contains("mobile:"))
+                add(localized)
+            }
             add(BoardProjection.ongoingText(working = 2, needsYou = 1))
             addAll(BriefingSummary.lines(sampleCards, emptyList(), nowMs = 0L))
             add(RoomSummary("r1", "주간 리뷰", "coordinator", 3, 1, 4, "running").detailLine)
@@ -142,5 +147,8 @@ class AppNavigationContractTest {
         assertEquals("보고서 열기", PrimaryUiLabels.actionOpLabelKo("open_report"))
         assertEquals("매번 묻기 / 자동 검토 / 묻지 않음", PrimaryUiLabels.APPROVAL_MODES_SUMMARY)
         assertEquals("코딩 작업 위임", ActionClass.AF_DELEGATE.kindLabelKo)
+        assertEquals("승인·검토", PrimaryUiLabels.mobileScopeLabelKo("mobile:standard"))
+        assertEquals("읽기·쓰기", PrimaryUiLabels.mobileScopeLabelKo("mobile:rw"))
+        assertEquals("보기만", PrimaryUiLabels.mobileScopeLabelKo("mobile:readonly"))
     }
 }

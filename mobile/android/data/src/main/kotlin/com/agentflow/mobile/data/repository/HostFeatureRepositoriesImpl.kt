@@ -1,11 +1,18 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.BotChatMessageDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
@@ -15,6 +22,7 @@ import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
 import com.agentflow.mobile.domain.repository.BiometricSigner
+import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
@@ -22,6 +30,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -177,5 +186,119 @@ class BiometricKeyRepositoryImpl @Inject constructor(
                 },
             )
         }
+    }
+}
+
+@Singleton
+class BotChatRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : BotChatRepository {
+
+    override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+        runCatching {
+            hostRepository.requireActiveHost()
+            val response = api.getBotMessages(botId = botId, conversationId = conversationId, limit = 200)
+            if (response.code() == 404 || response.code() == 405) {
+                return@runCatching BotChatThread(conversationId = conversationId, messages = emptyList())
+            }
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val error = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
+            }
+            BotChatThread(
+                conversationId = body.conversationId.ifBlank { conversationId },
+                messages = body.messages.map(::mapMessage),
+            )
+        }
+
+    override suspend fun sendMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+    ): Result<BotChatSendResult> = runCatching {
+        hostRepository.requireActiveHost()
+        val trimmed = prompt.trim()
+        require(trimmed.isNotEmpty()) { "보낼 메시지를 입력하세요" }
+
+        val clientMessageId = "mob-${UUID.randomUUID()}"
+        val response = api.sendBotMessage(
+            botId = botId,
+            request = BotChatSendRequestDto(
+                prompt = trimmed,
+                content = trimmed,
+                conversationId = conversationId,
+                clientMessageId = clientMessageId,
+            ),
+        )
+        if (response.code() == 404 || response.code() == 405) {
+            return@runCatching sendViaRunsFallback(botId, trimmed, conversationId, clientMessageId)
+        }
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
+        }
+        val userMsg = body.userMessage?.let(::mapMessage)
+        val assistantMsg = body.assistantMessage?.let(::mapMessage)
+        BotChatSendResult(
+            conversationId = body.conversationId.ifBlank { conversationId },
+            userMessage = userMsg,
+            assistantMessage = assistantMsg,
+            linkedRunId = assistantMsg?.linkedRunId ?: userMsg?.linkedRunId,
+            hasPendingApproval = body.pendingApproval != null || body.pendingApprovals.isNotEmpty(),
+        )
+    }
+
+    private suspend fun sendViaRunsFallback(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        clientMessageId: String,
+    ): BotChatSendResult {
+        val runResponse = api.startBotRun(botId = botId, request = BotRunPromptRequestDto(prompt = prompt))
+        val runBody = runResponse.body()
+        val runId = runBody?.resolvedRunId
+        if (!runResponse.isSuccessful || runId == null) {
+            val error = parseApiError(runResponse.errorBody()?.string())
+            throw IllegalStateException(chatFailure(runResponse.code(), error?.code, error?.message))
+        }
+        val nowMs = System.currentTimeMillis()
+        val userMsg = BotChatMessage(
+            messageId = clientMessageId,
+            conversationId = conversationId.orEmpty(),
+            seq = Int.MAX_VALUE,
+            role = BotChatRole.USER,
+            content = prompt,
+            linkedRunId = runId,
+            createdAtEpochMs = nowMs,
+        )
+        return BotChatSendResult(
+            conversationId = conversationId,
+            userMessage = userMsg,
+            assistantMessage = null,
+            linkedRunId = runId,
+            hasPendingApproval = false,
+        )
+    }
+
+    private fun mapMessage(dto: BotChatMessageDto): BotChatMessage = BotChatMessage(
+        messageId = dto.messageId.ifBlank { "msg-${dto.seq}-${dto.createdAt}" },
+        conversationId = dto.conversationId,
+        seq = dto.seq,
+        role = BotChatRole.fromWire(dto.role),
+        content = dto.content,
+        linkedRunId = dto.linkedRunId?.takeIf { it.isNotBlank() },
+        linkedApprovalId = dto.linkedApprovalId?.takeIf { it.isNotBlank() },
+        createdAtEpochMs = if (dto.createdAt > 0L) DeskMappers.normalizeEpochMs(dto.createdAt) else 0L,
+    )
+
+    private fun chatFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
+        "mobile_scope_denied", "mobile_readonly" -> "거부 — 보기만 권한으로는 봇에 메시지를 보낼 수 없습니다"
+        "E_ESTOP" -> "전체 정지 중이라 메시지를 보낼 수 없습니다"
+        "bot_not_found" -> "이 봇을 찾을 수 없습니다"
+        else -> serverMessage?.takeIf { it.isNotBlank() }
+            ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
     }
 }

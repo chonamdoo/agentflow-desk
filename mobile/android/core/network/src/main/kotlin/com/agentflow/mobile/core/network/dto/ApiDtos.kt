@@ -618,3 +618,61 @@ data class PushTokenResponseDto(
 data class PushTokenRemovedDto(
     val removed: Boolean = false,
 )
+
+@Serializable
+data class BotChatMessageDto(
+    val messageId: String = "",
+    val conversationId: String = "",
+    val botId: String = "",
+    val seq: Int = 0,
+    val role: String = "assistant",
+    val content: String = "",
+    val linkedRunId: String? = null,
+    val linkedApprovalId: String? = null,
+    val createdAt: Long = 0L,
+)
+
+@Serializable
+data class BotChatMessagesResponseDto(
+    val ok: Boolean = false,
+    val conversationId: String = "",
+    val botId: String = "",
+    val messages: List<BotChatMessageDto> = emptyList(),
+)
+
+@Serializable
+data class BotChatSendRequestDto(
+    val prompt: String,
+    val content: String = prompt,
+    val conversationId: String? = null,
+    val clientMessageId: String? = null,
+)
+
+@Serializable
+data class BotChatSendResponseDto(
+    val ok: Boolean = false,
+    val conversationId: String = "",
+    val userMessage: BotChatMessageDto? = null,
+    val assistantMessage: BotChatMessageDto? = null,
+    val pendingApproval: JsonElement? = null,
+    val pendingApprovals: List<JsonElement> = emptyList(),
+)
+
+@Serializable
+data class BotRunPromptRequestDto(
+    val prompt: String,
+)
+
+@Serializable
+data class BotRunCreatedDto(
+    val runId: String = "",
+)
+
+@Serializable
+data class BotRunPromptResponseDto(
+    val runId: String? = null,
+    val run: BotRunCreatedDto? = null,
+) {
+    val resolvedRunId: String?
+        get() = runId?.takeIf { it.isNotBlank() } ?: run?.runId?.takeIf { it.isNotBlank() }
+}

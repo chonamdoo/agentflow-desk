@@ -27,6 +27,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.PairedDevice
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
@@ -100,8 +101,8 @@ private fun DeviceCard(device: PairedDevice, nowMs: Long) {
                 Text(device.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 val seen = if (device.lastSeenEpochMs > 0) UiFormat.relativeAgo(nowMs, device.lastSeenEpochMs) else "마지막 접속 미확인"
                 Text(
-                    "$seen · ${device.scope}",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    "$seen · ${PrimaryUiLabels.mobileScopeLabelKo(device.scope)}",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
             }

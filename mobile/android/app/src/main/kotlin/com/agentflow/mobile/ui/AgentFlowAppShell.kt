@@ -21,7 +21,9 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardFilter
@@ -61,6 +63,7 @@ import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
 private val tabIcons = mapOf(
@@ -153,7 +156,11 @@ fun AgentFlowAppShell(
             when (effect) {
                 is InboxUiEffect.ShowMessage -> {
                     snackbarHostState.currentSnackbarData?.dismiss()
-                    snackbarHostState.showSnackbar(effect.message, duration = SnackbarDuration.Short)
+                    snackbarHostState.showAgentFlowSnackbar(
+                        message = effect.message,
+                        tone = if (effect.isError || effect.isRefusal) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                        duration = SnackbarDuration.Short,
+                    )
                 }
                 is InboxUiEffect.ExecuteDecision -> Unit
             }
@@ -161,23 +168,32 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(connectionViewModel) {
         connectionViewModel.effects.collect { effect ->
-            if (effect is ConnectionUiEffect.Notify) snackbarHostState.showSnackbar(effect.message)
+            if (effect is ConnectionUiEffect.Notify) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showAgentFlowSnackbar(
+                    message = effect.message,
+                    tone = if (effect.isError) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                )
+            }
         }
     }
-    LaunchedEffect(evidenceViewModel) { evidenceViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
-    LaunchedEffect(botLiveViewModel) { botLiveViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
+    LaunchedEffect(evidenceViewModel) {
+        evidenceViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
     LaunchedEffect(botLiveViewModel) {
-        // A submitted form became a pending approval on the host: pull it into the board now.
+        botLiveViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(botLiveViewModel) {
         botLiveViewModel.submittedApprovals.collect { homeViewModel.refresh() }
     }
     LaunchedEffect(devicesViewModel) {
         devicesViewModel.messages.collect {
-            snackbarHostState.showSnackbar(it)
+            snackbarHostState.showAgentFlowSnackbar(it)
             homeViewModel.refresh()
         }
     }
     LaunchedEffect(settingsViewModel) {
-        settingsViewModel.messages.collect { snackbarHostState.showSnackbar(it) }
+        settingsViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
@@ -260,9 +276,17 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Bots> {
+                    val threadBots = remember(snapshot?.bots, snapshot?.approvals, snapshot?.estop?.active) {
+                        com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(
+                            snapshot?.bots.orEmpty(),
+                            snapshot?.approvals.orEmpty(),
+                            snapshot?.estop?.active == true,
+                        ).toImmutableList()
+                    }
+                    val rooms = remember(snapshot?.rooms) { snapshot?.rooms.orEmpty().toImmutableList() }
                     ThreadsScreen(
-                        bots = com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(snapshot?.bots.orEmpty(), snapshot?.approvals.orEmpty(), snapshot?.estop?.active == true),
-                        rooms = snapshot?.rooms.orEmpty(),
+                        bots = threadBots,
+                        rooms = rooms,
                         connected = connected,
                         errorMessage = if (snapshot == null) homeState.errorMessage else null,
                         onRetry = homeViewModel::refresh,
@@ -335,24 +359,49 @@ fun AgentFlowAppShell(
                             botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
                         }
                     }
+                    val botApprovals = remember(snapshot?.approvals, key.botId) {
+                        snapshot?.approvals.orEmpty().filter { it.botId == key.botId }.toImmutableList()
+                    }
+                    val onSubmitForm = remember(botLiveViewModel, key.botId) {
+                        { block: com.agentflow.mobile.core.model.GenUiGateResult.Allowed, values: Map<String, String> ->
+                            botLiveViewModel.submitForm(key.botId, block, values)
+                        }
+                    }
+                    val onSendChatMessage = remember(botLiveViewModel, key.botId) {
+                        { botLiveViewModel.sendChatMessage(key.botId) }
+                    }
+                    val onOpenApproval = remember(backStack) {
+                        { approvalId: String -> push(AppDestination.Approval(approvalId)) }
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
-                        approvals = snapshot?.approvals.orEmpty().filter { it.botId == key.botId },
+                        composerStateFlow = botLiveViewModel.composerState,
+                        approvals = botApprovals,
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatchInbox = inboxViewModel::dispatch,
                         formStates = formStates,
-                        onSubmitForm = { block, values -> botLiveViewModel.submitForm(key.botId, block, values) },
-                        onOpenApproval = { push(AppDestination.Approval(it)) },
+                        onSubmitForm = onSubmitForm,
+                        onEditChatInput = botLiveViewModel::editChatInput,
+                        onSendChatMessage = onSendChatMessage,
+                        onOpenApproval = onOpenApproval,
                         onBack = ::pop,
                     )
                 }
                 entry<AppDestination.Settings> {
+                    val activeHostUrl = homeState.activeHost?.baseUrl
+                    LaunchedEffect(activeHostUrl) {
+                        if (activeHostUrl != null) connectionViewModel.probeActiveHost()
+                    }
+                    val reachable = (snapshot != null && homeState.errorMessage == null) ||
+                        connectionState.isHostReachable(activeHostUrl)
+                    val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
+                        ?: connectionState.probedServerVersion(activeHostUrl)
                     SettingsScreen(
                         host = homeState.activeHost,
-                        serverVersion = snapshot?.serverVersion,
-                        reachable = snapshot != null && homeState.errorMessage == null,
+                        serverVersion = resolvedServerVersion,
+                        reachable = reachable,
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,

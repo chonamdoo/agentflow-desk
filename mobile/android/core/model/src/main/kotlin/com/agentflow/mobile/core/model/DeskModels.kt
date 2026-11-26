@@ -1,7 +1,9 @@
 package com.agentflow.mobile.core.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
+@Immutable
 @Serializable
 data class BotSummary(
     val botId: String,
@@ -40,6 +42,7 @@ data class BotRunSummary(
     val steps: List<BotRunStepSummary> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ActionDescriptor(
     val toolName: String,
@@ -52,6 +55,7 @@ data class ActionDescriptor(
     val afVerb: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ApprovalAmount(
     val minor: Long,
@@ -61,6 +65,7 @@ data class ApprovalAmount(
 )
 
 /** What the server recorded and verified for an approval. `tool`, `target` and `amount` are present only if the creating code recorded them. */
+@Immutable
 @Serializable
 data class ApprovalSummary(
     val tool: String? = null,
@@ -73,6 +78,7 @@ data class ApprovalSummary(
     val createdAtEpochMs: Long,
 )
 
+@Immutable
 @Serializable
 data class BotApprovalItem(
     val approvalId: String,
@@ -161,4 +167,48 @@ data class DeskSnapshot(
     val evidence: List<EvidenceTarget>,
     /** The orchestrator role session that receives a quick instruction; null when the host has none. */
     val orchestratorSessionId: String?,
+)
+
+@Serializable
+enum class BotChatRole {
+    USER,
+    ASSISTANT,
+    SYSTEM,
+    TOOL;
+
+    companion object {
+        fun fromWire(raw: String): BotChatRole = when (raw.trim().lowercase()) {
+            "user" -> USER
+            "assistant" -> ASSISTANT
+            "system" -> SYSTEM
+            "tool" -> TOOL
+            else -> ASSISTANT
+        }
+    }
+}
+
+@Immutable
+@Serializable
+data class BotChatMessage(
+    val messageId: String,
+    val conversationId: String,
+    val seq: Int,
+    val role: BotChatRole,
+    val content: String,
+    val linkedRunId: String? = null,
+    val linkedApprovalId: String? = null,
+    val createdAtEpochMs: Long = 0L,
+)
+
+data class BotChatThread(
+    val conversationId: String? = null,
+    val messages: List<BotChatMessage> = emptyList(),
+)
+
+data class BotChatSendResult(
+    val conversationId: String? = null,
+    val userMessage: BotChatMessage? = null,
+    val assistantMessage: BotChatMessage? = null,
+    val linkedRunId: String? = null,
+    val hasPendingApproval: Boolean = false,
 )
