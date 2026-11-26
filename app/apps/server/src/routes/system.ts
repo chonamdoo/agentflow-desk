@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -179,13 +180,18 @@ class ProviderSecretKeyRegistry {
 
   add(key: ProviderSecretKey): void {
     if (this.keys.has(key)) return;
+    const candidate = new Set(this.keys);
+    candidate.add(key);
+    this.writeRegisteredProviderKeys(candidate);
     this.keys.add(key);
-    this.persistToDisk();
   }
 
   remove(key: ProviderSecretKey): void {
-    if (!this.keys.delete(key)) return;
-    this.persistToDisk();
+    if (!this.keys.has(key)) return;
+    const candidate = new Set(this.keys);
+    candidate.delete(key);
+    this.writeRegisteredProviderKeys(candidate);
+    this.keys.delete(key);
   }
 
   private loadFromDisk(): void {
@@ -202,12 +208,22 @@ class ProviderSecretKeyRegistry {
     }
   }
 
-  private persistToDisk(): void {
+  private writeRegisteredProviderKeys(candidate: ReadonlySet<ProviderSecretKey>): void {
     if (!this.filePath) return;
     mkdirSync(dirname(this.filePath), { recursive: true });
     const tmpPath = `${this.filePath}.${randomUUID()}.tmp`;
-    writeFileSync(tmpPath, `${JSON.stringify({ keys: this.list() }, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmpPath, this.filePath);
+    const sortedKeys = [...candidate].sort();
+    try {
+      writeFileSync(tmpPath, `${JSON.stringify({ keys: sortedKeys }, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        throw err;
+      }
+      throw err;
+    }
   }
 }
 

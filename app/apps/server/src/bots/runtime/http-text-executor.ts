@@ -277,9 +277,9 @@ function assertNoEchoedApiKey(
 ): void {
   if (apiKey === null) return;
   const candidates = new Set<string>();
-  if (apiKey.length >= 8) candidates.add(apiKey);
+  if (apiKey.length > 0) candidates.add(apiKey);
   const trimmed = apiKey.trim();
-  if (trimmed.length >= 8) candidates.add(trimmed);
+  if (trimmed.length > 0) candidates.add(trimmed);
   for (const candidate of candidates) {
     if (completionOutput.includes(candidate) || containsEchoedSecret(rawBody, candidate)) {
       throw new HttpTextExecutionError(
@@ -288,6 +288,81 @@ function assertNoEchoedApiKey(
       );
     }
   }
+}
+
+function assertNotAbortedOrExpired(deadlineAt: number, signal?: AbortSignal): number {
+  if (signal?.aborted) {
+    throw new HttpTextExecutionError("transfer_aborted", "HTTP text execution aborted");
+  }
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) {
+    throw new HttpTextExecutionError("transfer_timeout", "HTTP text execution timed out");
+  }
+  return remainingMs;
+}
+
+function awaitWithDeadlineAndSignal<T>(
+  promise: Promise<T>,
+  deadlineAt: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(
+      new HttpTextExecutionError("transfer_aborted", "HTTP text execution aborted"),
+    );
+  }
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) {
+    void promise.catch(() => undefined);
+    return Promise.reject(
+      new HttpTextExecutionError("transfer_timeout", "HTTP text execution timed out"),
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new HttpTextExecutionError("transfer_aborted", "HTTP text execution aborted"));
+    };
+
+    const timer = setTimeout(
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new HttpTextExecutionError("transfer_timeout", "HTTP text execution timed out"));
+      },
+      Math.max(1, remainingMs),
+    );
+    timer.unref?.();
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 function removeUnexpectedTempFile(tmpPath: string): void {
@@ -402,12 +477,23 @@ export function createHttpTextBotModelExecutor(
     }
 
     const timeoutMs = resolveTimeoutMs(req.timeoutMs, defaultTimeoutMs);
+    const deadlineAt = Date.now() + timeoutMs;
     const endpoint = resolveChatCompletionsEndpoint(harness, binding.endpoint);
     const requiresApiKey = !endpoint.isLoopback || binding.authMode === "vault_ref";
-    const vaultRef = await resolveBindingVaultRef(req, deps);
-    const apiKey = await resolveProviderApiKey(deps.secrets, vaultRef, {
-      required: requiresApiKey,
-    });
+    const vaultRef = await awaitWithDeadlineAndSignal(
+      resolveBindingVaultRef(req, deps),
+      deadlineAt,
+      req.signal,
+    );
+    assertNotAbortedOrExpired(deadlineAt, req.signal);
+    const apiKey = await awaitWithDeadlineAndSignal(
+      resolveProviderApiKey(deps.secrets, vaultRef, {
+        required: requiresApiKey,
+      }),
+      deadlineAt,
+      req.signal,
+    );
+    const remainingMs = assertNotAbortedOrExpired(deadlineAt, req.signal);
     const knownSecrets = apiKey !== null ? [apiKey] : [];
 
     const systemContent = (req.instructionsMd ?? req.bot.role).trim();
@@ -435,7 +521,7 @@ export function createHttpTextBotModelExecutor(
         body: payload,
         maxJsonBytes,
         maxBytes: maxJsonBytes,
-        timeoutMs,
+        timeoutMs: remainingMs,
         signal: req.signal,
         knownSecrets,
         ssrfOptions: deps.ssrfOptions,
