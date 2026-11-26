@@ -3,10 +3,12 @@ import {
   MAX_WALKTHROUGH_VISIBLE_NODES,
   type WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WalkthroughSvgGraph } from "../src/components/bots/p45-worktrees/WalkthroughSvgGraph";
 import { WorktreeCockpitPanel } from "../src/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { BotsPage } from "../src/routes/bots";
+import { useLocaleStore } from "../src/stores/locale";
 import { renderWithClient } from "./utils";
 
 function makeSnapshot(nodeCount: number, fileCount: number): WorktreeCockpitSnapshot {
@@ -157,7 +159,88 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
   });
 
   afterEach(() => {
+    cleanup();
+    useLocaleStore.getState().setLanguage("en");
     vi.restoreAllMocks();
+  });
+
+  it("localizes WalkthroughSvgGraph in Korean and collapses single-node idle view when collapsibleWhenSingleNode is set", () => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+
+    const singleNodeGraph: WorktreeCockpitSnapshot["graph"] = {
+      nodes: [
+        {
+          nodeId: "bot:bot-cc",
+          label: "Coding Coordinator Bot",
+          layer: 0,
+          kind: "entry",
+          filePaths: ["bots/bot-cc/SOUL.md"],
+          summary: "Bot entrypoint",
+        },
+      ],
+      edges: [],
+      totalNodeCount: 1,
+    };
+
+    const onSelectNode = vi.fn();
+    const { rerender } = render(
+      <WalkthroughSvgGraph
+        graph={singleNodeGraph}
+        selectedNodeId={null}
+        onSelectNode={onSelectNode}
+        collapsibleWhenSingleNode
+        showGuideAndDetail
+      />,
+    );
+
+    const disclosure = screen.getByTestId("walkthrough-disclosure") as HTMLDetailsElement;
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.textContent).toContain("봇 구조 그래프 (1 / 1 노드)");
+    expect(disclosure.textContent).toContain("그래프 펼치기");
+    const legend = screen.getByTestId("walkthrough-stage-legend");
+    expect(legend.textContent).toContain("본체");
+    expect(legend.textContent).toContain("1개 활성");
+    expect(legend.textContent).toContain("가드");
+    expect(legend.textContent).toContain("권한 탭에서 설정");
+    expect(legend.textContent).toContain("실행");
+    expect(legend.textContent).toContain("작업 실행 시 생성");
+    expect(legend.textContent).toContain("산출물");
+    expect(legend.textContent).toContain("페이지");
+    expect(screen.getByTestId("walkthrough-node-bot:bot-cc").textContent).toContain(
+      "Coding Coordinator Bot",
+    );
+    expect(screen.getByTestId("walkthrough-node-bot:bot-cc").textContent).toContain("본체 (1)");
+    expect(screen.getByTestId("walkthrough-node-bot:bot-cc").textContent).toContain("자동");
+
+    rerender(
+      <WalkthroughSvgGraph
+        graph={singleNodeGraph}
+        selectedNodeId="bot:bot-cc"
+        onSelectNode={onSelectNode}
+        collapsibleWhenSingleNode
+        showGuideAndDetail
+      />,
+    );
+
+    const detail = screen.getByTestId("walkthrough-selected-detail");
+    expect(detail.textContent).toContain("Coding Coordinator Bot");
+    expect(detail.textContent).toContain("자동 실행 단계");
+    expect(detail.textContent).toContain("bots/bot-cc/SOUL.md");
+
+    rerender(
+      <WalkthroughSvgGraph
+        graph={makeSnapshot(3, 1).graph}
+        selectedNodeId={null}
+        onSelectNode={onSelectNode}
+        collapsibleWhenSingleNode
+        showGuideAndDetail
+      />,
+    );
+
+    expect(screen.queryByTestId("walkthrough-disclosure")).toBeNull();
+    expect(screen.getByText("봇 구조 그래프 (3 / 3 노드)")).toBeTruthy();
   });
 
   it("wires BotsPage WorktreeCockpitPanel human steer to POST /api/sessions/:id/messages with whenBusy=steer (D-07)", async () => {

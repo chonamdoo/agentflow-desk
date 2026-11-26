@@ -586,6 +586,57 @@ export function BotWorkspace({
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
     [activeBot, lang],
   );
+  const firstStarter = activeBotPackCopy?.starters[0] ?? null;
+  const autoFilledPromptRef = useRef<{ botId: string; value: string } | null>(null);
+  const promptDirtyBotIdRef = useRef<string | null>(null);
+  const prevStarterBotIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!activeBotId) {
+      prevStarterBotIdRef.current = null;
+      return;
+    }
+    if (prevStarterBotIdRef.current !== activeBotId) {
+      prevStarterBotIdRef.current = activeBotId;
+      promptDirtyBotIdRef.current = null;
+    }
+    const matchesUntouchedAutoFill =
+      autoFilledPromptRef.current?.botId === activeBotId &&
+      runPrompt === autoFilledPromptRef.current.value;
+    const isPreviousAutoFillOnBotSwitch =
+      autoFilledPromptRef.current !== null &&
+      autoFilledPromptRef.current.botId !== activeBotId &&
+      runPrompt === autoFilledPromptRef.current.value;
+    const canAutoFill =
+      !estopActive &&
+      activeBot?.status !== "paused" &&
+      botRuns.length === 0 &&
+      Boolean(firstStarter);
+
+    if (!canAutoFill) {
+      if (matchesUntouchedAutoFill || isPreviousAutoFillOnBotSwitch) {
+        setRunPrompt("");
+        setRunPromptCaret(0);
+        autoFilledPromptRef.current = null;
+      }
+      return;
+    }
+
+    if (promptDirtyBotIdRef.current === activeBotId) {
+      return;
+    }
+
+    if (
+      firstStarter &&
+      (runPrompt.length === 0 || matchesUntouchedAutoFill || isPreviousAutoFillOnBotSwitch)
+    ) {
+      if (runPrompt !== firstStarter) {
+        setRunPrompt(firstStarter);
+        setRunPromptCaret(firstStarter.length);
+      }
+      autoFilledPromptRef.current = { botId: activeBotId, value: firstStarter };
+    }
+  }, [activeBotId, activeBot?.status, estopActive, botRuns.length, firstStarter, runPrompt]);
 
   const activeRoom = useMemo(
     () => rooms.find((r) => r.roomId === selectedRoomId) ?? rooms[0] ?? null,
@@ -849,6 +900,8 @@ export function BotWorkspace({
 
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
+    promptDirtyBotIdRef.current = activeBotId;
+    autoFilledPromptRef.current = null;
     const next = applyTrigger(runPrompt, runPromptCaret, slashTrigger, suggestion.insert);
     setRunPrompt(next.text);
     setRunPromptCaret(next.caret);
@@ -858,6 +911,8 @@ export function BotWorkspace({
 
   const handleOpenSlashMenu = () => {
     if (runPromptInputDisabled) return;
+    promptDirtyBotIdRef.current = activeBotId;
+    autoFilledPromptRef.current = null;
     let nextText: string;
     let nextCaret: number;
     if (runPrompt.trim() === "") {
@@ -912,6 +967,8 @@ export function BotWorkspace({
   };
 
   const clearRunPromptInput = () => {
+    promptDirtyBotIdRef.current = activeBotId;
+    autoFilledPromptRef.current = null;
     setRunPrompt("");
     setRunPromptCaret(0);
     setSlashDismissedAt(null);
@@ -919,6 +976,8 @@ export function BotWorkspace({
 
   const handlePickStarterPrompt = (starter: string) => {
     if (runPromptInputDisabled) return;
+    promptDirtyBotIdRef.current = activeBotId;
+    autoFilledPromptRef.current = null;
     setRunPrompt(starter);
     setRunPromptCaret(starter.length);
     setSlashDismissedAt(null);
@@ -1745,6 +1804,20 @@ export function BotWorkspace({
                   >
                     / 스킬
                   </button>
+                  {runPrompt.length > 0 ? (
+                    <button
+                      type="button"
+                      data-testid="bot-run-clear-btn"
+                      disabled={runPromptInputDisabled}
+                      onClick={() => {
+                        clearRunPromptInput();
+                        schedulePromptSelection("", 0);
+                      }}
+                      className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-transparent px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                    >
+                      {t("bots.workspace.clearPrompt")}
+                    </button>
+                  ) : null}
                 </div>
                 {estopActive ? (
                   <ToneBadge tone="failed" glyph="lock">
@@ -1767,18 +1840,26 @@ export function BotWorkspace({
                     {t("bots.workspace.startersHeading")}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
-                    {activeBotPackCopy.starters.map((starter, idx) => (
-                      <button
-                        key={starter}
-                        type="button"
-                        data-testid={`bot-starter-chip-${idx}`}
-                        disabled={runPromptInputDisabled}
-                        onClick={() => handlePickStarterPrompt(starter)}
-                        className="break-keep rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-left text-[11px] text-foreground/90 transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
-                      >
-                        {starter}
-                      </button>
-                    ))}
+                    {activeBotPackCopy.starters.map((starter, idx) => {
+                      const isActiveStarter = runPrompt === starter;
+                      return (
+                        <button
+                          key={starter}
+                          type="button"
+                          data-testid={`bot-starter-chip-${idx}`}
+                          aria-pressed={isActiveStarter}
+                          disabled={runPromptInputDisabled}
+                          onClick={() => handlePickStarterPrompt(starter)}
+                          className={`break-keep rounded-full border px-2.5 py-1 text-left text-[11px] transition-colors disabled:opacity-45 ${
+                            isActiveStarter
+                              ? "border-[var(--line-2,var(--ring))] bg-[var(--s3,var(--accent))] font-medium text-foreground"
+                              : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s3,var(--accent))]"
+                          }`}
+                        >
+                          {starter}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -1819,6 +1900,8 @@ export function BotWorkspace({
                         cancelAnimationFrame(selectionRafRef.current);
                         selectionRafRef.current = null;
                       }
+                      promptDirtyBotIdRef.current = activeBotId;
+                      autoFilledPromptRef.current = null;
                       const nextValue = event.target.value;
                       setRunPrompt(nextValue);
                       setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
