@@ -825,6 +825,56 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn apply_chat_delta(
+        &mut self,
+        bot_id: &str,
+        message_id: &str,
+        delta: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.messages_by_bot.entry(bot_id.to_string()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|m| m.message_id == message_id) {
+            existing.content.push_str(delta);
+        } else {
+            entry.push(BotChatMessageView {
+                message_id: message_id.to_string(),
+                role: "assistant".to_string(),
+                content: delta.to_string(),
+                created_label: Some("응답 중".to_string()),
+                work_titles: Vec::new(),
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn apply_chat_done(
+        &mut self,
+        bot_id: &str,
+        message_id: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.messages_by_bot.entry(bot_id.to_string()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|m| m.message_id == message_id) {
+            existing.content = content.to_string();
+            if existing.created_label.as_deref() == Some("응답 중") {
+                existing.created_label = None;
+            }
+        } else {
+            entry.push(BotChatMessageView {
+                message_id: message_id.to_string(),
+                role: "assistant".to_string(),
+                content: content.to_string(),
+                created_label: None,
+                work_titles: Vec::new(),
+            });
+        }
+        if self.selected_bot_id.as_deref() == Some(bot_id) {
+            self.sync_auto_fill();
+        }
+        cx.notify();
+    }
+
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
         self.selected_bot_id = Some(bot_id);
         self.selected_run_id = None;

@@ -139,6 +139,46 @@ export interface BotRunSummaryRow {
   readonly updatedAt: number;
 }
 
+export interface BotChatToolEventRow {
+  readonly tool: string;
+  readonly actionClass?: string;
+  readonly status: "allowed" | "awaiting_approval" | "denied" | "failed";
+  readonly summary?: string;
+  readonly approvalId?: string | null;
+}
+
+export interface BotChatMessageRow {
+  readonly messageId: string;
+  readonly conversationId: string;
+  readonly botId: string;
+  readonly seq: number;
+  readonly role: "user" | "assistant" | "system" | "tool";
+  readonly content: string;
+  readonly clientMessageId?: string | null;
+  readonly linkedRunId?: string | null;
+  readonly linkedApprovalId?: string | null;
+  readonly linkedProjectId?: string | null;
+  readonly statusCode?: string | null;
+  readonly reasonCode?: string | null;
+  readonly toolEvents?: readonly BotChatToolEventRow[];
+  readonly createdAt: number;
+}
+
+export interface BotMessagesPayload {
+  readonly conversationId: string;
+  readonly messages: BotChatMessageRow[];
+}
+
+export interface BotSendMessageResult {
+  readonly ok: true;
+  readonly conversationId: string;
+  readonly duplicate: boolean;
+  readonly userMessage: BotChatMessageRow;
+  readonly assistantMessage: BotChatMessageRow;
+  readonly statusCode?: string;
+  readonly reasonCode?: string | null;
+}
+
 export interface BotGenUiBlockRow {
   readonly blockId: string;
   readonly messageId: string;
@@ -632,6 +672,142 @@ export async function fetchBotRuns(
   return Array.isArray(payload?.runs) ? payload.runs : null;
 }
 
+export async function fetchBotMessages(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotMessagesPayload | null> {
+  const payload = await fetchJsonOptional<{
+    conversationId?: string;
+    conversation?: { conversationId?: string };
+    messages?: BotChatMessageRow[];
+  }>(`/api/bots/${encodeURIComponent(botId)}/messages`, signal);
+  if (!payload || !Array.isArray(payload.messages)) {
+    return null;
+  }
+  return {
+    conversationId: payload.conversationId ?? payload.conversation?.conversationId ?? "",
+    messages: payload.messages,
+  };
+}
+
+export async function postBotMessage(
+  botId: string,
+  payload: {
+    readonly content: string;
+    readonly conversationId?: string;
+    readonly clientMessageId: string;
+    readonly projectId?: string;
+  },
+): Promise<BotSendMessageResult | { ok: false; error: string; fallbackToRuns?: boolean }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        content: payload.content,
+        prompt: payload.content,
+        clientMessageId: payload.clientMessageId,
+        ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+        ...(payload.projectId ? { projectId: payload.projectId } : {}),
+      }),
+    });
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(res, "Bot chat route unavailable"),
+        fallbackToRuns: true,
+      };
+    }
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Send bot message failed") };
+    }
+    const body = (await res.json().catch(() => null)) as {
+      conversationId?: string;
+      duplicate?: boolean;
+      deduplicated?: boolean;
+      userMessage?: BotChatMessageRow;
+      assistantMessage?: BotChatMessageRow;
+      statusCode?: string;
+      reasonCode?: string | null;
+    } | null;
+    if (!body?.userMessage || !body?.assistantMessage) {
+      return {
+        ok: false,
+        error: "Bot chat response missing messages",
+        fallbackToRuns: true,
+      };
+    }
+    return {
+      ok: true,
+      conversationId: body.conversationId ?? body.assistantMessage.conversationId,
+      duplicate: Boolean(body.deduplicated ?? body.duplicate),
+      userMessage: body.userMessage,
+      assistantMessage: body.assistantMessage,
+      statusCode: body.statusCode,
+      reasonCode: body.reasonCode,
+    };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+async function postExecuteBotApproval(params: {
+  readonly botId: string;
+  readonly approvalId: string;
+  readonly expectedPayloadSha256?: string;
+  readonly expectedPolicyEpoch?: number;
+}): Promise<
+  { ok: true; status?: string } | { ok: false; error: string; fallbackToTicket?: boolean }
+> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(params.botId)}/approvals/${encodeURIComponent(params.approvalId)}/execute`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(params.expectedPayloadSha256
+            ? { expectedPayloadSha256: params.expectedPayloadSha256 }
+            : {}),
+          ...(typeof params.expectedPolicyEpoch === "number"
+            ? { expectedPolicyEpoch: params.expectedPolicyEpoch }
+            : {}),
+        }),
+      },
+    );
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(res, "Pending approval execute route unavailable"),
+        fallbackToTicket: true,
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(res, "Approval execution failed"),
+      };
+    }
+    const body = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      actionId?: string;
+      status?: string;
+    } | null;
+    if (!body || (body.ok !== true && !body.actionId && !body.status)) {
+      return {
+        ok: false,
+        error: "Pending approval execute response missing status",
+        fallbackToTicket: true,
+      };
+    }
+    return { ok: true, status: body.status ?? "executed" };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
 export async function fetchBotGenUiBlocks(
   botId: string,
   signal?: AbortSignal,
@@ -812,6 +988,22 @@ export async function dispatchCardTicket(
       return answerOutcome;
     } catch {
       return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    }
+  }
+
+  if (ticket.action === "approve" && sourceCard?.botId) {
+    const executed = await postExecuteBotApproval({
+      botId: sourceCard.botId,
+      approvalId: ticket.approvalId,
+      expectedPayloadSha256: ticket.payloadSha256,
+      expectedPolicyEpoch: ticket.policyEpoch,
+    });
+    if (executed.ok) {
+      const executeOutcome: { ok: true } = { ok: true };
+      return executeOutcome;
+    }
+    if (!executed.fallbackToTicket) {
+      return { ok: false, error: executed.error };
     }
   }
 

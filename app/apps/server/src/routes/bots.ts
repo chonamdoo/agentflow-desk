@@ -1486,15 +1486,20 @@ const BotChatProposedActionSchema = z.object({
   guardKey: GuardKeySchema.optional(),
 });
 
-const BotChatMessageBodySchema = z.object({
-  prompt: z.string().trim().min(1).max(10_000),
-  conversationId: z.string().trim().min(1).max(128).optional(),
-  clientMessageId: z.string().trim().min(1).max(128).optional(),
-  projectId: z.string().trim().min(1).max(128).optional(),
-  skillName: z.string().trim().min(1).max(128).optional(),
-  timeoutMs: BotOneShotTimeoutMs.optional(),
-  proposedAction: BotChatProposedActionSchema.optional(),
-});
+const BotChatMessageBodySchema = z
+  .object({
+    prompt: z.string().trim().min(1).max(10_000).optional(),
+    content: z.string().trim().min(1).max(10_000).optional(),
+    conversationId: z.string().trim().min(1).max(128).optional(),
+    clientMessageId: z.string().trim().min(1).max(128).optional(),
+    projectId: z.string().trim().min(1).max(128).optional(),
+    skillName: z.string().trim().min(1).max(128).optional(),
+    timeoutMs: BotOneShotTimeoutMs.optional(),
+    proposedAction: BotChatProposedActionSchema.optional(),
+  })
+  .refine((data) => Boolean(data.prompt || data.content), {
+    message: "Message content or prompt is required",
+  });
 
 const ExecutePendingApprovalBodySchema = z
   .object({
@@ -3455,6 +3460,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 200,
       });
       return c.json({
+        ok: true,
+        conversation,
         conversationId: conversation.conversationId,
         botId,
         messages,
@@ -3480,7 +3487,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const botId = c.req.param("botId");
-      let workingPrompt = parsed.data.prompt.trim();
+      let workingPrompt = (parsed.data.prompt ?? parsed.data.content ?? "").trim();
       let requestedSkillName = parsed.data.skillName?.trim() || undefined;
       const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
       if (skillSlashMatch) {
@@ -3564,12 +3571,16 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       return c.json(
         {
+          ok: true,
           conversationId: chatResult.conversationId,
           duplicate: chatResult.duplicate,
+          deduplicated: chatResult.duplicate,
           userMessage: chatResult.userMessage,
           assistantMessage: chatResult.assistantMessage,
           statusCode: chatResult.statusCode,
           reasonCode: chatResult.reasonCode,
+          pendingApprovals: chatResult.pendingApproval ? [chatResult.pendingApproval] : [],
+          toolEvents: chatResult.assistantMessage.toolEvents,
           ...(chatResult.pendingApproval ? { pendingApproval: chatResult.pendingApproval } : {}),
         },
         chatResult.duplicate ? 200 : 201,

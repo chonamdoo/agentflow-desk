@@ -12,7 +12,9 @@ import { normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { dispatchBotEvent } from "@/lib/realtime";
 import { createAppRouter } from "@/router";
+import { BotsPage } from "@/routes/bots";
 import { ProjectPage } from "@/routes/project";
 import { SettingsPage } from "@/routes/settings";
 import { useLocaleStore } from "@/stores/locale";
@@ -429,5 +431,232 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
     const primaryText = stripDiagnosticsText(container);
     expect(primaryText).not.toContain("no_git_sha");
     expect(primaryText).not.toMatch(FORBIDDEN_PRIMARY_COPY_RE);
+  });
+
+  it("wires BotsPage live persistent chat, WS bot.chat.delta/done streaming, and inline approval execute", async () => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const messages: Array<Record<string, unknown>> = [
+      {
+        messageId: "msg-hist-1",
+        conversationId: "conv-live-1",
+        botId: "bot-conv-1",
+        seq: 1,
+        role: "user",
+        content: "이전 대화 기억해?",
+        createdAt: 1000,
+      },
+      {
+        messageId: "msg-hist-2",
+        conversationId: "conv-live-1",
+        botId: "bot-conv-1",
+        seq: 2,
+        role: "assistant",
+        content: "네, 이전 대화를 기억하고 있습니다.",
+        statusCode: "completed",
+        toolEvents: [{ tool: "list_registered_projects", status: "allowed", summary: "1 project" }],
+        createdAt: 2000,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      calls.push({ method, path, body });
+
+      const json = (payload: unknown, status = 200) =>
+        new Response(JSON.stringify(payload), {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return json({ estop: false, estopEpoch: 1, runDriverRunning: true, classBEnabled: true });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return json({
+          bots: [
+            {
+              botId: "bot-conv-1",
+              slug: "research-bot",
+              displayName: "리서치 봇",
+              kind: "specialist",
+              role: "자료 조사",
+              soulSha256: "a".repeat(64),
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 2,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/approvals") {
+        return json({
+          cards: [
+            {
+              cardId: "card-exec-1",
+              approvalId: "appr-exec-1",
+              kind: "approval",
+              botId: "bot-conv-1",
+              botName: "리서치 봇",
+              runId: "run-1",
+              descriptor: { tool: "mail.send", actionClass: "send", target: "team@example.com" },
+              payloadSha256: "b".repeat(64),
+              policyEpoch: 2,
+              expiresAt: "2026-12-01T00:00:00Z",
+              actions: [{ id: "a1", action: "approve", label: "승인", variant: "primary" }],
+              source: "bot_approval",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-conv-1/messages") {
+        return json({
+          ok: true,
+          conversation: { conversationId: "conv-live-1", botId: "bot-conv-1" },
+          conversationId: "conv-live-1",
+          botId: "bot-conv-1",
+          messages,
+        });
+      }
+      if (method === "POST" && path === "/api/bots/bot-conv-1/messages") {
+        const reqBody = body as {
+          content?: string;
+          conversationId?: string;
+          clientMessageId?: string;
+        };
+        const userMessage = {
+          messageId: "msg-live-3",
+          conversationId: reqBody.conversationId ?? "conv-live-1",
+          botId: "bot-conv-1",
+          seq: 3,
+          role: "user",
+          content: reqBody.content ?? "",
+          clientMessageId: reqBody.clientMessageId ?? null,
+          createdAt: 3000,
+        };
+        const assistantMessage = {
+          messageId: "msg-live-4",
+          conversationId: reqBody.conversationId ?? "conv-live-1",
+          botId: "bot-conv-1",
+          seq: 4,
+          role: "assistant",
+          content: "실시간 대화 응답이 저장되었습니다.",
+          statusCode: "completed",
+          createdAt: 3100,
+        };
+        messages.push(userMessage, assistantMessage);
+        return json(
+          {
+            ok: true,
+            conversationId: "conv-live-1",
+            duplicate: false,
+            deduplicated: false,
+            userMessage,
+            assistantMessage,
+            statusCode: "completed",
+            reasonCode: null,
+          },
+          201,
+        );
+      }
+      if (method === "POST" && path === "/api/bots/bot-conv-1/approvals/appr-exec-1/execute") {
+        return json({ ok: true, actionId: "act-exec-1", status: "executed" });
+      }
+      return json({ runs: [], blocks: [], rooms: [], packs: [], library: [] });
+    });
+
+    renderWithClient(<BotsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-chat-msg-msg-hist-2").textContent).toContain(
+        "네, 이전 대화를 기억하고 있습니다.",
+      );
+      expect(screen.getByTestId("bot-chat-tools-msg-hist-2")).toBeTruthy();
+    });
+
+    act(() => {
+      dispatchBotEvent({
+        type: "bot.chat.delta",
+        payload: {
+          botId: "bot-conv-1",
+          conversationId: "conv-live-1",
+          messageId: "msg-stream-1",
+          seq: 1,
+          delta: "실시간 ",
+        },
+        ts: "2026-11-26T00:00:01.000Z",
+      });
+      dispatchBotEvent({
+        type: "bot.chat.delta",
+        payload: {
+          botId: "bot-conv-1",
+          conversationId: "conv-live-1",
+          messageId: "msg-stream-1",
+          seq: 2,
+          delta: "스트리밍 중",
+        },
+        ts: "2026-11-26T00:00:02.000Z",
+      });
+    });
+
+    expect(screen.getByTestId("bot-chat-streaming").textContent).toContain("실시간 스트리밍 중");
+
+    act(() => {
+      dispatchBotEvent({
+        type: "bot.chat.done",
+        payload: {
+          botId: "bot-conv-1",
+          conversationId: "conv-live-1",
+          messageId: "msg-stream-1",
+          seq: 5,
+          role: "assistant",
+          content: "실시간 스트리밍 완료",
+          statusCode: "completed",
+        },
+        ts: "2026-11-26T00:00:03.000Z",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("bot-chat-streaming")).toBeNull();
+      expect(screen.getByTestId("bot-chat-msg-msg-stream-1").textContent).toContain(
+        "실시간 스트리밍 완료",
+      );
+    });
+
+    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    fireEvent.change(promptInput, { target: { value: "두 번째 질문입니다" } });
+    fireEvent.keyDown(promptInput, { key: "Enter" });
+
+    await waitFor(() => {
+      const postCall = calls.find(
+        (c) => c.method === "POST" && c.path === "/api/bots/bot-conv-1/messages",
+      );
+      expect(postCall).toBeTruthy();
+      expect((postCall?.body as { content?: string })?.content).toBe("두 번째 질문입니다");
+      expect((postCall?.body as { clientMessageId?: string })?.clientMessageId).toBeTruthy();
+      expect(screen.getByTestId("bot-chat-msg-msg-live-4").textContent).toContain(
+        "실시간 대화 응답이 저장되었습니다.",
+      );
+    });
+
+    const card = screen.getByTestId("bot-card-card-exec-1");
+    fireEvent.click(within(card).getByRole("button", { name: "승인" }));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/bot-conv-1/approvals/appr-exec-1/execute" &&
+            (c.body as { expectedPolicyEpoch?: number })?.expectedPolicyEpoch === 2,
+        ),
+      ).toBe(true);
+    });
   });
 });

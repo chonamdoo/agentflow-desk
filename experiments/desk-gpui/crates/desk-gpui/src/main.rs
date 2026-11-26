@@ -1270,6 +1270,33 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::BotChatDelta {
+                bot_id,
+                message_id,
+                delta,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_chat_delta(&bot_id, &message_id, &delta, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotChatDone {
+                bot_id,
+                message_id,
+                content,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_chat_done(&bot_id, &message_id, &content, cx);
+                });
+                if self.active_bot_id.is_none()
+                    || self.active_bot_id.as_deref() == Some(bot_id.as_str())
+                {
+                    self.backend.load_bot_scope(bot_id);
+                } else {
+                    self.backend.refresh_bot_scope(bot_id);
+                }
+                cx.notify();
+            }
             BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotChatChanged(bot_id) => {
                 if self.active_bot_id.is_none()
                     || self.active_bot_id.as_deref() == Some(bot_id.as_str())
@@ -1736,11 +1763,19 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
 }
 
 fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
-    let created_label = msg
-        .created_at
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.split_once('T').map(|(_, t)| t.chars().take(5).collect()));
+    let created_label = msg.created_at.as_ref().and_then(|v| {
+        if let Some(s) = v.as_str() {
+            return s
+                .split_once('T')
+                .map(|(_, t)| t.chars().take(5).collect::<String>());
+        }
+        v.as_i64().filter(|&ms| ms > 0).map(|ms| {
+            let total_secs = (ms / 1000).rem_euclid(86_400);
+            let hours = total_secs / 3600;
+            let mins = (total_secs % 3600) / 60;
+            format!("{hours:02}:{mins:02}")
+        })
+    });
     let work_titles = msg
         .work_refs
         .into_iter()

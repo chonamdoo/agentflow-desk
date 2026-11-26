@@ -55,6 +55,21 @@ pub enum RealtimeNotice {
         bot_id: String,
         block_id: String,
     },
+    BotChatDelta {
+        bot_id: String,
+        conversation_id: Option<String>,
+        message_id: String,
+        seq: u64,
+        delta: String,
+    },
+    BotChatDone {
+        bot_id: String,
+        conversation_id: Option<String>,
+        message_id: String,
+        seq: u64,
+        content: String,
+        status_code: Option<String>,
+    },
     BotChatUpdated {
         bot_id: String,
         conversation_id: Option<String>,
@@ -410,6 +425,8 @@ impl RealtimeLoop {
                         bot_id: genui_event.bot_id,
                         block_id: genui_event.block_id,
                     });
+                } else if let Some(notice) = parse_bot_chat_stream_ws_event(&event) {
+                    let _ = self.notice_tx.send(notice);
                 } else if let Some((bot_id, conversation_id, event_type)) =
                     parse_bot_chat_ws_event(&event)
                 {
@@ -488,6 +505,77 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
     })
 }
 
+fn parse_bot_chat_stream_ws_event(event: &Value) -> Option<RealtimeNotice> {
+    let event_type = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if event_type != "bot.chat.delta" && event_type != "bot.chat.done" {
+        return None;
+    }
+    let payload = event.get("payload").unwrap_or(event);
+    let bot_id = payload
+        .get("botId")
+        .or_else(|| payload.get("bot_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let message_id = payload
+        .get("messageId")
+        .or_else(|| payload.get("message_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let conversation_id = payload
+        .get("conversationId")
+        .or_else(|| payload.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let seq = payload
+        .get("seq")
+        .or_else(|| payload.get("sequence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if event_type == "bot.chat.delta" {
+        let delta = payload
+            .get("delta")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Some(RealtimeNotice::BotChatDelta {
+            bot_id,
+            conversation_id,
+            message_id,
+            seq,
+            delta,
+        });
+    }
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let status_code = payload
+        .get("statusCode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(RealtimeNotice::BotChatDone {
+        bot_id,
+        conversation_id,
+        message_id,
+        seq,
+        content,
+        status_code,
+    })
+}
+
 fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, String)> {
     let event_type = event
         .get("type")
@@ -497,6 +585,7 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, Str
         .filter(|s| !s.is_empty())?;
     let is_chat_or_run = event_type.starts_with("bot.chat.")
         || event_type.starts_with("bot.run.")
+        || event_type.starts_with("bot.approval_")
         || event_type.starts_with("bot.approval.");
     if !is_chat_or_run {
         return None;

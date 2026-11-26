@@ -345,6 +345,10 @@ pub struct BotChatMessage {
     pub message_id: String,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub role: String,
     #[serde(default, alias = "text", deserialize_with = "null_as_default")]
@@ -358,10 +362,14 @@ pub struct BotChatMessage {
     #[serde(default)]
     pub reason_code: Option<String>,
     #[serde(default)]
+    pub linked_run_id: Option<String>,
+    #[serde(default, alias = "linkedApprovalId")]
     pub approval_id: Option<String>,
+    #[serde(default)]
+    pub linked_project_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub work_refs: Vec<BotChatWorkRef>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, alias = "toolEvents", deserialize_with = "null_as_default")]
     pub tool_calls: Vec<Value>,
     #[serde(default)]
     pub created_at: Option<Value>,
@@ -373,7 +381,11 @@ pub struct BotChatMessage {
 pub struct BotChatSendRequest {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
 }
@@ -383,13 +395,43 @@ pub struct BotChatSendRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BotChatSendResponse {
     #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub duplicate: Option<bool>,
+    #[serde(default)]
+    pub deduplicated: Option<bool>,
+    #[serde(default)]
+    pub user_message: Option<BotChatMessage>,
+    #[serde(default)]
+    pub assistant_message: Option<BotChatMessage>,
+    #[serde(default)]
+    pub status_code: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub pending_approval: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pending_approvals: Vec<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tool_events: Vec<Value>,
     #[serde(default)]
     pub message: Option<BotChatMessage>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub messages: Vec<BotChatMessage>,
     #[serde(default)]
     pub run: Option<BotRunSummary>,
+}
+
+/// Request payload for `POST /api/bots/:id/approvals/:approvalId/execute`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotApprovalExecuteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_payload_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_policy_epoch: Option<u64>,
 }
 
 /// Request payload for `POST /api/bots/:id/runs`.
@@ -742,11 +784,40 @@ impl DeskClient {
         let url = self.bot_scoped_url(bot_id, Some("messages"))?;
         let body = BotChatSendRequest {
             content: trimmed.to_string(),
-            text: Some(trimmed.to_string()),
+            prompt: Some(trimmed.to_string()),
+            text: None,
+            conversation_id: None,
             client_message_id: client_message_id
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Calls `POST /api/bots/:id/approvals/:approvalId/execute` to consume and execute a parked approval.
+    pub async fn execute_bot_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+        expected_payload_sha256: Option<&str>,
+        expected_policy_epoch: Option<u64>,
+    ) -> Result<Value, DeskError> {
+        let trimmed_approval = approval_id.trim();
+        if trimmed_approval.is_empty() || trimmed_approval == "." || trimmed_approval == ".." {
+            return Err(DeskError::InvalidConfig(
+                "approval_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_approval = percent_encode_path_segment(trimmed_approval);
+        let tail = format!("approvals/{encoded_approval}/execute");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let body = BotApprovalExecuteRequest {
+            expected_payload_sha256: expected_payload_sha256
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+            expected_policy_epoch,
         };
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }

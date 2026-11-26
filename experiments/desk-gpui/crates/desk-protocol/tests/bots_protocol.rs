@@ -949,14 +949,40 @@ fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
     assert_eq!(stage1_msg.work_refs[0].task_id.as_deref(), Some("sess-9"));
 
     let stage1_resp: BotChatSendResponse = serde_json::from_value(json!({
+        "ok": true,
         "conversationId": "conv-1",
+        "duplicate": false,
+        "userMessage": { "messageId": "m-u", "seq": 1, "role": "user", "content": "안녕", "createdAt": 1732665600000_i64 },
+        "assistantMessage": {
+            "messageId": "m-a",
+            "seq": 2,
+            "role": "assistant",
+            "content": "안녕하세요!",
+            "statusCode": "completed",
+            "linkedApprovalId": "appr-9",
+            "toolEvents": [{ "tool": "list_registered_projects", "status": "allowed" }],
+            "createdAt": 1732665601000_i64
+        },
+        "statusCode": "completed",
         "messages": [
             { "messageId": "m-u", "role": "user", "content": "안녕" },
             { "messageId": "m-a", "role": "assistant", "content": "안녕하세요!" }
         ]
     }))
     .unwrap();
+    assert_eq!(stage1_resp.ok, Some(true));
     assert_eq!(stage1_resp.conversation_id.as_deref(), Some("conv-1"));
+    assert_eq!(stage1_resp.duplicate, Some(false));
+    assert_eq!(
+        stage1_resp
+            .user_message
+            .as_ref()
+            .map(|m| m.message_id.as_str()),
+        Some("m-u")
+    );
+    let assistant = stage1_resp.assistant_message.as_ref().unwrap();
+    assert_eq!(assistant.approval_id.as_deref(), Some("appr-9"));
+    assert_eq!(assistant.tool_calls.len(), 1);
     assert_eq!(stage1_resp.messages.len(), 2);
 
     let approval_patch = BotPatchRequest {
@@ -968,4 +994,129 @@ fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
         serde_json::to_value(&approval_patch).unwrap(),
         json!({ "approvalMode": "auto_review" })
     );
+}
+
+#[tokio::test]
+async fn live_bot_messages_and_approval_execute_match_stage1_server_contract() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let end = header_end.unwrap();
+            let head = String::from_utf8_lossy(&raw[..end]);
+            let mut parts = head.lines().next().unwrap().split_whitespace();
+            let method = parts.next().unwrap().to_string();
+            let path = parts.next().unwrap().to_string();
+            let body_str = String::from_utf8_lossy(&raw[end..end + content_len]).to_string();
+            let (status, body) = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/bots/bot-1/messages") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "conversation": { "conversationId": "conv-1", "botId": "bot-1" },
+                        "conversationId": "conv-1",
+                        "botId": "bot-1",
+                        "messages": [
+                            {
+                                "messageId": "msg-1",
+                                "conversationId": "conv-1",
+                                "botId": "bot-1",
+                                "seq": 1,
+                                "role": "user",
+                                "content": "상태 알려줘",
+                                "createdAt": 1732665600000_i64
+                            }
+                        ]
+                    }),
+                ),
+                ("POST", "/api/bots/bot-1/messages") => {
+                    let parsed: Value = serde_json::from_str(&body_str).unwrap();
+                    assert_eq!(parsed["content"], "다음 작업 진행해");
+                    assert_eq!(parsed["prompt"], "다음 작업 진행해");
+                    assert_eq!(parsed["clientMessageId"], "gpui-c-1");
+                    (
+                        201,
+                        json!({
+                            "ok": true,
+                            "conversationId": "conv-1",
+                            "duplicate": false,
+                            "deduplicated": false,
+                            "userMessage": { "messageId": "msg-2", "seq": 2, "role": "user", "content": "다음 작업 진행해" },
+                            "assistantMessage": { "messageId": "msg-3", "seq": 3, "role": "assistant", "content": "진행했습니다." },
+                            "statusCode": "completed",
+                            "reasonCode": null
+                        }),
+                    )
+                }
+                ("POST", "/api/bots/bot-1/approvals/appr-42/execute") => {
+                    let parsed: Value = serde_json::from_str(&body_str).unwrap();
+                    assert_eq!(parsed["expectedPolicyEpoch"], 3);
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "actionId": "act-42",
+                            "status": "executed"
+                        }),
+                    )
+                }
+                _ => (404, json!({ "error": { "code": "not_found" } })),
+            };
+            write_json(&mut stream, status, &body).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://{addr}"), TEST_TOKEN);
+
+    let history = client.list_bot_messages("bot-1").await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "상태 알려줘");
+
+    let sent = client
+        .send_bot_message("bot-1", "다음 작업 진행해", Some("gpui-c-1"))
+        .await
+        .unwrap();
+    assert_eq!(sent.conversation_id.as_deref(), Some("conv-1"));
+    assert_eq!(
+        sent.assistant_message.as_ref().map(|m| m.content.as_str()),
+        Some("진행했습니다.")
+    );
+
+    let executed = client
+        .execute_bot_approval("bot-1", "appr-42", None, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(executed["status"], "executed");
+
+    server.await.unwrap();
 }

@@ -78,17 +78,6 @@ const ENTRYPOINT_OR_BARREL_RE =
 const P5_PRIMARY_UI_PATH_RE =
   /^(?:app\/apps\/web\/src\/components\/bots\/(?!.*diagnostics-drawer).*\.tsx|app\/apps\/web\/src\/routes\/bots\.tsx)$/;
 
-const LEGACY_P4_UI_ALLOWLIST = new Set([
-  "app/apps/web/src/components/bots/bot-create-modal.tsx",
-  "app/apps/web/src/components/bots/bot-chat-pane.tsx",
-  "app/apps/web/src/components/bots/bot-inspector.tsx",
-  "app/apps/web/src/components/bots/bot-pack-gallery.tsx",
-  "app/apps/web/src/components/bots/p45-pages/BotsNeedsYouCard.tsx",
-  "app/apps/web/src/components/bots/p45-pages/BotsWorkspacePage.tsx",
-  "app/apps/web/src/components/bots/p45-pages/ScenarioGalleryPage.tsx",
-  "app/apps/web/src/components/bots/p45-pages/StudioWorkspacePage.tsx",
-]);
-
 const IMPORTER_SOURCE_ALLOWLIST_RE =
   /^app\/apps\/server\/src\/bots\/import\/|^app\/packages\/contracts\/src\/p45-templates\.ts$/;
 
@@ -312,7 +301,7 @@ export function scanSourceForAntiSlop(relPath, source, options = {}) {
     }
   }
 
-  if (!isTest && P5_PRIMARY_UI_PATH_RE.test(rel) && !LEGACY_P4_UI_ALLOWLIST.has(rel)) {
+  if (!isTest && P5_PRIMARY_UI_PATH_RE.test(rel)) {
     const visibleSource = stripDiagnosticsDrawerBlocks(source);
     PRIMARY_UI_FORBIDDEN_RE.lastIndex = 0;
     for (const match of visibleSource.matchAll(PRIMARY_UI_FORBIDDEN_RE)) {

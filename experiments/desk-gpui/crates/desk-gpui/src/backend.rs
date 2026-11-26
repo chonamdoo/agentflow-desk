@@ -85,6 +85,16 @@ pub enum BackendMsg {
         genui_blocks: Vec<GenUiBlock>,
     },
     BotGenUiBlockChanged(String),
+    BotChatDelta {
+        bot_id: String,
+        message_id: String,
+        delta: String,
+    },
+    BotChatDone {
+        bot_id: String,
+        message_id: String,
+        content: String,
+    },
     BotChatChanged(String),
     BotsBusy(bool),
     BotsError(Option<String>),
@@ -681,7 +691,17 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = match client.send_bot_message(&bot_id, &prompt, None).await {
+            let client_msg_id = format!(
+                "gpui-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let result = match client
+                .send_bot_message(&bot_id, &prompt, Some(&client_msg_id))
+                .await
+            {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
                 Err(DeskError::HttpStatus { status: 404 | 405, .. }) => {
                     match client.create_bot_run(&bot_id, &prompt, None).await {
@@ -928,6 +948,34 @@ async fn start_realtime_on(
                         Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
                             let _ = tx_notices
                                 .send(BackendMsg::BotGenUiBlockChanged(bot_id))
+                                .await;
+                        }
+                        Ok(RealtimeNotice::BotChatDelta {
+                            bot_id,
+                            message_id,
+                            delta,
+                            ..
+                        }) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::BotChatDelta {
+                                    bot_id,
+                                    message_id,
+                                    delta,
+                                })
+                                .await;
+                        }
+                        Ok(RealtimeNotice::BotChatDone {
+                            bot_id,
+                            message_id,
+                            content,
+                            ..
+                        }) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::BotChatDone {
+                                    bot_id,
+                                    message_id,
+                                    content,
+                                })
                                 .await;
                         }
                         Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {

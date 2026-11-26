@@ -89,6 +89,8 @@ describe("lint-anti-slop", () => {
     for (const filePath of [
       "app/apps/web/src/components/bots/work-board.tsx",
       "app/apps/web/src/components/bots/bot-workspace.tsx",
+      "app/apps/web/src/components/bots/bot-create-modal.tsx",
+      "app/apps/web/src/components/bots/bot-pack-gallery.tsx",
       "app/apps/web/src/components/bots/p45-pages/BotPackInstallerModal.tsx",
       "app/apps/web/src/routes/bots.tsx",
     ]) {

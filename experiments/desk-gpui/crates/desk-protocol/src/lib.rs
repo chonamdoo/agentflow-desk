@@ -29,7 +29,8 @@ pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bots::{
-    BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotCapability, BotChatMessage,
+    BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotApprovalExecuteRequest,
+    BotCapability, BotChatMessage,
     BotChatSendRequest, BotChatSendResponse, BotChatWorkRef, BotDeliverableSummary, BotDetail,
     BotEphemeralSession, BotGuard, BotMemoryNote, BotPatchRequest, BotProviderBinding,
     BotProviderPreference, BotRoutineSummary, BotRunRequest, BotRunSummary, BotSummary,

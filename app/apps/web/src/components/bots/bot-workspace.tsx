@@ -57,7 +57,7 @@ import {
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
-import type { BotGenUiBlockRow, BotRunSummaryRow } from "./bots-api";
+import type { BotChatMessageRow, BotGenUiBlockRow, BotRunSummaryRow } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoutineEditor } from "./routine-editor";
@@ -192,6 +192,11 @@ export interface BotWorkspaceProps {
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly botRuns?: readonly BotRunSummaryRow[];
+  readonly botMessages?: readonly BotChatMessageRow[];
+  readonly streamingChatMessage?: {
+    readonly messageId: string;
+    readonly content: string;
+  } | null;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly onSubmitGenUiForm?: (
     botId: string,
@@ -463,6 +468,8 @@ export function BotWorkspace({
   onDeleteBot,
   focusBotTrigger,
   botRuns = [],
+  botMessages = [],
+  streamingChatMessage = null,
   genUiBlocks = [],
   onSubmitGenUiForm,
   runBusy = false,
@@ -623,6 +630,10 @@ export function BotWorkspace({
   const chronologicalRuns = useMemo(() => {
     return [...botRuns].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
   }, [botRuns]);
+
+  const chronologicalMessages = useMemo(() => {
+    return [...botMessages].sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
+  }, [botMessages]);
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks
@@ -1415,7 +1426,9 @@ export function BotWorkspace({
               data-testid="bot-runs-list"
               className="flex min-h-[200px] flex-col gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
             >
-              {chronologicalRuns.length === 0 ? (
+              {chronologicalMessages.length === 0 &&
+              chronologicalRuns.length === 0 &&
+              !streamingChatMessage ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
                 >
@@ -1428,71 +1441,177 @@ export function BotWorkspace({
                 </div>
               ) : (
                 <ul className="flex flex-col gap-3">
-                  {chronologicalRuns.map((run) => {
-                    const meta = mapRunStateMeta(run.state);
+                  {chronologicalMessages.map((msg) => {
+                    const isUser = msg.role === "user";
+                    if (isUser) {
+                      return (
+                        <li
+                          key={msg.messageId}
+                          data-testid={`bot-chat-msg-${msg.messageId}`}
+                          className="flex justify-end text-xs"
+                        >
+                          <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
+                            {msg.content}
+                          </div>
+                        </li>
+                      );
+                    }
+                    const statusMeta = mapRunStateMeta(msg.statusCode ?? "completed");
+                    const toolEvents = msg.toolEvents ?? [];
                     return (
                       <li
-                        key={run.runId}
-                        data-testid={`bot-run-item-${run.runId}`}
-                        className="flex flex-col gap-2 text-xs"
+                        key={msg.messageId}
+                        data-testid={`bot-chat-msg-${msg.messageId}`}
+                        className="flex items-start gap-2.5 text-xs"
                       >
-                        <div className="flex justify-end">
-                          <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
-                            {run.prompt}
-                          </div>
-                        </div>
-                        <div className="flex items-start gap-2.5">
-                          <BotCharacter
-                            seed={`${activeBot.botId}:${activeBot.name}`}
-                            state={
-                              meta.tone === "running"
-                                ? "WORKING"
-                                : meta.tone === "needs"
-                                  ? "NEEDS_YOU"
-                                  : "IDLE"
-                            }
-                            size={24}
-                            ground="var(--s1, var(--card))"
-                            showPip={false}
-                            className="mt-0.5 shrink-0"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-semibold text-muted-foreground">
-                                {activeBot.name}
-                              </span>
-                              <ToneBadge tone={meta.tone} glyph={meta.glyph}>
-                                {meta.label}
+                        <BotCharacter
+                          seed={`${activeBot.botId}:${activeBot.name}`}
+                          state={statusMeta.tone === "needs" ? "NEEDS_YOU" : "IDLE"}
+                          size={24}
+                          ground="var(--s1, var(--card))"
+                          showPip={false}
+                          className="mt-0.5 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-muted-foreground">
+                              {activeBot.name}
+                            </span>
+                            {msg.statusCode && msg.statusCode !== "completed" ? (
+                              <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
+                                {statusMeta.label}
                               </ToneBadge>
-                            </div>
-                            {run.summary ? (
-                              <div className="text-[13px] leading-relaxed text-foreground">
-                                <Markdown>{run.summary}</Markdown>
-                              </div>
-                            ) : (
-                              <p className="text-[11.5px] text-muted-foreground">
-                                {meta.tone === "running"
-                                  ? "응답을 준비하고 있습니다..."
-                                  : "실행 상태를 업데이트했습니다."}
-                              </p>
-                            )}
+                            ) : null}
+                          </div>
+                          <div className="text-[13px] leading-relaxed text-foreground">
+                            <Markdown>{msg.content}</Markdown>
+                          </div>
+                          {toolEvents.length > 0 ? (
                             <details
-                              data-testid={`bot-run-activity-${run.runId}`}
+                              data-testid={`bot-chat-tools-${msg.messageId}`}
                               className="pt-1 text-[11px] text-muted-foreground"
                             >
                               <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-                                작업 단계 보기
+                                사용한 도구 ({toolEvents.length})
                               </summary>
-                              <div className="mt-1.5 flex flex-wrap gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
-                                <span>상태: {meta.label}</span>
-                                <span>기록: {run.runId.slice(0, 12)}</span>
+                              <div className="mt-1.5 flex flex-col gap-1 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
+                                {toolEvents.map((ev) => (
+                                  <div
+                                    key={`${msg.messageId}-tool-${ev.tool}-${ev.status}-${ev.approvalId ?? ev.summary ?? ""}`}
+                                    className="flex flex-wrap items-center gap-2"
+                                  >
+                                    <span className="font-semibold text-foreground">{ev.tool}</span>
+                                    <span>{ev.status}</span>
+                                    {ev.summary ? (
+                                      <span className="truncate text-muted-foreground">
+                                        {ev.summary}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ))}
                               </div>
                             </details>
-                          </div>
+                          ) : null}
                         </div>
                       </li>
                     );
                   })}
+                  {chronologicalMessages.length === 0
+                    ? chronologicalRuns.map((run) => {
+                        const meta = mapRunStateMeta(run.state);
+                        return (
+                          <li
+                            key={run.runId}
+                            data-testid={`bot-run-item-${run.runId}`}
+                            className="flex flex-col gap-2 text-xs"
+                          >
+                            <div className="flex justify-end">
+                              <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
+                                {run.prompt}
+                              </div>
+                            </div>
+                            <div className="flex items-start gap-2.5">
+                              <BotCharacter
+                                seed={`${activeBot.botId}:${activeBot.name}`}
+                                state={
+                                  meta.tone === "running"
+                                    ? "WORKING"
+                                    : meta.tone === "needs"
+                                      ? "NEEDS_YOU"
+                                      : "IDLE"
+                                }
+                                size={24}
+                                ground="var(--s1, var(--card))"
+                                showPip={false}
+                                className="mt-0.5 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-semibold text-muted-foreground">
+                                    {activeBot.name}
+                                  </span>
+                                  <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+                                    {meta.label}
+                                  </ToneBadge>
+                                </div>
+                                {run.summary ? (
+                                  <div className="text-[13px] leading-relaxed text-foreground">
+                                    <Markdown>{run.summary}</Markdown>
+                                  </div>
+                                ) : (
+                                  <p className="text-[11.5px] text-muted-foreground">
+                                    {meta.tone === "running"
+                                      ? "응답을 준비하고 있습니다..."
+                                      : "실행 상태를 업데이트했습니다."}
+                                  </p>
+                                )}
+                                <details
+                                  data-testid={`bot-run-activity-${run.runId}`}
+                                  className="pt-1 text-[11px] text-muted-foreground"
+                                >
+                                  <summary className="cursor-pointer select-none font-medium hover:text-foreground">
+                                    작업 단계 보기
+                                  </summary>
+                                  <div className="mt-1.5 flex flex-wrap gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
+                                    <span>상태: {meta.label}</span>
+                                    <span>기록: {run.runId.slice(0, 12)}</span>
+                                  </div>
+                                </details>
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      })
+                    : null}
+                  {streamingChatMessage ? (
+                    <li
+                      key={`streaming-${streamingChatMessage.messageId}`}
+                      data-testid="bot-chat-streaming"
+                      className="flex items-start gap-2.5 text-xs"
+                    >
+                      <BotCharacter
+                        seed={`${activeBot.botId}:${activeBot.name}`}
+                        state="WORKING"
+                        size={24}
+                        ground="var(--s1, var(--card))"
+                        showPip={false}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-muted-foreground">
+                            {activeBot.name}
+                          </span>
+                          <ToneBadge tone="running" glyph="working">
+                            응답 중
+                          </ToneBadge>
+                        </div>
+                        <div className="text-[13px] leading-relaxed text-foreground">
+                          <Markdown>{streamingChatMessage.content}</Markdown>
+                        </div>
+                      </div>
+                    </li>
+                  ) : null}
                 </ul>
               )}
 
@@ -1581,7 +1700,8 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
-              {botRuns.length === 0 &&
+              {botMessages.length === 0 &&
+              botRuns.length === 0 &&
               activeBotPackCopy &&
               activeBotPackCopy.starters.length > 0 ? (
                 <div

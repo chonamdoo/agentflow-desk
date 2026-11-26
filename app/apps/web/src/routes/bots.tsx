@@ -26,12 +26,14 @@ import {
 } from "@/components/bots/bot-workspace";
 import {
   approveAndCommitPackInstall,
+  type BotChatMessageRow,
   type BotGenUiBlockRow,
   type BotRunSummaryRow,
   type BotsStatusPayload,
   deleteBot,
   dispatchCardTicket,
   fetchBotGenUiBlocks,
+  fetchBotMessages,
   fetchBotPageBundle,
   fetchBotRuns,
   fetchBotScopedData,
@@ -40,6 +42,7 @@ import {
   mergeBotDetailIntoRosterItem,
   patchBot,
   patchBotRoutine,
+  postBotMessage,
   postBotRun,
   postControlHandoff,
   postCreateBot,
@@ -171,6 +174,23 @@ export function BotsPage({
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
+  const [botMessagesByBotId, setBotMessagesByBotId] = useState<Record<string, BotChatMessageRow[]>>(
+    {},
+  );
+  const [botConversationIdByBotId, setBotConversationIdByBotId] = useState<Record<string, string>>(
+    {},
+  );
+  const [streamingMessageByBotId, setStreamingMessageByBotId] = useState<
+    Record<
+      string,
+      {
+        readonly messageId: string;
+        readonly conversationId: string;
+        readonly content: string;
+        readonly seq: number;
+      } | null
+    >
+  >({});
   const [genUiBlocksByBotId, setGenUiBlocksByBotId] = useState<Record<string, BotGenUiBlockRow[]>>(
     {},
   );
@@ -318,9 +338,10 @@ export function BotsPage({
   const loadBotScope = useCallback(
     async (botId: string, signal?: AbortSignal) => {
       const seq = ++botScopeSeqRef.current;
-      const [scoped, runs, genUiBlocks] = await Promise.all([
+      const [scoped, runs, messagesRes, genUiBlocks] = await Promise.all([
         fetchBotScopedData(botId, signal),
         fetchBotRuns(botId, signal),
+        fetchBotMessages(botId, signal),
         fetchBotGenUiBlocks(botId, signal),
       ]);
       if (signal?.aborted || !mountedRef.current || seq !== botScopeSeqRef.current) return;
@@ -350,6 +371,15 @@ export function BotsPage({
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
+      }
+      if (messagesRes !== null) {
+        setBotMessagesByBotId((prev) => ({ ...prev, [botId]: messagesRes.messages }));
+        if (messagesRes.conversationId) {
+          setBotConversationIdByBotId((prev) => ({
+            ...prev,
+            [botId]: messagesRes.conversationId,
+          }));
+        }
       }
       if (genUiBlocks !== null) {
         setGenUiBlocksByBotId((prev) => ({ ...prev, [botId]: genUiBlocks }));
@@ -477,6 +507,64 @@ export function BotsPage({
             }
           }
           break;
+        case "bot.chat.delta": {
+          const { botId, conversationId, messageId, seq, delta } = event.payload;
+          setStreamingMessageByBotId((prev) => {
+            const current = prev[botId];
+            if (current && current.messageId === messageId) {
+              if (seq <= current.seq) return prev;
+              return {
+                ...prev,
+                [botId]: {
+                  messageId,
+                  conversationId,
+                  content: `${current.content}${delta}`,
+                  seq,
+                },
+              };
+            }
+            return {
+              ...prev,
+              [botId]: {
+                messageId,
+                conversationId,
+                content: delta,
+                seq,
+              },
+            };
+          });
+          return;
+        }
+        case "bot.chat.done": {
+          const p = event.payload;
+          setStreamingMessageByBotId((prev) => ({ ...prev, [p.botId]: null }));
+          setBotConversationIdByBotId((prev) => ({ ...prev, [p.botId]: p.conversationId }));
+          setBotMessagesByBotId((prev) => {
+            const list = prev[p.botId] ?? [];
+            const nextMsg: BotChatMessageRow = {
+              messageId: p.messageId,
+              conversationId: p.conversationId,
+              botId: p.botId,
+              seq: p.seq,
+              role: p.role,
+              content: p.content,
+              linkedRunId: p.linkedRunId ?? null,
+              linkedApprovalId: p.linkedApprovalId ?? null,
+              linkedProjectId: p.linkedProjectId ?? null,
+              statusCode: p.statusCode ?? null,
+              reasonCode: p.reasonCode ?? null,
+              toolEvents: p.toolEvents ?? [],
+              createdAt: Date.parse(event.ts) || Date.now(),
+            };
+            const existingIdx = list.findIndex((m) => m.messageId === p.messageId);
+            const merged =
+              existingIdx >= 0
+                ? list.map((m, idx) => (idx === existingIdx ? nextMsg : m))
+                : [...list, nextMsg].sort((a, b) => a.seq - b.seq);
+            return { ...prev, [p.botId]: merged };
+          });
+          break;
+        }
         case "bot.approval_created":
         case "bot.deliverable_sealed":
         case "bot.workflow_updated":
@@ -671,6 +759,42 @@ export function BotsPage({
       if (!trimmed || runBusy) return false;
       setRunBusy(true);
       setDispatchError(null);
+      const clientMessageId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `web-${crypto.randomUUID()}`
+          : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const chatResult = await postBotMessage(botId, {
+        content: trimmed,
+        conversationId: botConversationIdByBotId[botId],
+        clientMessageId,
+        ...(projectId ? { projectId } : {}),
+      });
+      if (!mountedRef.current) return false;
+      if (chatResult.ok) {
+        setRunBusy(false);
+        setStreamingMessageByBotId((prev) => ({ ...prev, [botId]: null }));
+        if (chatResult.conversationId) {
+          setBotConversationIdByBotId((prev) => ({
+            ...prev,
+            [botId]: chatResult.conversationId,
+          }));
+        }
+        setBotMessagesByBotId((prev) => {
+          const existing = prev[botId] ?? [];
+          const byId = new Map(existing.map((m) => [m.messageId, m]));
+          byId.set(chatResult.userMessage.messageId, chatResult.userMessage);
+          byId.set(chatResult.assistantMessage.messageId, chatResult.assistantMessage);
+          const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
+          return { ...prev, [botId]: merged };
+        });
+        triggerRefresh();
+        return true;
+      }
+      if (!chatResult.fallbackToRuns) {
+        setRunBusy(false);
+        setDispatchError(chatResult.error);
+        return false;
+      }
       const result = await postBotRun(botId, {
         prompt: trimmed,
         ...(projectId ? { projectId } : {}),
@@ -689,7 +813,7 @@ export function BotsPage({
       triggerRefresh();
       return true;
     },
-    [runBusy, triggerRefresh],
+    [botConversationIdByBotId, runBusy, triggerRefresh],
   );
 
   const handleToggleRoutine = useCallback(
@@ -1025,6 +1149,14 @@ export function BotsPage({
           onDeleteBot={handleDeleteBot}
           focusBotTrigger={botFocusNonce}
           botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
+          botMessages={
+            effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : []
+          }
+          streamingChatMessage={
+            effectiveSelectedBotId
+              ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
+              : null
+          }
           genUiBlocks={
             effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : []
           }
