@@ -32,10 +32,27 @@ import { PROJECT_DISCOVERY_TOOL_SCHEMAS, type ProjectCatalogPort } from "./proje
 
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_TOOL_HOPS = 3;
-const TOOL_CALL_OPEN_FENCE = "```tool_call";
-const TOOL_CALL_CLOSE_FENCE = "```";
 const TOOL_CALL_FENCE_RE = /```tool_call\s*\n([\s\S]*?)\n```/;
 const TOOL_CALL_FENCE_GLOBAL_RE = /```tool_call\s*\n[\s\S]*?\n```\s*/g;
+const THOUGHT_BLOCK_GLOBAL_RE =
+  /<\|channel>thought[\s\S]*?<channel\|>\s*|<think>[\s\S]*?<\/think>\s*/gi;
+const MODEL_TURN_TOKENS_GLOBAL_RE = /<turn\|>|<\|turn>|<\|im_end\|>|<\|eot_id\|>|<\|endoftext\|>/g;
+const STREAM_SUPPRESSED_BLOCKS = [
+  { open: "```tool_call", close: "```" },
+  { open: "<|channel>thought", close: "<channel|>" },
+  { open: "<think>", close: "</think>" },
+] as const;
+const STREAM_SUPPRESSED_TOKENS = [
+  "<turn|>",
+  "<|turn>",
+  "<|im_end|>",
+  "<|eot_id|>",
+  "<|endoftext|>",
+] as const;
+const ALL_STREAM_MARKERS: readonly string[] = [
+  ...STREAM_SUPPRESSED_BLOCKS.map((block) => block.open),
+  ...STREAM_SUPPRESSED_TOKENS,
+];
 const LEGACY_ROLE_JARGON_RE =
   /\b(?:L[0-3]|af_delegate|af_run|run\.done|af)\b|\[project:\s*[0-9a-f-]+\]/gi;
 
@@ -108,19 +125,23 @@ async function runSerializedForConversation<T>(
   }
 }
 
-function longestFencePrefixSuffix(text: string): number {
-  const maxLen = Math.min(text.length, TOOL_CALL_OPEN_FENCE.length - 1);
-  for (let len = maxLen; len >= 1; len -= 1) {
-    if (TOOL_CALL_OPEN_FENCE.startsWith(text.slice(text.length - len))) {
-      return len;
+function longestMarkerPrefixSuffix(text: string): number {
+  let longest = 0;
+  for (const marker of ALL_STREAM_MARKERS) {
+    const maxLen = Math.min(text.length, marker.length - 1);
+    for (let len = maxLen; len > longest; len -= 1) {
+      if (marker.startsWith(text.slice(text.length - len))) {
+        longest = len;
+        break;
+      }
     }
   }
-  return 0;
+  return longest;
 }
 
 class ToolCallFenceStreamFilter {
   private pending = "";
-  private inFence = false;
+  private activeClose: string | null = null;
   private emittedAny = false;
 
   constructor(private readonly onEmit: (delta: string) => void) {}
@@ -146,32 +167,52 @@ class ToolCallFenceStreamFilter {
     this.onEmit(text);
   }
 
+  private findEarliestMarker(): {
+    readonly index: number;
+    readonly length: number;
+    readonly close: string | null;
+  } | null {
+    let best: { index: number; length: number; close: string | null } | null = null;
+    for (const block of STREAM_SUPPRESSED_BLOCKS) {
+      const idx = this.pending.indexOf(block.open);
+      if (idx !== -1 && (best === null || idx < best.index)) {
+        best = { index: idx, length: block.open.length, close: block.close };
+      }
+    }
+    for (const token of STREAM_SUPPRESSED_TOKENS) {
+      const idx = this.pending.indexOf(token);
+      if (idx !== -1 && (best === null || idx < best.index)) {
+        best = { index: idx, length: token.length, close: null };
+      }
+    }
+    return best;
+  }
+
   private drain(final: boolean): void {
     while (this.pending.length > 0) {
-      if (this.inFence) {
-        const closeIdx = this.pending.indexOf(TOOL_CALL_CLOSE_FENCE);
+      if (this.activeClose !== null) {
+        const closeIdx = this.pending.indexOf(this.activeClose);
         if (closeIdx === -1) {
           if (final) {
             this.pending = "";
-          } else if (this.pending.length > TOOL_CALL_CLOSE_FENCE.length - 1) {
-            this.pending = this.pending.slice(-(TOOL_CALL_CLOSE_FENCE.length - 1));
+          } else if (this.pending.length > this.activeClose.length - 1) {
+            this.pending = this.pending.slice(-(this.activeClose.length - 1));
           }
           return;
         }
-        let afterClose = closeIdx + TOOL_CALL_CLOSE_FENCE.length;
+        let afterClose = closeIdx + this.activeClose.length;
         if (this.pending[afterClose] === "\r") afterClose += 1;
         if (this.pending[afterClose] === "\n") afterClose += 1;
         this.pending = this.pending.slice(afterClose);
-        this.inFence = false;
+        this.activeClose = null;
         continue;
       }
 
-      const openIdx = this.pending.indexOf(TOOL_CALL_OPEN_FENCE);
-      if (openIdx !== -1) {
-        const before = this.pending.slice(0, openIdx);
-        this.emit(before);
-        this.pending = this.pending.slice(openIdx + TOOL_CALL_OPEN_FENCE.length);
-        this.inFence = true;
+      const match = this.findEarliestMarker();
+      if (match !== null) {
+        this.emit(this.pending.slice(0, match.index));
+        this.pending = this.pending.slice(match.index + match.length);
+        this.activeClose = match.close;
         continue;
       }
 
@@ -185,7 +226,7 @@ class ToolCallFenceStreamFilter {
         return;
       }
 
-      const keep = longestFencePrefixSuffix(this.pending);
+      const keep = longestMarkerPrefixSuffix(this.pending);
       const safeEnd = this.pending.length - keep;
       if (safeEnd > 0) {
         this.emit(this.pending.slice(0, safeEnd));
@@ -197,7 +238,11 @@ class ToolCallFenceStreamFilter {
 }
 
 export function stripToolCallFences(text: string): string {
-  return text.replace(TOOL_CALL_FENCE_GLOBAL_RE, "").trim();
+  return text
+    .replace(TOOL_CALL_FENCE_GLOBAL_RE, "")
+    .replace(THOUGHT_BLOCK_GLOBAL_RE, "")
+    .replace(MODEL_TURN_TOKENS_GLOBAL_RE, "")
+    .trim();
 }
 
 export interface ExecuteBotChatTurnOptions {

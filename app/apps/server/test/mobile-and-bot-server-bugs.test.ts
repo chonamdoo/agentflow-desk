@@ -1000,6 +1000,75 @@ describe("Bug #10: Multi-hop tool calls suppress raw tool_call JSON fences from 
       "정상 답변",
     );
   });
+
+  it("strips leaked local-model thought blocks and turn tokens across split streaming chunks and final replies", async () => {
+    const opened = openDatabase(":memory:");
+    cleanups.push(() => opened.close());
+
+    const botStore = new BotStore(opened.client);
+    const bot = botStore.createBot({
+      botId: "bot-thought-clean",
+      slug: "thought-clean",
+      displayName: "Thought Clean Bot",
+      kind: "specialist",
+      role: "assistant",
+      soulSha256: sha256Hex("thought-clean"),
+      autonomyLevel: 0,
+      execTier: 1,
+    }).bot;
+
+    const events: BotRealtimeEventType[] = [];
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: {
+        broadcastBotEvent: (e) => {
+          events.push(BotRealtimeEvent.parse(e));
+        },
+      },
+      store: new EventStore(opened.db),
+    });
+
+    const splitChunks = [
+      "<|chan",
+      "nel>thought\n내부 추론 중...<chan",
+      "nel|>\n<thi",
+      "nk>비밀 생각</thi",
+      "nk>안녕하세요! ",
+      "<|turn>깨끗한 답변입니다.<tu",
+      "rn|><|im_e",
+      "nd|><|eot_id|>",
+    ];
+
+    const result = await executeBotChatTurn({
+      db: opened.client,
+      botId: bot.botId,
+      prompt: "안녕",
+      actorId: "owner-1",
+      clientMessageId: "thought-clean-1",
+      broadcaster,
+      modelExecutor: {
+        execute: async (req) => {
+          for (const chunk of splitChunks) req.onDelta?.(chunk);
+          return splitChunks.join("");
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.assistantMessage.content).toBe("안녕하세요! 깨끗한 답변입니다.");
+    }
+    const streamed = events
+      .filter((e) => e.type === "bot.chat.delta")
+      .map((e) => e.payload.delta)
+      .join("");
+    expect(streamed).toBe("안녕하세요! 깨끗한 답변입니다.");
+    expect(streamed).not.toMatch(/channel|thought|think|turn|im_end|eot_id/);
+    expect(
+      stripToolCallFences(
+        "<|channel>thought plan<channel|><think>hmm</think>완료<turn|><|eot_id|><|im_end|>",
+      ),
+    ).toBe("완료");
+  });
 });
 
 describe("Bot role scope boundary & plain Korean copy guards", () => {
