@@ -108,6 +108,31 @@ export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
 export const UiLanguage = z.enum(["en", "ko"]);
 export type UiLanguage = z.infer<typeof UiLanguage>;
 
+const HTTP_ENDPOINT_DNS_HOSTNAME_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59}[a-z0-9])$/;
+
+const FORBIDDEN_HTTP_ENDPOINT_HOST_SUFFIXES = [
+  ".local",
+  ".localhost",
+  ".ts.net",
+  ".home.arpa",
+  ".internal",
+  ".lan",
+] as const;
+
+/** Strict lowercase public DNS hostname for remote HTTPS provider allowlists. */
+export const HttpEndpointHostSchema = z
+  .string()
+  .regex(
+    HTTP_ENDPOINT_DNS_HOSTNAME_RE,
+    "must be a strict lowercase public DNS hostname without scheme, port, path, or wildcards",
+  )
+  .refine(
+    (host) => !FORBIDDEN_HTTP_ENDPOINT_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)),
+    "LAN, mDNS (.local), localhost, and Tailscale (.ts.net) hostnames are not allowed",
+  );
+export type HttpEndpointHost = z.infer<typeof HttpEndpointHostSchema>;
+
 /**
  * User settings persisted in `<home>/settings.json` (non-secret; API keys live in the OS
  * keychain). Every field has a default, so `Settings.parse({})` yields a complete object and
@@ -147,6 +172,7 @@ export const Settings = z.object({
         .array(ProviderId)
         .default([])
         .transform((ids) => [...new Set(ids)]),
+      httpEndpointHosts: z.array(HttpEndpointHostSchema).default([]),
     })
     .prefault({}),
   /** Small, cheap model for side jobs (§7.4). */

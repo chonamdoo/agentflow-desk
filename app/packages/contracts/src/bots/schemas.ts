@@ -4,10 +4,19 @@ export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const GIT_COMMIT_HEX_RE = /^[0-9a-f]{40}$/;
 export const BOT_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
 export const VAULT_REF_RE = /^vault:[a-zA-Z0-9._:-]{1,200}$/;
+export const PROVIDER_VAULT_REF_RE = /^vault:provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$/;
+export const PROVIDER_ADAPTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const GUARD_KEY_RE = /^[a-z0-9][a-z0-9:_-]{0,127}$/;
 export const AF_DELEGATION_REQUEST_ID_NAMESPACE = "7c9e6679-7425-40de-944b-e07fc1f90ae7" as const;
 
-const ENDPOINT_ALLOWED_HARNESSES = new Set<string>(["ollama", "lmstudio", "acp"]);
+const ENDPOINT_ALLOWED_HARNESSES = new Set<string>([
+  "ollama",
+  "lmstudio",
+  "acp",
+  "openai-compat",
+  "http-media",
+]);
+const HTTP_API_HARNESSES = new Set<string>(["openai-compat", "http-media"]);
 const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export function isValidIanaTimeZone(tz: string): boolean {
@@ -35,9 +44,14 @@ export function validateProviderEndpoint(
   endpoint: string | null,
   allowedHosts?: readonly string[],
 ): string | null {
-  if (endpoint === null) return null;
+  if (endpoint === null) {
+    if (HTTP_API_HARNESSES.has(harness)) {
+      return `endpoint is required for ${harness} harness`;
+    }
+    return null;
+  }
   if (!ENDPOINT_ALLOWED_HARNESSES.has(harness)) {
-    return `endpoint is only allowed for ollama, lmstudio, or acp harnesses (got ${harness})`;
+    return `endpoint is only allowed for ollama, lmstudio, acp, openai-compat, or http-media harnesses (got ${harness})`;
   }
   let parsed: URL;
   try {
@@ -54,10 +68,14 @@ export function validateProviderEndpoint(
   if (parsed.search !== "" || parsed.hash !== "") {
     return "endpoint must not contain query parameters or fragments";
   }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  if (HTTP_API_HARNESSES.has(harness) && !isLoopback && parsed.protocol !== "https:") {
+    return `non-loopback endpoint for ${harness} must use https://`;
+  }
   if (allowedHosts !== undefined) {
-    const host = parsed.hostname.toLowerCase();
     const allowSet = new Set(allowedHosts.map((h) => h.toLowerCase()));
-    if (!LOOPBACK_HOSTS.has(host) && !allowSet.has(host)) {
+    if (!isLoopback && !allowSet.has(host)) {
       return `endpoint host '${host}' must be loopback or owner-allowlisted`;
     }
   }
@@ -107,6 +125,8 @@ export const HarnessIdSchema = z.enum([
   "ollama",
   "lmstudio",
   "acp",
+  "openai-compat",
+  "http-media",
 ]);
 export type HarnessId = z.infer<typeof HarnessIdSchema>;
 
@@ -121,6 +141,7 @@ export const ProviderBindingSchema = z
     authMode: ProviderAuthModeSchema,
     vaultRef: VaultRefSchema.nullable().default(null),
     endpoint: z.string().max(512).nullable().default(null),
+    adapter: z.string().regex(PROVIDER_ADAPTER_ID_RE).nullable().optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -133,6 +154,25 @@ export const ProviderBindingSchema = z
         message: "vaultRef must be non-null if and only if authMode is vault_ref",
       });
     }
+    const isHttpMedia = val.harness === "http-media";
+    const hasAdapter = val.adapter != null;
+    if (isHttpMedia !== hasAdapter) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["adapter"],
+        message: isHttpMedia
+          ? "adapter is required for http-media harness"
+          : "adapter is only allowed for http-media harness",
+      });
+    }
+    const isHttpApi = HTTP_API_HARNESSES.has(val.harness);
+    if (isHttpApi && val.authMode === "host_cli_login") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["authMode"],
+        message: `host_cli_login authMode is not allowed for ${val.harness} harness`,
+      });
+    }
     const endpointError = validateProviderEndpoint(val.harness, val.endpoint);
     if (endpointError !== null) {
       ctx.addIssue({
@@ -140,6 +180,36 @@ export const ProviderBindingSchema = z
         path: ["endpoint"],
         message: endpointError,
       });
+      return;
+    }
+    if (isHttpApi && val.endpoint !== null) {
+      const host = new URL(val.endpoint).hostname.toLowerCase();
+      const isLoopback = LOOPBACK_HOSTS.has(host);
+      if (!isLoopback) {
+        if (val.authMode !== "vault_ref") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["authMode"],
+            message: `non-loopback ${val.harness} endpoint requires authMode 'vault_ref'`,
+          });
+        } else if (val.vaultRef !== null && !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["vaultRef"],
+            message: "non-loopback HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
+          });
+        }
+      } else if (
+        val.authMode === "vault_ref" &&
+        val.vaultRef !== null &&
+        !PROVIDER_VAULT_REF_RE.test(val.vaultRef)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["vaultRef"],
+          message: "HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
+        });
+      }
     }
   });
 export type ProviderBinding = z.infer<typeof ProviderBindingSchema>;

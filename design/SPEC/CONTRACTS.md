@@ -1172,9 +1172,28 @@ gates:
 - **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
 - **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다.
 
+### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
+
+- **원격 HTTP 프로바이더 바인딩 및 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema`)에 원격 HTTP 프로바이더 `openai-compat`과 `http-media`를 추가한다. 두 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 워커(`claude | codex`, `C-2`)와 `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
+  - `openai-compat`·`http-media`는 비어 있지 않은 `endpoint`가 필수이며 `authMode: "host_cli_login"`을 금지한다.
+  - `adapter`(`^[a-z0-9][a-z0-9-]{0,62}$`)는 `harness === "http-media"`일 때만 필수이며 그 외 모든 하네스에서는 금지한다.
+- **소유자 허용 호스트 및 OS 키체인 시크릿 결속.** 원격 `endpoint`는 **loopback(`127.0.0.1`, `::1`, `localhost`) 또는 소유자가 `settings.providers.httpEndpointHosts`에 등록한 정확한 소문자 DNS 호스트명(스킴·포트·경로·와일드카드 금지)의 공인 `https://`**만 허용한다. LAN·사설 IP·mDNS(`.local`)·Tailscale(`*.ts.net`)은 허용 목록에 넣어도 제외한다. 비-loopback `openai-compat`·`http-media` 바인딩은 `authMode: "vault_ref"`와 OS 키체인 프로바이더 시크릿을 가리키는 `vault:provider.<slug>.apiKey`(`^vault:provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$`)를 필수로 요구한다. 기존 `SecretKey` enum은 유지하고 `ProviderSecretKey`(`provider.<slug>.apiKey`)·`AnySecretKey` 및 선택 필드 `SecretsStatus.providerKeys`로 확장한다.
+- **봇 누적 예산 상한, 파이프라인 꼬리 제한 및 fail-closed 상한.**
+  - 미디어 외부 효과 비용은 봇 누적 예산 상한(bot-cumulative budget cap) 안에서만 예약·집행한다.
+  - 동기 이미지 생성 스텝은 파이프라인 중간에 허용하되, 큐 기반 비동기 영상 생성 스텝은 파이프라인 꼬리(마지막 스텝)로 제한한다.
+  - 원격 비동기 작업 폴링 실패(`poll failed`)는 자동 완료나 자동 재제출로 전환하지 않고 `uncertain`(사람 승인 전까지 잠금)을 유지한다.
+  - 미디어 다운로드 최대 크기는 **`256 MiB` (`268,435,456` B)**, 비동기 미디어 작업 최대 기한은 **`30분` (`1,800,000` ms)**으로 고정한다.
+
 ---
 
 ## 변경 기록
+
+### 2026-11-26, 설계 변경 (원격 HTTPS API 키 프로바이더·`http-media`·비동기 미디어 실행 경계 소유자 승인 #1–#5)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§26.6`을 신설하고 `P4-BOT-PLATFORM.md` §1.1을 개정해 원격 HTTPS API 키 프로바이더(`openai-compat`, `http-media`, `http-media` 전용 `adapter`), 소유자 허용 호스트(`settings.providers.httpEndpointHosts`, loopback + 공인 HTTPS 전용, LAN·mDNS·Tailscale 제외), OS 키체인 `vault:provider.<slug>.apiKey` 시크릿 결속(`SecretKey` 불변 + `ProviderSecretKey`/`AnySecretKey`), `RouteLane` `"bot_media"`(`RouteSlot` 불변)를 명시했다 | 비코딩 봇이 로컬 CLI·로컬 엔드포인트 외에 원격 OpenAI 호환 API와 HTTP 미디어 프로바이더를 안전하게 호출할 수 있도록 `afScope`·시크릿·송신 경계를 계약으로 고정하기 위함 | Desk `packages/contracts`, `packages/providers`, `apps/server`, `P4-1`, `P4-2`, `P4-5` |
+| 2 | `§26.6`과 `P4-BOT-PLATFORM.md` §1.1에 봇 누적 예산 상한, 큐 기반 비동기 영상 스텝의 파이프라인 꼬리 제한(동기 이미지는 중간 허용), `poll failed`의 `uncertain` 유지(사람 승인 대기), 미디어 다운로드 최대 `256 MiB`(`268,435,456` B), 비동기 작업 최대 기한 `30분`(`1,800,000` ms)을 고정했다 | 유료 원격 미디어 작업의 중복 과금·메모리 폭주·무한 폴링을 막고 `I4`·`I8`·`I9` 불변식을 유지하기 위함 | Desk `packages/contracts/src/bots/media.ts`, `apps/server/src/bots/`, `apps/server/src/security/` |
 
 ### 2026-11-26, 설계 변경 (라우팅·PM `propose_code`·리뷰어 우선순위·macOS pgroup 경계 승인 개정)
 

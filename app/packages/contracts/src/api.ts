@@ -950,9 +950,20 @@ export const SecretKey = z.enum([
 ]);
 export type SecretKey = z.infer<typeof SecretKey>;
 
+export const PROVIDER_SECRET_KEY_RE = /^provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$/;
+
+/** Per-provider API key stored in the OS keychain (`provider.<slug>.apiKey`). */
+export const ProviderSecretKey = z.string().regex(PROVIDER_SECRET_KEY_RE);
+export type ProviderSecretKey = z.infer<typeof ProviderSecretKey>;
+
+/** Union of built-in secret keys and dynamic provider API keys. */
+export const AnySecretKey = z.union([SecretKey, ProviderSecretKey]);
+export type AnySecretKey = z.infer<typeof AnySecretKey>;
+
 export const SecretsStatus = z.object({
   backend: z.enum(["keyring", "memory"]),
   keys: z.array(z.object({ key: SecretKey, set: z.boolean() })),
+  providerKeys: z.array(z.object({ key: ProviderSecretKey, set: z.boolean() })).optional(),
 });
 export type SecretsStatus = z.infer<typeof SecretsStatus>;
 
