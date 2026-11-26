@@ -1581,13 +1581,7 @@ impl DeskApp {
             this.activate_sessions_view(window, cx);
         }));
 
-        let bots_badge = if self.bots_estop {
-            Some((rgb(palette.failed), None))
-        } else if self.bots_count > 0 {
-            Some((rgb(palette.s3), Some(self.bots_count.to_string())))
-        } else {
-            None
-        };
+        let bots_badge = bots_rail_badge(self.bots_estop, self.bots_count, palette);
         let bots_btn = render_rail_nav_button(
             "nav-rail-bots",
             IconName::Bots,
@@ -1600,11 +1594,7 @@ impl DeskApp {
             this.focus_bots(window, cx);
         }));
 
-        let inbox_badge = if inbox_count > 0 {
-            Some((rgb(palette.needs), Some(inbox_count.min(99).to_string())))
-        } else {
-            None
-        };
+        let inbox_badge = inbox_rail_badge(inbox_count, palette);
         let inbox_btn = render_rail_nav_button(
             "nav-rail-inbox",
             IconName::Inbox,
@@ -2253,12 +2243,56 @@ impl DeskApp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct RailNavBadge {
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    border: Option<gpui::Rgba>,
+    text: Option<String>,
+}
+
+fn bots_rail_badge(
+    estop: bool,
+    count: usize,
+    palette: &'static ThemePalette,
+) -> Option<RailNavBadge> {
+    if estop {
+        return Some(RailNavBadge {
+            bg: rgb(palette.failed),
+            fg: rgb(palette.bg),
+            border: None,
+            text: None,
+        });
+    }
+    if count > 0 {
+        return Some(RailNavBadge {
+            bg: rgb(palette.s3),
+            fg: rgb(palette.text_primary),
+            border: Some(rgba(palette.border_strong)),
+            text: Some(count.min(99).to_string()),
+        });
+    }
+    None
+}
+
+fn inbox_rail_badge(count: usize, palette: &'static ThemePalette) -> Option<RailNavBadge> {
+    if count == 0 {
+        return None;
+    }
+    Some(RailNavBadge {
+        bg: rgb(palette.needs),
+        fg: rgb(palette.ember_ink),
+        border: None,
+        text: Some(count.min(99).to_string()),
+    })
+}
+
 fn render_rail_nav_button(
     id: &'static str,
     icon: IconName,
     label: &'static str,
     active: bool,
-    badge: Option<(gpui::Rgba, Option<String>)>,
+    badge: Option<RailNavBadge>,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     let icon_color = if active {
@@ -2322,8 +2356,8 @@ fn render_rail_nav_button(
                 .child(label),
         );
 
-    if let Some((badge_bg, badge_text)) = badge {
-        btn = btn.child(match badge_text {
+    if let Some(badge) = badge {
+        btn = btn.child(match badge.text {
             Some(text) => div()
                 .absolute()
                 .top(px(2.0))
@@ -2332,14 +2366,15 @@ fn render_rail_nav_button(
                 .h(px(14.0))
                 .px(px(3.0))
                 .rounded_full()
-                .bg(badge_bg)
+                .bg(badge.bg)
+                .when_some(badge.border, |d, b| d.border_1().border_color(b))
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family("Menlo")
                 .text_size(px(8.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.brand_tile_bg))
+                .text_color(badge.fg)
                 .child(text),
             None => div()
                 .absolute()
@@ -2347,7 +2382,7 @@ fn render_rail_nav_button(
                 .right(px(5.0))
                 .size(px(7.0))
                 .rounded_full()
-                .bg(badge_bg),
+                .bg(badge.bg),
         });
     }
 
@@ -2780,5 +2815,32 @@ mod tests {
         assert!(should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
+    }
+
+    #[test]
+    fn rail_badges_use_high_contrast_foreground_in_dark_and_light_modes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+
+            assert_eq!(bots_rail_badge(false, 0, palette), None);
+
+            let bots = bots_rail_badge(false, 4, palette).expect("bots count badge");
+            assert_eq!(bots.bg, rgb(palette.s3));
+            assert_eq!(bots.fg, rgb(palette.text_primary));
+            assert_eq!(bots.border, Some(rgba(palette.border_strong)));
+            assert_eq!(bots.text.as_deref(), Some("4"));
+            assert_ne!(bots.fg, bots.bg);
+
+            let estop = bots_rail_badge(true, 4, palette).expect("estop dot");
+            assert_eq!(estop.bg, rgb(palette.failed));
+            assert_eq!(estop.text, None);
+
+            assert_eq!(inbox_rail_badge(0, palette), None);
+            let inbox = inbox_rail_badge(12, palette).expect("inbox badge");
+            assert_eq!(inbox.bg, rgb(palette.needs));
+            assert_eq!(inbox.fg, rgb(palette.ember_ink));
+            assert_eq!(inbox.text.as_deref(), Some("12"));
+            assert_ne!(inbox.fg, inbox.bg);
+        }
     }
 }
