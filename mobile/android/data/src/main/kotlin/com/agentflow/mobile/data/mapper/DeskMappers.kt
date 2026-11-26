@@ -2,6 +2,8 @@ package com.agentflow.mobile.data.mapper
 
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.ApprovalAmount
+import com.agentflow.mobile.core.model.ApprovalSummary
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
@@ -25,6 +27,7 @@ import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.dto.AfStateDto
+import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
@@ -61,6 +64,7 @@ object DeskMappers {
 
     fun mapApproval(dto: BotApprovalDto, matchingCard: NeedsYouCardDto?): BotApprovalItem {
         val actionClass = ActionClass.fromWire(matchingCard?.descriptor?.actionClass ?: dto.actionClass)
+        val summary = (dto.summary ?: matchingCard?.summary)?.let(::mapSummary)
         return BotApprovalItem(
             approvalId = dto.approvalId,
             botId = dto.botId,
@@ -68,20 +72,34 @@ object DeskMappers {
             runId = dto.runId,
             actionId = dto.actionId,
             descriptor = ActionDescriptor(
-                toolName = matchingCard?.descriptor?.tool?.ifBlank { dto.actionId } ?: dto.actionId,
+                toolName = firstNonBlank(summary?.tool, matchingCard?.descriptor?.tool, dto.actionId),
                 actionClass = actionClass,
-                target = matchingCard?.descriptor?.target?.ifBlank { dto.runId } ?: dto.runId,
+                target = firstNonBlank(summary?.target, matchingCard?.descriptor?.target, dto.runId),
                 payloadSha256 = dto.payloadSha256.ifBlank { matchingCard?.payloadSha256.orEmpty() },
                 policyEpoch = dto.policyEpoch,
                 reversible = dto.reversible,
                 tainted = dto.tainted,
             ),
             botProseNote = "",
-            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: 0L,
+            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: summary?.createdAtEpochMs ?: 0L,
             expiresAtEpochMs = dto.expiresAtMs,
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
+            summary = summary,
         )
     }
+
+    fun mapSummary(dto: ApprovalSummaryDto): ApprovalSummary = ApprovalSummary(
+        tool = dto.tool?.takeIf { it.isNotBlank() },
+        target = dto.target?.takeIf { it.isNotBlank() },
+        amount = dto.amount?.takeIf { it.display.isNotBlank() }?.let { ApprovalAmount(it.minor, it.currency, it.display) },
+        actionClass = ActionClass.fromWire(dto.actionClass),
+        sha256 = dto.sha256,
+        epoch = dto.epoch,
+        botName = dto.botName,
+        createdAtEpochMs = dto.createdAt,
+    )
+
+    private fun firstNonBlank(vararg values: String?): String = values.firstOrNull { !it.isNullOrBlank() }.orEmpty()
 
     fun mapCardState(raw: String): CardState = when (raw.trim().uppercase()) {
         "QUEUED" -> CardState.QUEUED
@@ -128,10 +146,11 @@ object DeskMappers {
                 ""
             }
             val ttl = if (item.expiresAtEpochMs > 0) "TTL ${remainingMin}분" else "TTL 없음"
+            val amount = item.summary?.amount?.display?.let { "$it · " }.orEmpty()
             cards += BoardCard(
                 id = "approval:${item.approvalId}",
                 title = "${item.descriptor.toolName} → ${item.descriptor.target}",
-                meta = "$ttl$biometric$waited",
+                meta = "$amount$ttl$biometric$waited",
                 cardState = CardState.NEEDS_YOU,
                 waitingKind = WaitingKind.HUMAN,
                 kindTag = "approval",

@@ -76,6 +76,7 @@ object BriefingReducer {
 sealed interface FormSubmitState {
     data object Idle : FormSubmitState
     data object Submitting : FormSubmitState
-    data class Accepted(val runId: String?) : FormSubmitState
+    /** The host created this pending approval from the form; it is decided in the normal approval path. */
+    data class Accepted(val approvalId: String) : FormSubmitState
     data class Failed(val message: String) : FormSubmitState
 }

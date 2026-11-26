@@ -86,6 +86,9 @@ data class PairingActions(
     val onUpdateManualToken: (String) -> Unit,
     val onSubmitManual: () -> Unit,
     val onClose: () -> Unit,
+    val onLoadDevices: () -> Unit,
+    val onRevokeCurrentDevice: () -> Unit,
+    val onRegisterBiometric: () -> Unit,
 )
 
 private val ScopeBlocked = listOf(
@@ -111,9 +114,14 @@ fun StepHeader(step: PairingStep, title: String, subtitle: String? = null) {
 fun PairingScreen(
     state: ConnectionUiState,
     actions: PairingActions,
+    devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
+    nowMs: Long,
     modifier: Modifier = Modifier,
 ) {
     val pending = state.pendingPairingConfirmation
+    androidx.compose.runtime.LaunchedEffect(state.pairingStep) {
+        if (state.pairingStep == PairingStep.DONE || state.pairingStep == PairingStep.PERMISSIONS) actions.onLoadDevices()
+    }
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = actions.onClose, label = if (state.pairingStep == PairingStep.DONE) "닫기" else "뒤로") }
         when (state.pairingStep) {
@@ -157,12 +165,12 @@ fun PairingScreen(
 
             PairingStep.PERMISSIONS -> {
                 item { StepHeader(state.pairingStep, "권한 등록") }
-                item { PermissionsStep(actions) }
+                item { PermissionsStep(actions, devices) }
             }
 
             PairingStep.DONE -> {
-                item { PairedHeader(state.activeProfile) }
-                item { DeviceList(state) }
+                item { PairedHeader(state.activeProfile, devices) }
+                item { DevicesSection(devices, nowMs, actions.onLoadDevices, actions.onRevokeCurrentDevice) }
                 item { PrimaryActionButton("보드로", actions.onClose, Modifier.fillMaxWidth()) }
             }
 
@@ -316,7 +324,10 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
             KeyValueRow("호스트", hostOf(payload))
             KeyValueRow("네트워크", networkLabel(payload))
             (preview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
-            (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("af", "v${it.removePrefix("v")}") }
+            if (preview != null) {
+                KeyValueRow("af", preview.afVersion?.let { "v${it.removePrefix("v")}" } ?: "호스트가 알려 주지 않음")
+            }
+            (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("서버", "v${it.removePrefix("v")}") }
         }
         NoticeBox(
             "내 Tailnet이 맞는지 확인하세요",
@@ -408,17 +419,21 @@ fun ScopeCards(scope: String) {
 }
 
 @Composable
-private fun PermissionsStep(actions: PairingActions) {
+private fun PermissionsStep(
+    actions: PairingActions,
+    devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
+) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
-    var biometricReady by remember { mutableStateOf(BiometricAuthGate.isStrongAvailable(context)) }
+    var strongAvailable by remember { mutableStateOf(BiometricAuthGate.isStrongAvailable(context)) }
+    val keyRegistered = (devices as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered
     var notificationsAsked by rememberSaveable { mutableStateOf(false) }
     val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notificationsAsked = true }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // Coming back from the system enrollment screen re-checks the biometric.
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) biometricReady = BiometricAuthGate.isStrongAvailable(context)
+            if (event == Lifecycle.Event.ON_RESUME) strongAvailable = BiometricAuthGate.isStrongAvailable(context)
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -438,8 +453,12 @@ private fun PermissionsStep(actions: PairingActions) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )
-            if (biometricReady) {
+            if (keyRegistered == true) {
                 StatusPill("등록됨", tokens.done)
+            } else if (keyRegistered == null) {
+                StatusPill("확인 중", tokens.fg3)
+            } else if (strongAvailable) {
+                PrimaryActionButton("지문 인증 등록", actions.onRegisterBiometric, icon = DsIcons.Fingerprint)
             } else {
                 PrimaryActionButton(
                     "지문 인증 등록",
@@ -507,13 +526,21 @@ private fun PermissionsStep(actions: PairingActions) {
 }
 
 @Composable
-private fun PairedHeader(host: HostProfile?) {
+private fun PairedHeader(
+    host: HostProfile?,
+    devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
+) {
     val tokens = AgentFlowTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         StatusPill("연결됨", tokens.done)
         ScreenTitle(host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다")
         host?.let {
-            val biometric = if (BiometricAuthGate.isStrongAvailable(LocalContext.current)) " · 지문 인증 등록됨" else " · 지문 인증 미등록"
+            val registered = (devices as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered
+            val biometric = when (registered) {
+                true -> " · 지문 인증 등록됨"
+                false -> " · 지문 인증 미등록"
+                null -> ""
+            }
             Text("권한 ${it.scope}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         }
     }
@@ -521,37 +548,6 @@ private fun PairedHeader(host: HostProfile?) {
 
 private fun hostLabel(host: HostProfile): String =
     host.baseUrl.substringAfter("://").substringBefore(":").substringBefore(".").ifBlank { host.displayName }
-
-@Composable
-fun DeviceList(state: ConnectionUiState) {
-    val tokens = AgentFlowTokens.colors
-    val host = state.activeProfile
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionLabel("이 데스크톱에 연결된 기기")
-        if (host == null) {
-            NoticeBox("연결된 호스트가 없습니다", "")
-        } else {
-            DsCard {
-                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column {
-                        Text("이 기기 · ${Build.MODEL}", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "방금 · ${host.scope}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.fg3,
-                        )
-                    }
-                    StatusPill("현재", tokens.done)
-                }
-            }
-        }
-        Text(
-            "기기 해제는 데스크톱에서도 할 수 있습니다. 다른 기기 목록은 모바일 권한으로 읽을 수 없어 데스크톱에서 봅니다.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.fg3,
-        )
-    }
-}
 
 @Composable
 private fun FailureReasons(active: PairingFailureReason, detail: String) {

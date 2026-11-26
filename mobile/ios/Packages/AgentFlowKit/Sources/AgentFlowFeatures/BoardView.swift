@@ -168,6 +168,11 @@ public struct BoardView: View {
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
                             .multilineTextAlignment(.leading)
+                        if let amount = card.summary?.amount {
+                            Text(amount.display)
+                                .font(AgentFlowFont.mono.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                        }
                         let meta = card.metaLine(now: Date())
                         if !meta.isEmpty {
                             Text(meta)
@@ -177,7 +182,7 @@ public struct BoardView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    KindTag("af")
+                    KindTag(card.summary?.actionClass.rawValue ?? "af")
                 }
                 HStack(spacing: 6) {
                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)

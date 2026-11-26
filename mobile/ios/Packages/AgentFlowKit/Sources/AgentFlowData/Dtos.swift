@@ -30,6 +30,8 @@ public struct PairExchangeRequestDTO: Encodable, Sendable {
     public let code: String
     public let deviceLabel: String
     public let env: String
+    /// Base64 X.509 SPKI of this phone's biometric key; omitted when no key exists yet.
+    public let biometricPublicKey: String?
 }
 
 public struct PairExchangeResponseDTO: Decodable, Sendable {
@@ -88,6 +90,23 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
     public let reviewReceipt: ReviewReceiptDTO?
 }
 
+public struct ApprovalSummaryDTO: Decodable, Sendable {
+    public struct AmountDTO: Decodable, Sendable {
+        public let minor: Int
+        public let currency: String
+        public let display: String
+    }
+
+    public let tool: String?
+    public let target: String?
+    public let amount: AmountDTO?
+    public let actionClass: String?
+    public let sha256: String?
+    public let epoch: Int?
+    public let botName: String?
+    public let createdAt: FlexibleTimestamp?
+}
+
 public struct ApprovalsListResponseDTO: Decodable, Sendable {
     public struct ApprovalItemDTO: Decodable, Sendable {
         public let approvalId: String
@@ -107,6 +126,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let policyEpoch: Int?
         public let createdAt: FlexibleTimestamp?
         public let expiresAt: FlexibleTimestamp?
+        public let summary: ApprovalSummaryDTO?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -118,6 +138,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let cardId: String
         public let approvalId: String
         public let descriptor: DescriptorDTO?
+        public let summary: ApprovalSummaryDTO?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -156,6 +177,91 @@ public struct IssueTicketResponseDTO: Decodable, Sendable {
 public struct DispatchTicketRequestDTO: Encodable, Sendable {
     public let kind: String
     public let ticket: JsonValue
+    /// Owner's denial note; the server only honours it for a `deny` ticket.
+    public let reason: String?
+    public let biometricChallengeId: String?
+    /// Base64 DER ECDSA signature over the challenge's `signingPayload`, made by the hardware key.
+    public let biometricSignature: String?
+
+    public init(
+        kind: String,
+        ticket: JsonValue,
+        reason: String? = nil,
+        biometricChallengeId: String? = nil,
+        biometricSignature: String? = nil
+    ) {
+        self.kind = kind
+        self.ticket = ticket
+        self.reason = reason
+        self.biometricChallengeId = biometricChallengeId
+        self.biometricSignature = biometricSignature
+    }
+}
+
+public struct BiometricChallengeRequestDTO: Encodable, Sendable {
+    public let ticketId: String
+}
+
+public struct BiometricChallengeResponseDTO: Decodable, Sendable {
+    public let biometricChallengeId: String
+    public let signingPayload: String
+}
+
+/// The 200 body of biometric-key registration; its content is not used.
+public struct BiometricKeyResponseDTO: Decodable, Sendable {}
+
+public struct BiometricKeyRequestDTO: Encodable, Sendable {
+    public let publicKey: String
+}
+
+public struct GenUiSubmitRequestDTO: Encodable, Sendable {
+    public let values: [String: String]
+}
+
+public struct GenUiSubmitResponseDTO: Decodable, Sendable {
+    public let blockId: String
+    public let approvalId: String
+    public let cardId: String?
+}
+
+public struct MobileDevicesDTO: Decodable, Sendable {
+    public struct Device: Decodable, Sendable {
+        public let id: String
+        public let label: String
+        public let scope: String?
+        public let lastSeenAt: FlexibleTimestamp?
+        public let isCurrent: Bool
+        public let biometricKeyRegistered: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case id, label, scope, biometricKeyRegistered
+            case lastSeenAt = "last_seen_at"
+            case isCurrent = "is_current"
+        }
+    }
+
+    public struct Push: Decodable, Sendable {
+        public let apns: Bool
+        public let fcm: Bool
+    }
+
+    public let devices: [Device]
+    public let push: Push?
+}
+
+public struct PushTokenRequestDTO: Encodable, Sendable {
+    public let platform: String
+    public let token: String
+}
+
+public struct PushTokenResponseDTO: Decodable, Sendable {
+    public let registered: Bool
+}
+
+public struct HostEnvironmentDTO: Decodable, Sendable {
+    public let environmentId: String?
+    public let serverVersion: String?
+    public let afVersion: String?
 }
 
 public struct DispatchTicketResponseDTO: Decodable, Sendable {
@@ -166,6 +272,8 @@ public struct DispatchTicketResponseDTO: Decodable, Sendable {
     public let approvalId: String?
     public let action: String?
     public let domainEffect: String?
+    /// True when the denial note was stored as a rework instruction for the bot run.
+    public let reworkInstructionRecorded: Bool?
 }
 
 public struct InboxItemDTO: Decodable, Sendable {
@@ -243,6 +351,8 @@ public struct EstopEngageRequestDTO: Encodable, Sendable {
 public struct EstopReleaseRequestDTO: Encodable, Sendable {
     public let active: Bool
     public let reason: String?
+    public let biometricChallengeId: String
+    public let biometricSignature: String
 }
 
 public struct SnapshotResponseDTO: Decodable, Sendable {
@@ -298,15 +408,34 @@ enum DtoMapper {
             actionId: dto.actionId ?? dto.approvalId,
             actionClass: actionClass,
             title: dto.title ?? "Approve \(actionClass.rawValue)",
-            authorityTool: dto.tool ?? card?.descriptor?.tool ?? actionClass.rawValue,
-            authorityTarget: dto.target ?? card?.descriptor?.target ?? dto.runId,
+            authorityTool: dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue,
+            authorityTarget: dto.target ?? dto.summary?.target ?? card?.descriptor?.target ?? card?.summary?.target ?? dto.runId,
             payloadSha256: dto.payloadSha256 ?? "unverified",
             botExplanation: dto.explanation ?? "Pending human review.",
             reversible: dto.reversible ?? false,
             tainted: dto.tainted ?? false,
             policyEpoch: dto.policyEpoch ?? 1,
             createdAt: createdAt,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            summary: mapSummary(dto.summary ?? card?.summary)
+        )
+    }
+
+    /// A summary the server sent incompletely is dropped, not completed with guesses.
+    static func mapSummary(_ dto: ApprovalSummaryDTO?) -> ApprovalSummary? {
+        guard let dto,
+              let rawClass = dto.actionClass, let actionClass = ActionClass(rawValue: rawClass),
+              let sha = dto.sha256, let epoch = dto.epoch,
+              let botName = dto.botName, let createdAt = dto.createdAt?.date else { return nil }
+        return ApprovalSummary(
+            tool: dto.tool,
+            target: dto.target,
+            amount: dto.amount.map { ApprovalAmount(minor: $0.minor, currency: $0.currency, display: $0.display) },
+            actionClass: actionClass,
+            sha256: sha,
+            epoch: epoch,
+            botName: botName,
+            createdAt: createdAt
         )
     }
 

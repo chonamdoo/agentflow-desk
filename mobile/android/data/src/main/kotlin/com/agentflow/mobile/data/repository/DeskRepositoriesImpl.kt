@@ -10,12 +10,15 @@ import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
-import com.agentflow.mobile.core.network.dto.ApiErrorEnvelopeDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.ApprovalRepository
+import com.agentflow.mobile.domain.repository.BiometricChallenge
+import com.agentflow.mobile.domain.repository.BiometricSignRequest
+import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
@@ -26,7 +29,6 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.serialization.json.Json
 
 @Singleton
 class DeskSnapshotRepositoryImpl @Inject constructor(
@@ -86,6 +88,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
 class ApprovalRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
+    private val signer: BiometricSigner,
 ) : ApprovalRepository {
 
     override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
@@ -121,12 +124,11 @@ class ApprovalRepositoryImpl @Inject constructor(
                     action = action,
                     payloadSha256 = normalizedDigest,
                     policyEpoch = decision.policyEpoch,
-                    biometricVerified = decision.biometricVerified,
                 ),
             )
             val signedTicket = issueResponse.body()?.ticket
             if (!issueResponse.isSuccessful || signedTicket == null) {
-                val errorDetail = parseErrorDetail(issueResponse.errorBody()?.string())
+                val errorDetail = parseApiError(issueResponse.errorBody()?.string())
                 return@runCatching mapFailureOutcome(
                     approvalId = decision.approvalId,
                     httpCode = issueResponse.code(),
@@ -135,10 +137,42 @@ class ApprovalRepositoryImpl @Inject constructor(
                 )
             }
 
+            // Financial and destructive approvals count only with a signature, made by the biometric-bound key,
+            // over the host's single-use challenge for this ticket. A cancelled prompt sends nothing.
+            var challengeId: String? = null
+            var signature: String? = null
+            if (action == "approve" && decision.needsBiometricChallenge) {
+                val challengeResponse = apiService.requestBiometricChallenge(BiometricChallengeRequestDto(signedTicket.ticketId))
+                val challenge = challengeResponse.body()?.takeIf { challengeResponse.isSuccessful && it.biometricChallengeId.isNotBlank() }
+                if (challenge == null) {
+                    return@runCatching mapFailureOutcome(
+                        approvalId = decision.approvalId,
+                        httpCode = challengeResponse.code(),
+                        stageLabel = "생체 인증 확인 요청",
+                        errorDetail = parseApiError(challengeResponse.errorBody()?.string()),
+                    )
+                }
+                if (challenge.signingPayload.isBlank()) {
+                    return@runCatching refused(decision.approvalId, "거부 — 서버가 서명할 내용을 보내지 않아 승인을 보내지 않았습니다")
+                }
+                signature = signer.sign(BiometricSignRequest("지문 인증", decision.biometricPrompt, challenge.signingPayload))
+                    .getOrElse {
+                        return@runCatching refused(
+                            decision.approvalId,
+                            "거부 — ${it.message ?: "지문 인증을 마치지 못했습니다"} · 승인을 보내지 않았습니다",
+                        )
+                    }
+                challengeId = challenge.biometricChallengeId
+            }
+            val reason = decision.rejectionReason?.trim()?.takeIf { action == "deny" && it.isNotEmpty() }?.take(MAX_REASON_CHARS)
+
             val dispatchResponse = apiService.dispatchBotTicket(
                 SignedTicketDispatchRequestDto(
                     kind = "ticket",
                     ticket = signedTicket,
+                    reason = reason,
+                    biometricChallengeId = challengeId,
+                    biometricSignature = signature,
                 ),
             )
             if (dispatchResponse.isSuccessful) {
@@ -147,10 +181,10 @@ class ApprovalRepositoryImpl @Inject constructor(
                     accepted = true,
                     exitCode = AfExitCode.OK,
                     awaitingSnapshot = true,
-                    detail = "접수됨 · 다음 스냅샷 대기",
+                    detail = acceptedDetail(reason, dispatchResponse.body()?.reworkInstructionRecorded == true),
                 )
             } else {
-                val errorDetail = parseErrorDetail(dispatchResponse.errorBody()?.string())
+                val errorDetail = parseApiError(dispatchResponse.errorBody()?.string())
                 mapFailureOutcome(
                     approvalId = decision.approvalId,
                     httpCode = dispatchResponse.code(),
@@ -161,9 +195,19 @@ class ApprovalRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun parseErrorDetail(rawBody: String?): ApiErrorDetailDto? {
-        if (rawBody.isNullOrBlank()) return null
-        return runCatching { errorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody).error }.getOrNull()
+    private fun refused(approvalId: String, detail: String) = ApprovalOutcome(
+        approvalId = approvalId,
+        accepted = false,
+        exitCode = AfExitCode.REFUSED,
+        awaitingSnapshot = false,
+        detail = detail,
+    )
+
+    /** A deny reason is reported as delivered only when the host says it stored it as a rework instruction. */
+    private fun acceptedDetail(reason: String?, reworkRecorded: Boolean): String = when {
+        reason == null -> "접수됨 · 다음 스냅샷 대기"
+        reworkRecorded -> "접수됨 · 거절 이유를 재작업 지시로 전달했습니다 · 다음 스냅샷 대기"
+        else -> "접수됨 · 거절 이유는 전달되지 않았습니다 (이어갈 run 없음) · 다음 스냅샷 대기"
     }
 
     private fun mapFailureOutcome(
@@ -178,6 +222,10 @@ class ApprovalRepositoryImpl @Inject constructor(
             val detail = when (code) {
                 "biometric_verification_required" ->
                     "거부 (생체 인증 필요 · biometric_verification_required) — 생체 인증 완료 후 다시 시도하세요"
+                "biometric_key_missing" ->
+                    "거부 (기기 키 미등록 · biometric_key_missing) — 설정에서 지문 인증을 등록하세요"
+                "biometric_required" ->
+                    "거부 (서명 확인 실패 · biometric_required) — 지문 인증을 다시 한 뒤 시도하세요"
                 "mobile_readonly", "mobile_scope_denied" ->
                     "거부 (읽기 전용 모바일 세션 · $code) — 승인 권한이 있는 모바일 세션이 필요합니다"
                 "desktop_owner_required" ->
@@ -215,7 +263,7 @@ class ApprovalRepositoryImpl @Inject constructor(
 
     companion object {
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
-        private val errorJson = Json { ignoreUnknownKeys = true }
+        private const val MAX_REASON_CHARS = 2000
     }
 }
 
@@ -255,23 +303,60 @@ class EstopRepositoryImpl @Inject constructor(
     private val apiService: AgentFlowApiService,
 ) : EstopRepository {
 
-    override suspend fun setGlobalHalt(active: Boolean, reason: String): Result<EstopState> {
+    override suspend fun engage(reason: String): Result<EstopState> = runCatching {
+        requireHost()
+        val response = apiService.setBotEstop(EstopRequestDto(active = true, reason = reason))
+        val body = response.body()
+        if (response.isSuccessful && body != null) {
+            EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
+        } else {
+            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 요청 실패"))
+        }
+    }
+
+    override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runCatching {
+        requireHost()
+        val response = apiService.requestEstopReleaseChallenge()
+        val body = response.body()?.takeIf { response.isSuccessful && it.biometricChallengeId.isNotBlank() }
+        body?.let { BiometricChallenge(it.biometricChallengeId, it.signingPayload) } ?: throw IllegalStateException(
+            estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 해제 확인을 받지 못했습니다"),
+        )
+    }
+
+    override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> = runCatching {
+        requireHost()
+        val response = apiService.setBotEstop(
+            EstopRequestDto(
+                active = false,
+                reason = reason,
+                biometricChallengeId = challengeId,
+                biometricSignature = signature,
+            ),
+        )
+        val body = response.body()
+        if (response.isSuccessful && body != null) {
+            // The host's answer is the only proof: it reports estop=false once it actually released.
+            EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
+        } else {
+            throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 정지 해제 요청 실패"))
+        }
+    }
+
+    private fun requireHost() {
         if (hostRepository.activeProfile.value == null) {
-            return Result.failure(IllegalStateException("연결된 Desk 호스트가 없어 전체 정지 상태를 변경할 수 없습니다"))
+            throw IllegalStateException("연결된 Desk 호스트가 없어 전체 정지 상태를 변경할 수 없습니다")
         }
-        return runCatching {
-            val response = apiService.setBotEstop(EstopRequestDto(active = active, reason = reason))
-            val body = response.body()
-            if (response.isSuccessful && body != null) {
-                EstopState(
-                    active = body.estop,
-                    updatedAtEpochMs = System.currentTimeMillis(),
-                )
-            } else if (response.code() == 403) {
-                throw IllegalStateException("거부 — 전체 정지 해제는 데스크톱 소유자 권한이 필요합니다 (HTTP 403)")
-            } else {
-                throw IllegalStateException("전체 정지 요청 실패 (HTTP ${response.code()})")
-            }
-        }
+    }
+
+    private fun estopFailure(httpCode: Int, code: String?, fallback: String): String = when (code) {
+        "estop_not_active" -> "전체 정지가 이미 해제돼 있습니다 ($code)"
+        "release_challenge_mobile_only" -> "거부 — 해제는 페어링된 모바일 기기에서만 할 수 있습니다 ($code)"
+        "biometric_verification_required", "biometric_required" -> "거부 — 서명이 확인되지 않아 정지를 유지합니다 ($code)"
+        "biometric_key_missing" -> "거부 — 이 기기에 지문 인증 키가 등록돼 있지 않습니다. 설정에서 등록하세요 ($code)"
+        "release_challenge_required" -> "거부 — 서버가 준 해제 확인이 없어 정지를 유지합니다 ($code)"
+        "release_challenge_invalid" -> "거부 — 해제 확인이 만료됐거나 이미 쓰였습니다. 처음부터 다시 하세요 ($code)"
+        "desktop_owner_required" -> "거부 — 전체 정지 해제는 데스크톱 소유자 권한이 필요합니다 ($code)"
+        "mobile_readonly", "mobile_scope_denied" -> "거부 (읽기 전용 모바일 세션 · $code)"
+        else -> if (httpCode == 403) "거부 ($fallback · HTTP 403)" else "$fallback (HTTP $httpCode)"
     }
 }

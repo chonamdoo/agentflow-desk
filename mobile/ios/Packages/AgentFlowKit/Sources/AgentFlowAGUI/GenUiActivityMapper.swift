@@ -3,17 +3,23 @@ import Foundation
 
 /// Maps an AG-UI activity (`activityType == "genui"`) to a bot-drawn block. Anything the gate
 /// does not allow still maps here; the design-system view turns it into plain text.
+///
+/// The server sends `messageId = "genui:<blockId>"` and the validated block as `content`, with
+/// its own `blockId` and `status` (`open` or `submitted`). The block id is the one the submit
+/// route takes.
 public enum GenUiActivityMapper {
     public static let activityType = "genui"
 
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
-        guard item.activityType == activityType else { return nil }
+        guard item.activityType.lowercased() == activityType else { return nil }
         let c = item.content
         let kind = string(c["kind"]) ?? ""
         guard !kind.isEmpty else { return nil }
         let title = string(c["title"]) ?? ""
+        let prefix = "\(activityType):"
+        let blockId = string(c["blockId"]) ?? (item.id.hasPrefix(prefix) ? String(item.id.dropFirst(prefix.count)) : item.id)
         return GenUiBlock(
-            id: item.id,
+            id: blockId,
             rawKind: kind,
             agentName: agentName,
             title: title,
@@ -21,7 +27,7 @@ public enum GenUiActivityMapper {
             submitLabel: string(c["submitLabel"]),
             fields: objects(c["fields"]).compactMap { o in
                 guard let id = string(o["id"]), let label = string(o["label"]) else { return nil }
-                return GenUiField(id: id, label: label, value: string(o["value"]) ?? "", placeholder: string(o["placeholder"]) ?? "")
+                return GenUiField(id: id, label: label, value: string(o["value"]) ?? "", placeholder: string(o["placeholder"]) ?? "", isRequired: bool(o["required"]))
             },
             options: objects(c["options"]).compactMap { o in
                 guard let id = string(o["id"]), let t = string(o["title"]) else { return nil }
@@ -33,7 +39,8 @@ public enum GenUiActivityMapper {
             },
             columns: strings(c["columns"]),
             rows: array(c["rows"]).map { strings($0) },
-            plainTextFallback: string(c["fallback"]) ?? title
+            plainTextFallback: string(c["fallback"]) ?? title,
+            isSubmitted: string(c["status"]) == "submitted"
         )
     }
 

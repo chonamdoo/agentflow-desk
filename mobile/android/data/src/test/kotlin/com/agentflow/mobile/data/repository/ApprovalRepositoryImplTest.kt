@@ -10,8 +10,6 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
-import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
-import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
@@ -30,6 +28,8 @@ import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -54,6 +54,8 @@ import org.junit.Test
 import retrofit2.Response
 
 class ApprovalRepositoryImplTest {
+
+    private val signer = FakeSigner()
 
     private val validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -110,12 +112,11 @@ class ApprovalRepositoryImplTest {
             }
         }
 
-        val repo = ApprovalRepositoryImpl(activeHostRepo(), fakeApi)
+        val repo = ApprovalRepositoryImpl(activeHostRepo(), fakeApi, FakeSigner())
         val outcome = repo.resolveApproval(
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
-                biometricVerified = true,
                 cardId = "apr:appr-1",
                 payloadSha256 = validSha,
                 policyEpoch = 3,
@@ -128,9 +129,8 @@ class ApprovalRepositoryImplTest {
         assertEquals("appr-1", issuedRequest?.approvalId)
         assertEquals(validSha, issuedRequest?.payloadSha256)
         assertEquals(3, issuedRequest?.policyEpoch)
-        assertEquals(true, issuedRequest?.biometricVerified)
         val wireJson = NetworkModule.provideJson().encodeToString(requireNotNull(issuedRequest))
-        assertTrue(wireJson.contains("\"biometricVerified\":true"))
+        assertFalse(wireJson.contains("biometric"))
         assertEquals("ticket", dispatchedRequest?.kind)
         assertEquals(signedTicket, dispatchedRequest?.ticket)
     }
@@ -152,13 +152,12 @@ class ApprovalRepositoryImplTest {
             }
         }
 
-        val repo = ApprovalRepositoryImpl(activeHostRepo(), fakeApi)
+        val repo = ApprovalRepositoryImpl(activeHostRepo(), fakeApi, FakeSigner())
 
         val invalidDigestOutcome = repo.resolveApproval(
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
-                biometricVerified = true,
                 payloadSha256 = "not-a-sha",
                 policyEpoch = 1,
             ),
@@ -172,14 +171,12 @@ class ApprovalRepositoryImplTest {
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
-                biometricVerified = false,
                 payloadSha256 = validSha,
                 policyEpoch = 2,
             ),
         ).getOrThrow()
         assertFalse(missingBioOutcome.accepted)
         assertEquals(AfExitCode.REFUSED, missingBioOutcome.exitCode)
-        assertEquals(false, lastRequest?.biometricVerified)
         assertTrue(missingBioOutcome.detail.contains("biometric_verification_required"))
         assertFalse(dispatchCalled)
 
@@ -188,7 +185,6 @@ class ApprovalRepositoryImplTest {
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
-                biometricVerified = true,
                 payloadSha256 = validSha,
                 policyEpoch = 2,
             ),
@@ -203,7 +199,6 @@ class ApprovalRepositoryImplTest {
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.REJECT,
-                biometricVerified = true,
                 payloadSha256 = validSha,
                 policyEpoch = 2,
             ),
@@ -214,36 +209,200 @@ class ApprovalRepositoryImplTest {
         assertFalse(dispatchCalled)
     }
 
-    private open class StubApiService : AgentFlowApiService {
-        override suspend fun getAuthStatus(): Response<AuthStatusDto> = Response.success(AuthStatusDto())
-        override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
-        override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())
-        override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
-        override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> = Response.success(BotApprovalsResponseDto())
-        override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
-            Response.success(IssueBotTicketResponseDto(ticket = null))
-        override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
-            Response.success(TicketDispatchResponseDto(dispatched = false))
-        override suspend fun setBotEstop(request: EstopRequestDto): Response<EstopResponseDto> =
-            Response.success(EstopResponseDto())
-        override suspend fun resolveInboxItem(id: String, request: ResolveInboxRequestDto): Response<Unit> =
-            Response.success(Unit)
-        override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
-            Response.success(AfOperationResponseDto())
-        // The approval path never touches these endpoints; fail loudly if it ever starts to.
-        override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
-        override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
-        override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
-        override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
-        override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
-        override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
-        override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
-        override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()
-        override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()
-        override suspend fun getIncidents(): Response<IncidentsOverviewDto> = unused()
-        override suspend fun signOut(): Response<SignOutResponseDto> = unused()
-        override suspend fun sendBotPrompt(botId: String, request: BotRunPromptRequestDto): Response<BotRunPromptResponseDto> = unused()
+    private fun signedTicket() = SignedActionTicketDto(
+        ticketId = "tkt_12345678",
+        cardId = "apr:appr-1",
+        approvalId = "appr-1",
+        action = "approve",
+        payloadSha256 = validSha,
+        botId = "bot-1",
+        policyEpoch = 3,
+        channel = "mobile",
+        deviceBinding = "dev-1",
+        exp = 1_800_000_000_000L,
+        nonce = "0123456789abcdef0123456789abcdef",
+        mac = validSha,
+    )
 
-        private fun <T> unused(): T = throw UnsupportedOperationException("not used by approval tests")
+    @Test
+    fun financialApproveRequestsChallengeForTheIssuedTicketAndSendsItWithDispatch() = runTest {
+        val calls = mutableListOf<String>()
+        var challengeTicketId: String? = null
+        var dispatched: SignedTicketDispatchRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> {
+                calls += "issue"
+                return Response.success(IssueBotTicketResponseDto(ticket = signedTicket()))
+            }
+
+            override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> {
+                calls += "challenge"
+                challengeTicketId = request.ticketId
+                return Response.success(BiometricChallengeResponseDto("tbc_abcdef123456", "2026-11-26T00:01:00Z", "agentflow-bio-v1\ntbc_abcdef123456\nticket:tkt_12345678\n" + validSha))
+            }
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                calls += "dispatch"
+                dispatched = request
+                return Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+            }
+        }
+        val outcome = ApprovalRepositoryImpl(activeHostRepo(), api, signer).resolveApproval(
+            ApprovalDecision(
+                approvalId = "appr-1", scope = ApprovalScopeChoice.ONCE, biometricPrompt = "appr-1 지문",
+                cardId = "apr:appr-1", payloadSha256 = validSha, policyEpoch = 3, needsBiometricChallenge = true,
+            ),
+        ).getOrThrow()
+
+        assertTrue(outcome.accepted)
+        assertEquals(listOf("issue", "challenge", "dispatch"), calls)
+        assertEquals("tkt_12345678", challengeTicketId)
+        assertEquals("tbc_abcdef123456", dispatched?.biometricChallengeId)
+        assertEquals("c2ln", dispatched?.biometricSignature)
+        assertEquals(listOf("agentflow-bio-v1\ntbc_abcdef123456\nticket:tkt_12345678\n" + validSha), signer.payloads)
+        assertEquals("appr-1 지문", signer.subtitles.single())
+        val wire = NetworkModule.provideJson().encodeToString(requireNotNull(dispatched))
+        assertTrue(wire.contains("\"biometricChallengeId\":\"tbc_abcdef123456\""))
+        assertFalse(wire.contains("reason"))
+    }
+
+    @Test
+    fun challengeFailureStopsBeforeDispatchAndIsNotReportedAsAccepted() = runTest {
+        var dispatchCalled = false
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(IssueBotTicketResponseDto(ticket = signedTicket()))
+
+            override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> =
+                Response.error(409, """{"error":{"code":"biometric_challenge_mobile_only","message":"x"}}""".toResponseBody())
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatchCalled = true
+                return Response.success(TicketDispatchResponseDto(dispatched = true))
+            }
+        }
+        val outcome = ApprovalRepositoryImpl(activeHostRepo(), api, signer).resolveApproval(
+            ApprovalDecision(
+                approvalId = "appr-1", scope = ApprovalScopeChoice.ONCE,
+                payloadSha256 = validSha, policyEpoch = 3, needsBiometricChallenge = true,
+            ),
+        ).getOrThrow()
+        assertFalse(outcome.accepted)
+        assertEquals(AfExitCode.REFUSED, outcome.exitCode)
+        assertTrue(outcome.detail.contains("biometric_challenge_mobile_only"))
+        assertFalse(dispatchCalled)
+    }
+
+    @Test
+    fun approvalWithoutBiometricClassSkipsTheChallenge() = runTest {
+        var challengeCalled = false
+        var dispatched: SignedTicketDispatchRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(IssueBotTicketResponseDto(ticket = signedTicket()))
+
+            override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> {
+                challengeCalled = true
+                return Response.success(BiometricChallengeResponseDto("tbc_x", "", "p"))
+            }
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatched = request
+                return Response.success(TicketDispatchResponseDto(dispatched = true))
+            }
+        }
+        ApprovalRepositoryImpl(activeHostRepo(), api, signer).resolveApproval(
+            ApprovalDecision(approvalId = "appr-1", scope = ApprovalScopeChoice.ONCE, payloadSha256 = validSha, policyEpoch = 3),
+        ).getOrThrow()
+        assertFalse(challengeCalled)
+        assertNull(dispatched?.biometricChallengeId)
+        assertNull(dispatched?.biometricSignature)
+    }
+
+    @Test
+    fun denyReasonTravelsWithTheDispatchAndIsReportedOnlyWhenTheHostRecordedIt() = runTest {
+        var dispatched: SignedTicketDispatchRequestDto? = null
+        var recorded = true
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> {
+                assertEquals("deny", request.action)
+                return Response.success(IssueBotTicketResponseDto(ticket = signedTicket().copy(action = "deny")))
+            }
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatched = request
+                return Response.success(TicketDispatchResponseDto(dispatched = true, reworkInstructionRecorded = if (recorded) true else null))
+            }
+        }
+        val repo = ApprovalRepositoryImpl(activeHostRepo(), api, signer)
+        val decision = ApprovalDecision(
+            approvalId = "appr-1", scope = ApprovalScopeChoice.REJECT, rejectionReason = "  금액이 달라요  ", payloadSha256 = validSha, policyEpoch = 3,
+        )
+
+        val delivered = repo.resolveApproval(decision).getOrThrow()
+        assertEquals("금액이 달라요", dispatched?.reason)
+        assertNull(dispatched?.biometricChallengeId)
+        assertTrue(delivered.detail.contains("재작업 지시로 전달"))
+
+        recorded = false
+        val notDelivered = repo.resolveApproval(decision).getOrThrow()
+        assertTrue(notDelivered.accepted)
+        assertTrue(notDelivered.detail.contains("전달되지 않았습니다"))
+
+        repo.resolveApproval(decision.copy(rejectionReason = "   ")).getOrThrow()
+        assertNull(dispatched?.reason)
+    }
+
+    @Test
+    fun reasonIsNeverSentWithAnApprove() = runTest {
+        var dispatched: SignedTicketDispatchRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(IssueBotTicketResponseDto(ticket = signedTicket()))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatched = request
+                return Response.success(TicketDispatchResponseDto(dispatched = true))
+            }
+        }
+        ApprovalRepositoryImpl(activeHostRepo(), api, signer).resolveApproval(
+            ApprovalDecision(
+                approvalId = "appr-1", scope = ApprovalScopeChoice.ONCE, rejectionReason = "남은 초안", payloadSha256 = validSha, policyEpoch = 3,
+            ),
+        ).getOrThrow()
+        assertNull(dispatched?.reason)
+    }
+
+    @Test
+    fun cancelledPromptSendsNoDispatchAndMissingPayloadIsRefused() = runTest {
+        var dispatchCalled = false
+        var payload = "agentflow-bio-v1\nx\nticket:t\n" + validSha
+        val api = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(IssueBotTicketResponseDto(ticket = signedTicket()))
+
+            override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> =
+                Response.success(BiometricChallengeResponseDto("tbc_abcdef123456", "", payload))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                dispatchCalled = true
+                return Response.success(TicketDispatchResponseDto(dispatched = true))
+            }
+        }
+        val decision = ApprovalDecision(
+            approvalId = "appr-1", scope = ApprovalScopeChoice.ONCE, payloadSha256 = validSha, policyEpoch = 3, needsBiometricChallenge = true,
+        )
+        val cancelled = FakeSigner(Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다")))
+        val outcome = ApprovalRepositoryImpl(activeHostRepo(), api, cancelled).resolveApproval(decision).getOrThrow()
+        assertFalse(outcome.accepted)
+        assertTrue(outcome.detail.contains("승인을 보내지 않았습니다"))
+        assertFalse(dispatchCalled)
+
+        payload = ""
+        val untouched = FakeSigner()
+        val empty = ApprovalRepositoryImpl(activeHostRepo(), api, untouched).resolveApproval(decision).getOrThrow()
+        assertFalse(empty.accepted)
+        assertTrue(untouched.payloads.isEmpty())
+        assertFalse(dispatchCalled)
     }
 }

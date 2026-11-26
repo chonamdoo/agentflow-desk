@@ -22,8 +22,10 @@ public struct GenUiField: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let label: String
     public let value: String
     public let placeholder: String
+    public let isRequired: Bool
 
-    public init(id: String, label: String, value: String, placeholder: String = "") {
+    public init(id: String, label: String, value: String, placeholder: String = "", isRequired: Bool = false) {
+        self.isRequired = isRequired
         self.id = id
         self.label = label
         self.value = value
@@ -70,6 +72,8 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let columns: [String]
     public let rows: [[String]]
     public let plainTextFallback: String
+    /// True once the server reports the block as submitted; it can no longer be sent again.
+    public let isSubmitted: Bool
 
     public init(
         id: String,
@@ -83,8 +87,10 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         progressItems: [GenUiProgressItem] = [],
         columns: [String] = [],
         rows: [[String]] = [],
-        plainTextFallback: String
+        plainTextFallback: String,
+        isSubmitted: Bool = false
     ) {
+        self.isSubmitted = isSubmitted
         self.id = id
         self.rawKind = rawKind
         self.agentName = agentName
@@ -143,5 +149,18 @@ public enum GenUiGateEvaluator {
         }
 
         return .allowed(allowed)
+    }
+}
+
+/// The server's answer to a form submit: one pending approval for the owner to decide.
+public struct GenUiSubmission: Sendable, Equatable {
+    public let blockId: String
+    public let approvalId: String
+    public let cardId: String?
+
+    public init(blockId: String, approvalId: String, cardId: String?) {
+        self.blockId = blockId
+        self.approvalId = approvalId
+        self.cardId = cardId
     }
 }

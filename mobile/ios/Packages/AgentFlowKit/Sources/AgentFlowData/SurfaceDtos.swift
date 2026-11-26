@@ -181,17 +181,6 @@ public struct RoomsResponseDTO: Decodable, Sendable {
     public let rooms: [Room]
 }
 
-public struct NetworkStatusDTO: Decodable, Sendable {
-    public struct Device: Decodable, Sendable {
-        public let id: String
-        public let label: String
-        public let lastSeenAt: FlexibleTimestamp
-        public let current: Bool
-    }
-
-    public let devices: [Device]
-}
-
 public struct QaEvidenceListDTO: Decodable, Sendable {
     public struct Artifact: Decodable, Sendable {
         public let artifactId: String
@@ -202,6 +191,7 @@ public struct QaEvidenceListDTO: Decodable, Sendable {
     }
 
     public struct Record: Decodable, Sendable {
+        public let evidenceId: String
         public let artifacts: [Artifact]
     }
 
@@ -313,7 +303,8 @@ enum SurfaceMapper {
                     characterSeed: approval.botId,
                     waitingSince: approval.createdAt,
                     expiresAt: approval.source == .botApproval ? approval.expiresAt : nil,
-                    requiresBiometric: approval.requiresBiometric
+                    requiresBiometric: approval.requiresBiometric,
+                    summary: approval.summary
                 )
             )
         }

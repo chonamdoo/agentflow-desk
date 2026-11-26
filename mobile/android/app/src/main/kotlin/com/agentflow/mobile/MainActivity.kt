@@ -12,16 +12,21 @@ import androidx.fragment.app.FragmentActivity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.ui.AgentFlowAppShell
 import com.agentflow.mobile.ui.BiometricAuthGate
+import com.agentflow.mobile.biometric.ActivityBiometricSigner
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
+
+    @Inject lateinit var biometricSigner: ActivityBiometricSigner
 
     private var pendingPairingUri by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        biometricSigner.activity = this
         capturePairingIntent(intent)
 
         setContent {
@@ -40,6 +45,11 @@ class MainActivity : FragmentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (biometricSigner.activity === this) biometricSigner.activity = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

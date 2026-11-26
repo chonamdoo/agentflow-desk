@@ -1,10 +1,24 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import AgentFlowFeatures
 import SwiftUI
+import UIKit
+
+/// Receives the APNs device token iOS issues after notification permission is granted.
+final class PushAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        PushTokenCenter.shared.update(deviceToken: deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        PushTokenCenter.shared.fail(error.localizedDescription)
+    }
+}
 
 @main
 struct AgentFlowApp: App {
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var appDelegate
     @State private var router = AppRouter()
     @State private var stores = AppStores()
 

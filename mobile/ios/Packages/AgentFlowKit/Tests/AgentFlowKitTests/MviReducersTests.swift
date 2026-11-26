@@ -159,7 +159,9 @@ final class MviReducersTests: XCTestCase {
         let confirmStep = connReducer.reduce(state: deepLinkStep.state, intent: .confirmPendingPairing)
         XCTAssertEqual(confirmStep.state.stage, .hostCheck)
         XCTAssertFalse(confirmStep.state.isPairing)
-        XCTAssertTrue(confirmStep.effects.isEmpty)
+        // Host check only reads the unauthenticated environment; no pairing exchange starts.
+        XCTAssertEqual(confirmStep.effects.count, 1)
+        if case .fetchHostEnvironment = confirmStep.effects.first {} else { XCTFail("expected an environment read, got \(confirmStep.effects)") }
         let prematureFinish = connReducer.reduce(state: confirmStep.state, intent: .finishPairing)
         XCTAssertTrue(prematureFinish.effects.isEmpty)
         let qrSummary = connReducer.reduce(state: confirmStep.state, intent: .hostCodeMatches)

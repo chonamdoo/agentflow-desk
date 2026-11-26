@@ -72,12 +72,20 @@ fun SettingsScreen(
     onOpenReference: (String) -> Unit,
     onOpenPairing: () -> Unit,
     onSignOut: () -> Unit,
+    devices: Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
+    nowMs: Long,
+    onLoadDevices: () -> Unit,
+    onRevokeCurrentDevice: () -> Unit,
+    onRegisterBiometric: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
-    val biometricReady = remember(context) { BiometricAuthGate.isStrongAvailable(context) }
+    androidx.compose.runtime.LaunchedEffect(host?.id) { if (host != null) onLoadDevices() }
+    val strongAvailable = remember(context) { BiometricAuthGate.isStrongAvailable(context) }
+    // 등록됨 means the host holds this device's key; the phone cannot claim it on its own.
+    val keyRegistered: Boolean? = (devices as? Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         onNotifications(granted)
     }
@@ -101,9 +109,24 @@ fun SettingsScreen(
         item {
             SettingsRow(
                 title = "지문 인증",
-                subtitle = "결제·영구 삭제 승인에 필수",
-                trailing = { StatusPill(if (biometricReady) "등록됨" else "미등록", if (biometricReady) tokens.done else tokens.needs) },
+                subtitle = "결제·영구 삭제 승인과 전체 정지 해제에 필수",
+                trailing = {
+                    when (keyRegistered) {
+                        true -> StatusPill("등록됨", tokens.done)
+                        false -> StatusPill("미등록", tokens.needs)
+                        null -> StatusPill("확인 중", tokens.fg3)
+                    }
+                },
             )
+        }
+        if (keyRegistered == false) {
+            item {
+                if (strongAvailable) {
+                    PrimaryActionButton("지문 인증 등록", onRegisterBiometric, Modifier.fillMaxWidth(), icon = DsIcons.Fingerprint)
+                } else {
+                    NoticeBox("이 기기에 지문이 등록돼 있지 않습니다", "설정 앱에서 지문을 등록한 뒤 다시 오세요.", tone = NoticeTone.WARN)
+                }
+            }
         }
         item {
             SettingsRow(
@@ -141,6 +164,9 @@ fun SettingsScreen(
                     onClick = { confirmSignOut = true },
                 )
             }
+        }
+        if (host != null) {
+            item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
         }
         item { SectionLabel("읽기 전용 화면") }
         item { SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage) }

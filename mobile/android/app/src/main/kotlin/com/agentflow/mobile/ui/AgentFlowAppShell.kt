@@ -24,7 +24,6 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
@@ -52,6 +51,7 @@ import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
@@ -90,6 +90,7 @@ fun AgentFlowAppShell(
     val usageViewModel: UsageViewModel = hiltViewModel()
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
+    val devicesViewModel: DevicesViewModel = hiltViewModel()
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -104,6 +105,7 @@ fun AgentFlowAppShell(
     val usageState by usageViewModel.state.collectAsStateWithLifecycle()
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
+    val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -148,13 +150,6 @@ fun AgentFlowAppShell(
     LaunchedEffect(inboxViewModel) {
         inboxViewModel.effects.collect { effect ->
             when (effect) {
-                is InboxUiEffect.RequireBiometric -> {
-                    val verb = if (effect.scope == ApprovalScopeChoice.REJECT) "거절" else "승인"
-                    onRequestBiometric(
-                        "지문 인증",
-                        "${effect.item.descriptor.toolName} → ${effect.item.descriptor.target} $verb",
-                    ) { verified -> inboxViewModel.onBiometricCompleted(effect.item, effect.scope, verified) }
-                }
                 is InboxUiEffect.ShowMessage -> {
                     snackbarHostState.currentSnackbarData?.dismiss()
                     snackbarHostState.showSnackbar(effect.message, duration = SnackbarDuration.Short)
@@ -170,6 +165,16 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(evidenceViewModel) { evidenceViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
     LaunchedEffect(botLiveViewModel) { botLiveViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
+    LaunchedEffect(botLiveViewModel) {
+        // A submitted form became a pending approval on the host: pull it into the board now.
+        botLiveViewModel.submittedApprovals.collect { homeViewModel.refresh() }
+    }
+    LaunchedEffect(devicesViewModel) {
+        devicesViewModel.messages.collect {
+            snackbarHostState.showSnackbar(it)
+            homeViewModel.refresh()
+        }
+    }
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.messages.collect { snackbarHostState.showSnackbar(it) }
     }
@@ -264,9 +269,7 @@ fun AgentFlowAppShell(
                         connected = connected,
                         onEngage = haltViewModel::engageGlobalHalt,
                         onConfirmStepOne = haltViewModel::confirmReleaseStepOne,
-                        onRequestBiometricRelease = {
-                            onRequestBiometric("지문 인증", "전체 정지 해제 (2단계)") { haltViewModel.completeBiometricRelease(it) }
-                        },
+                        onRequestBiometricRelease = haltViewModel::release,
                         onResetRelease = { haltViewModel.dispatchReset() },
                         onBack = ::pop,
                     )
@@ -295,6 +298,7 @@ fun AgentFlowAppShell(
                         onUnlock = ::requestUnlock,
                         onSetMode = evidenceViewModel::setMode,
                         onAct = { action -> target?.let { evidenceViewModel.act(it, action) } },
+                        onLoadImage = evidenceViewModel::loadImage,
                         onRetry = { target?.let(evidenceViewModel::load) },
                         onBack = ::pop,
                     )
@@ -317,6 +321,7 @@ fun AgentFlowAppShell(
                         dispatchInbox = inboxViewModel::dispatch,
                         formStates = formStates,
                         onSubmitForm = { block, values -> botLiveViewModel.submitForm(key.botId, block, values) },
+                        onOpenApproval = { push(AppDestination.Approval(it)) },
                         onBack = ::pop,
                     )
                 }
@@ -335,6 +340,11 @@ fun AgentFlowAppShell(
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onSignOut = settingsViewModel::signOut,
+                        devices = devicesState,
+                        nowMs = nowMs,
+                        onLoadDevices = devicesViewModel::load,
+                        onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
+                        onRegisterBiometric = devicesViewModel::registerBiometricKey,
                         onBack = ::pop,
                     )
                 }
@@ -353,6 +363,8 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Pairing> {
                     PairingScreen(
+                        devices = devicesState,
+                        nowMs = nowMs,
                         state = connectionState,
                         actions = PairingActions(
                             onUpdateInput = { connectionViewModel.dispatch(ConnectionUiIntent.UpdatePairingInput(it)) },
@@ -367,6 +379,9 @@ fun AgentFlowAppShell(
                             onUpdateManualHost = { connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualHost(it)) },
                             onUpdateManualToken = { connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualToken(it)) },
                             onSubmitManual = connectionViewModel::connectManual,
+                            onLoadDevices = devicesViewModel::load,
+                            onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
+                            onRegisterBiometric = devicesViewModel::registerBiometricKey,
                             onClose = {
                                 connectionViewModel.restartPairing()
                                 homeViewModel.refresh()

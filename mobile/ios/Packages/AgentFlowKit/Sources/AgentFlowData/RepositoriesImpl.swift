@@ -90,7 +90,8 @@ public actor RemoteProfileStore: ConnectionRepository {
 
     public func exchangePairing(
         payload: PairingPayload,
-        deviceLabel: String
+        deviceLabel: String,
+        biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
         guard let code = payload.pairingCode else {
             throw DomainError.invalidInput("Pairing code is missing.")
@@ -98,7 +99,8 @@ public actor RemoteProfileStore: ConnectionRepository {
         let body = PairExchangeRequestDTO(
             code: code,
             deviceLabel: deviceLabel,
-            env: payload.environmentId ?? "default"
+            env: payload.environmentId ?? "default",
+            biometricPublicKey: biometricPublicKey
         )
         let response: PairExchangeResponseDTO = try await apiClient.post(
             baseURL: payload.primaryURL,
@@ -129,6 +131,14 @@ public actor RemoteProfileStore: ConnectionRepository {
         await vpnMonitor.currentStatus()
     }
 
+    public func fetchHostEnvironment(baseURL: URL) async throws -> HostEnvironment {
+        let dto: HostEnvironmentDTO = try await apiClient.get(
+            baseURL: baseURL,
+            path: "/.well-known/afdesk/environment"
+        )
+        return HostEnvironment(environmentId: dto.environmentId, serverVersion: dto.serverVersion, afVersion: dto.afVersion)
+    }
+
     private func persist() {
         if let encoded = try? JSONEncoder().encode(profiles) {
             UserDefaults.standard.set(encoded, forKey: defaultsKey)
@@ -137,13 +147,20 @@ public actor RemoteProfileStore: ConnectionRepository {
     }
 }
 
+/// `{}` body for routes that take no fields.
+public struct EmptyBody: Encodable, Sendable {
+    public init() {}
+}
+
 public final class LiveAgentFlowRepository: BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
+    private let signer: any BiometricSigner
 
-    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore) {
+    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore, signer: any BiometricSigner) {
         self.apiClient = apiClient
         self.profileStore = profileStore
+        self.signer = signer
     }
 
     private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
@@ -317,10 +334,40 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                     ),
                     bearerToken: token
                 )
+                // Financial and destructive approvals need a single-use challenge bound to this ticket.
+                // The biometric prompt signs the server's payload with the hardware key; nothing is
+                // dispatched when the prompt is cancelled or the key cannot sign.
+                var challengeId: String?
+                var signature: String?
+                if decision != .deny, approval.requiresBiometric {
+                    guard let ticketId = Self.ticketId(of: issued.ticket) else {
+                        throw DomainError.networkFailure("호스트가 티켓 ID를 돌려주지 않았습니다.")
+                    }
+                    let challenge: BiometricChallengeResponseDTO = try await apiClient.post(
+                        baseURL: profile.baseURL,
+                        path: "/api/bots/tickets/biometric-challenge",
+                        body: BiometricChallengeRequestDTO(ticketId: ticketId),
+                        bearerToken: token
+                    )
+                    switch await signer.sign(payload: challenge.signingPayload, reason: approval.biometricReason(for: decision)) {
+                    case .success(let value):
+                        signature = value
+                    case .failure(let error):
+                        throw error
+                    }
+                    challengeId = challenge.biometricChallengeId
+                }
+                let reason = decision == .deny ? Self.cleanedReason(denialReason) : nil
                 let dispatched: DispatchTicketResponseDTO = try await apiClient.post(
                     baseURL: profile.baseURL,
                     path: "/api/bots/tickets/dispatch",
-                    body: DispatchTicketRequestDTO(kind: "ticket", ticket: issued.ticket),
+                    body: DispatchTicketRequestDTO(
+                        kind: "ticket",
+                        ticket: issued.ticket,
+                        reason: reason,
+                        biometricChallengeId: challengeId,
+                        biometricSignature: signature
+                    ),
                     bearerToken: token
                 )
                 return ApprovalOutcome(
@@ -328,7 +375,7 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                     decision: decision,
                     acceptedByServer: dispatched.dispatched,
                     refusalCode: nil,
-                    message: dispatched.domainEffect ?? "Dispatched signed approval ticket to Desk."
+                    message: Self.dispatchMessage(dispatched, sentReason: reason != nil)
                 )
             } catch DomainError.serverRefused(let code, let message) {
                 return mapTicketRefusalOutcome(
@@ -339,6 +386,41 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                 )
             }
         }
+    }
+
+    private static func ticketId(of ticket: JsonValue) -> String? {
+        if case .object(let fields) = ticket, case .string(let id)? = fields["ticketId"], !id.isEmpty {
+            return id
+        }
+        return nil
+    }
+
+    /// The server accepts 1...2000 characters; an empty note is not sent.
+    private static func cleanedReason(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(2000))
+    }
+
+    private static func dispatchMessage(_ response: DispatchTicketResponseDTO, sentReason: Bool) -> String {
+        if sentReason {
+            return response.reworkInstructionRecorded == true
+                ? "거절했고, 이유를 재작업 지시로 전달했습니다."
+                : "거절은 접수됐지만 이유는 전달되지 않았습니다. 진행 중인 run이 없습니다."
+        }
+        return response.domainEffect ?? "Dispatched signed approval ticket to Desk."
+    }
+
+    public func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedBlock = try encodedSegment(blockId, field: "blockId")
+        let response: GenUiSubmitResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/genui/\(encodedBlock)/submit",
+            body: GenUiSubmitRequestDTO(values: values),
+            bearerToken: token
+        )
+        return GenUiSubmission(blockId: response.blockId, approvalId: response.approvalId, cardId: response.cardId)
     }
 
     private func mapTicketRefusalOutcome(
@@ -447,12 +529,28 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
     }
 
-    public func releaseEstop() async throws -> EstopState {
+    public func requestReleaseChallenge() async throws -> BiometricChallenge {
+        let (profile, token) = try await activeContext()
+        let dto: BiometricChallengeResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/estop/release-challenge",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return BiometricChallenge(id: dto.biometricChallengeId, signingPayload: dto.signingPayload)
+    }
+
+    public func releaseEstop(challengeId: String, biometricSignature: String) async throws -> EstopState {
         let (profile, token) = try await activeContext()
         let dto: EstopResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/estop",
-            body: EstopReleaseRequestDTO(active: false, reason: "모바일에서 생체 인증으로 해제"),
+            body: EstopReleaseRequestDTO(
+                active: false,
+                reason: "모바일에서 생체 인증으로 해제",
+                biometricChallengeId: challengeId,
+                biometricSignature: biometricSignature
+            ),
             bearerToken: token
         )
         return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
@@ -476,6 +574,10 @@ public extension Container {
         self { LocalBiometricAuthenticator() }.singleton
     }
 
+    var biometricSigner: Factory<any BiometricSigner> {
+        self { SecureEnclaveBiometricSigner() }.singleton
+    }
+
     var remoteProfileStore: Factory<RemoteProfileStore> {
         self {
             RemoteProfileStore(
@@ -494,7 +596,8 @@ public extension Container {
         self {
             LiveAgentFlowRepository(
                 apiClient: self.apiClient(),
-                profileStore: self.remoteProfileStore()
+                profileStore: self.remoteProfileStore(),
+                signer: self.biometricSigner()
             )
         }.singleton
     }
@@ -546,6 +649,10 @@ public extension Container {
     }
 
     var deviceRepository: Factory<any DeviceRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var pushRegistrationRepository: Factory<any PushRegistrationRepository> {
         self { self.surfaceRepository() }.singleton
     }
 

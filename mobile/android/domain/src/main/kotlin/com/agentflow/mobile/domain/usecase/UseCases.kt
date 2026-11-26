@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalPromptText
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -18,6 +19,8 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.domain.repository.ApprovalRepository
+import com.agentflow.mobile.domain.repository.BiometricSignRequest
+import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
@@ -66,26 +69,12 @@ class ResolveApprovalUseCase @Inject constructor(
                 ),
             )
         }
-        if (!decision.biometricVerified) {
-            val detail = if (decision.scope != ApprovalScopeChoice.REJECT && actionClass.requiresBiometric) {
-                "${actionClass.wireName} 승인은 생체 인증이 필요합니다"
-            } else {
-                "원격 모바일 봇 승인 티켓 발급에는 생체 인증이 필요합니다"
-            }
-            return Result.success(
-                ApprovalOutcome(
-                    approvalId = item.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.REFUSED,
-                    awaitingSnapshot = false,
-                    detail = detail,
-                ),
-            )
-        }
         val enrichedDecision = decision.copy(
             cardId = decision.cardId?.takeIf { it.isNotBlank() } ?: item.cardId.ifBlank { "apr:${item.approvalId}" },
             payloadSha256 = decision.payloadSha256.ifBlank { item.descriptor.payloadSha256 },
             policyEpoch = if (decision.policyEpoch > 0) decision.policyEpoch else item.descriptor.policyEpoch,
+            biometricPrompt = ApprovalPromptText.subtitle(item, decision.scope),
+            needsBiometricChallenge = decision.scope != ApprovalScopeChoice.REJECT && actionClass.requiresBiometric,
         )
         return approvalRepository.resolveApproval(enrichedDecision)
     }
@@ -93,23 +82,26 @@ class ResolveApprovalUseCase @Inject constructor(
 
 class ToggleGlobalHaltUseCase @Inject constructor(
     private val estopRepository: EstopRepository,
+    private val signer: BiometricSigner,
 ) {
-    suspend operator fun invoke(
-        currentlyActive: Boolean,
-        releaseStepOneConfirmed: Boolean,
-        biometricVerified: Boolean,
-        reason: String,
-    ): Result<EstopState> {
-        if (!currentlyActive) {
-            return estopRepository.setGlobalHalt(active = true, reason = reason.ifBlank { "mobile_global_estop" })
-        }
+    suspend fun engage(reason: String): Result<EstopState> =
+        estopRepository.engage(reason.ifBlank { "mobile_global_estop" })
+
+    /**
+     * Release: step-one confirmation, then the host's challenge, then one biometric prompt that signs it,
+     * then the release request. A cancelled prompt sends nothing.
+     */
+    suspend fun release(releaseStepOneConfirmed: Boolean, prompt: String, reason: String): Result<EstopState> {
         if (!releaseStepOneConfirmed) {
             return Result.failure(IllegalStateException("전체 정지 해제는 1단계 확인이 필요합니다"))
         }
-        if (!biometricVerified) {
-            return Result.failure(IllegalStateException("전체 정지 해제는 생체 인증이 필요합니다"))
+        val challenge = estopRepository.requestReleaseChallenge().getOrElse { return Result.failure(it) }
+        if (challenge.signingPayload.isBlank()) {
+            return Result.failure(IllegalStateException("서버가 서명할 내용을 보내지 않아 정지를 유지합니다"))
         }
-        return estopRepository.setGlobalHalt(active = false, reason = reason.ifBlank { "mobile_estop_release" })
+        val signature = signer.sign(BiometricSignRequest("지문 인증", prompt, challenge.signingPayload))
+            .getOrElse { return Result.failure(IllegalStateException("${it.message ?: "지문 인증을 마치지 못했습니다"} · 전체 정지를 유지합니다")) }
+        return estopRepository.release(challenge.id, signature, reason.ifBlank { "mobile_estop_release" })
     }
 }
 

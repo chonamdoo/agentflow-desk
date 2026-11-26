@@ -27,20 +27,25 @@ class Round2ModelsTest {
     }
 
     @Test
-    fun formPromptListsFilledFieldsOnly() {
-        val fields = listOf(
-            GenUiFormField("n", "가게 이름", "기본"),
-            GenUiFormField("d", "소개"),
-        )
-        val text = GenUiFormPrompt.compose("가게 정보", fields, mapOf("n" to " 써니 "))
-        assertEquals("가게 정보\n- 가게 이름: 써니", text)
-        assertTrue(GenUiFormPrompt.compose("", fields, emptyMap()).startsWith("폼 응답"))
-    }
-
-    @Test
     fun actionClassKindLabels() {
         assertEquals("결제", ActionClass.FINANCIAL.kindLabelKo)
         assertEquals("영구 삭제", ActionClass.DESTRUCTIVE.kindLabelKo)
         assertEquals("외부 전송", ActionClass.WRITE_EXTERNAL.kindLabelKo)
+    }
+
+    @Test
+    fun biometricPromptNamesTheServerAmountWhenThereIsOne() {
+        val summary = ApprovalSummary(
+            tool = "pay.invoice", target = "Vendor A",
+            amount = ApprovalAmount(420000, "KRW", "₩420,000"),
+            actionClass = ActionClass.FINANCIAL, sha256 = "s", epoch = 7, botName = "Finance Recon", createdAtEpochMs = 1,
+        )
+        val withAmount = approval("a1").copy(summary = summary)
+        assertEquals("₩420,000 결제를 승인합니다", ApprovalPromptText.subtitle(withAmount, ApprovalScopeChoice.ONCE))
+        assertEquals("pay.invoice → Vendor A 거절", ApprovalPromptText.subtitle(withAmount, ApprovalScopeChoice.REJECT))
+        val noAmount = approval("a2").copy(summary = summary.copy(amount = null))
+        assertEquals("pay.invoice → Vendor A 승인", ApprovalPromptText.subtitle(noAmount, ApprovalScopeChoice.ONCE))
+        val other = withAmount.copy(descriptor = withAmount.descriptor.copy(actionClass = ActionClass.DESTRUCTIVE))
+        assertEquals("₩420,000 pay.invoice 작업을 승인합니다", ApprovalPromptText.subtitle(other, ApprovalScopeChoice.ONCE))
     }
 }

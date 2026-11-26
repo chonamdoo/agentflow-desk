@@ -34,6 +34,52 @@ public enum ApprovalSource: String, Codable, Sendable, Equatable, Hashable {
     case decisionInbox = "decision_inbox"
 }
 
+/// An amount the server recorded for an approval. `display` is built server-side (ko-KR).
+public struct ApprovalAmount: Codable, Sendable, Equatable, Hashable {
+    public let minor: Int
+    public let currency: String
+    public let display: String
+
+    public init(minor: Int, currency: String, display: String) {
+        self.minor = minor
+        self.currency = currency
+        self.display = display
+    }
+}
+
+/// The server-verified facts shown in the 검증 요약 card. `tool`, `target` and `amount` exist only
+/// when the code that created the approval recorded them; nothing here comes from bot prose.
+public struct ApprovalSummary: Codable, Sendable, Equatable, Hashable {
+    public let tool: String?
+    public let target: String?
+    public let amount: ApprovalAmount?
+    public let actionClass: ActionClass
+    public let sha256: String
+    public let epoch: Int
+    public let botName: String
+    public let createdAt: Date
+
+    public init(
+        tool: String? = nil,
+        target: String? = nil,
+        amount: ApprovalAmount? = nil,
+        actionClass: ActionClass,
+        sha256: String,
+        epoch: Int,
+        botName: String,
+        createdAt: Date
+    ) {
+        self.tool = tool
+        self.target = target
+        self.amount = amount
+        self.actionClass = actionClass
+        self.sha256 = sha256
+        self.epoch = epoch
+        self.botName = botName
+        self.createdAt = createdAt
+    }
+}
+
 public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let cardId: String?
@@ -54,6 +100,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let createdAt: Date
     public let expiresAt: Date
     public let narrowerOptionLabel: String?
+    /// Nil for a Desk inbox request and for cards the server recorded no summary for.
+    public let summary: ApprovalSummary?
 
     public init(
         id: String,
@@ -74,7 +122,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         policyEpoch: Int,
         createdAt: Date,
         expiresAt: Date,
-        narrowerOptionLabel: String? = nil
+        narrowerOptionLabel: String? = nil,
+        summary: ApprovalSummary? = nil
     ) {
         self.id = id
         self.cardId = cardId
@@ -95,6 +144,18 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.narrowerOptionLabel = narrowerOptionLabel
+        self.summary = summary
+    }
+
+    /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
+    public func biometricReason(for decision: ApprovalResolution) -> String {
+        if decision == .deny {
+            return "\(authorityTool) → \(authorityTarget) 거절을 보냅니다"
+        }
+        if let amount = summary?.amount {
+            return "\(amount.display) 결제를 승인합니다"
+        }
+        return "\(authorityTool) → \(authorityTarget) 승인"
     }
 
     public var requiresBiometric: Bool {

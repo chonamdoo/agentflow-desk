@@ -63,6 +63,13 @@ public struct ApprovalDetailView: View {
             }
         }
 
+        if let amount = approval.summary?.amount {
+            Text(amount.display)
+                .font(AgentFlowFont.display)
+                .foregroundStyle(palette.fg)
+                .accessibilityLabel("금액 \(amount.display)")
+        }
+
         // A Desk inbox request carries no tool, hash or epoch; only what the server sent is shown.
         AuthoritySummaryCard(
             summary: approval.source == .decisionInbox
@@ -78,12 +85,7 @@ public struct ApprovalDetailView: View {
                     runId: approval.runId,
                     cardState: .needsYou,
                     sha256: approval.payloadSha256,
-                    facts: [
-                        AuthorityFact(label: "tool", value: "\(approval.authorityTool) (\(approval.actionClass.rawValue))"),
-                        AuthorityFact(label: "target", value: approval.authorityTarget),
-                        AuthorityFact(label: "되돌리기", value: approval.reversible ? "가능" : "불가"),
-                        AuthorityFact(label: "epoch", value: "\(approval.policyEpoch) · CAS single-use")
-                    ]
+                    facts: Self.verifiedFacts(approval)
                 )
         )
 
@@ -128,16 +130,9 @@ public struct ApprovalDetailView: View {
                 action: send
             )
         case .deny:
-            if approval.source == .decisionInbox {
-                // Only the Desk inbox path forwards the note to the agent (RuntimeResponse.message).
-                denyWithReason(approval, phase: phase, palette: palette)
-            } else {
-                Button(action: send) {
-                    Text("거절").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(isWorking(phase))
-            }
+            // Both paths forward the note: the inbox as RuntimeResponse.message, a bot approval as
+            // the ticket `reason` that becomes a rework instruction on the run.
+            denyWithReason(approval, phase: phase, palette: palette)
         case .narrowScope:
             Button(action: send) {
                 Text(approval.narrowerOptionLabel ?? "범위를 좁혀 승인").frame(maxWidth: .infinity)
@@ -158,7 +153,7 @@ public struct ApprovalDetailView: View {
                 .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                 .accessibilityIdentifier("deny-reason-field")
             Button {
-                let note = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
                 inbox.send(.decide(approvalId: approval.id, decision: .deny, reason: note.isEmpty ? nil : note))
             } label: {
                 Text("거절 보내기").frame(maxWidth: .infinity)
@@ -174,10 +169,29 @@ public struct ApprovalDetailView: View {
             .disabled(isWorking(phase))
             .accessibilityIdentifier("deny-open")
         }
-        Text("거절 이유는 재작업 지시로 전달됩니다. 음성으로는 승인할 수 없습니다.")
+        Text("거절 이유는 재작업 지시로 전달됩니다.")
             .font(AgentFlowFont.xxs)
             .foregroundStyle(palette.fg3)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 검증 요약 rows. With a server summary every row is the server's own record; without one only
+    /// the fields the approval list itself carried are shown.
+    static func verifiedFacts(_ approval: ApprovalRequest) -> [AuthorityFact] {
+        var facts: [AuthorityFact] = []
+        let summary = approval.summary
+        facts.append(AuthorityFact(label: "tool", value: "\(summary?.tool ?? approval.authorityTool) (\(approval.actionClass.rawValue))"))
+        facts.append(AuthorityFact(label: "target", value: summary?.target ?? approval.authorityTarget))
+        if let amount = summary?.amount {
+            facts.append(AuthorityFact(label: "금액", value: amount.display))
+        }
+        facts.append(AuthorityFact(label: "되돌리기", value: approval.reversible ? "가능" : "불가"))
+        facts.append(AuthorityFact(label: "epoch", value: "\(summary?.epoch ?? approval.policyEpoch) · CAS single-use"))
+        if let summary {
+            facts.append(AuthorityFact(label: "봇", value: summary.botName))
+            facts.append(AuthorityFact(label: "요청 시각", value: summary.createdAt.formatted(date: .abbreviated, time: .shortened)))
+        }
+        return facts
     }
 
     private static func waitLabel(since: Date, now: Date = Date()) -> String {

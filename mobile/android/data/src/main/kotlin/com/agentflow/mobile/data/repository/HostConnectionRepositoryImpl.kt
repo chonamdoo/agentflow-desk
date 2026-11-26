@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
@@ -32,6 +33,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
     private val unauthenticatedApiService: UnauthenticatedAgentFlowApiService,
     private val vpnMonitor: AndroidVpnTransportMonitor,
     private val apiService: AgentFlowApiService,
+    private val biometricKeys: BiometricKeyProvider,
 ) : HostConnectionRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -120,6 +122,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
                         code = payload.pairingCodeOrToken,
                         deviceLabel = deviceLabel.ifBlank { "Android" },
                         env = envId,
+                        biometricPublicKey = biometricKeys.publicKeyBase64(),
                     ),
                 )
             }.getOrElse { error ->
@@ -208,6 +211,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
         return HostPreview(
             environmentId = env?.environmentId?.takeIf { it.isNotBlank() },
             serverVersion = (env?.serverVersion?.takeIf { it.isNotBlank() } ?: health?.version?.takeIf { it.isNotBlank() }),
+            afVersion = env?.afVersion?.takeIf { it.isNotBlank() },
         )
     }
 

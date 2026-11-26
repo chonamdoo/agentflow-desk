@@ -2,6 +2,7 @@ package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,6 +45,7 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDiffLine
 import com.agentflow.mobile.core.model.UnifiedPatchParser
+import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -98,6 +101,7 @@ fun EvidenceDetailScreen(
     onUnlock: () -> Unit,
     onSetMode: (DiffMode) -> Unit,
     onAct: (AfActionRef) -> Unit,
+    onLoadImage: (VisualEvidence) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -140,7 +144,7 @@ fun EvidenceDetailScreen(
                 item { NoticeBox("증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
-            is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct)
+            is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct, onLoadImage)
         }
     }
 }
@@ -150,6 +154,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     state: EvidenceViewModel.State,
     onSetMode: (DiffMode) -> Unit,
     onAct: (AfActionRef) -> Unit,
+    onLoadImage: (VisualEvidence) -> Unit,
 ) {
     item {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -175,7 +180,24 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     }
     items(detail.visual.size, key = { "vis-" + detail.visual[it].artifactId }) { index ->
         val v = detail.visual[index]
+        androidx.compose.runtime.LaunchedEffect(v.artifactId) { onLoadImage(v) }
         DsCard {
+            when (val image = state.images[v.artifactId]) {
+                is EvidenceViewModel.ImageState.Loaded -> {
+                    Image(
+                        bitmap = image.bitmap,
+                        contentDescription = "시각 증거 · ${v.kindLabel}",
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.FillWidth,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatusPill("sha256 일치", AgentFlowTokens.colors.done)
+                    }
+                }
+                is EvidenceViewModel.ImageState.Failed ->
+                    NoticeBox("이미지를 표시하지 못했습니다", image.message, tone = NoticeTone.DANGER)
+                else -> Text("이미지를 불러오는 중", style = MaterialTheme.typography.bodyMedium, color = AgentFlowTokens.colors.fg3)
+            }
             KeyValueRow("종류", v.kindLabel)
             KeyValueRow("sha256", v.sha256.take(16))
             if (v.capturedAt.isNotBlank()) KeyValueRow("캡처", v.capturedAt)
