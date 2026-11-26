@@ -8,6 +8,8 @@ mod bot_import_views;
 mod bots_pane;
 mod cli;
 mod composer;
+mod connect_wizard_modal;
+mod connections_pane;
 mod diff_pane;
 mod genui_view;
 mod icons;
@@ -37,8 +39,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    AbortTarget, BotChatMessage, BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope,
-    HostMode, InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
+    AbortTarget, BotChatMessage, BotRunSummary, BotSummary, ConnectionState, ConnectorGateState,
+    DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus, HostMode,
+    InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, Context, Entity, FontWeight, Hsla,
@@ -64,6 +67,8 @@ use crate::bots_pane::{
     BotsPaneCallbacks, BotsSelectAll, display_bot_title,
 };
 use crate::cli::{Args, CliDiffScope};
+use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
+use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
@@ -121,6 +126,7 @@ enum CenterMode {
     Terminal,
     Confirm,
     Bots,
+    Connections,
     Settings,
 }
 
@@ -180,9 +186,15 @@ struct DeskApp {
     thread_pane: Entity<ThreadPane>,
     inbox_pane: Entity<InboxPane>,
     bots_pane: Entity<BotsPane>,
+    connections_pane: Entity<ConnectionsPane>,
     diff_pane: Entity<DiffPane>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
+    connect_wizard_modal: Entity<ConnectWizardModal>,
+    show_connect_wizard: bool,
+    pending_wizard_focus: bool,
+    latest_connectors: Vec<ExternalConnectorStatus>,
+    latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
     connection_mode: ConnectionMode,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -406,6 +418,11 @@ impl DeskApp {
         let backend_for_wf_inspect = backend.clone();
         let backend_for_wf_cancel = backend.clone();
         let backend_for_wf_handoff = backend.clone();
+        let backend_for_upsert_bind = backend.clone();
+        let backend_for_delete_bind = backend.clone();
+        let backend_for_approve_send = backend.clone();
+        let backend_for_deny_approval = backend.clone();
+        let bot_open_connections_tx = backend.ui_tx.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
@@ -511,13 +528,62 @@ impl DeskApp {
                     on_cancel_workflow_run: Arc::new(move |bot_id, run_id| {
                         backend_for_wf_cancel.cancel_workflow_run(bot_id, run_id);
                     }),
-                    on_complete_workflow_handoff: Arc::new(move |bot_id, run_id, handoff_id, approved| {
-                        backend_for_wf_handoff.complete_workflow_handoff(
-                            bot_id,
-                            run_id,
-                            handoff_id,
-                            approved,
-                        );
+                    on_complete_workflow_handoff: Arc::new(
+                        move |bot_id, run_id, handoff_id, approved| {
+                            backend_for_wf_handoff.complete_workflow_handoff(
+                                bot_id, run_id, handoff_id, approved,
+                            );
+                        },
+                    ),
+                    on_upsert_binding: Arc::new(
+                        move |bot_id, connector_id, mode, owner_only_chat| {
+                            backend_for_upsert_bind.upsert_bot_binding(
+                                bot_id,
+                                connector_id,
+                                mode,
+                                owner_only_chat,
+                            );
+                        },
+                    ),
+                    on_delete_binding: Arc::new(move |bot_id, connector_id| {
+                        backend_for_delete_bind.delete_bot_binding(bot_id, connector_id);
+                    }),
+                    on_approve_send_preview: Arc::new(move |card| {
+                        backend_for_approve_send.execute_outbound_send_approval(card);
+                    }),
+                    on_deny_bot_approval: Arc::new(move |card| {
+                        backend_for_deny_approval.deny_bot_approval_card(card);
+                    }),
+                    on_open_connections: Arc::new(move || {
+                        let _ = bot_open_connections_tx.try_send(BackendMsg::NavigateConnections);
+                    }),
+                },
+            )
+        });
+
+        let backend_conn_refresh = backend.clone();
+        let backend_conn_test = backend.clone();
+        let backend_conn_sync = backend.clone();
+        let backend_conn_delete = backend.clone();
+        let conn_wizard_tx = backend.ui_tx.clone();
+        let connections_pane = cx.new(|cx| {
+            ConnectionsPane::new(
+                cx,
+                ConnectionsPaneCallbacks {
+                    on_refresh: Arc::new(move || {
+                        backend_conn_refresh.refresh_connectors();
+                    }),
+                    on_open_wizard: Arc::new(move |kind| {
+                        let _ = conn_wizard_tx.try_send(BackendMsg::OpenConnectWizard(kind));
+                    }),
+                    on_test_connector: Arc::new(move |id| {
+                        backend_conn_test.test_connector(id);
+                    }),
+                    on_sync_connector: Arc::new(move |id| {
+                        backend_conn_sync.sync_connector(id);
+                    }),
+                    on_delete_connector: Arc::new(move |id| {
+                        backend_conn_delete.delete_connector(id);
                     }),
                 },
             )
@@ -733,6 +799,41 @@ impl DeskApp {
                 }),
             )
         });
+
+        let backend_wiz_upsert = backend.clone();
+        let backend_wiz_oauth_start = backend.clone();
+        let backend_wiz_oauth_complete = backend.clone();
+        let wizard_close_tx = backend.ui_tx.clone();
+        let connect_wizard_modal = cx.new(|cx| {
+            ConnectWizardModal::new(
+                cx,
+                ConnectWizardCallbacks {
+                    on_submit_upsert: Arc::new(move |req| {
+                        backend_wiz_upsert.upsert_and_test_connector(req);
+                    }),
+                    on_start_oauth: Arc::new(move |id, req| {
+                        backend_wiz_oauth_start.start_connector_oauth(id, req);
+                    }),
+                    on_complete_oauth: Arc::new(move |id, req| {
+                        backend_wiz_oauth_complete.complete_connector_oauth(id, req);
+                    }),
+                    on_open_url: Arc::new(move |url| {
+                        let trimmed = url.trim();
+                        if trimmed.starts_with("https://")
+                            || crate::backend::is_allowed_local_browser_url(trimmed)
+                        {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = std::process::Command::new("open").arg(trimmed).spawn();
+                            }
+                        }
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = wizard_close_tx.try_send(BackendMsg::CloseConnectWizard);
+                    }),
+                },
+            )
+        });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -749,9 +850,15 @@ impl DeskApp {
             thread_pane,
             inbox_pane,
             bots_pane,
+            connections_pane,
             diff_pane,
             qa_pane,
             new_session_modal,
+            connect_wizard_modal,
+            show_connect_wizard: false,
+            pending_wizard_focus: false,
+            latest_connectors: Vec::new(),
+            latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
             remote_attach_progress: initial_remote_attach_progress,
@@ -851,6 +958,7 @@ impl DeskApp {
                 app.bots_pane
                     .update(cx, |p, cx| p.focus_composer(window, cx));
             }
+            CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
             CenterMode::Settings => {}
         }
 
@@ -1276,6 +1384,7 @@ impl DeskApp {
                 let sid_copy = self.active_session_id.clone();
                 self.bootstrap_terminal_tabs(sid_copy.as_deref(), cx);
                 self.backend.refresh_bots();
+                self.backend.refresh_connectors();
                 self.backend.fetch_host_status();
                 self.backend.refresh_qa_requests(None, None);
                 cx.notify();
@@ -1368,6 +1477,7 @@ impl DeskApp {
                 if let Ok(st) = res {
                     self.surface_state
                         .set_host_mode(st.mode, st.headless_host, st.reason);
+                    self.sync_safety_gates(cx);
                     cx.notify();
                 }
             }
@@ -1375,6 +1485,7 @@ impl DeskApp {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
+                self.sync_safety_gates(cx);
                 cx.notify();
             }
             BackendMsg::HostResumeResult(res) => {
@@ -1393,6 +1504,7 @@ impl DeskApp {
                         self.surface_state.host_mode.resume_error = Some(err);
                     }
                 }
+                self.sync_safety_gates(cx);
                 cx.notify();
             }
             BackendMsg::AbortOutcome { card_key, outcome } => {
@@ -1522,7 +1634,7 @@ impl DeskApp {
                     self.project_tab = ProjectTab::Chat;
                 } else if matches!(
                     self.center_mode,
-                    CenterMode::Confirm | CenterMode::Bots | CenterMode::Settings
+                    CenterMode::Confirm | CenterMode::Bots | CenterMode::Connections | CenterMode::Settings
                 ) {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
@@ -1573,6 +1685,125 @@ impl DeskApp {
                 self.backend.refresh_mcp_marketplace();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
+            }
+            BackendMsg::NavigateConnections => {
+                self.center_mode = CenterMode::Connections;
+                self.backend.refresh_connectors();
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::OpenConnectWizard(kind) => {
+                let target_kind = kind.unwrap_or(ExternalConnectorKind::Slack);
+                let is_remote = self.connection_mode.is_remote();
+                let gate_blocked = !self.surface_state.can_start_work()
+                    || self.bots_estop
+                    || self.latest_gate.blocked;
+                self.show_connect_wizard = true;
+                self.pending_wizard_focus = true;
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.open_for_kind(target_kind, is_remote, gate_blocked, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseConnectWizard => {
+                self.show_connect_wizard = false;
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.state.clear_secrets();
+                    modal.state.busy = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::ConnectorsLoaded(res) => match res {
+                Ok(resp) => {
+                    self.latest_connectors = resp.connectors.clone();
+                    self.latest_gate = resp.gate.clone();
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_available_connectors(resp.connectors.clone(), cx);
+                    });
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.apply_response(resp, cx);
+                    });
+                    self.sync_safety_gates(cx);
+                }
+                Err(err) => {
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.loading = false;
+                        pane.busy = false;
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::ConnectorUpserted(res) => match res {
+                Ok(connector) => {
+                    self.show_connect_wizard = false;
+                    self.connect_wizard_modal.update(cx, |modal, cx| {
+                        modal.state.clear_secrets();
+                        modal.state.busy = false;
+                        modal.state.error_message = None;
+                        cx.notify();
+                    });
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.busy = false;
+                        pane.error_message = None;
+                        pane.status_banner = Some(format!("{} 연결이 저장되었습니다.", connector.label));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.connect_wizard_modal.update(cx, |modal, cx| {
+                        modal.state.busy = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::ConnectorOAuthStarted(res) => match res {
+                Ok(start) => {
+                    self.connect_wizard_modal.update(cx, |modal, cx| {
+                        modal.state.busy = false;
+                        modal.state.pending_oauth_state = Some(start.state);
+                        modal.state.pending_authorize_url = Some(start.authorize_url);
+                        modal.state.verify_message = Some(
+                            "인증 링크가 생성되었습니다. 로그인 후 리디렉션 코드를 붙여넣으세요."
+                                .to_string(),
+                        );
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.connect_wizard_modal.update(cx, |modal, cx| {
+                        modal.state.busy = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::ConnectorActionDone(res) => {
+                self.connections_pane.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(msg) => {
+                            pane.error_message = None;
+                            pane.status_banner = Some(msg);
+                        }
+                        Err(err) => {
+                            pane.error_message = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotBindingsLoaded { bot_id, bindings } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_bindings(&bot_id, bindings, cx);
+                });
+            }
+            BackendMsg::BotApprovalCardsLoaded(cards) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_bot_approval_cards(cards, cx);
+                });
             }
             BackendMsg::OpenWebUi(path_suffix) => {
                 self.open_web_ui(path_suffix.as_deref(), cx);
@@ -2032,6 +2263,7 @@ impl DeskApp {
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.sync_picker_bots(picker_snapshot, cx);
                 });
+                self.sync_safety_gates(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -2925,7 +3157,7 @@ impl DeskApp {
                 .clone()
                 .map(SidebarSelection::Bot)
                 .unwrap_or(SidebarSelection::Home),
-            CenterMode::Settings => SidebarSelection::Settings,
+            CenterMode::Connections | CenterMode::Settings => SidebarSelection::Settings,
         };
         self.task_pane.update(cx, |pane, cx| {
             if pane.active_selection != selection {
@@ -2962,6 +3194,10 @@ impl DeskApp {
             CenterMode::Bots => {
                 self.focus_bots(window, cx);
                 return;
+            }
+            CenterMode::Connections => {
+                self.backend.refresh_connectors();
+                self.connections_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings => {}
         }
@@ -3036,6 +3272,28 @@ impl DeskApp {
         }
     }
 
+    fn sync_safety_gates(&self, cx: &mut Context<Self>) {
+        let host_mode = self.surface_state.host_mode.mode;
+        let estop = self.bots_estop;
+        let gate_blocked =
+            host_mode != HostMode::Normal || estop || self.latest_gate.blocked;
+        self.connections_pane.update(cx, |pane, cx| {
+            pane.set_runtime_safety(host_mode, estop, cx);
+        });
+        self.inbox_pane.update(cx, |pane, cx| {
+            if pane.gate_blocked != gate_blocked {
+                pane.gate_blocked = gate_blocked;
+                cx.notify();
+            }
+        });
+        self.connect_wizard_modal.update(cx, |modal, cx| {
+            if modal.gate_blocked != gate_blocked {
+                modal.gate_blocked = gate_blocked;
+                cx.notify();
+            }
+        });
+    }
+
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggle();
         let mode = self.theme_mode;
@@ -3083,6 +3341,14 @@ impl DeskApp {
             cx.notify();
         });
         self.workflow_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.connections_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -4461,6 +4727,7 @@ impl DeskApp {
             .child(top_highlight_hairline(palette, false));
         for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
             let suffix_owned = (*suffix).to_string();
+            let is_native_connections = *suffix == "/settings/connections";
             let has_divider = ix + 1 < web_len;
             web_links_box = web_links_box.child(
                 div()
@@ -4478,8 +4745,12 @@ impl DeskApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_web_ui(Some(&suffix_owned), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if is_native_connections {
+                            this.switch_session_submode(CenterMode::Connections, window, cx);
+                        } else {
+                            this.open_web_ui(Some(&suffix_owned), cx);
+                        }
                     }))
                     .child(
                         div()
@@ -4814,6 +5085,12 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.bots_pane.clone()),
+            CenterMode::Connections => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.connections_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, cx),
             CenterMode::Terminal => {
                 let mut col = div()
@@ -5023,6 +5300,7 @@ fn resolve_context_label(
             .filter(|t| !t.is_empty())
             .unwrap_or("봇")
             .to_string(),
+        CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Settings => "설정".to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -5089,6 +5367,10 @@ impl Render for DeskApp {
         if self.pending_workflow_focus {
             self.pending_workflow_focus = false;
             self.workflow_modal.read(cx).focus_handle.focus(window);
+        }
+        if self.pending_wizard_focus {
+            self.pending_wizard_focus = false;
+            self.connect_wizard_modal.read(cx).focus_handle.focus(window);
         }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
@@ -5371,6 +5653,18 @@ impl Render for DeskApp {
                     .child(self.workflow_modal.clone()),
             );
         }
+        if self.show_connect_wizard {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.connect_wizard_modal.clone()),
+            );
+        }
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
@@ -5428,10 +5722,15 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
         KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
         KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
-        KeyBinding::new(&primary_key("v"), McpMarketplaceSearchPaste, Some("McpMarketplacePane")),
+        KeyBinding::new(
+            &primary_key("v"),
+            McpMarketplaceSearchPaste,
+            Some("McpMarketplacePane"),
+        ),
         KeyBinding::new(&primary_key("v"), McpInstallPaste, Some("McpInstallModal")),
         KeyBinding::new(&primary_key("v"), RoutineModalPaste, Some("RoutineModal")),
         KeyBinding::new(&primary_key("v"), WorkflowModalPaste, Some("WorkflowModal")),
+        KeyBinding::new(&primary_key("v"), WizardPaste, Some("ConnectWizardModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 
@@ -5736,6 +6035,10 @@ mod tests {
         assert_eq!(
             resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
             "봇"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Connections, None, None, None, None, 0),
+            "연결 · 채널"
         );
         assert_eq!(
             resolve_context_label(CenterMode::Settings, None, None, None, None, 0),

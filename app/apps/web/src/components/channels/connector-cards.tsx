@@ -38,7 +38,13 @@ interface ProviderDraft {
   mode: "webhook" | "polling" | "socket";
 }
 
-function emptyDraft(): ProviderDraft {
+function defaultModeForProvider(provider: MessengerProvider): "webhook" | "polling" | "socket" {
+  if (provider === "slack" || provider === "discord") return "socket";
+  if (provider === "telegram") return "polling";
+  return "webhook";
+}
+
+function emptyDraft(provider: MessengerProvider = "telegram"): ProviderDraft {
   return {
     botToken: "",
     webhookSecretToken: "",
@@ -49,8 +55,18 @@ function emptyDraft(): ProviderDraft {
     phoneNumberId: "",
     appSecret: "",
     verifyToken: "",
-    mode: "webhook",
+    mode: defaultModeForProvider(provider),
   };
+}
+
+function transportBadgeLabel(
+  provider: MessengerProvider,
+  mode: "webhook" | "polling" | "socket",
+): string {
+  if (provider === "whatsapp") return "클라우드 웹훅 전용";
+  if (mode === "socket") return "아웃바운드 소켓 · 포트 개방 불필요";
+  if (mode === "polling") return "롱폴링 · 포트 개방 불필요";
+  return "웹훅 수신";
 }
 
 function buildConfigPayload(
@@ -69,16 +85,16 @@ function buildConfigPayload(
   if (provider === "slack") {
     return {
       botToken: draft.botToken.trim(),
-      signingSecret: draft.signingSecret.trim(),
       mode: draft.mode === "socket" ? "socket" : "webhook",
+      ...(draft.signingSecret.trim() ? { signingSecret: draft.signingSecret.trim() } : {}),
       ...(draft.appToken.trim() ? { appToken: draft.appToken.trim() } : {}),
     };
   }
   if (provider === "discord") {
     return {
       botToken: draft.botToken.trim(),
-      publicKeyHex: draft.publicKeyHex.trim(),
       mode: draft.mode === "socket" ? "socket" : "webhook",
+      ...(draft.publicKeyHex.trim() ? { publicKeyHex: draft.publicKeyHex.trim() } : {}),
     };
   }
   return {
@@ -110,7 +126,7 @@ export function ConnectorCards({
   const openEditor = (provider: MessengerProvider) => {
     setCardError(null);
     setEditingProvider(provider);
-    setDraft(emptyDraft());
+    setDraft(emptyDraft(provider));
   };
 
   const handleSave = async (provider: MessengerProvider) => {
@@ -205,6 +221,9 @@ export function ConnectorCards({
                     >
                       {connector.configured ? `Connected (${connector.mode})` : "Not configured"}
                     </Badge>
+                    <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-fg3">
+                      {transportBadgeLabel(connector.provider, connector.mode)}
+                    </span>
                   </div>
                   <p className="font-mono text-2xs text-fg4">{connector.signatureAlgorithm}</p>
                 </div>
@@ -363,6 +382,22 @@ export function ConnectorCards({
                 >
                   {connector.provider === "telegram" ? (
                     <>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "polling" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "polling" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          롱폴링 (기본)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "webhook" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "webhook" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          Webhook
+                        </button>
+                      </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="tg-bot-token" className="text-xs">
                           Bot Token
@@ -378,7 +413,7 @@ export function ConnectorCards({
                       </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="tg-webhook-secret" className="text-xs">
-                          Webhook Secret Token (16+ chars)
+                          Webhook Secret Token (웹훅 모드 시 필수)
                         </Label>
                         <Input
                           id="tg-webhook-secret"
@@ -396,6 +431,35 @@ export function ConnectorCards({
 
                   {connector.provider === "slack" ? (
                     <>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "socket" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "socket" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          Socket Mode (기본)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "webhook" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "webhook" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          Webhook
+                        </button>
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="slack-app-token" className="text-xs">
+                          App-Level Token (xapp-, Socket Mode)
+                        </Label>
+                        <Input
+                          id="slack-app-token"
+                          type="password"
+                          data-testid="slack-app-token-input"
+                          value={draft.appToken}
+                          onChange={(e) => setDraft({ ...draft, appToken: e.target.value })}
+                          placeholder="xapp-1-..."
+                        />
+                      </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="slack-bot-token" className="text-xs">
                           Bot OAuth Token
@@ -411,7 +475,7 @@ export function ConnectorCards({
                       </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="slack-signing-secret" className="text-xs">
-                          Signing Secret (16+ bytes)
+                          Signing Secret (웹훅 모드 시 필수)
                         </Label>
                         <Input
                           id="slack-signing-secret"
@@ -427,6 +491,22 @@ export function ConnectorCards({
 
                   {connector.provider === "discord" ? (
                     <>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "socket" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "socket" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          Gateway WSS (기본)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mode: "webhook" })}
+                          className={`rounded-md border px-2 py-1 text-2xs ${draft.mode === "webhook" ? "border-fg bg-[var(--s2)] font-semibold text-fg" : "border-line text-fg3"}`}
+                        >
+                          Webhook
+                        </button>
+                      </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="discord-bot-token" className="text-xs">
                           Bot Token
@@ -442,7 +522,7 @@ export function ConnectorCards({
                       </div>
                       <div className="flex flex-col gap-1">
                         <Label htmlFor="discord-pubkey" className="text-xs">
-                          Ed25519 Public Key (64 hex chars)
+                          Ed25519 Public Key (웹훅 모드 시 필수)
                         </Label>
                         <Input
                           id="discord-pubkey"

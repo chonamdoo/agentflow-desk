@@ -39,6 +39,12 @@ import {
 } from "./bots/runtime/bot-live-run";
 import { createHttpTextBotModelExecutor } from "./bots/runtime/http-text-executor";
 import { publishOneShotDelta } from "./bots/runtime/one-shot-delta-bus";
+import { ConnectorStore } from "./channels/connector-store";
+import { ConnectorSupervisor } from "./channels/connector-supervisor";
+import { ChannelInboundRouter } from "./channels/inbound-router";
+import { ChannelPairingStore } from "./channels/pairing-store";
+import { ConnectorRuntimeGate } from "./channels/runtime-gate";
+import { ConnectorOAuthFlowManager } from "./connectors/oauth-flow";
 import { openDatabase } from "./db/client";
 import { projects as projectsTable, sessions as sessionsTable } from "./db/schema";
 import { EventStore } from "./events/store";
@@ -761,6 +767,27 @@ async function startServerWithLock(
     shutdownServer({ stopRunner: false });
     return { ok: true, mode: "normal", restarting: true };
   };
+  const channelPairingStore =
+    opts.channelPairingStore ??
+    new ChannelPairingStore({ filePath: join(paths.home, "channel-pairings.json") });
+  const connectorRuntimeGate = new ConnectorRuntimeGate({ db: database.client });
+  const connectorStore = new ConnectorStore(database.client);
+  const channelInboundRouter = new ChannelInboundRouter({
+    runtimeGate: connectorRuntimeGate,
+    pairingStore: channelPairingStore,
+    connectorStore,
+    gateway: opts.channelGateway,
+    triggerPipeline: botPlatform.triggerPipeline,
+  });
+  const connectorSupervisor = new ConnectorSupervisor({
+    store: connectorStore,
+    vault: botPlatform.connectorVault,
+    runtimeGate: connectorRuntimeGate,
+    inboundRouter: channelInboundRouter,
+    log,
+  });
+  const connectorOAuthManager = new ConnectorOAuthFlowManager();
+  await qaRunner.reconcileOnStartup();
   const api = createApi({
     services,
     pushStore,
@@ -784,10 +811,15 @@ async function startServerWithLock(
     isInboxReady: af.isInboxReady,
     startedAt,
     network: { network, tailscale, sshAttach, sessionCookie, tokenCookie, token: opts.token },
-    channelPairingStore: opts.channelPairingStore,
+    channelPairingStore,
     channelGateway: opts.channelGateway,
     deliverChannelPairingCode: opts.deliverChannelPairingCode,
     webhookIngress: opts.webhookIngress,
+    connectorStore,
+    connectorVault: botPlatform.connectorVault,
+    connectorSupervisor,
+    connectorRuntimeGate,
+    connectorOAuthManager,
     serverPort: () => port,
     log,
     shutdown: shutdownServer,
@@ -951,6 +983,9 @@ async function startServerWithLock(
     },
     afStarted,
   );
+  void connectorSupervisor.start().catch((error: unknown) => {
+    log(`connector supervisor start failed: ${String(error)}`);
+  });
 
   async function close(closeOpts: { stopRunner?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
@@ -971,6 +1006,8 @@ async function startServerWithLock(
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      connectorSupervisor.stop();
+      connectorOAuthManager.dispose();
       botRunDriver.stop();
       botPlatform.subscriptions.abortAll("server_shutdown");
       await botBrowserManager.killAll("server_shutdown");

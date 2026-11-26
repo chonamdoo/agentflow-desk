@@ -1,4 +1,6 @@
+import type { OutboundSendPreview } from "@codeden/contracts";
 import { useState } from "react";
+import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotCharacter, type BotCharacterState } from "./bot-character";
 import {
   AF_BTN_ACTION,
@@ -70,6 +72,7 @@ export interface BotCardItem {
   isAfItem?: boolean;
   afWorkflowHref?: string;
   questionOptions?: string[];
+  sendPreview?: OutboundSendPreview;
 }
 
 export interface CardTicketDispatch {
@@ -165,9 +168,10 @@ export function safeAfHref(href?: string): string {
 export interface BotCardViewProps {
   card: BotCardItem;
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
+  gateBlocked?: boolean;
 }
 
-export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
+export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
   const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
@@ -306,6 +310,10 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
         </details>
       </div>
 
+      {card.sendPreview ? (
+        <ApprovalSendPreviewCard preview={card.sendPreview} cardId={card.cardId} />
+      ) : null}
+
       {card.botExplanation ? (
         <div
           data-testid={`bot-explanation-${card.cardId}`}
@@ -395,6 +403,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
               key={act.id}
               type="button"
               disabled={
+                (gateBlocked && (act.action === "approve" || act.action === "signoff")) ||
                 (card.kind === "signoff" && act.action === "signoff" && !confirmedHuman) ||
                 (card.kind === "question" && act.action === "answer" && !selectedOption)
               }

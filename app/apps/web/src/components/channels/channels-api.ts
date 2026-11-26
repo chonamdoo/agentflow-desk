@@ -359,3 +359,218 @@ export function simulateChannelInbound(input: {
     body: JSON.stringify(input),
   });
 }
+
+export type ExternalConnectorKind =
+  | "slack"
+  | "telegram"
+  | "discord"
+  | "whatsapp"
+  | "gmail"
+  | "imap_smtp"
+  | "x"
+  | "threads"
+  | "linkedin";
+
+export type ConnectorTransportMode =
+  | "socket"
+  | "polling"
+  | "webhook"
+  | "oauth_polling"
+  | "imap_smtp"
+  | "oauth_rest";
+
+export type ExternalConnectorState =
+  | "connected"
+  | "reconnecting"
+  | "paused"
+  | "disconnected"
+  | "error";
+
+export type BotChannelBindingMode =
+  | "read_only"
+  | "draft_only"
+  | "owner_chat"
+  | "send_with_approval";
+
+export interface ChannelAllowlistRule {
+  readonly allowlistedSenders: readonly string[];
+  readonly allowlistedChannels: readonly string[];
+  readonly ownerOnlyChat: boolean;
+}
+
+export interface ExternalConnectorStatus {
+  readonly id: string;
+  readonly kind: ExternalConnectorKind;
+  readonly label: string;
+  readonly transportMode: ConnectorTransportMode;
+  readonly state: ExternalConnectorState;
+  readonly hasCredentials: boolean;
+  readonly credentialFingerprint: string | null;
+  readonly accountLabel: string | null;
+  readonly scopes: readonly string[];
+  readonly allowlist: ChannelAllowlistRule;
+  readonly boundBotCount: number;
+  readonly lastInboundAt: string | null;
+  readonly lastOutboundAt: string | null;
+  readonly lastError: string | null;
+  readonly updatedAt: string;
+}
+
+export interface ConnectorGateState {
+  readonly blocked: boolean;
+  readonly code: "host_boot_hold" | "estop_active" | null;
+  readonly hostMode: string;
+  readonly estop: boolean;
+}
+
+export interface McpConnectorSummary {
+  readonly botId: string;
+  readonly connectorId: string;
+  readonly verifiedReadOnly: boolean;
+  readonly hasVaultRef: boolean;
+}
+
+export interface BotChannelBinding {
+  readonly botId: string;
+  readonly connectorId: string;
+  readonly kind?: ExternalConnectorKind;
+  readonly label?: string;
+  readonly mode: BotChannelBindingMode;
+  readonly ownerOnlyChat: boolean;
+  readonly allowlist: ChannelAllowlistRule;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+async function requestConnectorJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${serverOrigin}/api/connectors${path}`, {
+    credentials: "include",
+    ...init,
+    headers: {
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => null)) as
+    | (T & { error?: { code?: string; message?: string } })
+    | null;
+  if (!res.ok) {
+    const message = data?.error?.message ?? `Request failed (${res.status})`;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export function fetchUnifiedConnectors(signal?: AbortSignal) {
+  return requestConnectorJson<{
+    connectors: ExternalConnectorStatus[];
+    gate: ConnectorGateState;
+    mcpConnectors: McpConnectorSummary[];
+  }>("", { ...(signal ? { signal } : {}) });
+}
+
+export function upsertUnifiedConnector(input: {
+  id: string;
+  kind: ExternalConnectorKind;
+  label: string;
+  transportMode: ConnectorTransportMode;
+  accountLabel?: string;
+  scopes?: string[];
+  apiBaseUrl?: string;
+  allowlist?: ChannelAllowlistRule;
+  secrets?: Record<string, unknown>;
+}) {
+  return requestConnectorJson<{ connector: ExternalConnectorStatus }>("", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteUnifiedConnector(id: string) {
+  return requestConnectorJson<{ ok: true }>(`/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function testUnifiedConnector(id: string) {
+  return requestConnectorJson<{ ok: boolean; accountLabel: string | null; error: string | null }>(
+    `/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
+  );
+}
+
+export function startConnectorOAuth(
+  id: string,
+  input: {
+    kind: "gmail" | "x" | "threads" | "linkedin";
+    label?: string;
+    clientId: string;
+    clientSecret?: string;
+    mode: "loopback" | "paste_code";
+    includeSendScope?: boolean;
+  },
+) {
+  return requestConnectorJson<{
+    state: string;
+    authorizeUrl: string;
+    redirectUri: string;
+    expiresAt: string;
+    mode: "loopback" | "paste_code";
+    scopes: string[];
+  }>(`/${encodeURIComponent(id)}/oauth/start`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function completeConnectorOAuth(
+  id: string,
+  input: { state: string; code?: string; redirectUrl?: string; accountLabel?: string },
+) {
+  return requestConnectorJson<{ connector: ExternalConnectorStatus }>(
+    `/${encodeURIComponent(id)}/oauth/complete`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function syncConnector(id: string) {
+  return requestConnectorJson<{ ok: true; fetchedCount: number; rejectedCount: number }>(
+    `/${encodeURIComponent(id)}/sync`,
+    { method: "POST" },
+  );
+}
+
+export function fetchBotChannelBindings(botId: string, signal?: AbortSignal) {
+  return requestConnectorJson<{ bindings: BotChannelBinding[] }>(
+    `/bots/${encodeURIComponent(botId)}/bindings`,
+    { ...(signal ? { signal } : {}) },
+  );
+}
+
+export function upsertBotChannelBinding(
+  botId: string,
+  connectorId: string,
+  input: {
+    mode: BotChannelBindingMode;
+    ownerOnlyChat?: boolean;
+    allowlist?: ChannelAllowlistRule;
+  },
+) {
+  return requestConnectorJson<{ binding: BotChannelBinding }>(
+    `/bots/${encodeURIComponent(botId)}/bindings/${encodeURIComponent(connectorId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function deleteBotChannelBinding(botId: string, connectorId: string) {
+  return requestConnectorJson<{ ok: true }>(
+    `/bots/${encodeURIComponent(botId)}/bindings/${encodeURIComponent(connectorId)}`,
+    { method: "DELETE" },
+  );
+}

@@ -1,16 +1,21 @@
-import { MessageSquare, RefreshCw } from "lucide-react";
+import { MessageSquare, Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ActionTicketsPanel } from "@/components/channels/action-tickets-panel";
 import { getCatalogCopy } from "@/components/channels/catalog-i18n";
 import {
   type ChannelActionTicket,
   type ChannelConnectorEvent,
+  type ConnectorGateState,
   configureChannelConnector,
   confirmChannelPairing,
+  type ExternalConnectorKind,
+  type ExternalConnectorStatus,
   fetchChannelConnectors,
   fetchChannelPairings,
   fetchChannelTickets,
+  fetchUnifiedConnectors,
   issueChannelTicket,
+  type McpConnectorSummary,
   type MessengerAdapterStatus,
   type PairedChannelRecord,
   type PendingPairingRequest,
@@ -22,8 +27,10 @@ import {
   simulateChannelInbound,
   testChannelConnector,
 } from "@/components/channels/channels-api";
+import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { ConnectorCards } from "@/components/channels/connector-cards";
 import { ConnectorCatalog } from "@/components/channels/connector-catalog";
+import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { Button } from "@/components/ui/button";
@@ -54,6 +61,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const catalogCopy = getCatalogCopy(lang);
   const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
+  const [unifiedConnectors, setUnifiedConnectors] = useState<ExternalConnectorStatus[]>([]);
+  const [mcpConnectors, setMcpConnectors] = useState<McpConnectorSummary[]>([]);
+  const [gateState, setGateState] = useState<ConnectorGateState | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardInitialKind, setWizardInitialKind] = useState<ExternalConnectorKind>("slack");
   const [recentEvents, setRecentEvents] = useState<ChannelConnectorEvent[]>([]);
   const [pairings, setPairings] = useState<PairedChannelRecord[]>([]);
   const [pending, setPending] = useState<PendingPairingRequest[]>([]);
@@ -64,14 +76,20 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const reloadAll = useCallback(async (signal?: AbortSignal) => {
     setLoadError(null);
     try {
-      const [connectorData, pairingData, ticketData] = await Promise.all([
+      const [connectorData, pairingData, ticketData, unifiedData] = await Promise.all([
         fetchChannelConnectors(signal),
         fetchChannelPairings(signal),
         fetchChannelTickets(signal),
+        fetchUnifiedConnectors(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
       setConnectors(Array.isArray(connectorData.connectors) ? connectorData.connectors : []);
       setRecentEvents(Array.isArray(connectorData.recentEvents) ? connectorData.recentEvents : []);
+      if (unifiedData) {
+        setUnifiedConnectors(Array.isArray(unifiedData.connectors) ? unifiedData.connectors : []);
+        setMcpConnectors(Array.isArray(unifiedData.mcpConnectors) ? unifiedData.mcpConnectors : []);
+        setGateState(unifiedData.gate ?? null);
+      }
       setPairings(Array.isArray(pairingData.pairings) ? pairingData.pairings : []);
       setPending(Array.isArray(pairingData.pending) ? pairingData.pending : []);
       setTickets(Array.isArray(ticketData.tickets) ? ticketData.tickets : []);
@@ -106,17 +124,32 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           tickets: pendingTicketCount,
         })}
         actions={
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            data-testid="channels-refresh-btn"
-            onClick={() => void reloadAll()}
-            disabled={loading}
-          >
-            <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
-            {t("channels.refresh")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="channels-open-wizard-btn"
+              onClick={() => {
+                setWizardInitialKind("slack");
+                setWizardOpen(true);
+              }}
+              className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+            >
+              <Plus className="mr-1.5 size-3.5" />
+              연결 추가
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="channels-refresh-btn"
+              onClick={() => void reloadAll()}
+              disabled={loading}
+            >
+              <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
+              {t("channels.refresh")}
+            </Button>
+          </div>
         }
       />
 
@@ -153,22 +186,36 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         ) : null}
 
         {activeTab === "connectors" ? (
-          <ConnectorCards
-            connectors={connectors}
-            onConfigure={async (provider, config) => {
-              await configureChannelConnector(provider, config);
-              await reloadAll();
-            }}
-            onDisconnect={async (provider) => {
-              await removeChannelConnector(provider);
-              await reloadAll();
-            }}
-            onTestDelivery={async (provider, input) => {
-              const res = await testChannelConnector(provider, input);
-              await reloadAll();
-              return res;
-            }}
-          />
+          <div className="flex flex-col gap-6">
+            <ConnectorCards
+              connectors={connectors}
+              onConfigure={async (provider, config) => {
+                await configureChannelConnector(provider, config);
+                await reloadAll();
+              }}
+              onDisconnect={async (provider) => {
+                await removeChannelConnector(provider);
+                await reloadAll();
+              }}
+              onTestDelivery={async (provider, input) => {
+                const res = await testChannelConnector(provider, input);
+                await reloadAll();
+                return res;
+              }}
+            />
+            <EmailSocialCards
+              connectors={unifiedConnectors}
+              mcpConnectors={mcpConnectors}
+              gate={gateState}
+              onOpenWizard={(kind) => {
+                setWizardInitialKind(kind);
+                setWizardOpen(true);
+              }}
+              onReload={async () => {
+                await reloadAll();
+              }}
+            />
+          </div>
         ) : null}
 
         {activeTab === "pairings" ? (
@@ -221,6 +268,15 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
 
         {activeTab === "catalog" ? <ConnectorCatalog /> : null}
       </div>
+      <ConnectWizardModal
+        open={wizardOpen}
+        initialKind={wizardInitialKind}
+        gateBlocked={Boolean(gateState?.blocked)}
+        onClose={() => setWizardOpen(false)}
+        onConnected={async () => {
+          await reloadAll();
+        }}
+      />
     </div>
   );
 }

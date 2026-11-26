@@ -15,8 +15,11 @@ import {
   type ConnectorConfigByProvider,
   MessengerConnectorRegistry,
 } from "../channels/connector-registry";
+import type { ConnectorStore } from "../channels/connector-store";
+import type { ConnectorSupervisor } from "../channels/connector-supervisor";
 import {
   buildActionTicketCard,
+  computeCredentialFingerprint,
   MessengerAdapterError,
   type MessengerProvider,
   MessengerProviderSchema,
@@ -41,6 +44,7 @@ import {
   type PairingCodeDeliverySink,
   toPublicPairedRecord,
 } from "../channels/pairing-store";
+import { ConnectorRuntimeGate, ConnectorRuntimeGateError } from "../channels/runtime-gate";
 import {
   getDefaultWebhookIngressPublicStatus,
   type SignedWebhookIngress,
@@ -49,6 +53,7 @@ import {
 } from "../channels/webhook-ingress";
 import { WhatsAppChannelAdapter } from "../channels/whatsapp-adapter";
 import { isRemoteRequest } from "../security";
+import type { ConnectorSecretVault } from "../security/connector-vault";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import { jsonBody } from "./validate";
@@ -57,6 +62,10 @@ export interface ChannelRoutesDeps {
   readonly pairingStore: ChannelPairingStore;
   readonly gateway?: ChannelGateway;
   readonly connectorRegistry?: MessengerConnectorRegistry;
+  readonly connectorStore?: ConnectorStore;
+  readonly connectorVault?: ConnectorSecretVault;
+  readonly connectorSupervisor?: ConnectorSupervisor;
+  readonly runtimeGate?: ConnectorRuntimeGate;
   readonly webhookIngress?: SignedWebhookIngress;
   readonly db?: DatabaseSync;
   readonly ticketSigningKey?: Buffer | string;
@@ -348,6 +357,7 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       ticketSigningKey: deps.db ? (deps.ticketSigningKey ?? randomBytes(32)) : undefined,
     });
   const registry = deps.connectorRegistry ?? new MessengerConnectorRegistry();
+  const runtimeGate = deps.runtimeGate ?? new ConnectorRuntimeGate({ db: deps.db });
   const deliverCode: PairingCodeDeliverySink =
     deps.deliverPairingCode ??
     ((delivery) => {
@@ -358,6 +368,9 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
 
   return new Hono()
     .onError((error, c) => {
+      if (error instanceof ConnectorRuntimeGateError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status);
+      }
       if (error instanceof ChannelGatewayError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
@@ -405,18 +418,58 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       }
       const validated = parseProviderConfiguration(provider, rawBody);
       const status = registry.configure(validated);
+      if (deps.connectorStore && deps.connectorVault) {
+        const connectorId = `messenger:${provider}`;
+        const sealed = await deps.connectorVault.putJson(
+          connectorId,
+          validated.config as Record<string, unknown>,
+        );
+        const secretSeed =
+          "botToken" in validated.config
+            ? validated.config.botToken
+            : "accessToken" in validated.config
+              ? validated.config.accessToken
+              : provider;
+        const transportMode =
+          status.mode === "socket" ? "socket" : status.mode === "polling" ? "polling" : "webhook";
+        deps.connectorStore.upsertConnector({
+          id: connectorId,
+          kind: provider,
+          label: provider,
+          transportMode,
+          state: runtimeGate.isBlocked() ? "paused" : "connected",
+          vaultRef: sealed.vaultRef,
+          configNonsecret: {
+            ...("apiBaseUrl" in validated.config && validated.config.apiBaseUrl
+              ? { apiBaseUrl: validated.config.apiBaseUrl }
+              : {}),
+            credentialFingerprint: computeCredentialFingerprint(secretSeed),
+          },
+        });
+        await deps.connectorSupervisor?.reconcile();
+      }
       deps.log?.(`channels: configured ${provider} connector (${status.mode})`);
       return c.json({ connector: status });
     })
-    .delete("/connectors/:provider", (c) => {
+    .delete("/connectors/:provider", async (c) => {
       assertLocalHumanSession(c, "Disconnecting a messenger connector requires a local human");
       const provider = parseConnectorProviderParam(c.req.param("provider"));
       registry.remove(provider);
+      if (deps.connectorStore) {
+        const connectorId = `messenger:${provider}`;
+        deps.connectorSupervisor?.stopRunner(connectorId);
+        const existing = deps.connectorStore.getConnector(connectorId);
+        if (existing?.vaultRef && deps.connectorVault) {
+          await deps.connectorVault.delete(existing.vaultRef);
+        }
+        deps.connectorStore.deleteConnector(connectorId);
+      }
       deps.log?.(`channels: disconnected ${provider} connector`);
       return c.json({ ok: true as const, connector: registry.getStatus(provider) });
     })
     .post("/connectors/:provider/send", jsonBody(ConnectorSendBody), async (c) => {
       assertLocalHumanSession(c, "Outbound channel delivery requires a local human session");
+      runtimeGate.assertAllowed("send outbound channel message");
       const provider = parseConnectorProviderParam(c.req.param("provider"));
       const body = c.req.valid("json");
       if (body.ticketId) {
@@ -530,6 +583,7 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       return c.text(challenge, 200);
     })
     .post("/connectors/:provider/webhook", async (c) => {
+      runtimeGate.assertAllowed("process connector webhook");
       const provider = parseConnectorProviderParam(c.req.param("provider"));
       const rawBody = Buffer.from(await c.req.arrayBuffer());
       const headers = collectHeaders(c.req.raw.headers);
@@ -655,6 +709,7 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       });
     })
     .post("/inbound", jsonBody(InboundPayloadSchema), async (c) => {
+      runtimeGate.assertAllowed("process inbound channel request");
       const headers = collectHeaders(c.req.raw.headers);
       const token = headers["x-channel-token"];
       const result = await gateway.handleHttpInbound({
@@ -666,9 +721,15 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
     });
 }
 
-export function webhookIngressRoutes(ingress?: SignedWebhookIngress) {
+export function webhookIngressRoutes(
+  ingress?: SignedWebhookIngress,
+  runtimeGate?: ConnectorRuntimeGate,
+) {
   return new Hono()
     .onError((error, c) => {
+      if (error instanceof ConnectorRuntimeGateError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status);
+      }
       if (error instanceof WebhookIngressError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
@@ -686,6 +747,7 @@ export function webhookIngressRoutes(ingress?: SignedWebhookIngress) {
       });
     })
     .post("/:provider", async (c) => {
+      runtimeGate?.assertAllowed("process webhook ingress");
       const parsedProvider = WebhookProviderSchema.safeParse(c.req.param("provider"));
       if (!parsedProvider.success) {
         throw badRequest("Unsupported webhook provider", "unsupported_webhook_provider");

@@ -741,3 +741,111 @@ export const actionTickets = sqliteTable(
     check("action_tickets_status_chk", sql`${t.status} IN ('pending','consumed','void')`),
   ],
 );
+
+export const externalConnectors = sqliteTable(
+  "external_connectors",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    label: text("label").notNull(),
+    transportMode: text("transport_mode").notNull(),
+    state: text("state").notNull(),
+    vaultRef: text("vault_ref"),
+    configJsonNonsecret: text("config_json_nonsecret").notNull().default("{}"),
+    cursorJson: text("cursor_json").notNull().default("{}"),
+    allowlistJson: text("allowlist_json").notNull().default("{}"),
+    lastInboundAt: text("last_inbound_at"),
+    lastOutboundAt: text("last_outbound_at"),
+    lastError: text("last_error"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    index("external_connectors_kind_state_idx").on(t.kind, t.state),
+    check(
+      "external_connectors_kind_chk",
+      sql`${t.kind} IN ('slack','telegram','discord','whatsapp','gmail','imap_smtp','x','threads','linkedin')`,
+    ),
+    check(
+      "external_connectors_mode_chk",
+      sql`${t.transportMode} IN ('socket','polling','webhook','oauth_polling','imap_smtp','oauth_rest')`,
+    ),
+    check(
+      "external_connectors_state_chk",
+      sql`${t.state} IN ('connected','reconnecting','paused','disconnected','error')`,
+    ),
+    check(
+      "external_connectors_vault_ref_chk",
+      sql`${t.vaultRef} IS NULL OR ${t.vaultRef} GLOB 'vault:connector.*'`,
+    ),
+    check("external_connectors_cfg_json_chk", sql`json_valid(${t.configJsonNonsecret})`),
+    check("external_connectors_cursor_json_chk", sql`json_valid(${t.cursorJson})`),
+    check("external_connectors_allowlist_json_chk", sql`json_valid(${t.allowlistJson})`),
+  ],
+);
+
+export const botChannelBindings = sqliteTable(
+  "bot_channel_bindings",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    connectorId: text("connector_id")
+      .notNull()
+      .references(() => externalConnectors.id),
+    mode: text("mode").notNull().default("read_only"),
+    ownerOnlyChat: integer("owner_only_chat").notNull().default(0),
+    allowlistJson: text("allowlist_json").notNull().default("{}"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.connectorId] }),
+    index("bot_channel_bindings_connector_idx").on(t.connectorId),
+    check(
+      "bot_channel_bindings_mode_chk",
+      sql`${t.mode} IN ('read_only','draft_only','owner_chat','send_with_approval')`,
+    ),
+    check("bot_channel_bindings_owner_chk", sql`${t.ownerOnlyChat} IN (0, 1)`),
+    check("bot_channel_bindings_allowlist_json_chk", sql`json_valid(${t.allowlistJson})`),
+  ],
+);
+
+export const outboundSendApprovals = sqliteTable(
+  "outbound_send_approvals",
+  {
+    approvalId: text("approval_id")
+      .primaryKey()
+      .references(() => botApprovals.approvalId),
+    connectorId: text("connector_id").notNull(),
+    kind: text("kind").notNull(),
+    accountLabel: text("account_label").notNull(),
+    recipientsJson: text("recipients_json").notNull(),
+    subject: text("subject"),
+    bodyPreview: text("body_preview").notNull(),
+    attachmentsJson: text("attachments_json").notNull().default("[]"),
+    threadId: text("thread_id"),
+    payloadSha256: text("payload_sha256").notNull(),
+    effectId: text("effect_id"),
+    status: text("status").notNull().default("pending"),
+    createdAt: integer("created_at").notNull(),
+    executedAt: integer("executed_at"),
+  },
+  (t) => [
+    index("outbound_send_approvals_connector_idx").on(t.connectorId, t.status),
+    check(
+      "outbound_send_approvals_kind_chk",
+      sql`${t.kind} IN ('slack','telegram','discord','whatsapp','gmail','imap_smtp','x','threads','linkedin')`,
+    ),
+    check("outbound_send_approvals_recips_chk", sql`json_valid(${t.recipientsJson})`),
+    check("outbound_send_approvals_att_chk", sql`json_valid(${t.attachmentsJson})`),
+    check(
+      "outbound_send_approvals_sha_chk",
+      sql`length(${t.payloadSha256}) = 64 AND ${t.payloadSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "outbound_send_approvals_status_chk",
+      sql`${t.status} IN ('pending','executed','rejected','void')`,
+    ),
+  ],
+);

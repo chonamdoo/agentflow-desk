@@ -18,6 +18,7 @@ export * from "./bots/browser";
 export * from "./browser-api";
 export * from "./checks";
 export * from "./common";
+export * from "./connectors";
 export * from "./content-security";
 export * from "./desktop";
 export * from "./entities/artifact";

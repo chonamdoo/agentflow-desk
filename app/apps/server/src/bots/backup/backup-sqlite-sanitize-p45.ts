@@ -91,6 +91,14 @@ function sanitizeP45TablesInTx(
       "UPDATE bot_mcp_tasks SET send_intent_state = 'reconcile_required', updated_at = ? WHERE terminal_at IS NULL",
     ).run(ctx.nowMs);
   }
+  if (tables.has("external_connectors")) {
+    db.prepare(
+      "UPDATE external_connectors SET state = 'paused', updated_at = ? WHERE state IN ('connected','reconnecting')",
+    ).run(ctx.nowMs);
+  }
+  if (tables.has("outbound_send_approvals")) {
+    db.prepare("UPDATE outbound_send_approvals SET status = 'void' WHERE status = 'pending'").run();
+  }
 
   if (tables.has("desk_flags")) {
     const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);

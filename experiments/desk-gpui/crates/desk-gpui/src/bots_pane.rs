@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent, BotCapability,
-    BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, GenUiBlock, HostMode,
+    BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
+    BotCapability, BotChannelBinding, BotChannelBindingMode, BotResponseStreamCleaner,
+    BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus, GenUiBlock, HostMode,
     QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
     SessionLiveness, UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse,
     WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
@@ -21,6 +22,7 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
@@ -272,6 +274,11 @@ pub struct BotsPaneCallbacks {
     pub on_inspect_workflow_run: Arc<dyn Fn(String) + Send + Sync>,
     pub on_cancel_workflow_run: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_complete_workflow_handoff: Arc<dyn Fn(String, String, String, bool) + Send + Sync>,
+    pub on_upsert_binding: Arc<dyn Fn(String, String, BotChannelBindingMode, bool) + Send + Sync>,
+    pub on_delete_binding: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1045,6 +1052,9 @@ pub struct BotsPane {
     selected_workflow_run_id: Option<String>,
     routine_dry_run_notice: Option<String>,
     workflow_dry_run_notice: Option<WorkflowDryRunResponse>,
+    available_connectors: Vec<ExternalConnectorStatus>,
+    bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
+    approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_run_ids: Vec<String>,
@@ -1105,6 +1115,9 @@ impl BotsPane {
             selected_workflow_run_id: None,
             routine_dry_run_notice: None,
             workflow_dry_run_notice: None,
+            available_connectors: Vec::new(),
+            bindings_by_bot: HashMap::new(),
+            approval_cards_by_bot: HashMap::new(),
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_run_ids: Vec::new(),
@@ -1558,6 +1571,40 @@ impl BotsPane {
             .get(bot_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn set_available_connectors(
+        &mut self,
+        connectors: Vec<ExternalConnectorStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        self.available_connectors = connectors;
+        cx.notify();
+    }
+
+    pub fn set_bot_bindings(
+        &mut self,
+        bot_id: &str,
+        bindings: Vec<BotChannelBinding>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bindings_by_bot.insert(bot_id.to_string(), bindings);
+        cx.notify();
+    }
+
+    pub fn set_bot_approval_cards(
+        &mut self,
+        cards: Vec<BotApprovalCard>,
+        cx: &mut Context<Self>,
+    ) {
+        self.approval_cards_by_bot.clear();
+        for card in cards {
+            self.approval_cards_by_bot
+                .entry(card.bot_id.clone())
+                .or_default()
+                .push(card);
+        }
+        cx.notify();
     }
     pub fn set_estop(&mut self, active: bool, cx: &mut Context<Self>) {
         self.estop_active = active;
@@ -3881,6 +3928,174 @@ impl BotsPane {
             );
         }
 
+        let send_preview_cards: Vec<BotApprovalCard> = self
+            .approval_cards_by_bot
+            .get(&bot.bot_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.send_preview.is_some())
+            .collect();
+        let send_gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        for (ix, card) in send_preview_cards.into_iter().enumerate() {
+            if let Some(preview) = card.send_preview.clone() {
+                let on_approve = self.callbacks.on_approve_send_preview.clone();
+                let on_deny = self.callbacks.on_deny_bot_approval.clone();
+                let approve_card = card.clone();
+                let deny_card = card.clone();
+                let (action_bg, action_fg) = primary_action_style(palette, !send_gate_blocked);
+                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+                let sha_short: String = preview.payload_sha256.chars().take(12).collect();
+                let mut auth_card = div()
+                    .id(("bots-send-preview-card", ix))
+                    .relative()
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .w_full()
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.authority_border())
+                    .shadow(palette.lift_2())
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon_svg(
+                                        IconName::Shield,
+                                        13.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child("외부 전송 미리보기 (내용 보고 승인하기)"),
+                                    ),
+                            )
+                            .child(status_pill(
+                                palette,
+                                "#",
+                                SharedString::from(sha_short),
+                                StatusTone::Refusal,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg2))
+                                    .child(format!(
+                                        "전송 대상: [{}] {}",
+                                        connector_kind_label(preview.kind),
+                                        preview.recipients_or_target.join(", ")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("계정: {} · 첨부 {}건", preview.account_label, preview.attachment_count)),
+                            )
+                            .when_some(preview.subject.clone(), |d, subj| {
+                                d.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("제목: {subj}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(rgb(palette.fg))
+                            .child(preview.body_preview.clone()),
+                    );
+
+                if send_gate_blocked {
+                    auth_card = auth_card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(danger_fg)
+                            .child("재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
+                    );
+                }
+
+                auth_card = auth_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(("bots-send-approve-btn", ix))
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .flex()
+                                .items_center()
+                                .when(!send_gate_blocked, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(move |_, _, _| on_approve(approve_card.clone()))
+                                })
+                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .child("승인 후 발송"),
+                        )
+                        .child(
+                            div()
+                                .id(("bots-send-deny-btn", ix))
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(danger_fg)
+                                .flex()
+                                .items_center()
+                                .when(!send_gate_blocked, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(move |_, _, _| on_deny(deny_card.clone()))
+                                })
+                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .child("거절"),
+                        ),
+                );
+                feed_inner = feed_inner.child(auth_card);
+            }
+        }
+
         let feed = div()
             .id("bots-runs-scroll")
             .flex_1()
@@ -4481,6 +4696,7 @@ impl BotsPane {
             BotsInspectorTab::Overview => scroll_body
                 .child(render_inspector_summary_card(bot, runs, palette))
                 .child(mcp_link_card)
+                .child(self.render_channel_bindings_card(bot, palette))
                 .child(self.render_schedules_card(bot, palette))
                 .child(self.render_workflows_card(bot, palette))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
@@ -4630,6 +4846,159 @@ impl BotsPane {
                     .text_color(rgb(palette.fg2))
                     .child(current.description()),
             )
+    }
+
+    fn render_channel_bindings_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let bindings = self
+            .bindings_by_bot
+            .get(&bot.bot_id)
+            .cloned()
+            .unwrap_or_default();
+        let on_open_connections = self.callbacks.on_open_connections.clone();
+        let on_upsert = self.callbacks.on_upsert_binding.clone();
+        let on_delete = self.callbacks.on_delete_binding.clone();
+        let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+
+        let mut card = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("연결된 채널"),
+                    )
+                    .child(
+                        div()
+                            .id("bots-open-connections-link")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_open_connections())
+                            .child("채널 관리 →"),
+                    ),
+            );
+
+        if self.available_connectors.is_empty() {
+            return card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg4))
+                    .child("등록된 채널이 없습니다. 상단 '채널 관리 →'에서 먼저 연결하세요."),
+            );
+        }
+
+        for (ix, conn) in self.available_connectors.iter().enumerate() {
+            let bound = bindings.iter().find(|b| b.connector_id == conn.id);
+            let mode_label = bound.map(|b| b.mode.label()).unwrap_or("미연결");
+            let next_mode = match bound.map(|b| b.mode) {
+                None => BotChannelBindingMode::ReadOnly,
+                Some(BotChannelBindingMode::ReadOnly) => BotChannelBindingMode::DraftOnly,
+                Some(BotChannelBindingMode::DraftOnly) => BotChannelBindingMode::OwnerChat,
+                Some(BotChannelBindingMode::OwnerChat) => {
+                    BotChannelBindingMode::SendWithApproval
+                }
+                Some(BotChannelBindingMode::SendWithApproval) => {
+                    BotChannelBindingMode::ReadOnly
+                }
+            };
+            let bot_id = bot.bot_id.clone();
+            let conn_id = conn.id.clone();
+            let owner_only = bound.is_some_and(|b| b.owner_only_chat);
+            let on_toggle_mode = on_upsert.clone();
+            let on_unlink = on_delete.clone();
+            let unlink_bot = bot.bot_id.clone();
+            let unlink_conn = conn.id.clone();
+
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.bg))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{} · {mode_label}", connector_kind_label(conn.kind))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("bot-bind-toggle", ix))
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette.fg))
+                                    .when(!gate_blocked, |d| {
+                                        d.cursor_pointer().on_click(move |_, _, _| {
+                                            on_toggle_mode(
+                                                bot_id.clone(),
+                                                conn_id.clone(),
+                                                next_mode,
+                                                owner_only,
+                                            );
+                                        })
+                                    })
+                                    .child(if bound.is_some() { "전환" } else { "+ 연결" }),
+                            )
+                            .when(bound.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .id(("bot-bind-unlink", ix))
+                                        .px(px(6.0))
+                                        .py(px(2.5))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(palette.s2))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .when(!gate_blocked, |d| {
+                                            d.cursor_pointer().on_click(move |_, _, _| {
+                                                on_unlink(unlink_bot.clone(), unlink_conn.clone());
+                                            })
+                                        })
+                                        .child("해제"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        card
     }
 
     fn render_diagnostics_card(
