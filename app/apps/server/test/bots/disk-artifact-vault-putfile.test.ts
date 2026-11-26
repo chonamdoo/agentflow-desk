@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -135,5 +136,33 @@ describe("DiskArtifactVault putFile", () => {
     expect(verified?.bytes).toBe(payload.length);
     expect(verified?.headerBytes.subarray(4, 8).toString("ascii")).toBe("ftyp");
     expect(verified?.headerBytes.length).toBe(64);
+  });
+
+  it("throws artifact_too_large_for_memory_read on sync get() for files >32 MiB while verifyFile() and readHeaderBytes() succeed", async () => {
+    const homeDir = makeTempDir("af-vault-home-");
+    const stageDir = makeTempDir("af-vault-stage-");
+    const vault = createDiskArtifactVault(homeDir);
+
+    const oversizedBytes = 33 * 1024 * 1024;
+    const tmpPath = join(stageDir, "oversized-media.mp4");
+    writeFileSync(tmpPath, Buffer.from("\x00\x00\x00\x18ftypisom0000", "latin1"));
+    truncateSync(tmpPath, oversizedBytes);
+
+    const stored = await vault.putFile(tmpPath);
+    expect(stored.bytes).toBe(oversizedBytes);
+    expect(() => vault.get(stored.vaultRef)).toThrow(/artifact_too_large_for_memory_read/);
+
+    const verified = await vault.verifyFile(stored.vaultRef);
+    expect(verified).not.toBeNull();
+    expect(verified?.sha256).toBe(stored.sha256);
+    expect(verified?.bytes).toBe(oversizedBytes);
+    expect(verified?.headerBytes.subarray(4, 8).toString("ascii")).toBe("ftyp");
+    expect(verified?.headerBytes.length).toBe(64);
+
+    const headerOnly = vault.readHeaderBytes(stored.vaultRef);
+    expect(headerOnly).not.toBeNull();
+    expect(headerOnly?.sha256).toBe(stored.sha256);
+    expect(headerOnly?.bytes).toBe(oversizedBytes);
+    expect(headerOnly?.headerBytes.length).toBe(64);
   });
 });

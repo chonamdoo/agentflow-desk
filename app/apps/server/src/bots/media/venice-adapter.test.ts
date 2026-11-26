@@ -18,8 +18,14 @@ import type {
 import type { DnsResolveAll } from "../../security/ssrf-policy";
 import { createDiskArtifactVault } from "../p45-wiring/adapters";
 import { MediaProbePayloadSchema } from "../receipts/receipt-validators";
-import { buildSyntheticMp4, buildSyntheticPng } from "./fixtures/synthetic-media";
 import {
+  buildSyntheticJpeg,
+  buildSyntheticMp4,
+  buildSyntheticPng,
+  buildSyntheticWebp,
+} from "./fixtures/synthetic-media";
+import {
+  assertMetadataFreeOfSecrets,
   createMediaAdapterContext,
   createMediaArtifactSink,
   MediaAdapterRegistry,
@@ -423,7 +429,7 @@ describe("venice-adapter and media-adapter registry", () => {
       }
 
       const pollFailed = await venice.poll(job, ctx, sink);
-      expect(pollFailed).toEqual({ status: "failed", code: "safety_filter" });
+      expect(pollFailed).toEqual({ status: "failed", code: "venice_failed" });
 
       await venice.complete?.(job, ctx);
       expect(completedQueueIds).toEqual(["q-venice-777"]);
@@ -674,5 +680,200 @@ describe("venice-adapter and media-adapter registry", () => {
     } finally {
       await fixture.close();
     }
+  });
+
+  it("quotes image models via GET /models?type=image, keeps processing+download_url pending, allowlists error codes, checks short secrets, rejects missing reference images, and times out hanging /video/retrieve headers", async () => {
+    let retrieveMode: "processing_with_url" | "error_with_secret" | "hang" = "processing_with_url";
+    const fixture = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/models?type=image" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "model-spec-priced",
+                model_spec: { pricing: { generation: { usd: 0.035 } } },
+              },
+              {
+                id: "direct-priced",
+                pricing: { generation: { usd: 0.012 } },
+              },
+              {
+                id: "unpriced-model",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/video/retrieve") {
+        if (retrieveMode === "processing_with_url") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "processing",
+              download_url: "https://cdn.venice-downloads.test/partial.mp4",
+            }),
+          );
+          return;
+        }
+        if (retrieveMode === "error_with_secret") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "error",
+              error_code: "leaked_abc_provider_detail",
+            }),
+          );
+          return;
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const homeDir = createTempDir();
+      const tmpDir = createTempDir();
+      const vault = createDiskArtifactVault(homeDir);
+      const sink = createMediaArtifactSink({ vault, tmpDir });
+      const venice = createVeniceMediaAdapter();
+      const endpoint = `${fixture.baseUrl}/api/v1`;
+      const ctx = createMediaAdapterContext({
+        endpoint,
+        authorization: "Bearer abc",
+        allowLoopback: true,
+        timeoutMs: 50,
+        downloadTimeoutMs: 500,
+        tmpDir,
+        resolveReferenceImageBase64: async () => null,
+      });
+
+      expect(() =>
+        assertMetadataFreeOfSecrets("job-abc-1", ctx.knownSecrets, "remoteJobId"),
+      ).toThrow(/echoed sensitive credential/i);
+
+      expect(
+        await venice.quote?.(
+          { kind: "image", endpoint, model: "model-spec-priced", prompt: "x" },
+          ctx,
+        ),
+      ).toEqual({ costMicros: 35_000 });
+      expect(
+        await venice.quote?.({ kind: "image", endpoint, model: "direct-priced", prompt: "x" }, ctx),
+      ).toEqual({ costMicros: 12_000 });
+      expect(
+        await venice.quote?.(
+          { kind: "image", endpoint, model: "unpriced-model", prompt: "x" },
+          ctx,
+        ),
+      ).toEqual({ costMicros: 0 });
+      expect(
+        await venice.quote?.({ kind: "image", endpoint, model: "unknown-model", prompt: "x" }, ctx),
+      ).toEqual({ costMicros: 0 });
+
+      await expect(
+        venice.submit(
+          {
+            kind: "video",
+            endpoint,
+            model: "vid-1",
+            prompt: "missing ref",
+            referenceImageSha256: "b".repeat(64),
+          },
+          ctx,
+          sink,
+        ),
+      ).rejects.toMatchObject({ code: "reference_image_unavailable" });
+
+      const job = {
+        kind: "video" as const,
+        endpoint,
+        model: "vid-1",
+        remoteJobId: "q-order-1",
+      };
+      expect(await venice.poll(job, ctx, sink)).toEqual({ status: "pending" });
+
+      retrieveMode = "error_with_secret";
+      expect(await venice.poll(job, ctx, sink)).toEqual({
+        status: "failed",
+        code: "venice_error",
+      });
+
+      retrieveMode = "hang";
+      const hangStart = Date.now();
+      await expect(venice.poll(job, ctx, sink)).rejects.toMatchObject({
+        code: "transfer_timeout",
+      });
+      expect(Date.now() - hangStart).toBeLessThan(350);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("parses real width and height for JPEG and WebP (VP8, VP8L, VP8X) images and rejects corrupt dimensions", async () => {
+    const homeDir = createTempDir();
+    const tmpDir = createTempDir();
+    const vault = createDiskArtifactVault(homeDir);
+    const sink = createMediaArtifactSink({ vault, tmpDir });
+
+    const jpeg = buildSyntheticJpeg(640, 480, 128);
+    const storedJpeg = await sink.commitBase64({
+      kind: "image",
+      base64: jpeg.toString("base64"),
+      contentType: "image/jpeg",
+    });
+    expect(storedJpeg.contentType).toBe("image/jpeg");
+    expect(storedJpeg.width).toBe(640);
+    expect(storedJpeg.height).toBe(480);
+
+    const webpVp8 = buildSyntheticWebp(320, 240, "vp8");
+    const storedVp8 = await sink.commitBase64({
+      kind: "image",
+      base64: webpVp8.toString("base64"),
+      contentType: "image/webp",
+    });
+    expect(storedVp8.contentType).toBe("image/webp");
+    expect(storedVp8.width).toBe(320);
+    expect(storedVp8.height).toBe(240);
+
+    const webpVp8l = buildSyntheticWebp(512, 384, "vp8l");
+    const storedVp8l = await sink.commitBase64({
+      kind: "image",
+      base64: webpVp8l.toString("base64"),
+      contentType: "image/webp",
+    });
+    expect(storedVp8l.contentType).toBe("image/webp");
+    expect(storedVp8l.width).toBe(512);
+    expect(storedVp8l.height).toBe(384);
+
+    const webpVp8x = buildSyntheticWebp(1024, 768, "vp8x");
+    const storedVp8x = await sink.commitBase64({
+      kind: "image",
+      base64: webpVp8x.toString("base64"),
+      contentType: "image/webp",
+    });
+    expect(storedVp8x.contentType).toBe("image/webp");
+    expect(storedVp8x.width).toBe(1024);
+    expect(storedVp8x.height).toBe(768);
+
+    const corruptJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    await expect(
+      sink.commitBase64({
+        kind: "image",
+        base64: corruptJpeg.toString("base64"),
+        contentType: "image/jpeg",
+      }),
+    ).rejects.toThrow(/valid PNG\/JPEG\/WebP/i);
+
+    const corruptWebp = Buffer.from("RIFF\x10\x00\x00\x00WEBPVPX0\x00\x00\x00\x00", "latin1");
+    await expect(
+      sink.commitBase64({
+        kind: "image",
+        base64: corruptWebp.toString("base64"),
+        contentType: "image/webp",
+      }),
+    ).rejects.toThrow(/valid PNG\/JPEG\/WebP/i);
   });
 });

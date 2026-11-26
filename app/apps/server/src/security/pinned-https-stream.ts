@@ -53,12 +53,15 @@ export interface PinnedHttpsStreamOptions {
   readonly maxJsonBytes?: number;
   readonly maxBytes?: number;
   readonly timeoutMs?: number;
+  readonly headerTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly tmpDir?: string;
   readonly knownSecrets?: readonly (string | Buffer)[];
   readonly ssrfOptions?: SsrfPolicyOptions;
   readonly transport?: PinnedHttpTransport;
 }
+
+export type PinnedHttpsRequestOptions = PinnedHttpsStreamOptions;
 
 export interface DownloadExternalOptions {
   readonly apiHost?: string;
@@ -69,6 +72,7 @@ export interface DownloadExternalOptions {
   readonly maxJsonBytes?: number;
   readonly maxBytes?: number;
   readonly timeoutMs?: number;
+  readonly headerTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly tmpDir?: string;
   readonly knownSecrets?: readonly (string | Buffer)[];
@@ -386,6 +390,14 @@ async function raceWithAbort<T>(
   });
 }
 
+function normalizePositiveTimeoutMs(raw: number | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (!Number.isFinite(raw) || raw < 1) {
+    return 1;
+  }
+  return Math.floor(raw);
+}
+
 async function executeValidatedStream(
   validated: ValidatedHttpEndpoint,
   opts: {
@@ -397,6 +409,7 @@ async function executeValidatedStream(
     readonly controller: AbortController;
     readonly isTimedOut: () => boolean;
     readonly markTimedOut: () => void;
+    readonly clearHeaderTimer?: () => void;
     readonly tmpDir: string;
     readonly transport?: PinnedHttpTransport;
   },
@@ -560,6 +573,8 @@ async function executeValidatedStream(
       });
     }
 
+    opts.clearHeaderTimer?.();
+
     const streamed = await streamResponseToTempFile({
       stream: response,
       maxBytes: opts.maxBytes,
@@ -593,6 +608,7 @@ async function runPinnedRequest(
     readonly maxJsonBytes: number;
     readonly maxBytes: number;
     readonly timeoutMs: number;
+    readonly headerTimeoutMs?: number;
     readonly signal?: AbortSignal;
     readonly tmpDir: string;
     readonly transport?: PinnedHttpTransport;
@@ -608,6 +624,22 @@ async function runPinnedRequest(
     controller.abort();
   }, streamOpts.timeoutMs);
   deadlineTimer.unref?.();
+
+  let headerTimer: ReturnType<typeof setTimeout> | null = null;
+  if (streamOpts.headerTimeoutMs !== undefined) {
+    const effectiveHeaderTimeoutMs = Math.min(streamOpts.headerTimeoutMs, streamOpts.timeoutMs);
+    headerTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveHeaderTimeoutMs);
+    headerTimer.unref?.();
+  }
+  const clearHeaderTimer = () => {
+    if (headerTimer !== null) {
+      clearTimeout(headerTimer);
+      headerTimer = null;
+    }
+  };
 
   try {
     const validated = await raceWithAbort(
@@ -627,10 +659,12 @@ async function runPinnedRequest(
       markTimedOut: () => {
         timedOut = true;
       },
+      clearHeaderTimer,
       tmpDir: streamOpts.tmpDir,
       transport: streamOpts.transport,
     });
   } finally {
+    clearHeaderTimer();
     clearTimeout(deadlineTimer);
     unlinkAbort();
   }
@@ -655,7 +689,15 @@ export async function pinnedHttpsRequest(
     body: opts.body,
     maxJsonBytes: Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES),
     maxBytes: Math.max(1, opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES),
-    timeoutMs: Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS),
+    timeoutMs: normalizePositiveTimeoutMs(opts.timeoutMs, DEFAULT_STREAM_TIMEOUT_MS),
+    ...(opts.headerTimeoutMs !== undefined
+      ? {
+          headerTimeoutMs: normalizePositiveTimeoutMs(
+            opts.headerTimeoutMs,
+            DEFAULT_STREAM_TIMEOUT_MS,
+          ),
+        }
+      : {}),
     signal: opts.signal,
     tmpDir: opts.tmpDir ?? tmpdir(),
     transport: opts.transport,
@@ -680,7 +722,15 @@ export async function downloadExternal(
     method: "GET",
     maxJsonBytes: Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES),
     maxBytes: Math.max(1, opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES),
-    timeoutMs: Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS),
+    timeoutMs: normalizePositiveTimeoutMs(opts.timeoutMs, DEFAULT_STREAM_TIMEOUT_MS),
+    ...(opts.headerTimeoutMs !== undefined
+      ? {
+          headerTimeoutMs: normalizePositiveTimeoutMs(
+            opts.headerTimeoutMs,
+            DEFAULT_STREAM_TIMEOUT_MS,
+          ),
+        }
+      : {}),
     signal: opts.signal,
     tmpDir: opts.tmpDir ?? tmpdir(),
     transport: opts.transport,

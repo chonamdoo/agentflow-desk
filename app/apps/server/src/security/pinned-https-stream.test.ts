@@ -605,4 +605,103 @@ describe("pinned-https-stream", () => {
       await fixture.close();
     }
   });
+
+  it("honors exact sub-25ms timeoutMs (1ms rejects 11ms response) and bounds headers/JSON by headerTimeoutMs while allowing slower binary streams", async () => {
+    const timers: NodeJS.Timeout[] = [];
+    const fixture = await startLoopbackServer((req, res) => {
+      if (req.url === "/delay-11ms") {
+        const t = setTimeout(() => {
+          if (!res.destroyed) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          }
+        }, 15);
+        t.unref();
+        timers.push(t);
+        return;
+      }
+      if (req.url === "/hang-headers") {
+        return;
+      }
+      if (req.url === "/slow-binary") {
+        res.writeHead(200, { "Content-Type": "video/mp4" });
+        res.write(Buffer.alloc(1024, 0x11));
+        const t = setTimeout(() => {
+          if (!res.destroyed) {
+            res.end(Buffer.alloc(1024, 0x22));
+          }
+        }, 110);
+        t.unref();
+        timers.push(t);
+        return;
+      }
+      if (req.url === "/slow-json-body") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.write('{"status":');
+        const t = setTimeout(() => {
+          if (!res.destroyed) {
+            res.end('"ok"}');
+          }
+        }, 200);
+        t.unref();
+        timers.push(t);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const tmpDir = createTempDir();
+    try {
+      await expect(
+        pinnedHttpsRequest(`${fixture.baseUrl}/delay-11ms`, {
+          timeoutMs: 1,
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_timeout",
+        statusClass: "aborted",
+      });
+
+      const hangStart = Date.now();
+      await expect(
+        pinnedHttpsRequest(`${fixture.baseUrl}/hang-headers`, {
+          headerTimeoutMs: 50,
+          timeoutMs: 500,
+          tmpDir,
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_timeout",
+        statusClass: "aborted",
+      });
+      const hangElapsed = Date.now() - hangStart;
+      expect(hangElapsed).toBeLessThan(350);
+
+      const jsonBodyStart = Date.now();
+      await expect(
+        pinnedHttpsRequest(`${fixture.baseUrl}/slow-json-body`, {
+          headerTimeoutMs: 50,
+          timeoutMs: 500,
+          tmpDir,
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_timeout",
+        statusClass: "aborted",
+      });
+      expect(Date.now() - jsonBodyStart).toBeLessThan(350);
+
+      const binaryRes = await pinnedHttpsRequest(`${fixture.baseUrl}/slow-binary`, {
+        headerTimeoutMs: 50,
+        timeoutMs: 500,
+        tmpDir,
+      });
+      expect(binaryRes.kind).toBe("file");
+      if (binaryRes.kind === "file") {
+        expect(binaryRes.bytes).toBe(2048);
+        rmSync(binaryRes.tmpPath, { force: true });
+      }
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await fixture.close();
+    }
+  });
 });

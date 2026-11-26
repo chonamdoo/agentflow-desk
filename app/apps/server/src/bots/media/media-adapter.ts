@@ -58,6 +58,7 @@ export interface MediaAdapterHttpRequestOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: unknown;
   readonly timeoutMs?: number;
+  readonly headerTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly maxJsonBytes?: number;
   readonly maxBytes?: number;
@@ -95,7 +96,7 @@ export function assertMetadataFreeOfSecrets(
   }
   for (const rawSecret of knownSecrets) {
     const secret = Buffer.isBuffer(rawSecret) ? rawSecret.toString("utf8") : rawSecret;
-    if (secret.length >= 8 && value.includes(secret)) {
+    if (secret.length > 0 && value.includes(secret)) {
       throw new MediaSecretEchoError(fieldName);
     }
   }
@@ -109,11 +110,13 @@ export interface MediaAdapterContext {
     opts?: {
       readonly kind?: MediaAdapterKind;
       readonly timeoutMs?: number;
+      readonly headerTimeoutMs?: number;
       readonly signal?: AbortSignal;
       readonly maxBytes?: number;
     },
   ) => Promise<StoredMediaArtifact>;
   readonly probeMp4: (input: string | Uint8Array) => Promise<Mp4ProbeResult>;
+  readonly pollTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly tmpDir: string;
   readonly maxBytes: number;
@@ -236,19 +239,26 @@ function removeTempBestEffort(filePath: string): void {
   }
 }
 
+const MAX_JPEG_HEADER_SEGMENTS = 1024;
+const JPEG_SOF_MARKERS = new Set([0xc0, 0xc1, 0xc2, 0xc3]);
+
 interface ImageHeaderInfo {
   readonly contentType: string;
-  readonly width?: number;
-  readonly height?: number;
+  readonly width: number;
+  readonly height: number;
 }
 
-function inspectImageHeader(header: Buffer): ImageHeaderInfo | null {
+function parsePngHeader(header: Buffer): ImageHeaderInfo | null {
   if (
     header.length >= 24 &&
     header[0] === 0x89 &&
     header[1] === 0x50 &&
     header[2] === 0x4e &&
     header[3] === 0x47 &&
+    header[4] === 0x0d &&
+    header[5] === 0x0a &&
+    header[6] === 0x1a &&
+    header[7] === 0x0a &&
     header.subarray(12, 16).toString("ascii") === "IHDR"
   ) {
     const width = header.readUInt32BE(16);
@@ -256,17 +266,153 @@ function inspectImageHeader(header: Buffer): ImageHeaderInfo | null {
     if (width > 0 && height > 0) {
       return { contentType: "image/png", width, height };
     }
+  }
+  return null;
+}
+
+function parseWebpHeader(header: Buffer): ImageHeaderInfo | null {
+  if (
+    header.length < 25 ||
+    header.subarray(0, 4).toString("ascii") !== "RIFF" ||
+    header.subarray(8, 12).toString("ascii") !== "WEBP"
+  ) {
     return null;
   }
+  const chunkType = header.subarray(12, 16).toString("ascii");
+  if (chunkType === "VP8 ") {
+    if (
+      header.length < 30 ||
+      ((header[20] ?? 1) & 1) !== 0 ||
+      header[23] !== 0x9d ||
+      header[24] !== 0x01 ||
+      header[25] !== 0x2a
+    ) {
+      return null;
+    }
+    const width = header.readUInt16LE(26) & 0x3fff;
+    const height = header.readUInt16LE(28) & 0x3fff;
+    return width > 0 && height > 0 ? { contentType: "image/webp", width, height } : null;
+  }
+  if (chunkType === "VP8L") {
+    if (header.length < 25 || header[20] !== 0x2f) {
+      return null;
+    }
+    const bits = header.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >>> 14) & 0x3fff) + 1;
+    return width > 0 && height > 0 ? { contentType: "image/webp", width, height } : null;
+  }
+  if (chunkType === "VP8X") {
+    if (header.length < 30) {
+      return null;
+    }
+    const width = ((header[24] ?? 0) | ((header[25] ?? 0) << 8) | ((header[26] ?? 0) << 16)) + 1;
+    const height = ((header[27] ?? 0) | ((header[28] ?? 0) << 8) | ((header[29] ?? 0) << 16)) + 1;
+    return width > 0 && height > 0 ? { contentType: "image/webp", width, height } : null;
+  }
+  return null;
+}
+
+function parseJpegHeaderFromBuffer(buf: Buffer): ImageHeaderInfo | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return null;
+  }
+  let pos = 2;
+  let segments = 0;
+  while (pos < buf.length && segments < MAX_JPEG_HEADER_SEGMENTS) {
+    segments += 1;
+    if (buf[pos] !== 0xff) {
+      return null;
+    }
+    while (pos < buf.length && buf[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= buf.length) return null;
+    const marker = buf[pos] ?? 0;
+    pos += 1;
+    if (marker === 0xd9 || marker === 0xda) {
+      return null;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    if (pos + 2 > buf.length) return null;
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) return null;
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 7) return null;
+      const height = buf.readUInt16BE(pos + 3);
+      const width = buf.readUInt16BE(pos + 5);
+      return width > 0 && height > 0 ? { contentType: "image/jpeg", width, height } : null;
+    }
+    pos += segLen;
+  }
+  return null;
+}
+
+async function readJpegHeaderFromHandle(
+  handle: Awaited<ReturnType<typeof open>>,
+): Promise<ImageHeaderInfo | null> {
+  const probeBuf = Buffer.alloc(64 * 1024);
+  const { bytesRead } = await handle.read(probeBuf, 0, probeBuf.length, 0);
+  if (bytesRead < 4) return null;
+  const fromPrefix = parseJpegHeaderFromBuffer(probeBuf.subarray(0, bytesRead));
+  if (fromPrefix) return fromPrefix;
+  if (bytesRead < probeBuf.length) return null;
+
+  const stat = await handle.stat();
+  const fileSize = stat.size;
+  let pos = 2;
+  let segments = 0;
+  const small = Buffer.alloc(16);
+  while (pos < fileSize && segments < MAX_JPEG_HEADER_SEGMENTS) {
+    segments += 1;
+    const first = await handle.read(small, 0, 2, pos);
+    if (first.bytesRead < 2 || small[0] !== 0xff) return null;
+    let marker = small[1] ?? 0;
+    pos += 2;
+    while (marker === 0xff && pos < fileSize) {
+      const next = await handle.read(small, 0, 1, pos);
+      if (next.bytesRead < 1) return null;
+      marker = small[0] ?? 0;
+      pos += 1;
+    }
+    if (marker === 0xff || marker === 0xd9 || marker === 0xda) {
+      return null;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      continue;
+    }
+    const lenRead = await handle.read(small, 0, 2, pos);
+    if (lenRead.bytesRead < 2) return null;
+    const segLen = small.readUInt16BE(0);
+    if (segLen < 2 || pos + segLen > fileSize) return null;
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 7) return null;
+      const sofRead = await handle.read(small, 0, 7, pos);
+      if (sofRead.bytesRead < 7) return null;
+      const height = small.readUInt16BE(3);
+      const width = small.readUInt16BE(5);
+      return width > 0 && height > 0 ? { contentType: "image/jpeg", width, height } : null;
+    }
+    pos += segLen;
+  }
+  return null;
+}
+
+function inspectImageHeader(header: Buffer): ImageHeaderInfo | null {
+  if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50) {
+    return parsePngHeader(header);
+  }
   if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
-    return { contentType: "image/jpeg" };
+    return parseJpegHeaderFromBuffer(header);
   }
   if (
     header.length >= 12 &&
     header.subarray(0, 4).toString("ascii") === "RIFF" &&
     header.subarray(8, 12).toString("ascii") === "WEBP"
   ) {
-    return { contentType: "image/webp" };
+    return parseWebpHeader(header);
   }
   return null;
 }
@@ -276,7 +422,11 @@ async function readImageHeaderFromFile(filePath: string): Promise<ImageHeaderInf
   try {
     const buf = Buffer.alloc(64);
     const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-    return inspectImageHeader(buf.subarray(0, bytesRead));
+    const slice = buf.subarray(0, bytesRead);
+    if (slice.length >= 3 && slice[0] === 0xff && slice[1] === 0xd8 && slice[2] === 0xff) {
+      return await readJpegHeaderFromHandle(handle);
+    }
+    return inspectImageHeader(slice);
   } finally {
     await handle.close();
   }
@@ -440,6 +590,14 @@ function deriveApiHost(endpoint: string, explicitApiHost: string | undefined): s
   return parsed.host;
 }
 
+function normalizeAdapterTimeoutMs(raw: number | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (!Number.isFinite(raw) || raw < 1) {
+    return 1;
+  }
+  return Math.floor(raw);
+}
+
 export function createMediaAdapterContext(
   opts: CreateMediaAdapterContextOptions,
 ): MediaAdapterContext {
@@ -447,10 +605,10 @@ export function createMediaAdapterContext(
   const tmpDir = opts.tmpDir ?? tmpdir();
   const maxBytes = Math.max(1, opts.maxBytes ?? MEDIA_DOWNLOAD_MAX_BYTES);
   const defaultMaxJsonBytes = Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES);
-  const defaultTimeoutMs = Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS);
-  const defaultDownloadTimeoutMs = Math.max(
-    25,
-    opts.downloadTimeoutMs ?? opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS,
+  const defaultTimeoutMs = normalizeAdapterTimeoutMs(opts.timeoutMs, DEFAULT_STREAM_TIMEOUT_MS);
+  const defaultDownloadTimeoutMs = normalizeAdapterTimeoutMs(
+    opts.downloadTimeoutMs ?? opts.timeoutMs,
+    DEFAULT_STREAM_TIMEOUT_MS,
   );
   const resolvedKnownSecrets: (string | Buffer)[] = [...(opts.knownSecrets ?? [])];
   if (opts.authorization) {
@@ -458,7 +616,7 @@ export function createMediaAdapterContext(
     if (trimmedAuth.length > 0) {
       const spaceIdx = trimmedAuth.indexOf(" ");
       const authToken = spaceIdx > 0 ? trimmedAuth.slice(spaceIdx + 1).trim() : trimmedAuth;
-      if (authToken.length >= 8) {
+      if (authToken.length > 0) {
         resolvedKnownSecrets.push(authToken);
       }
     }
@@ -482,6 +640,9 @@ export function createMediaAdapterContext(
         maxJsonBytes: reqOpts?.maxJsonBytes ?? defaultMaxJsonBytes,
         maxBytes: reqOpts?.maxBytes ?? maxBytes,
         timeoutMs: reqOpts?.timeoutMs ?? defaultTimeoutMs,
+        ...(reqOpts?.headerTimeoutMs !== undefined
+          ? { headerTimeoutMs: reqOpts.headerTimeoutMs }
+          : {}),
         signal: reqOpts?.signal ?? opts.signal,
         tmpDir,
         knownSecrets: resolvedKnownSecrets,
@@ -514,6 +675,7 @@ export function createMediaAdapterContext(
         maxJsonBytes: reqOpts?.maxJsonBytes ?? defaultMaxJsonBytes,
         maxBytes: reqOpts?.maxBytes ?? maxBytes,
         timeoutMs: reqOpts?.timeoutMs ?? defaultDownloadTimeoutMs,
+        headerTimeoutMs: reqOpts?.headerTimeoutMs ?? defaultTimeoutMs,
         signal: reqOpts?.signal ?? opts.signal,
         tmpDir,
         knownSecrets: resolvedKnownSecrets,
@@ -532,6 +694,7 @@ export function createMediaAdapterContext(
       maxJsonBytes: defaultMaxJsonBytes,
       maxBytes: dlOpts?.maxBytes ?? maxBytes,
       timeoutMs: dlOpts?.timeoutMs ?? defaultDownloadTimeoutMs,
+      ...(dlOpts?.headerTimeoutMs !== undefined ? { headerTimeoutMs: dlOpts.headerTimeoutMs } : {}),
       signal: dlOpts?.signal ?? opts.signal,
       tmpDir,
       knownSecrets: resolvedKnownSecrets,
@@ -555,6 +718,7 @@ export function createMediaAdapterContext(
     http,
     downloadExternal,
     probeMp4,
+    pollTimeoutMs: defaultTimeoutMs,
     signal: opts.signal,
     tmpDir,
     maxBytes,

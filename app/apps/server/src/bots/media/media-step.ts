@@ -13,6 +13,7 @@ import {
   isHttpMediaTarget,
   type MediaSlotLedger,
 } from "../content/media-slot-ledger";
+import { runInSavepointTx } from "../runtime/run-fsm";
 import {
   assertMetadataFreeOfSecrets,
   type MediaAdapter,
@@ -22,6 +23,7 @@ import {
   MediaSecretEchoError,
   type StoredMediaArtifact,
 } from "./media-adapter";
+import { MediaReferenceImageError } from "./venice-adapter";
 
 export { HTTP_MEDIA_TARGET_PREFIX, isHttpMediaEffect, isHttpMediaTarget };
 
@@ -45,6 +47,11 @@ export interface ExecuteBotMediaStepOptions {
   readonly maxSlotsPerRun?: number;
   readonly extraParams?: Readonly<Record<string, unknown>>;
   readonly nowMs?: number;
+  readonly onQueuedInTx?: (queued: {
+    readonly effectId: string;
+    readonly remoteJobId: string;
+    readonly downloadUrl?: string;
+  }) => void;
 }
 
 export type BotMediaStepResult =
@@ -73,6 +80,7 @@ export type BotMediaStepResult =
         | "active_mcp_task_in_run"
         | "unsupported_media_kind"
         | "media_cost_estimate_required"
+        | "media_cost_quote_unavailable"
         | "budget_ceiling_exceeded"
         | "slot_cap_exceeded"
         | "slot_conflict"
@@ -120,7 +128,7 @@ function hasActiveMcpTasksForRun(db: DatabaseSync, runId: string): boolean {
 }
 
 function classifyUncertainErrorCode(err: unknown): string {
-  if (err instanceof MediaSecretEchoError) {
+  if (err instanceof MediaSecretEchoError || err instanceof MediaReferenceImageError) {
     return err.code;
   }
   if (err instanceof HttpEndpointGateError) {
@@ -195,7 +203,7 @@ export async function executeBotMediaStep(
     ...(opts.extraParams !== undefined ? { extraParams: opts.extraParams } : {}),
   };
 
-  let estimatedCostMicros = parsedParams.estimatedCostMicros ?? 0;
+  const isLoopback = isLoopbackEndpointHost(new URL(endpoint).hostname);
   let quotedCostMicros = 0;
   if (opts.adapter.quote) {
     try {
@@ -204,9 +212,6 @@ export async function executeBotMediaStep(
         throw new RangeError("Media adapter quote returned invalid costMicros");
       }
       quotedCostMicros = quoted.costMicros;
-      if (parsedParams.kind === "video" || quoted.costMicros > 0) {
-        estimatedCostMicros = quoted.costMicros;
-      }
     } catch (err) {
       const rejected = mapPreSubmitClientRejection(err);
       if (rejected) {
@@ -221,20 +226,15 @@ export async function executeBotMediaStep(
     }
   }
 
-  const isLoopback = isLoopbackEndpointHost(new URL(endpoint).hostname);
-  if (
-    parsedParams.kind === "image" &&
-    !isLoopback &&
-    quotedCostMicros <= 0 &&
-    (parsedParams.estimatedCostMicros === undefined || parsedParams.estimatedCostMicros <= 0)
-  ) {
+  if (!isLoopback && (!opts.adapter.quote || quotedCostMicros <= 0)) {
     return {
       kind: "refused",
-      code: "media_cost_estimate_required",
-      message:
-        "Remote image media steps require a positive estimatedCostMicros when the adapter does not return a positive quote",
+      code: "media_cost_quote_unavailable",
+      message: `Remote ${parsedParams.kind} media steps require a verified positive adapter cost quote`,
     };
   }
+
+  const estimatedCostMicros = Math.max(quotedCostMicros, parsedParams.estimatedCostMicros ?? 0);
 
   const budgetCeilingMicros =
     parsedParams.budgetCeilingMicros !== undefined
@@ -324,11 +324,13 @@ export async function executeBotMediaStep(
     const outcome = await opts.adapter.submit(adapterRequest, opts.ctx, opts.sink);
     if (outcome.kind === "sync") {
       assertMetadataFreeOfSecrets(outcome.receiptId, opts.ctx.knownSecrets, "receiptId");
-      opts.ledger.markSubmitted(effectId, { nowMs: opts.nowMs });
-      opts.ledger.markCommitted(effectId, {
-        remoteReceiptId: outcome.receiptId,
-        confirmedCostMicros: estimatedCostMicros,
-        nowMs: opts.nowMs,
+      runInSavepointTx(opts.db, () => {
+        opts.ledger.markSubmitted(effectId, { nowMs: opts.nowMs });
+        opts.ledger.markCommitted(effectId, {
+          remoteReceiptId: outcome.receiptId,
+          confirmedCostMicros: estimatedCostMicros,
+          nowMs: opts.nowMs,
+        });
       });
       return {
         kind: "sync",
@@ -343,15 +345,21 @@ export async function executeBotMediaStep(
       if (outcome.downloadUrl) {
         assertMetadataFreeOfSecrets(outcome.downloadUrl, opts.ctx.knownSecrets, "downloadUrl");
       }
-      opts.ledger.markSubmitted(effectId, {
-        remoteJobId: outcome.remoteJobId,
-        nowMs: opts.nowMs,
-      });
-      return {
-        kind: "queued",
+      const queuedInfo = {
         effectId,
         remoteJobId: outcome.remoteJobId,
         ...(outcome.downloadUrl ? { downloadUrl: outcome.downloadUrl } : {}),
+      };
+      runInSavepointTx(opts.db, () => {
+        opts.ledger.markSubmitted(effectId, {
+          remoteJobId: outcome.remoteJobId,
+          nowMs: opts.nowMs,
+        });
+        opts.onQueuedInTx?.(queuedInfo);
+      });
+      return {
+        kind: "queued",
+        ...queuedInfo,
       };
     }
 

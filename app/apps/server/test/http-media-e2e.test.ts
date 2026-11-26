@@ -22,6 +22,7 @@ import {
   MediaRecovery,
 } from "../src/bots/content/media-recovery";
 import { MediaSlotLedger } from "../src/bots/content/media-slot-ledger";
+import { approveRequestRecord } from "../src/bots/core/bot-approvals-store";
 import { BotStore } from "../src/bots/core/bot-store";
 import { FakeHarness } from "../src/bots/harness/fake-harness";
 import { buildSyntheticMp4, buildSyntheticPng } from "../src/bots/media/fixtures/synthetic-media";
@@ -314,7 +315,7 @@ describe("HTTP text + media end-to-end wiring", () => {
       kind: "specialist",
       role: "studio",
       soulSha256: sha256Hex("soul-media-e2e"),
-      autonomyLevel: 2,
+      autonomyLevel: 3,
       execTier: 1,
     }).bot;
 
@@ -718,7 +719,7 @@ describe("HTTP text + media end-to-end wiring", () => {
       kind: "specialist",
       role: "studio",
       soulSha256: sha256Hex("soul-estop"),
-      autonomyLevel: 2,
+      autonomyLevel: 3,
       execTier: 1,
     }).bot;
     botStore.setBotRouteSteps(bot.botId, [
@@ -1103,6 +1104,20 @@ describe("HTTP text + media end-to-end wiring", () => {
 
     const png = buildSyntheticPng(64, 48);
     const mockServer = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/models?type=image") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "flux-dev",
+                model_spec: { pricing: { generation: { usd: 0.05 } } },
+              },
+            ],
+          }),
+        );
+        return;
+      }
       if (req.url === "/api/v1/image/generate") {
         res.writeHead(200, {
           "Content-Type": "application/json",
@@ -1153,7 +1168,7 @@ describe("HTTP text + media end-to-end wiring", () => {
       kind: "specialist",
       role: "studio",
       soulSha256: sha256Hex("soul-sync-img"),
-      autonomyLevel: 2,
+      autonomyLevel: 3,
       execTier: 1,
     }).bot;
     botStore.setBotRouteSteps(bot.botId, [
@@ -1470,7 +1485,7 @@ describe("HTTP text + media end-to-end wiring", () => {
       kind: "specialist",
       role: "studio",
       soulSha256: sha256Hex("soul-pinning"),
-      autonomyLevel: 2,
+      autonomyLevel: 3,
       execTier: 1,
     }).bot;
 
@@ -1671,5 +1686,244 @@ describe("HTTP text + media end-to-end wiring", () => {
     expect(botPlatform.mediaSlotLedger.getEffect(estopEffect?.effectId ?? "")?.state).toBe(
       "uncertain",
     );
+  });
+
+  it("enforces policy-engine pre-execution approval guard for bot_media, refuses missing reference images before submission, and blocks routine safe dry-run with bot_media steps", async () => {
+    const nowMs = 1_766_500_000_000;
+    const homeDir = createTempDir("af-http-media-e2e-policy-");
+    const opened = openDatabase(":memory:");
+    activeClosers.push(() => opened.close());
+    const db = opened.client;
+
+    let providerHits = 0;
+    const mockServer = await startLoopbackServer((req, res) => {
+      providerHits += 1;
+      if (req.url === "/api/v1/video/quote") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ quote: 0.3 }));
+        return;
+      }
+      if (req.url === "/api/v1/video/queue") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ queue_id: "q-approved-1" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const recorded: PinnedTransportRequest[] = [];
+    const transport = createLoopbackHostRouterTransport(
+      { [MOCK_VENICE_HOST]: mockServer.port },
+      recorded,
+    );
+    const ssrfOptions = { resolveAll: PUBLIC_DNS };
+    const secrets = new MemorySecretStore();
+    await secrets.set("provider.venice.apiKey", "venice-policy-key");
+    const settingsObj = makeMinimalSettings([MOCK_VENICE_HOST]);
+    const botPlatform = createBotPlatformWiring({
+      db,
+      homeDir,
+      runners: createEmptyRunnerRouter(),
+      settings: () => settingsObj,
+      secrets,
+      mediaSsrfOptions: ssrfOptions,
+      mediaTransport: transport,
+    });
+    const botStore = new BotStore(db, {
+      skipSchemaInit: true,
+      allowedEndpointHosts: [MOCK_VENICE_HOST],
+      now: () => nowMs,
+    });
+    botStore.upsertProviderBinding({
+      bindingId: "bind-venice-policy",
+      harness: "http-media",
+      model: "wan-2.1-t2v",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: MOCK_VENICE_ENDPOINT,
+      adapter: "venice",
+    });
+
+    const lowAutonomyBot = botStore.createBot({
+      botId: "bot-media-l1",
+      slug: "media-l1-bot",
+      displayName: "L1 Media Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-l1"),
+      autonomyLevel: 1,
+      execTier: 1,
+    }).bot;
+    botStore.setBotRouteSteps(lowAutonomyBot.botId, [
+      {
+        seq: 1,
+        stepKey: "render_video",
+        slot: "bot_media",
+        bindingId: "bind-venice-policy",
+        paramsJson: JSON.stringify({ kind: "video", duration: "5s", audio: false }),
+      },
+    ]);
+
+    const pausedRes = await executeBotRunLive({
+      db,
+      botId: lowAutonomyBot.botId,
+      prompt: "Generate L1 video",
+      actorId: "local-human",
+      authorityCeiling: 1,
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs,
+    });
+    expect(pausedRes.ok).toBe(true);
+    if (!pausedRes.ok) return;
+    expect(pausedRes.run.state).toBe("WAITING_APPROVAL");
+    expect(providerHits).toBe(0);
+    expect(
+      botPlatform.mediaSlotLedger.listByStates(["reserved", "submitted", "committed", "uncertain"]),
+    ).toEqual([]);
+
+    const pendingApprovals = db
+      .prepare(
+        `SELECT approval_id, action_class, status
+           FROM bot_approvals
+          WHERE bot_id = ? AND run_id = ?`,
+      )
+      .all(lowAutonomyBot.botId, pausedRes.run.runId) as Array<{
+      readonly approval_id: string;
+      readonly action_class: string;
+      readonly status: string;
+    }>;
+    expect(pendingApprovals).toHaveLength(1);
+    expect(pendingApprovals[0]).toMatchObject({
+      action_class: "write_external",
+      status: "pending",
+    });
+
+    const approved = approveRequestRecord(db, pendingApprovals[0]?.approval_id ?? "", {
+      approvedBy: "local-human",
+      channel: "desktop",
+      nowMs: nowMs + 100,
+    });
+    expect(approved?.status).toBe("approved");
+
+    const resumedRes = await executeBotRunLive({
+      db,
+      botId: lowAutonomyBot.botId,
+      runId: pausedRes.run.runId,
+      prompt: "Generate L1 video",
+      actorId: "local-human",
+      authorityCeiling: 1,
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs + 200,
+    });
+    expect(resumedRes.ok).toBe(true);
+    if (!resumedRes.ok) return;
+    expect(resumedRes.run.state).toBe("WAITING_DELEGATION");
+    expect(providerHits).toBe(2);
+    const consumedApproval = db
+      .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+      .get(pendingApprovals[0]?.approval_id ?? "") as { readonly status: string };
+    expect(consumedApproval.status).toBe("consumed");
+
+    const missingRefBot = botStore.createBot({
+      botId: "bot-media-missing-ref",
+      slug: "media-missing-ref-bot",
+      displayName: "Missing Ref Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-missing-ref"),
+      autonomyLevel: 3,
+      execTier: 1,
+    }).bot;
+    botStore.setBotRouteSteps(missingRefBot.botId, [
+      {
+        seq: 1,
+        stepKey: "render_missing_ref",
+        slot: "bot_media",
+        bindingId: "bind-venice-policy",
+        paramsJson: JSON.stringify({
+          kind: "video",
+          duration: "5s",
+          referenceImageSha256: "f".repeat(64),
+        }),
+      },
+    ]);
+    const hitsBeforeMissingRef = providerHits;
+    const missingRefRes = await executeBotRunLive({
+      db,
+      botId: missingRefBot.botId,
+      prompt: "Video with missing ref image",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs + 300,
+    });
+    expect(missingRefRes).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "reference_image_unavailable",
+    });
+    expect(providerHits).toBe(hitsBeforeMissingRef);
+
+    db.prepare(
+      `INSERT INTO bot_watch_cursors (
+         watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+         last_digest_sha256, watermark_json, consecutive_errors,
+         needs_you_card_id, watch_disabled, updated_at
+       ) VALUES ('watch-dry-media', ?, 'routine-media-dry', 0, 0, NULL, ?, 0, NULL, 1, ?)`,
+    ).run(
+      missingRefBot.botId,
+      JSON.stringify({ routineMeta: { title: "Media Dry Routine", promptMd: "Run media" } }),
+      nowMs,
+    );
+    let dryRunHarnessCalls = 0;
+    const app = new Hono();
+    app.route(
+      "/api/bots",
+      createBotsRoutes({
+        db,
+        botPlatform,
+        secrets,
+        settings: { get: () => settingsObj },
+        ssrfOptions,
+        transport,
+        dryRunHarness: async () => {
+          dryRunHarnessCalls += 1;
+          return { summary: "should never run" };
+        },
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+      }),
+    );
+    const routineDryRes = await app.request(
+      `/api/bots/${missingRefBot.botId}/routines/routine-media-dry/run`,
+      { method: "POST" },
+      LOOPBACK_ENV,
+    );
+    expect(routineDryRes.status).toBe(400);
+    expect(await routineDryRes.json()).toMatchObject({
+      error: { code: "dry_run_media_step_forbidden" },
+    });
+    expect(dryRunHarnessCalls).toBe(0);
+    expect(providerHits).toBe(hitsBeforeMissingRef);
   });
 });

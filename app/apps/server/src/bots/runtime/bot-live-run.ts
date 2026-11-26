@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_BOT_ONESHOT_TIMEOUT_MS,
@@ -7,7 +7,12 @@ import {
   type ProviderCapabilities,
   type RunnerRecord,
 } from "@codeden/contracts";
-import { BotMediaStepParamsSchema, type BotRecord } from "@codeden/contracts/bots";
+import {
+  type AutonomyLevel,
+  BotMediaStepParamsSchema,
+  type BotRecord,
+  stableStringify,
+} from "@codeden/contracts/bots";
 import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
@@ -19,7 +24,7 @@ import type { SecretStore } from "../../services/secrets";
 import { runnerOneShot } from "../../services/utility";
 import type { AfDelegationManager, DelegationVerifyOutcome } from "../af-delegation/af-delegation";
 import { MediaSlotLedger } from "../content/media-slot-ledger";
-import { createApprovalRequestRecord } from "../core/bot-approvals-store";
+import { consumeApprovalRecord, createApprovalRequestRecord } from "../core/bot-approvals-store";
 import type { BotRouteStepSlot } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import { publishGenUiBlocksFromOutput } from "../genui/genui-publish";
@@ -38,6 +43,7 @@ import {
 import { executeBotMediaStep } from "../media/media-step";
 import { probeMp4 } from "../media/mp4-probe";
 import { ProviderSecretError, resolveProviderApiKey } from "../media/provider-secret";
+import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import {
   type ArtifactVault,
   detectSecretLeaks,
@@ -136,12 +142,15 @@ export interface BotMediaExecutionOptions {
   readonly ledger?: MediaSlotLedger;
   readonly budgetCeilingMicros?: number;
   readonly maxSlotsPerRun?: number;
+  readonly scopedWriteExternalTargets?: readonly string[];
   readonly tmpDir?: string;
   readonly allowLoopback?: boolean;
   readonly downloadAllowLoopback?: boolean;
   readonly ssrfOptions?: SsrfPolicyOptions;
   readonly transport?: PinnedHttpTransport;
 }
+
+const MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024;
 
 export interface ExpectedBotBindingSpec {
   readonly harness?: string;
@@ -804,10 +813,17 @@ function mapExecutionError(err: unknown): {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const message = sanitizeErrorText(rawMessage);
   if (err instanceof BotModelExecutionError) {
-    if (err.code === "invalid_timeout" || err.code === "invalid_route_step_harness") {
+    if (
+      err.code === "invalid_timeout" ||
+      err.code === "invalid_route_step_harness" ||
+      err.code === "reference_image_unavailable" ||
+      err.code === "invalid_image_dimensions"
+    ) {
       return { code: err.code, status: 400, message };
     }
-    if (err.code === "E_ESTOP") return { code: err.code, status: 409, message };
+    if (err.code === "E_ESTOP" || err.code === "policy_denied") {
+      return { code: err.code, status: 409, message };
+    }
     if (err.code === "binding_not_found") return { code: err.code, status: 404, message };
     if (err.code === "no_provider_available") return { code: err.code, status: 503, message };
     return { code: err.code, status: 502, message };
@@ -2515,8 +2531,12 @@ export async function executeBotRunLive(
         let mediaResult: Awaited<ReturnType<typeof executeBotMediaStep>>;
         let mediaParams: ReturnType<typeof BotMediaStepParamsSchema.parse>;
         let mediaBindingRecord: ReturnType<typeof botStore.getProviderBinding> = null;
-        let mediaLedger: MediaSlotLedger | null = null;
         let mediaKnownSecrets: string[] = [];
+        let queuedTxOutcome:
+          | { readonly kind: "terminal"; readonly run: BotRunRecord }
+          | { readonly kind: "estopped"; readonly run: BotRunRecord; readonly message: string }
+          | { readonly kind: "queued"; readonly run: BotRunRecord; readonly summary: string }
+          | null = null;
         try {
           if (!stepPlan.bindingId) {
             throw new BotModelExecutionError(
@@ -2574,6 +2594,339 @@ export async function executeBotRunLive(
               ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
             });
           });
+
+          const currentRunForPolicy = runtime.requireRun(runId);
+          const effectiveRunCeiling = Math.min(
+            effectiveAuthorityCeiling,
+            currentRunForPolicy.authorityCeiling,
+          );
+          const effectiveRunTaint = runTaint || currentRunForPolicy.taint;
+          const clampedCeiling: AutonomyLevel =
+            effectiveRunCeiling <= 0
+              ? 0
+              : effectiveRunCeiling === 1
+                ? 1
+                : effectiveRunCeiling === 2
+                  ? 2
+                  : 3;
+          const mediaTarget = `${adapter.id}:${bindingRecord.model}`;
+          const scopedTargets = [...(opts.media?.scopedWriteExternalTargets ?? [])];
+          const mediaPolicyPayloadSha256 = sha256Hex(
+            stableStringify([
+              bot.botId,
+              runId,
+              stepPlan.seq,
+              adapter.id,
+              bindingRecord.bindingId,
+              bindingRecord.model,
+              bindingRecord.endpoint,
+              mediaParams,
+              activeStepPrompt,
+            ]),
+          );
+          const policySnapshot = botStore.buildPolicySnapshot(bot.botId, {
+            chainAuthorityCeiling: clampedCeiling,
+            scopedWriteExternalTargets: scopedTargets,
+            registeredTools: [
+              {
+                tool: "bot.media",
+                class: "write_external",
+                reversible: true,
+              },
+            ],
+          });
+          const primaryDecision = evaluateBotPolicy(
+            {
+              actionId: activeStepId,
+              botId: bot.botId,
+              runId,
+              chainId,
+              tool: "bot.media",
+              class: "write_external",
+              reversible: true,
+              target: { kind: "origin", value: mediaTarget },
+              payloadSha256: mediaPolicyPayloadSha256,
+              taint: effectiveRunTaint,
+              policyEpoch: currentRunForPolicy.policyEpoch,
+            },
+            policySnapshot,
+          );
+          const policyDecision =
+            primaryDecision.kind === "ask" && scopedTargets.includes(bindingRecord.endpoint)
+              ? evaluateBotPolicy(
+                  {
+                    actionId: activeStepId,
+                    botId: bot.botId,
+                    runId,
+                    chainId,
+                    tool: "bot.media",
+                    class: "write_external",
+                    reversible: true,
+                    target: { kind: "origin", value: bindingRecord.endpoint },
+                    payloadSha256: mediaPolicyPayloadSha256,
+                    taint: effectiveRunTaint,
+                    policyEpoch: currentRunForPolicy.policyEpoch,
+                  },
+                  policySnapshot,
+                )
+              : primaryDecision;
+
+          if (policyDecision.kind === "deny") {
+            throw new BotModelExecutionError(
+              "policy_denied",
+              `Media step denied by policy (${policyDecision.rule})`,
+            );
+          }
+
+          if (policyDecision.kind === "ask") {
+            const policyCheckNowMs = nowFn();
+            let approvalConsumed = false;
+            if (hasSqliteTable(db, "bot_approvals")) {
+              const candidateApprovals = db
+                .prepare(
+                  `SELECT approval_id
+                     FROM bot_approvals
+                    WHERE bot_id = ?
+                      AND run_id = ?
+                      AND action_class = 'write_external'
+                      AND status = 'approved'
+                      AND consumed_at IS NULL
+                      AND payload_sha256 = ?
+                      AND policy_epoch = ?
+                      AND expires_at > ?
+                    ORDER BY approved_at DESC, created_at DESC
+                    LIMIT 4`,
+                )
+                .all(
+                  bot.botId,
+                  runId,
+                  mediaPolicyPayloadSha256,
+                  currentRunForPolicy.policyEpoch,
+                  policyCheckNowMs,
+                ) as Array<{ readonly approval_id: string }>;
+              for (const candidate of candidateApprovals) {
+                const consumed = consumeApprovalRecord(db, {
+                  approvalId: candidate.approval_id,
+                  botId: bot.botId,
+                  runId,
+                  actionClass: "write_external",
+                  payloadSha256: mediaPolicyPayloadSha256,
+                  policyEpoch: currentRunForPolicy.policyEpoch,
+                  nowMs: policyCheckNowMs,
+                });
+                if (consumed.consumed) {
+                  approvalConsumed = true;
+                  break;
+                }
+              }
+            }
+
+            if (!approvalConsumed) {
+              const actionId = `media:${stepPlan.seq}:${stepPlan.stepKey}`;
+              const summary = `Approval required before external media execution (${mediaTarget})`;
+              const approvalPause = runInSavepointTx(db, () => {
+                const current = runtime.requireRun(runId);
+                if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
+                  return { kind: "terminal" as const, run: current };
+                }
+                if (isEstopFlagActive(db) || abortController.signal.aborted) {
+                  const estopMessage = "Bot execution halted while E-Stop is active";
+                  const res = failActiveRunInTx({
+                    runtime,
+                    runId,
+                    stepId: activeStepId,
+                    gateId: "estop",
+                    targetState: "ESTOPPED",
+                    reasonCode: "E_ESTOP",
+                    summary: estopMessage,
+                    projectId,
+                  });
+                  return res.alreadyTerminal
+                    ? { kind: "terminal" as const, run: res.run }
+                    : { kind: "estopped" as const, run: res.run, message: estopMessage };
+                }
+                let createdApproval: {
+                  readonly approvalId: string;
+                  readonly policyEpoch: number;
+                  readonly expiresAt: number;
+                } | null = null;
+                let pendingApprovalId: string | undefined;
+                if (hasSqliteTable(db, "bot_approvals")) {
+                  const existingPending = db
+                    .prepare(
+                      `SELECT approval_id
+                         FROM bot_approvals
+                        WHERE bot_id = ?
+                          AND run_id = ?
+                          AND action_class = 'write_external'
+                          AND status = 'pending'
+                          AND payload_sha256 = ?
+                          AND policy_epoch = ?
+                          AND expires_at > ?
+                        LIMIT 1`,
+                    )
+                    .get(
+                      bot.botId,
+                      runId,
+                      mediaPolicyPayloadSha256,
+                      currentRunForPolicy.policyEpoch,
+                      policyCheckNowMs,
+                    ) as { readonly approval_id?: string } | undefined;
+                  if (existingPending?.approval_id) {
+                    pendingApprovalId = existingPending.approval_id;
+                  } else {
+                    const created = createApprovalRequestRecord(
+                      db,
+                      {
+                        botId: bot.botId,
+                        runId,
+                        actionId,
+                        actionClass: "write_external",
+                        reversible: false,
+                        tainted: effectiveRunTaint,
+                        payloadSha256: mediaPolicyPayloadSha256,
+                        ttlSec: policyDecision.approvalTtlSec,
+                      },
+                      policyCheckNowMs,
+                    );
+                    pendingApprovalId = created.approvalId;
+                    createdApproval = {
+                      approvalId: created.approvalId,
+                      policyEpoch: created.policyEpoch,
+                      expiresAt: created.expiresAt,
+                    };
+                  }
+                }
+                const waitingRun = runtime.transitionRun(runId, "WAITING_APPROVAL", {
+                  reasonCode: policyDecision.rule,
+                  metadata: {
+                    stepId: activeStepId,
+                    actionClass: "write_external",
+                    target: mediaTarget,
+                    ...(pendingApprovalId ? { approvalId: pendingApprovalId } : {}),
+                    summary,
+                  },
+                });
+                runtime.appendEvent(runId, "run.outcome", {
+                  state: waitingRun.state,
+                  summary,
+                  actionClass: "write_external",
+                  target: mediaTarget,
+                  ...(pendingApprovalId ? { approvalId: pendingApprovalId } : {}),
+                  projectId: projectId ?? null,
+                });
+                return {
+                  kind: "waiting_approval" as const,
+                  run: waitingRun,
+                  summary,
+                  createdApproval,
+                };
+              });
+
+              if (approvalPause.kind === "terminal") {
+                return terminalRunErrorResult(approvalPause.run);
+              }
+              if (approvalPause.kind === "estopped") {
+                opts.broadcaster?.emitBotStatusChanged({
+                  botId: bot.botId,
+                  runId: approvalPause.run.runId,
+                  previousState: "RUNNING",
+                  state: approvalPause.run.state,
+                  reason: "E_ESTOP",
+                });
+                return {
+                  ok: false,
+                  status: 409,
+                  code: "E_ESTOP",
+                  message: approvalPause.message,
+                };
+              }
+              if (approvalPause.createdApproval) {
+                opts.broadcaster?.emitApprovalCreated({
+                  approvalId: approvalPause.createdApproval.approvalId,
+                  botId: bot.botId,
+                  runId,
+                  actionId,
+                  actionClass: "write_external",
+                  reversible: false,
+                  tainted: effectiveRunTaint,
+                  policyEpoch: approvalPause.createdApproval.policyEpoch,
+                  expiresAt: new Date(approvalPause.createdApproval.expiresAt).toISOString(),
+                });
+              }
+              opts.broadcaster?.emitBotStatusChanged({
+                botId: bot.botId,
+                runId: approvalPause.run.runId,
+                previousState: "RUNNING",
+                state: approvalPause.run.state,
+                reason: policyDecision.rule,
+              });
+              return {
+                ok: true,
+                bot,
+                run: {
+                  runId: approvalPause.run.runId,
+                  botId: approvalPause.run.botId,
+                  state: approvalPause.run.state,
+                  prompt,
+                  summary: approvalPause.summary,
+                  createdAt: approvalPause.run.createdAt,
+                  updatedAt: approvalPause.run.updatedAt,
+                },
+              };
+            }
+          }
+
+          let verifiedReferenceImageBase64: string | null = null;
+          if (mediaParams.referenceImageSha256 !== undefined) {
+            const refSha = mediaParams.referenceImageSha256.trim().toLowerCase();
+            const maybeStreamingVault = vault as ArtifactVault & {
+              verifyFile?: (vaultRef: string) => Promise<{
+                readonly vaultRef: string;
+                readonly sha256: string;
+                readonly bytes: number;
+              } | null>;
+            };
+            if (typeof maybeStreamingVault.verifyFile === "function") {
+              const verifiedFile =
+                (await maybeStreamingVault.verifyFile(`sha256:${refSha}`)) ??
+                (await maybeStreamingVault.verifyFile(refSha));
+              if (
+                !verifiedFile ||
+                verifiedFile.sha256 !== refSha ||
+                verifiedFile.bytes <= 0 ||
+                verifiedFile.bytes > MAX_REFERENCE_IMAGE_BYTES
+              ) {
+                throw new BotModelExecutionError(
+                  "reference_image_unavailable",
+                  `Reference image '${refSha}' is missing, invalid, or exceeds ${MAX_REFERENCE_IMAGE_BYTES} bytes`,
+                );
+              }
+            }
+            let refBlob: ReturnType<ArtifactVault["get"]> = null;
+            try {
+              refBlob = vault.get(`sha256:${refSha}`) ?? vault.get(refSha);
+            } catch {
+              throw new BotModelExecutionError(
+                "reference_image_unavailable",
+                `Reference image '${refSha}' exceeds in-memory vault read limit`,
+              );
+            }
+            if (
+              !refBlob ||
+              refBlob.bytes.byteLength <= 0 ||
+              refBlob.bytes.byteLength > MAX_REFERENCE_IMAGE_BYTES ||
+              refBlob.sha256 !== refSha ||
+              createHash("sha256").update(refBlob.bytes).digest("hex") !== refSha
+            ) {
+              throw new BotModelExecutionError(
+                "reference_image_unavailable",
+                `Reference image '${refSha}' is missing, oversized, or failed sha256 verification`,
+              );
+            }
+            verifiedReferenceImageBase64 = refBlob.bytes.toString("base64");
+          }
+
           const parsedUrl = new URL(bindingRecord.endpoint);
           const isLoopback = isLoopbackEndpointHost(parsedUrl.hostname);
           const requiresApiKey = !isLoopback || bindingRecord.authMode === "vault_ref";
@@ -2605,8 +2958,14 @@ export async function executeBotRunLive(
             transport: opts.media?.transport,
             resolveReferenceImageBase64: async (sha256: string) => {
               const normalized = sha256.trim().toLowerCase();
-              const blob = vault.get(`sha256:${normalized}`) ?? vault.get(normalized);
-              return blob ? blob.bytes.toString("base64") : null;
+              if (
+                mediaParams.referenceImageSha256 !== undefined &&
+                normalized === mediaParams.referenceImageSha256.trim().toLowerCase() &&
+                verifiedReferenceImageBase64 !== null
+              ) {
+                return verifiedReferenceImageBase64;
+              }
+              return null;
             },
           });
           const sink = createMediaArtifactSink({
@@ -2615,7 +2974,6 @@ export async function executeBotRunLive(
             probeMp4,
           });
           const ledger = opts.media?.ledger ?? new MediaSlotLedger({ db, nowMs: nowFn });
-          mediaLedger = ledger;
           const approvedIntentSha256 = sha256Hex(
             JSON.stringify([bot.botId, runId, stepPlan.seq, stepPlan.stepKey, prompt]),
           );
@@ -2640,138 +2998,119 @@ export async function executeBotRunLive(
             budgetCeilingMicros: opts.media?.budgetCeilingMicros ?? 10_000_000,
             maxSlotsPerRun: opts.media?.maxSlotsPerRun,
             nowMs: nowFn(),
+            onQueuedInTx: (queued) => {
+              const current = runtime.requireRun(runId);
+              if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
+                ledger.markUncertain(queued.effectId, { nowMs: nowFn() });
+                queuedTxOutcome = { kind: "terminal", run: current };
+                return;
+              }
+              if (isEstopFlagActive(db) || abortController.signal.aborted) {
+                ledger.markUncertain(queued.effectId, { nowMs: nowFn() });
+                const estopMessage = "Bot execution halted while E-Stop is active";
+                const res = failActiveRunInTx({
+                  runtime,
+                  runId,
+                  stepId: activeStepId,
+                  gateId: "estop",
+                  targetState: "ESTOPPED",
+                  reasonCode: "E_ESTOP",
+                  summary: estopMessage,
+                  projectId,
+                });
+                queuedTxOutcome = res.alreadyTerminal
+                  ? { kind: "terminal", run: res.run }
+                  : { kind: "estopped", run: res.run, message: estopMessage };
+                return;
+              }
+              runtime.completeStep(activeStepId, {
+                outputSha256: sha256Hex(`media_queued:${queued.effectId}:${queued.remoteJobId}`),
+                outputRef: `media:${queued.effectId}`,
+              });
+              if (bindingRecord.adapter && bindingRecord.endpoint) {
+                runtime.appendEvent(runId, "media.job_submitted", {
+                  effectId: queued.effectId,
+                  remoteJobId: queued.remoteJobId,
+                  adapter: bindingRecord.adapter,
+                  bindingId: bindingRecord.bindingId,
+                  endpoint: bindingRecord.endpoint,
+                  model: bindingRecord.model,
+                  authMode: bindingRecord.authMode,
+                  vaultRef: bindingRecord.vaultRef ?? null,
+                  requireAudioTrack: mediaParams.audio === true,
+                  ...(queued.downloadUrl ? { downloadUrl: queued.downloadUrl } : {}),
+                });
+              }
+              const summary = `Media job submitted (${queued.remoteJobId})`;
+              const waitingRun = runtime.transitionRun(runId, "WAITING_DELEGATION", {
+                reasonCode: "media_job_submitted",
+                metadata: {
+                  effectId: queued.effectId,
+                  remoteJobId: queued.remoteJobId,
+                  stepId: activeStepId,
+                  bindingId: stepPlan.bindingId,
+                  summary,
+                },
+              });
+              runtime.appendEvent(runId, "run.outcome", {
+                state: waitingRun.state,
+                summary,
+                effectId: queued.effectId,
+                remoteJobId: queued.remoteJobId,
+                projectId: projectId ?? null,
+              });
+              queuedTxOutcome = { kind: "queued", run: waitingRun, summary };
+            },
           });
         } catch (err) {
           return failStepExecution(err);
         }
 
         if (mediaResult.kind === "queued") {
-          try {
-            assertMetadataFreeOfSecrets(mediaResult.remoteJobId, mediaKnownSecrets, "remoteJobId");
-            if (mediaResult.downloadUrl) {
-              assertMetadataFreeOfSecrets(
-                mediaResult.downloadUrl,
-                mediaKnownSecrets,
-                "downloadUrl",
-              );
-            }
-          } catch (err) {
-            const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
-            if (
-              currentEffect &&
-              (currentEffect.state === "submitted" || currentEffect.state === "reserved")
-            ) {
-              mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
-            }
-            return failStepExecution(err);
-          }
-
-          const queuedOutcome = runInSavepointTx(db, () => {
-            const current = runtime.requireRun(runId);
-            if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
-              const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
-              if (
-                currentEffect &&
-                (currentEffect.state === "submitted" || currentEffect.state === "reserved")
-              ) {
-                mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
-              }
-              return { kind: "terminal" as const, run: current };
-            }
-            if (isEstopFlagActive(db) || abortController.signal.aborted) {
-              const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
-              if (
-                currentEffect &&
-                (currentEffect.state === "submitted" || currentEffect.state === "reserved")
-              ) {
-                mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
-              }
-              const estopMessage = "Bot execution halted while E-Stop is active";
-              const res = failActiveRunInTx({
-                runtime,
-                runId,
-                stepId: activeStepId,
-                gateId: "estop",
-                targetState: "ESTOPPED",
-                reasonCode: "E_ESTOP",
-                summary: estopMessage,
-                projectId,
-              });
-              return res.alreadyTerminal
-                ? { kind: "terminal" as const, run: res.run }
-                : { kind: "estopped" as const, run: res.run, message: estopMessage };
-            }
-            runtime.completeStep(activeStepId, {
-              outputSha256: sha256Hex(
-                `media_queued:${mediaResult.effectId}:${mediaResult.remoteJobId}`,
+          const outcome = queuedTxOutcome as
+            | { readonly kind: "terminal"; readonly run: BotRunRecord }
+            | { readonly kind: "estopped"; readonly run: BotRunRecord; readonly message: string }
+            | { readonly kind: "queued"; readonly run: BotRunRecord; readonly summary: string }
+            | null;
+          if (!outcome) {
+            return failStepExecution(
+              new BotModelExecutionError(
+                "media_queued_tx_missing",
+                "Queued media submission did not commit snapshot state",
               ),
-              outputRef: `media:${mediaResult.effectId}`,
-            });
-            if (mediaBindingRecord?.adapter && mediaBindingRecord.endpoint) {
-              runtime.appendEvent(runId, "media.job_submitted", {
-                effectId: mediaResult.effectId,
-                remoteJobId: mediaResult.remoteJobId,
-                adapter: mediaBindingRecord.adapter,
-                bindingId: mediaBindingRecord.bindingId,
-                endpoint: mediaBindingRecord.endpoint,
-                model: mediaBindingRecord.model,
-                authMode: mediaBindingRecord.authMode,
-                vaultRef: mediaBindingRecord.vaultRef ?? null,
-                requireAudioTrack: mediaParams.audio === true,
-                ...(mediaResult.downloadUrl ? { downloadUrl: mediaResult.downloadUrl } : {}),
-              });
-            }
-            const summary = `Media job submitted (${mediaResult.remoteJobId})`;
-            const waitingRun = runtime.transitionRun(runId, "WAITING_DELEGATION", {
-              reasonCode: "media_job_submitted",
-              metadata: {
-                effectId: mediaResult.effectId,
-                remoteJobId: mediaResult.remoteJobId,
-                stepId: activeStepId,
-                bindingId: stepPlan.bindingId,
-                summary,
-              },
-            });
-            runtime.appendEvent(runId, "run.outcome", {
-              state: waitingRun.state,
-              summary,
-              effectId: mediaResult.effectId,
-              remoteJobId: mediaResult.remoteJobId,
-              projectId: projectId ?? null,
-            });
-            return { kind: "queued" as const, run: waitingRun, summary };
-          });
-          if (queuedOutcome.kind === "terminal") {
-            return terminalRunErrorResult(queuedOutcome.run);
+            );
           }
-          if (queuedOutcome.kind === "estopped") {
+          if (outcome.kind === "terminal") {
+            return terminalRunErrorResult(outcome.run);
+          }
+          if (outcome.kind === "estopped") {
             opts.broadcaster?.emitBotStatusChanged({
               botId: bot.botId,
-              runId: queuedOutcome.run.runId,
+              runId: outcome.run.runId,
               previousState: "RUNNING",
-              state: queuedOutcome.run.state,
+              state: outcome.run.state,
               reason: "E_ESTOP",
             });
-            return { ok: false, status: 409, code: "E_ESTOP", message: queuedOutcome.message };
+            return { ok: false, status: 409, code: "E_ESTOP", message: outcome.message };
           }
           opts.broadcaster?.emitBotStatusChanged({
             botId: bot.botId,
-            runId: queuedOutcome.run.runId,
+            runId: outcome.run.runId,
             previousState: "RUNNING",
-            state: queuedOutcome.run.state,
+            state: outcome.run.state,
             reason: "media_job_submitted",
           });
           return {
             ok: true,
             bot,
             run: {
-              runId: queuedOutcome.run.runId,
-              botId: queuedOutcome.run.botId,
-              state: queuedOutcome.run.state,
+              runId: outcome.run.runId,
+              botId: outcome.run.botId,
+              state: outcome.run.state,
               prompt,
-              summary: queuedOutcome.summary,
-              createdAt: queuedOutcome.run.createdAt,
-              updatedAt: queuedOutcome.run.updatedAt,
+              summary: outcome.summary,
+              createdAt: outcome.run.createdAt,
+              updatedAt: outcome.run.updatedAt,
             },
           };
         }
@@ -2782,12 +3121,27 @@ export async function executeBotRunLive(
           } catch (err) {
             return failStepExecution(err);
           }
+          if (
+            typeof mediaResult.stored.width !== "number" ||
+            !Number.isInteger(mediaResult.stored.width) ||
+            mediaResult.stored.width <= 0 ||
+            typeof mediaResult.stored.height !== "number" ||
+            !Number.isInteger(mediaResult.stored.height) ||
+            mediaResult.stored.height <= 0
+          ) {
+            return failStepExecution(
+              new BotModelExecutionError(
+                "invalid_image_dimensions",
+                "Generated image artifact lacks valid positive width and height dimensions",
+              ),
+            );
+          }
           const imageDeliverableId = `deliv_img_${mediaResult.effectId.slice(0, 24)}`;
           const imageManifest = JSON.stringify({
             images: [
               {
-                width: mediaResult.stored.width ?? 1,
-                height: mediaResult.stored.height ?? 1,
+                width: mediaResult.stored.width,
+                height: mediaResult.stored.height,
                 colorSpace: "srgb",
                 bytes: mediaResult.stored.bytes,
                 alt: buildPromptPreview(activeStepPrompt, 240) || "Generated image",

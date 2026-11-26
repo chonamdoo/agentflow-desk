@@ -109,6 +109,11 @@ describe("media-step", () => {
     const png = buildSyntheticPng(32, 32);
     const pngSha = createHash("sha256").update(png).digest("hex");
     const fixture = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/models?type=image") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
       expect(req.url).toBe("/api/v1/image/generate");
       res.writeHead(200, { "Content-Type": "image/png", "X-Venice-Request-Id": "rcpt-img-1" });
       res.end(png);
@@ -321,7 +326,12 @@ describe("media-step", () => {
 
   it("refuses immediately when same runId has any non-terminal bot_mcp_tasks row", async () => {
     let httpHits = 0;
-    const fixture = await startLoopbackServer((_req, res) => {
+    const fixture = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/models?type=image") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
       httpHits += 1;
       res.writeHead(200, { "Content-Type": "image/png" });
       res.end(buildSyntheticPng(16, 16));
@@ -525,8 +535,9 @@ describe("media-step", () => {
     }
   });
 
-  it("refuses remote non-loopback images without positive cost estimate, consumes budget when provided, and clamps step budgetCeilingMicros to bot ceiling", async () => {
+  it("refuses remote non-loopback images without verified positive quote, blocks estimatedCostMicros undercutting verified quote, and clamps step budgetCeilingMicros to bot ceiling", async () => {
     let submitCalls = 0;
+    let quoteCostMicros = 0;
     const png = buildSyntheticPng(16, 16);
     const pngSha = createHash("sha256").update(png).digest("hex");
     const db = new DatabaseSync(":memory:");
@@ -545,7 +556,7 @@ describe("media-step", () => {
       id: "venice",
       kinds: ["image"],
       async quote() {
-        return { costMicros: 0 };
+        return { costMicros: quoteCostMicros };
       },
       async submit(_req, _ctx, mediaSink) {
         submitCalls += 1;
@@ -561,7 +572,7 @@ describe("media-step", () => {
       },
     };
 
-    const refusedNoEstimate = await executeBotMediaStep({
+    const refusedMissingQuote = await executeBotMediaStep({
       db,
       ledger,
       adapter: fakeAdapter,
@@ -574,18 +585,18 @@ describe("media-step", () => {
       approvedIntentSha256: INTENT_SHA,
       endpoint: remoteEndpoint,
       model: "flux-pro",
-      prompt: "remote image missing estimate",
-      params: { kind: "image" },
+      prompt: "remote image missing verified quote",
+      params: { kind: "image", estimatedCostMicros: 50_000 },
       budgetCeilingMicros: 100_000,
     });
-    expect(refusedNoEstimate).toMatchObject({
+    expect(refusedMissingQuote).toMatchObject({
       kind: "refused",
-      code: "media_cost_estimate_required",
+      code: "media_cost_quote_unavailable",
     });
     expect(submitCalls).toBe(0);
     expect(ledger.listByRun("run-remote-1")).toHaveLength(0);
 
-    // Step tries to raise ceiling above bot ceiling (100_000 -> 5_000_000): must clamp to 100_000
+    quoteCostMicros = 150_000;
     const refusedClamp = await executeBotMediaStep({
       db,
       ledger,
@@ -599,10 +610,10 @@ describe("media-step", () => {
       approvedIntentSha256: INTENT_SHA,
       endpoint: remoteEndpoint,
       model: "flux-pro",
-      prompt: "attempt ceiling raise",
+      prompt: "attempt ceiling raise and undercut quote",
       params: {
         kind: "image",
-        estimatedCostMicros: 150_000,
+        estimatedCostMicros: 1,
         budgetCeilingMicros: 5_000_000,
       },
       budgetCeilingMicros: 100_000,
@@ -613,7 +624,7 @@ describe("media-step", () => {
     });
     expect(submitCalls).toBe(0);
 
-    // Positive estimatedCostMicros within bot ceiling succeeds and consumes cumulative budget
+    quoteCostMicros = 60_000;
     const allowed = await executeBotMediaStep({
       db,
       ledger,
@@ -627,8 +638,8 @@ describe("media-step", () => {
       approvedIntentSha256: INTENT_SHA,
       endpoint: remoteEndpoint,
       model: "flux-pro",
-      prompt: "remote image with estimate",
-      params: { kind: "image", estimatedCostMicros: 60_000 },
+      prompt: "remote image with verified quote cannot be undercut by estimatedCostMicros=1",
+      params: { kind: "image", estimatedCostMicros: 1 },
       budgetCeilingMicros: 100_000,
     });
     expect(allowed.kind).toBe("sync");
@@ -641,6 +652,58 @@ describe("media-step", () => {
       pendingCostMicros: 0,
       totalCostMicros: 60_000,
     });
+  });
+
+  it("rolls back markSubmitted atomically if onQueuedInTx throws and quarantines effect as uncertain", async () => {
+    const db = new DatabaseSync(":memory:");
+    const ledger = new MediaSlotLedger({ db, nowMs: () => 1_700_000_000_000 });
+    const vault = createDiskArtifactVault(createTempDir());
+    const tmpDir = createTempDir();
+    const sink = createMediaArtifactSink({ vault, tmpDir });
+    const endpoint = "http://127.0.0.1:9999/api/v1";
+    const ctx = createMediaAdapterContext({
+      endpoint,
+      allowLoopback: true,
+      tmpDir,
+    });
+    const queuedAdapter: MediaAdapter = {
+      id: "venice",
+      kinds: ["video"],
+      async submit() {
+        return { kind: "queued", remoteJobId: "q-atomic-1" };
+      },
+      async poll() {
+        return { status: "pending" };
+      },
+    };
+
+    const res = await executeBotMediaStep({
+      db,
+      ledger,
+      adapter: queuedAdapter,
+      ctx,
+      sink,
+      botId: "bot-atomic",
+      runId: "run-atomic-1",
+      seq: 0,
+      accountId: "acct-venice",
+      approvedIntentSha256: INTENT_SHA,
+      endpoint,
+      model: "vid-1",
+      prompt: "crash during snapshot write",
+      params: { kind: "video", duration: "5s" },
+      budgetCeilingMicros: 500_000,
+      onQueuedInTx: () => {
+        throw new Error("simulated_crash_before_snapshot");
+      },
+    });
+
+    expect(res.kind).toBe("uncertain");
+    if (res.kind === "uncertain") {
+      const row = ledger.getEffect(res.effectId);
+      expect(row?.state).toBe("uncertain");
+      expect(row?.remoteJobId).toBeNull();
+    }
   });
 
   it("refuses to persist remoteJobId echoing secret and marks effect uncertain", async () => {
