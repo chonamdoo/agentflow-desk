@@ -13,9 +13,33 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.StatusTone
+
+object AgentFlowSpacing {
+    val s1u = 4.dp
+    val s2u = 8.dp
+    val s3u = 12.dp
+    val s4u = 16.dp
+    val s5u = 20.dp
+    val s6u = 24.dp
+    val s7u = 32.dp
+    val s8u = 48.dp
+    val s9u = 72.dp
+}
+
+object AgentFlowRadius {
+    val xs = 5.dp
+    val sm = 7.dp
+    val md = 9.dp
+    val lg = 12.dp
+    val xl = 16.dp
+    val xxl = 22.dp
+    val sheetTop = 28.dp
+    val pill = 999.dp
+}
 
 @Immutable
 data class AgentFlowColors(
@@ -55,9 +79,23 @@ data class AgentFlowColors(
     val agent5: Color,
     val agent6: Color,
     val agent7: Color,
+    val tileBg: Color = Color(0xFF0B0D12),
+    val tileFg: Color = Color(0xFFF5A93C),
 ) {
     val action: Color get() = fg
     val actionInk: Color get() = bg
+
+    fun accessibleToneTextColor(tone: StatusTone): Color = when {
+        tone == StatusTone.IDLE -> fg2
+        !isDark && tone in setOf(
+            StatusTone.RUNNING,
+            StatusTone.NEEDS,
+            StatusTone.DONE,
+            StatusTone.FAILED,
+            StatusTone.HUMAN,
+        ) -> fg2
+        else -> toneColor(tone)
+    }
 
     fun toneColor(tone: StatusTone): Color = when (tone) {
         StatusTone.IDLE -> idle
@@ -101,10 +139,10 @@ val AgentFlowDarkColors = AgentFlowColors(
     ember = Color(0xFFFFAA3D),
     emberInk = Color(0xFF261102),
     running = Color(0xFF3CB2F9),
-    needs = Color(0xFFFBAD35),
+    needs = Color(0xFFFBAD36),
     done = Color(0xFF43CC87),
     failed = Color(0xFFFD595F),
-    idle = Color(0xFF71747D),
+    idle = Color(0xFF70747D),
     refusal = Color(0xFF89A3BF),
     sealed = Color(0xFF8E96FF),
     human = Color(0xFF00C0DE),
@@ -135,8 +173,8 @@ val AgentFlowLightColors = AgentFlowColors(
     fg4 = Color(0xFF848890),
     hl = Color(0xE6FFFFFF),
     hl2 = Color(0xFFFFFFFF),
-    line = Color(0x1713161D),
-    line2 = Color(0x2B13161D),
+    line = Color(0x17161621),
+    line2 = Color(0x2B12181E),
     ember = Color(0xFFDA7000),
     emberInk = Color(0xFFFFFBF3),
     running = Color(0xFF006DBD),
@@ -205,6 +243,11 @@ fun AgentFlowTheme(
             onSurface = tokens.fg,
             surfaceVariant = tokens.s2,
             onSurfaceVariant = tokens.fg2,
+            surfaceContainerLowest = tokens.sunk,
+            surfaceContainerLow = tokens.s1,
+            surfaceContainer = tokens.s2,
+            surfaceContainerHigh = tokens.s3,
+            surfaceContainerHighest = tokens.s3,
             outline = tokens.line2,
             outlineVariant = tokens.line,
             error = tokens.failed,
@@ -223,6 +266,11 @@ fun AgentFlowTheme(
             onSurface = tokens.fg,
             surfaceVariant = tokens.s2,
             onSurfaceVariant = tokens.fg2,
+            surfaceContainerLowest = tokens.sunk,
+            surfaceContainerLow = tokens.s1,
+            surfaceContainer = tokens.s2,
+            surfaceContainerHigh = tokens.s3,
+            surfaceContainerHighest = tokens.s3,
             outline = tokens.line2,
             outlineVariant = tokens.line,
             error = tokens.failed,

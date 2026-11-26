@@ -1,0 +1,1772 @@
+mod backend;
+mod bench;
+mod cli;
+mod composer;
+mod diff_pane;
+mod ime;
+mod inbox_pane;
+mod new_session_modal;
+mod task_pane;
+mod terminal;
+mod theme;
+mod thread_pane;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use clap::Parser;
+use desk_protocol::{
+    ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent, StartSessionOutcome,
+};
+use gpui::{
+    App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, ParentElement, Styled,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::backend::{
+    BackendController, BackendMsg, PtyCommand, ResolvedConnection, resolve_connection_sync,
+};
+use crate::bench::BenchTracker;
+use crate::cli::{Args, CliDiffScope};
+use crate::diff_pane::{DiffPane, DiffScopeChoice};
+use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::new_session_modal::{
+    NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
+};
+use crate::task_pane::{TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem};
+use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
+use crate::theme::{StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style};
+use crate::thread_pane::{ComposerPaste, ThreadPane};
+
+actions!(
+    desk_app,
+    [
+        FocusTasks,
+        FocusThread,
+        FocusTerminal,
+        FocusDiff,
+        FocusInbox,
+        FocusSearch,
+        ToggleTheme,
+        OpenNewSession,
+        CloseWindow,
+        QuitApp
+    ]
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterMode {
+    Thread,
+    Terminal,
+    Inbox,
+}
+
+struct TerminalTabEntry {
+    tab_id: u64,
+    attach_gen: u64,
+    label: String,
+    slot_key: Option<String>,
+    save_default: bool,
+    target_pty_id: Option<String>,
+    pane: Entity<TerminalPane>,
+}
+
+struct DeskApp {
+    args: Args,
+    task_pane: Entity<TaskListPane>,
+    thread_pane: Entity<ThreadPane>,
+    inbox_pane: Entity<InboxPane>,
+    diff_pane: Entity<DiffPane>,
+    new_session_modal: Entity<NewSessionModal>,
+    show_new_session_modal: bool,
+    pending_modal_focus: bool,
+    terminal_tabs: Vec<TerminalTabEntry>,
+    active_tab_id: Option<u64>,
+    next_tab_id: u64,
+    next_attach_gen: u64,
+    thread_gen: Arc<AtomicU64>,
+    diff_gen: Arc<AtomicU64>,
+    center_mode: CenterMode,
+    theme_mode: ThemeMode,
+    backend: Arc<BackendController>,
+    bench: Arc<Mutex<BenchTracker>>,
+    bench_enabled: bool,
+    first_pty_output_marked: bool,
+    pty_marker_marked: bool,
+    task_ready_scheduled: bool,
+    pending_task_ready_seq: Option<u64>,
+    diff_loaded_scheduled: bool,
+    pending_diff_loaded: Option<(usize, usize)>,
+    active_session_id: Option<String>,
+    initial_session_loaded: bool,
+    pty_bootstrap_done: bool,
+    server_error: Option<String>,
+    server_label: String,
+}
+
+impl DeskApp {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        args: &Args,
+        backend: Arc<BackendController>,
+        bench: Arc<Mutex<BenchTracker>>,
+        ui_rx: async_channel::Receiver<BackendMsg>,
+        initial_server_error: Option<String>,
+        initial_server_label: String,
+    ) -> Self {
+        let initial_diff_scope = match args.diff_scope {
+            CliDiffScope::Session => DiffScopeChoice::Session,
+            CliDiffScope::Uncommitted => DiffScopeChoice::Uncommitted,
+        };
+
+        let task_ui_tx = backend.ui_tx.clone();
+        let task_new_tx = backend.ui_tx.clone();
+        let task_pane = cx.new(|cx| {
+            TaskListPane::new(
+                cx,
+                Arc::new(move |sid| {
+                    let _ = task_ui_tx.try_send(BackendMsg::SelectSession(sid));
+                }),
+                Arc::new(move || {
+                    let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
+                }),
+            )
+        });
+
+        let session_slot: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(args.session_id.clone()));
+
+        let backend_for_send = backend.clone();
+        let sid_for_send = session_slot.clone();
+        let backend_for_interrupt = backend.clone();
+        let sid_for_interrupt = session_slot.clone();
+        let backend_for_stop = backend.clone();
+        let sid_for_stop = session_slot.clone();
+        let thread_pane = cx.new(|cx| {
+            ThreadPane::new(
+                cx,
+                Arc::new(move |text| {
+                    if let Some(sid) = sid_for_send.lock().expect("sid").clone() {
+                        backend_for_send.send_message(sid, text);
+                    }
+                }),
+                Arc::new(move || {
+                    if let Some(sid) = sid_for_interrupt.lock().expect("sid").clone() {
+                        backend_for_interrupt.interrupt_session(sid);
+                    }
+                }),
+                Arc::new(move || {
+                    if let Some(sid) = sid_for_stop.lock().expect("sid").clone() {
+                        backend_for_stop.stop_session(sid);
+                    }
+                }),
+            )
+        });
+
+        let backend_for_decide = backend.clone();
+        let backend_for_dismiss = backend.clone();
+        let jump_ui_tx = backend.ui_tx.clone();
+        let inbox_pane = cx.new(|cx| {
+            InboxPane::new(
+                cx,
+                Arc::new(move |item, approve| {
+                    backend_for_decide.decide_inbox(item, approve);
+                }),
+                Arc::new(move |id| {
+                    backend_for_dismiss.dismiss_inbox(id);
+                }),
+                Arc::new(move |sid| {
+                    let _ = jump_ui_tx.try_send(BackendMsg::SelectSession(sid));
+                }),
+            )
+        });
+
+        let diff_backend = backend.clone();
+        let sid_for_diff = session_slot.clone();
+        let diff_gen = Arc::new(AtomicU64::new(0));
+        let diff_gen_cb = diff_gen.clone();
+        let diff_pane = cx.new(|cx| {
+            DiffPane::new(
+                cx,
+                initial_diff_scope,
+                Arc::new(move |scope_choice, turn_id| {
+                    if let Some(sid) = sid_for_diff.lock().expect("sid").clone() {
+                        let attach_gen = diff_gen_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                        let scope = to_proto_scope(scope_choice, turn_id);
+                        diff_backend.request_diff(sid, attach_gen, scope);
+                    }
+                }),
+            )
+        });
+
+        let backend_for_modal = backend.clone();
+        let modal_close_tx = backend.ui_tx.clone();
+        let new_session_modal = cx.new(|cx| {
+            NewSessionModal::new(
+                cx,
+                Arc::new(move |submit| {
+                    backend_for_modal.start_session(submit);
+                }),
+                Arc::new(move || {
+                    let _ = modal_close_tx.try_send(BackendMsg::SessionStarted(Ok(
+                        StartSessionOutcome::Skipped,
+                    )));
+                }),
+            )
+        });
+
+        let center_mode = if args.pty_id.is_some() {
+            CenterMode::Terminal
+        } else {
+            CenterMode::Thread
+        };
+
+        let bench_enabled = bench.lock().expect("bench").has_output_path();
+        let thread_gen = Arc::new(AtomicU64::new(0));
+
+        let mut app = Self {
+            args: args.clone(),
+            task_pane,
+            thread_pane,
+            inbox_pane,
+            diff_pane,
+            new_session_modal,
+            show_new_session_modal: false,
+            pending_modal_focus: false,
+            terminal_tabs: Vec::new(),
+            active_tab_id: None,
+            next_tab_id: 1,
+            next_attach_gen: 1,
+            thread_gen,
+            diff_gen,
+            center_mode,
+            theme_mode: ThemeMode::Dark,
+            backend: backend.clone(),
+            bench: bench.clone(),
+            bench_enabled,
+            first_pty_output_marked: false,
+            pty_marker_marked: false,
+            task_ready_scheduled: false,
+            pending_task_ready_seq: None,
+            diff_loaded_scheduled: false,
+            pending_diff_loaded: None,
+            active_session_id: args.session_id.clone(),
+            initial_session_loaded: args.session_id.is_some(),
+            pty_bootstrap_done: false,
+            server_error: initial_server_error.clone(),
+            server_label: initial_server_label,
+        };
+
+        if let Some(sid) = args.session_id.clone()
+            && initial_server_error.is_none()
+        {
+            app.load_session_surfaces(&sid, cx);
+        }
+
+        if initial_server_error.is_none()
+            && (args.pty_id.is_some() || args.session_id.is_some() || app.has_default_binding())
+        {
+            app.bootstrap_terminal_tabs(args.session_id.as_deref(), cx);
+        } else {
+            app.ensure_placeholder_tab(cx);
+        }
+
+        match app.center_mode {
+            CenterMode::Thread => app.thread_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Terminal => {
+                if let Some(tab) = app.active_tab() {
+                    tab.pane.read(cx).focus_handle.focus(window);
+                }
+            }
+            CenterMode::Inbox => app.inbox_pane.read(cx).focus_handle.focus(window),
+        }
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = ui_rx.recv().await {
+                let updated = this.update(cx, |app, cx| {
+                    app.handle_backend_msg(msg, &session_slot, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if let Some(quit_ms) = args.auto_quit_after_ms {
+            let bench_on_quit = bench.clone();
+            let backend_on_quit = backend.clone();
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(quit_ms))
+                    .await;
+                bench_on_quit.lock().expect("bench").flush();
+                backend_on_quit.shutdown();
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+
+        app
+    }
+
+    fn alloc_pty_gen(&mut self) -> u64 {
+        let attach_gen = self.next_attach_gen;
+        self.next_attach_gen += 1;
+        attach_gen
+    }
+
+    fn alloc_tab(
+        &mut self,
+        label: String,
+        slot_key: Option<String>,
+        save_default: bool,
+        target_pty_id: Option<String>,
+        attach_gen: u64,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let pty_input_tx = self.backend.pty_cmd_tx.clone();
+        let pty_resize_tx = self.backend.pty_cmd_tx.clone();
+        let retry_ui_tx = self.backend.ui_tx.clone();
+        let theme_mode = self.theme_mode;
+
+        let pane = cx.new(|cx| {
+            let mut pane = TerminalPane::new(
+                cx,
+                Arc::new(move |data| {
+                    let _ = pty_input_tx.send(PtyCommand::Input { tab_id, data });
+                }),
+                Arc::new(move |cols, rows| {
+                    let _ = pty_resize_tx.send(PtyCommand::Resize { tab_id, cols, rows });
+                }),
+                Arc::new(move || {
+                    let _ = retry_ui_tx.try_send(BackendMsg::RetryTerminalTab(tab_id));
+                }),
+            );
+            pane.theme_mode = theme_mode;
+            pane
+        });
+
+        self.terminal_tabs.push(TerminalTabEntry {
+            tab_id,
+            attach_gen,
+            label,
+            slot_key,
+            save_default,
+            target_pty_id,
+            pane,
+        });
+        if self.active_tab_id.is_none() {
+            self.active_tab_id = Some(tab_id);
+        }
+        self.bench
+            .lock()
+            .expect("bench")
+            .set_terminal_tab_count(self.terminal_tabs.len());
+        tab_id
+    }
+
+    fn has_default_binding(&self) -> bool {
+        if self.args.session_id.is_some() {
+            return false;
+        }
+        self.backend
+            .binding_store()
+            .and_then(|s| s.get("default").ok().flatten())
+            .is_some()
+    }
+
+    fn ensure_placeholder_tab(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_tabs.is_empty() {
+            let attach_gen = self.alloc_pty_gen();
+            let tab_id = self.alloc_tab("PTY 1".to_string(), None, false, None, attach_gen, cx);
+            self.active_tab_id = Some(tab_id);
+        }
+    }
+
+    fn clear_empty_placeholder(&mut self, cx: &mut Context<Self>) {
+        let only_empty_placeholder = self.terminal_tabs.len() == 1
+            && self.terminal_tabs[0].target_pty_id.is_none()
+            && self.terminal_tabs[0].pane.read(cx).state.pty_id.is_none();
+        if only_empty_placeholder {
+            self.terminal_tabs.clear();
+            self.active_tab_id = None;
+        }
+    }
+
+    fn bootstrap_terminal_tabs(&mut self, session_id: Option<&str>, cx: &mut Context<Self>) {
+        if self.pty_bootstrap_done {
+            return;
+        }
+        self.pty_bootstrap_done = true;
+
+        if let Some(explicit_pty_id) = self.args.pty_id.clone() {
+            self.clear_empty_placeholder(cx);
+            let attach_gen = self.alloc_pty_gen();
+            let slot_key = session_id.map(|sid| format!("session:{sid}:tab-0"));
+            let tab_id = self.alloc_tab(
+                short_pty_label(&explicit_pty_id),
+                slot_key.clone(),
+                true,
+                Some(explicit_pty_id.clone()),
+                attach_gen,
+                cx,
+            );
+            self.active_tab_id = Some(tab_id);
+            let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
+                tab_id,
+                attach_gen,
+                pty_id: explicit_pty_id,
+                slot_key,
+                session_id: session_id.map(str::to_string),
+                save_default: true,
+            });
+            return;
+        }
+
+        if let Some(store) = self.backend.binding_store()
+            && let Ok(all) = store.list()
+        {
+            let mut matched: Vec<(String, desk_protocol::PtyBinding)> = Vec::new();
+            if let Some(sid) = session_id {
+                let prefix = format!("session:{sid}:");
+                for (k, v) in &all {
+                    if k.starts_with(&prefix) {
+                        matched.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            if matched.is_empty()
+                && self.args.session_id.is_none()
+                && let Some(def) = all.get("default")
+            {
+                let slot = session_id
+                    .map(|sid| format!("session:{sid}:tab-0"))
+                    .or_else(|| Some("default".to_string()));
+                matched.push((slot.unwrap_or_else(|| "default".to_string()), def.clone()));
+            }
+
+            if !matched.is_empty() {
+                self.clear_empty_placeholder(cx);
+                for (ix, (slot_key, binding)) in matched.into_iter().enumerate() {
+                    let save_default = ix == 0;
+                    let attach_gen = self.alloc_pty_gen();
+                    let tab_id = self.alloc_tab(
+                        short_pty_label(&binding.pty_id),
+                        Some(slot_key.clone()),
+                        save_default,
+                        Some(binding.pty_id.clone()),
+                        attach_gen,
+                        cx,
+                    );
+                    if ix == 0 {
+                        self.active_tab_id = Some(tab_id);
+                    }
+                    let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
+                        tab_id,
+                        attach_gen,
+                        pty_id: binding.pty_id,
+                        slot_key: Some(slot_key),
+                        session_id: binding.session_id.or_else(|| session_id.map(str::to_string)),
+                        save_default,
+                    });
+                }
+                return;
+            }
+        }
+
+        self.ensure_placeholder_tab(cx);
+    }
+
+    fn open_new_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_tabs.len() == 1
+            && self.terminal_tabs[0].target_pty_id.is_none()
+            && self.terminal_tabs[0].pane.read(cx).state.pty_id.is_none()
+        {
+            let attach_gen = self.alloc_pty_gen();
+            let tab_id = self.terminal_tabs[0].tab_id;
+            let sid = self.active_session_id.clone();
+            let slot_key = sid
+                .as_deref()
+                .map(|s| format!("session:{s}:tab-{tab_id}"))
+                .or_else(|| Some("default".to_string()));
+            self.terminal_tabs[0].attach_gen = attach_gen;
+            self.terminal_tabs[0].slot_key = slot_key.clone();
+            self.terminal_tabs[0].save_default = true;
+            let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
+                tab_id,
+                attach_gen,
+                session_id: sid,
+                slot_key,
+                save_default: true,
+            });
+            self.center_mode = CenterMode::Terminal;
+            self.terminal_tabs[0].pane.read(cx).focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
+
+        let sid = self.active_session_id.clone();
+        let next_id = self.next_tab_id;
+        let attach_gen = self.alloc_pty_gen();
+        let slot_key = sid.as_deref().map(|s| format!("session:{s}:tab-{next_id}"));
+        let tab_id = self.alloc_tab(format!("PTY {next_id}"), slot_key.clone(), false, None, attach_gen, cx);
+        self.active_tab_id = Some(tab_id);
+        self.center_mode = CenterMode::Terminal;
+        let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
+            tab_id,
+            attach_gen,
+            session_id: sid,
+            slot_key,
+            save_default: false,
+        });
+        if let Some(tab) = self.active_tab() {
+            tab.pane.read(cx).focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn detach_terminal_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.terminal_tabs.iter().position(|t| t.tab_id == tab_id) else {
+            return;
+        };
+        let removed = self.terminal_tabs.remove(pos);
+        let attach_gen = self.alloc_pty_gen();
+        let _ = self.backend.pty_cmd_tx.send(PtyCommand::DetachTab {
+            tab_id,
+            attach_gen,
+            remove_slot: removed.slot_key,
+        });
+        if self.active_tab_id == Some(tab_id) {
+            self.active_tab_id = self.terminal_tabs.first().map(|t| t.tab_id);
+        }
+        self.ensure_placeholder_tab(cx);
+        self.bench
+            .lock()
+            .expect("bench")
+            .set_terminal_tab_count(self.terminal_tabs.len());
+        cx.notify();
+    }
+
+    fn kill_active_pty(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id else {
+            return;
+        };
+        let attach_gen = self.alloc_pty_gen();
+        let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+            return;
+        };
+        tab.attach_gen = attach_gen;
+        let remove_slot = tab.slot_key.clone();
+        tab.pane.update(cx, |pane, cx| {
+            pane.state.conn_state = TerminalConnState::Disconnected;
+            pane.state.attached = false;
+            cx.notify();
+        });
+        let _ = self.backend.pty_cmd_tx.send(PtyCommand::KillTab {
+            tab_id,
+            attach_gen,
+            remove_slot,
+        });
+    }
+
+    fn active_tab(&self) -> Option<&TerminalTabEntry> {
+        self.active_tab_id
+            .and_then(|id| self.terminal_tabs.iter().find(|t| t.tab_id == id))
+    }
+
+    fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_session_modal = true;
+        self.new_session_modal.update(cx, |modal, cx| {
+            modal.state.error_message = None;
+            modal.state.submitting = false;
+            modal.focus_handle.focus(window);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let scope_choice = self.diff_pane.update(cx, |pane, cx| {
+            pane.begin_session_load(sid);
+            cx.notify();
+            pane.scope
+        });
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.begin_session_load(sid);
+            cx.notify();
+        });
+        self.backend
+            .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
+        self.backend.request_thread(sid.to_string(), t_gen);
+    }
+
+    fn handle_backend_msg(
+        &mut self,
+        msg: BackendMsg,
+        session_slot: &Arc<Mutex<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        match msg {
+            BackendMsg::ServerReady {
+                auto_discovered,
+                home_label,
+            } => {
+                self.server_error = None;
+                self.server_label = home_label;
+                self.bench
+                    .lock()
+                    .expect("bench")
+                    .mark_auto_discovered(auto_discovered);
+                let sid_copy = self.active_session_id.clone();
+                self.bootstrap_terminal_tabs(sid_copy.as_deref(), cx);
+                cx.notify();
+            }
+            BackendMsg::ServerDiscoveryFailed(err) => {
+                self.server_error = Some(err);
+                cx.notify();
+            }
+            BackendMsg::StateUpdated(state) => {
+                self.apply_desk_state(*state, session_slot, cx);
+            }
+            BackendMsg::StateError(err) => {
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.error_message = Some(err);
+                    cx.notify();
+                });
+            }
+            BackendMsg::RealtimeResynced => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
+            }
+            BackendMsg::SelectSession(sid) => {
+                let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+                self.active_session_id = Some(sid.clone());
+                *session_slot.lock().expect("sid") = Some(sid.clone());
+                if changed {
+                    self.load_session_surfaces(&sid, cx);
+                    if !self.pty_bootstrap_done {
+                        self.bootstrap_terminal_tabs(Some(&sid), cx);
+                    }
+                } else {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
+                if self.center_mode == CenterMode::Inbox {
+                    self.center_mode = CenterMode::Thread;
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionTranscriptChanged(sid) => {
+                if self.active_session_id.as_deref() == Some(sid.as_str()) {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
+            }
+            BackendMsg::ThreadLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.thread_gen.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                match result {
+                    Ok((title, status, items, raw_count)) => {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.session_id = Some(session_id.clone());
+                            pane.session_title = title;
+                            pane.session_status = status;
+                            pane.set_items(session_id, items);
+                            pane.error_message = None;
+                            cx.notify();
+                        });
+                        self.bench
+                            .lock()
+                            .expect("bench")
+                            .mark_thread_loaded(raw_count);
+                    }
+                    Err(err) => {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.loading = false;
+                            pane.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            BackendMsg::MessageSent {
+                session_id,
+                draft,
+                result,
+            } => {
+                let is_active = self.active_session_id.as_deref() == Some(session_id.as_str());
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.sending = false;
+                    if let Err(err) = &result {
+                        if is_active {
+                            pane.restore_failed_draft(&draft);
+                        }
+                        pane.error_message = Some(err.clone());
+                    }
+                    cx.notify();
+                });
+                if result.is_ok() && is_active {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(session_id, t_gen);
+                }
+            }
+            BackendMsg::InboxActionResult(result) => {
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.busy_item_id = None;
+                    pane.error_message = result.err();
+                    cx.notify();
+                });
+            }
+            BackendMsg::OpenNewSessionModal => {
+                self.show_new_session_modal = true;
+                self.pending_modal_focus = true;
+                self.new_session_modal.update(cx, |modal, cx| {
+                    modal.state.error_message = None;
+                    modal.state.submitting = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::SessionStarted(result) => match result {
+                Ok(StartSessionOutcome::Started { session_id, .. })
+                | Ok(StartSessionOutcome::Queued { session_id, .. })
+                | Ok(StartSessionOutcome::Joined { session_id }) => {
+                    self.show_new_session_modal = false;
+                    self.new_session_modal.update(cx, |m, _| {
+                        m.state.clear_after_submit();
+                    });
+                    self.active_session_id = Some(session_id.clone());
+                    *session_slot.lock().expect("sid") = Some(session_id.clone());
+                    self.center_mode = CenterMode::Thread;
+                    self.load_session_surfaces(&session_id, cx);
+                    cx.notify();
+                }
+                Ok(StartSessionOutcome::Skipped) => {
+                    self.show_new_session_modal = false;
+                    self.new_session_modal.update(cx, |m, _| {
+                        m.state.submitting = false;
+                    });
+                    cx.notify();
+                }
+                Ok(StartSessionOutcome::Conflict {
+                    existing,
+                    conflict_id,
+                }) => {
+                    let first = existing.first();
+                    let msg = format_conflict_feedback(
+                        first.map(|w| w.purpose.as_str()).unwrap_or("Overlapping work"),
+                        first.and_then(|w| w.session_id.as_deref()),
+                        conflict_id.as_deref().or_else(|| first.map(|w| w.kind.as_str())),
+                    );
+                    self.new_session_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(msg);
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.new_session_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::RetryTerminalTab(tab_id) => {
+                let attach_gen = self.alloc_pty_gen();
+                let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+                    return;
+                };
+                let Some(pty_id) = tab.target_pty_id.clone() else {
+                    tab.pane.update(cx, |pane, cx| {
+                        pane.state.conn_state = TerminalConnState::Error(
+                            "No target ptyId bound to this tab".to_string(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                };
+                tab.attach_gen = attach_gen;
+                let slot_key = tab.slot_key.clone();
+                let save_default = tab.save_default;
+                let session_id = self.active_session_id.clone();
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.reset_terminal();
+                    pane.state.conn_state = TerminalConnState::Connecting;
+                    cx.notify();
+                });
+                let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
+                    tab_id,
+                    attach_gen,
+                    pty_id,
+                    slot_key,
+                    session_id,
+                    save_default,
+                });
+            }
+            BackendMsg::PtyConnecting { tab_id, attach_gen } => {
+                if let Some(tab) = self
+                    .terminal_tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+                {
+                    tab.pane.update(cx, |pane, cx| {
+                        pane.state.conn_state = TerminalConnState::Connecting;
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::PtyAttachFailed { tab_id, attach_gen, error } => {
+                if let Some(tab) = self
+                    .terminal_tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+                {
+                    tab.pane.update(cx, |pane, cx| {
+                        pane.state.attached = false;
+                        pane.state.conn_state = TerminalConnState::Error(error);
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::PtyEvent { tab_id, attach_gen, event } => {
+                self.handle_pty_event(tab_id, attach_gen, event, cx);
+            }
+            BackendMsg::PtyKillCompleted { tab_id, error } => {
+                if let Some(err) = error {
+                    if let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) {
+                        tab.pane.update(cx, |pane, cx| {
+                            pane.state.conn_state = TerminalConnState::Error(err);
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
+                if let Some(pos) = self.terminal_tabs.iter().position(|t| t.tab_id == tab_id) {
+                    self.terminal_tabs.remove(pos);
+                    if self.active_tab_id == Some(tab_id) {
+                        self.active_tab_id = self.terminal_tabs.first().map(|t| t.tab_id);
+                    }
+                    self.ensure_placeholder_tab(cx);
+                    self.bench
+                        .lock()
+                        .expect("bench")
+                        .set_terminal_tab_count(self.terminal_tabs.len());
+                    cx.notify();
+                }
+            }
+            BackendMsg::DiffLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.diff_gen.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                match result {
+                    Ok(diff) => {
+                        let (file_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
+                            pane.apply_result(session_id, diff);
+                            let fc = pane.files.len();
+                            let lc = pane.line_count;
+                            cx.notify();
+                            (fc, lc)
+                        });
+                        if !self.diff_loaded_scheduled {
+                            self.diff_loaded_scheduled = true;
+                            self.pending_diff_loaded = Some((file_count, line_count));
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        self.diff_pane.update(cx, |pane, cx| {
+                            pane.loading = false;
+                            pane.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_desk_state(
+        &mut self,
+        state: DeskState,
+        session_slot: &Arc<Mutex<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = state.last_seq;
+        let ws_label = match state.connection {
+            ConnectionState::Disconnected => "disconnected",
+            ConnectionState::Connecting => "connecting",
+            ConnectionState::Open => "open",
+        }
+        .to_string();
+        let resync_count = state.resync_count;
+        let last_error = state.last_error.clone();
+
+        let mut runs = Vec::new();
+        let mut sessions = Vec::new();
+        let mut project_options = Vec::new();
+        let mut provider_ids = Vec::new();
+
+        if let Some(snap) = &state.snapshot {
+            for p in &snap.projects {
+                if p.archived_at.is_none() {
+                    project_options.push(ProjectOption {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                    });
+                }
+            }
+            for prov in &snap.runner.providers {
+                provider_ids.push(prov.id.clone());
+            }
+            if let Some(af) = &snap.af {
+                for r in &af.runs {
+                    runs.push(TaskRunItem {
+                        run_id: r.run.clone(),
+                        card_state: r.card_state.clone(),
+                        desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
+                        worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
+                    });
+                }
+            }
+            for s in &snap.sessions {
+                let title = s
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| s.purpose.clone());
+                sessions.push(TaskSessionItem {
+                    id: s.id.clone(),
+                    title: if title.is_empty() {
+                        s.id.clone()
+                    } else {
+                        title
+                    },
+                    status: format!("{:?}", s.status).to_lowercase(),
+                });
+            }
+        }
+
+        let inbox_views: Vec<InboxItemView> = state
+            .inbox
+            .iter()
+            .map(|item| InboxItemView {
+                id: item.id.clone(),
+                kind: item.kind.as_str().to_string(),
+                status: match item.status {
+                    InboxItemStatus::Open => "open",
+                    InboxItemStatus::Resolved => "resolved",
+                    InboxItemStatus::Dismissed => "dismissed",
+                    InboxItemStatus::Unknown => "unknown",
+                }
+                .to_string(),
+                priority: format!("{:?}", item.priority).to_lowercase(),
+                title: item.title.clone(),
+                body: item.body.clone().unwrap_or_default(),
+                session_id: item.session_id.clone(),
+                request_id: item.request_id.clone(),
+            })
+            .collect();
+
+        let open_inbox_count = self.inbox_pane.update(cx, |pane, cx| {
+            pane.set_items(inbox_views);
+            cx.notify();
+            pane.open_count()
+        });
+        self.bench
+            .lock()
+            .expect("bench")
+            .set_inbox_open_count(open_inbox_count);
+
+        self.new_session_modal.update(cx, |modal, _| {
+            modal.state.sync_options(project_options, provider_ids);
+        });
+
+        if self.active_session_id.is_none()
+            && let Some(first_session) = sessions.first()
+        {
+            let sid = first_session.id.clone();
+            self.active_session_id = Some(sid.clone());
+            *session_slot.lock().expect("sid") = Some(sid.clone());
+            if !self.initial_session_loaded {
+                self.initial_session_loaded = true;
+                self.load_session_surfaces(&sid, cx);
+            }
+            if !self.pty_bootstrap_done {
+                self.bootstrap_terminal_tabs(Some(&sid), cx);
+            }
+        }
+
+        self.task_pane.update(cx, |pane, cx| {
+            pane.runs = runs;
+            pane.sessions = sessions;
+            pane.seq = seq;
+            pane.ws_state = ws_label;
+            pane.resync_count = resync_count;
+            pane.error_message = last_error;
+            if pane.active_session_id.is_none() {
+                pane.active_session_id = self.active_session_id.clone();
+            }
+            pane.clamp_selection();
+            cx.notify();
+        });
+
+        if state.snapshot.is_some() {
+            if !self.task_ready_scheduled {
+                self.task_ready_scheduled = true;
+                self.pending_task_ready_seq = Some(seq);
+            } else {
+                self.bench.lock().expect("bench").update_seq(seq);
+            }
+        } else {
+            self.bench.lock().expect("bench").update_seq(seq);
+        }
+        cx.notify();
+    }
+
+    fn handle_pty_event(&mut self, tab_id: u64, attach_gen: u64, event: PtyEvent, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .terminal_tabs
+            .iter_mut()
+            .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+        else {
+            return;
+        };
+        match event {
+            PtyEvent::Opened {
+                pty_id,
+                pid,
+                attached,
+            } => {
+                tab.label = short_pty_label(&pty_id);
+                tab.target_pty_id = Some(pty_id.clone());
+                self.bench
+                    .lock()
+                    .expect("bench")
+                    .mark_pty_attached(&pty_id, pid as i64, attached);
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.reset_terminal();
+                    pane.state.pty_id = Some(pty_id);
+                    pane.state.pid = Some(pid as i64);
+                    pane.state.attached = attached;
+                    pane.state.conn_state = TerminalConnState::Attached;
+                    cx.notify();
+                });
+            }
+            PtyEvent::Output { data, .. } => {
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.feed_output(&data);
+                    cx.notify();
+                });
+                if self.bench_enabled
+                    && (!self.first_pty_output_marked || !self.pty_marker_marked)
+                {
+                    let mut tracker = self.bench.lock().expect("bench");
+                    let found = tracker.check_marker_in_text(&data);
+                    tracker.mark_pty_output(found);
+                    self.first_pty_output_marked = true;
+                    if found || tracker.is_marker_seen() {
+                        self.pty_marker_marked = true;
+                    }
+                }
+            }
+            PtyEvent::ScrollbackBoundary { .. } => {}
+            PtyEvent::Exited { exit_code, .. } => {
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.exited_code = Some(exit_code);
+                    cx.notify();
+                });
+            }
+            PtyEvent::Error { message } => {
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.conn_state = TerminalConnState::Error(message);
+                    cx.notify();
+                });
+            }
+            PtyEvent::Closed => {
+                tab.pane.update(cx, |pane, cx| {
+                    if !matches!(pane.state.conn_state, TerminalConnState::Error(_)) {
+                        pane.state.conn_state = TerminalConnState::Disconnected;
+                    }
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
+fn short_pty_label(pty_id: &str) -> String {
+    if pty_id.chars().count() <= 14 {
+        pty_id.to_string()
+    } else {
+        let prefix: String = pty_id.chars().take(13).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope {
+    match choice {
+        DiffScopeChoice::Session => DiffScope::Session,
+        DiffScopeChoice::Uncommitted => DiffScope::Uncommitted,
+        DiffScopeChoice::Turn => match turn_id {
+            Some(id) => DiffScope::Turn { turn_id: id },
+            None => DiffScope::Session,
+        },
+    }
+}
+
+impl DeskApp {
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        let mode = self.theme_mode;
+        self.task_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.thread_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.inbox_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.diff_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.new_session_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        for tab in &self.terminal_tabs {
+            tab.pane.update(cx, |p, cx| {
+                p.theme_mode = mode;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+}
+
+impl Render for DeskApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_modal_focus {
+            self.pending_modal_focus = false;
+            self.new_session_modal.read(cx).focus_handle.focus(window);
+        }
+        if let Some(seq) = self.pending_task_ready_seq.take() {
+            let bench_ref = self.bench.clone();
+            window.on_next_frame(move |_, _| {
+                bench_ref.lock().expect("bench").mark_task_list_ready(seq);
+            });
+        }
+        if let Some((fc, lc)) = self.pending_diff_loaded.take() {
+            let bench_ref = self.bench.clone();
+            window.on_next_frame(move |_, _| {
+                bench_ref.lock().expect("bench").mark_diff_loaded(fc, lc);
+            });
+        }
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let center_mode = self.center_mode;
+        let active_tab_id = self.active_tab_id;
+        let active_pane = self.active_tab().map(|t| t.pane.clone());
+        let inbox_count = self.inbox_pane.read(cx).open_count();
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let tab_bar_btn = |id: &'static str, label: String, active: bool, target: CenterMode| {
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .bg(if active { action_bg } else { rgb(palette.s2) })
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_color(if active { action_fg } else { rgb(palette.fg2) })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.center_mode = target;
+                    match target {
+                        CenterMode::Thread => this.thread_pane.read(cx).focus_handle.focus(window),
+                        CenterMode::Terminal => {
+                            if let Some(tab) = this.active_tab() {
+                                tab.pane.read(cx).focus_handle.focus(window);
+                            }
+                        }
+                        CenterMode::Inbox => this.inbox_pane.read(cx).focus_handle.focus(window),
+                    }
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let mut center = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1p5()
+                    .bg(rgb(palette.s1))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(tab_bar_btn(
+                                "mode-thread",
+                                "Thread (Cmd+2)".to_string(),
+                                center_mode == CenterMode::Thread,
+                                CenterMode::Thread,
+                            ))
+                            .child(tab_bar_btn(
+                                "mode-terminal",
+                                "Terminal (Cmd+3)".to_string(),
+                                center_mode == CenterMode::Terminal,
+                                CenterMode::Terminal,
+                            ))
+                            .child(tab_bar_btn(
+                                "mode-inbox",
+                                format!("대기함 ({inbox_count}) · Cmd+5"),
+                                center_mode == CenterMode::Inbox,
+                                CenterMode::Inbox,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("new-terminal-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_terminal_tab(window, cx);
+                                    }))
+                                    .child("+ New Terminal"),
+                            )
+                            .when(center_mode == CenterMode::Terminal, |d| {
+                                d.child(
+                                    div()
+                                        .id("kill-pty-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_xs()
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.kill_active_pty(cx);
+                                        }))
+                                        .child("Kill PTY"),
+                                )
+                            }),
+                    ),
+            );
+
+        if center_mode == CenterMode::Terminal {
+            let mut pty_tabs = div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py_1()
+                .bg(rgb(palette.sunk))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .overflow_hidden();
+
+            for tab in &self.terminal_tabs {
+                let tid = tab.tab_id;
+                let is_active = active_tab_id == Some(tid);
+                pty_tabs = pty_tabs.child(
+                    div()
+                        .id(("pty-tab", tid as usize))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            rgb(palette.s2)
+                        } else {
+                            rgb(palette.s1)
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.active_tab_id = Some(tid);
+                            if let Some(t) = this.active_tab() {
+                                t.pane.read(cx).focus_handle.focus(window);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_color(if is_active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .child(tab.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("pty-tab-close", tid as usize))
+                                .text_color(rgb(palette.fg4))
+                                .hover(|s| s.text_color(danger_fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.detach_terminal_tab(tid, cx);
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+            center = center.child(pty_tabs);
+        }
+
+        center = match center_mode {
+            CenterMode::Thread => {
+                center.child(div().flex_1().size_full().child(self.thread_pane.clone()))
+            }
+            CenterMode::Terminal => {
+                if let Some(pane) = active_pane {
+                    center.child(div().flex_1().size_full().child(pane))
+                } else {
+                    center
+                }
+            }
+            CenterMode::Inbox => {
+                center.child(div().flex_1().size_full().child(self.inbox_pane.clone()))
+            }
+        };
+
+        let mut root = div()
+            .id("desk-app-root")
+            .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
+                this.task_pane.update(cx, |p, _| {
+                    p.filter_focused = false;
+                });
+                this.task_pane.read(cx).focus_handle.focus(window);
+            }))
+            .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
+                this.center_mode = CenterMode::Thread;
+                this.thread_pane.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusTerminal, window, cx| {
+                this.center_mode = CenterMode::Terminal;
+                if let Some(tab) = this.active_tab() {
+                    tab.pane.read(cx).focus_handle.focus(window);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
+                this.diff_pane.read(cx).focus_handle.focus(window);
+            }))
+            .on_action(cx.listener(|this, _: &FocusInbox, window, cx| {
+                this.center_mode = CenterMode::Inbox;
+                this.inbox_pane.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.task_pane.update(cx, |p, cx| {
+                    p.focus_filter(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                this.toggle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
+                this.open_new_session_modal(window, cx);
+            }))
+            .on_action(|_: &CloseWindow, window, _| {
+                window.remove_window();
+            })
+            .on_action(|_: &QuitApp, _, cx| {
+                cx.quit();
+            })
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(palette.s1))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .size(px(22.0))
+                                    .rounded_md()
+                                    .bg(rgb(0x0b0d12))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.ember))
+                                    .child("A"),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("AgentFlow Desk"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg3))
+                                    .child("v2.0"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.running))
+                                    .child(self.server_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg3))
+                                    .child(
+                                        self.active_session_id
+                                            .clone()
+                                            .unwrap_or_else(|| "no session".to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let (needs_fg, needs_bg, needs_border) =
+                                    palette.badge_colors(StatusTone::Needs);
+                                div()
+                                    .id("topbar-inbox-pill")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if inbox_count > 0 {
+                                        needs_bg
+                                    } else {
+                                        rgb(palette.s2)
+                                    })
+                                    .border_1()
+                                    .border_color(if inbox_count > 0 {
+                                        needs_border
+                                    } else {
+                                        rgba(palette.line)
+                                    })
+                                    .text_color(if inbox_count > 0 {
+                                        needs_fg
+                                    } else {
+                                        gpui::Hsla::from(rgb(palette.fg3))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.center_mode = CenterMode::Inbox;
+                                        this.inbox_pane.read(cx).focus_handle.focus(window);
+                                        cx.notify();
+                                    }))
+                                    .child(format!("◉ 대기함 ({inbox_count})"))
+                            })
+                            .child(
+                                div()
+                                    .id("topbar-theme-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(palette.s2))
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(rgba(palette.hl))
+                                    .text_color(rgb(palette.fg2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_theme(cx);
+                                    }))
+                                    .child(format!("◐ {} (⌘⇧T)", self.theme_mode.label())),
+                            )
+                            .child(
+                                div()
+                                    .id("topbar-new-session-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(action_bg)
+                                    .text_color(action_fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_session_modal(window, cx);
+                                    }))
+                                    .child("+ New Session"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg4))
+                                    .child("⌘1..5 · ⌘K · ⌘N"),
+                            ),
+                    ),
+            );
+
+        if let Some(err) = &self.server_error {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(danger_fg)
+                            .child(format!("No running Desk server found: {err}")),
+                    )
+                    .child(
+                        div()
+                            .id("retry-server-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(action_bg)
+                            .text_color(action_fg)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_error = None;
+                                this.backend.retry_discovery(this.args.clone());
+                                cx.notify();
+                            }))
+                            .child("Retry"),
+                    ),
+            );
+        }
+
+        root = root.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .size_full()
+                .overflow_hidden()
+                .child(div().w(px(292.0)).h_full().child(self.task_pane.clone()))
+                .child(center)
+                .child(div().w(px(460.0)).h_full().child(self.diff_pane.clone())),
+        );
+
+        if self.show_new_session_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.new_session_modal.clone()),
+            );
+        }
+
+        root
+    }
+}
+
+fn main() -> Result<()> {
+    let app_started_at = Instant::now();
+    let args = Args::parse();
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?,
+    );
+
+    let resolved = resolve_connection_sync(&runtime, &args)?;
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        app_started_at,
+        args.bench_report.clone(),
+        args.pty_marker.clone(),
+    )));
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(runtime, ui_tx));
+
+    let (initial_server_error, initial_server_label) = match resolved {
+        ResolvedConnection::Connected {
+            client,
+            auto_discovered,
+            state_file,
+            home_label,
+        } => {
+            bench
+                .lock()
+                .expect("bench")
+                .mark_auto_discovered(auto_discovered);
+            backend.bind_store(state_file.as_deref())?;
+            backend.connect_client(client);
+            (None, home_label)
+        }
+        ResolvedConnection::DiscoveryFailed { error } => {
+            if args.bench_report.is_some() {
+                bail!("No running Desk server found: {error}");
+            }
+            (Some(error), "disconnected".to_string())
+        }
+    };
+
+    let backend_for_quit = backend.clone();
+    let bench_for_quit = bench.clone();
+    let args_clone = args.clone();
+
+    Application::new().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-1", FocusTasks, None),
+            KeyBinding::new("cmd-2", FocusThread, None),
+            KeyBinding::new("cmd-3", FocusTerminal, None),
+            KeyBinding::new("cmd-4", FocusDiff, None),
+            KeyBinding::new("cmd-5", FocusInbox, None),
+            KeyBinding::new("cmd-k", FocusSearch, None),
+            KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+            KeyBinding::new("cmd-n", OpenNewSession, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
+            KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
+            KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
+            KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
+        ]);
+
+        let backend_close = backend_for_quit.clone();
+        let bench_close = bench_for_quit.clone();
+        cx.on_window_closed(move |cx| {
+            bench_close.lock().expect("bench").flush();
+            backend_close.shutdown();
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let backend_win = backend.clone();
+        let bench_win = bench.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.activate(true);
+                let bench_for_frame = bench_win.clone();
+                window.on_next_frame(move |_, _| {
+                    bench_for_frame.lock().expect("bench").mark_window_open();
+                });
+                cx.new(|cx| {
+                    DeskApp::new(
+                        window,
+                        cx,
+                        &args_clone,
+                        backend_win,
+                        bench_win,
+                        ui_rx,
+                        initial_server_error,
+                        initial_server_label,
+                    )
+                })
+            },
+        )
+        .expect("open window");
+    });
+
+    Ok(())
+}

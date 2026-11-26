@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -43,12 +44,14 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -112,8 +115,8 @@ fun SettingsScreen(
                 subtitle = "결제·영구 삭제 승인과 전체 정지 해제에 필수",
                 trailing = {
                     when (keyRegistered) {
-                        true -> StatusPill("등록됨", tokens.done)
-                        false -> StatusPill("미등록", tokens.needs)
+                        true -> StatusPill("등록됨", StatusTone.DONE)
+                        false -> StatusPill("미등록", StatusTone.NEEDS)
                         null -> StatusPill("확인 중", tokens.fg3)
                     }
                 },
@@ -153,7 +156,7 @@ fun SettingsScreen(
                     title = "호스트",
                     subtitle = host.baseUrl.substringAfter("://"),
                     subtitleMono = true,
-                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) tokens.done else tokens.needs) },
+                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
                 )
             }
             item { SettingsRow(title = "권한 범위", subtitle = host.scope, subtitleMono = true, onClick = onOpenScope) }
@@ -264,14 +267,21 @@ fun UsageScreen(
                     DsCard {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(w.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            val (text, color) = when {
-                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.needs
-                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.needs else tokens.fg2
+                            val (text, textColor) = when {
+                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.accessibleToneTextColor(StatusTone.FAILED)
+                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.accessibleToneTextColor(StatusTone.NEEDS) else tokens.fg3
                                 else -> "미관측" to tokens.fg3
                             }
-                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = color)
+                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = textColor)
                         }
-                        ProgressBar((w.usedPercent ?: 0) / 100f, if (w.level == LimitLevel.OK) tokens.agent2 else tokens.needs)
+                        ProgressBar(
+                            fraction = (w.usedPercent ?: 0) / 100f,
+                            color = when (w.level) {
+                                LimitLevel.OK -> tokens.done
+                                LimitLevel.WARNING -> tokens.needs
+                                LimitLevel.LIMITED -> tokens.failed
+                            },
+                        )
                         Text(
                             UiFormat.resetsLabel(nowMs, w.resetsAtEpochMs) + if (w.stale) " · 오래된 값" else "",
                             style = MaterialTheme.typography.bodyMedium,
@@ -291,9 +301,9 @@ fun UsageScreen(
                             StatusPill(
                                 b.level.labelKo,
                                 when (b.level) {
-                                    BudgetLevel.OK -> tokens.done
-                                    BudgetLevel.WARNING -> tokens.needs
-                                    BudgetLevel.EXCEEDED -> tokens.failed
+                                    BudgetLevel.OK -> StatusTone.DONE
+                                    BudgetLevel.WARNING -> StatusTone.NEEDS
+                                    BudgetLevel.EXCEEDED -> StatusTone.FAILED
                                 },
                             )
                         }
@@ -313,8 +323,16 @@ fun UsageScreen(
 @Composable
 private fun ProgressBar(fraction: Float, color: androidx.compose.ui.graphics.Color) {
     val tokens = AgentFlowTokens.colors
-    Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(tokens.s3)) {
-        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(6.dp).background(color))
+    val shape = RoundedCornerShape(AgentFlowRadius.pill)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(8.dp)
+            .clip(shape)
+            .background(tokens.sunk, shape)
+            .border(1.dp, tokens.line, shape),
+    ) {
+        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(8.dp).background(color, shape))
     }
 }
 
@@ -323,14 +341,14 @@ private fun DailyBars(values: List<Double>, labels: List<String>) {
     val tokens = AgentFlowTokens.colors
     val max = (values.maxOrNull() ?: 0.0).coerceAtLeast(0.0001)
     DsCard {
-        Row(Modifier.fillMaxWidth().height(72.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().height(104.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.Bottom) {
             values.forEach { v ->
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight((v / max).toFloat().coerceIn(0.04f, 1f))
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(tokens.agent2),
+                        .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                        .background(tokens.running),
                 )
             }
         }
@@ -394,7 +412,7 @@ private fun IncidentCard(row: IncidentDraftRow) {
     DsCard {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(row.draftId, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
-            StatusPill(row.statusLabel, if (row.isPrivate) tokens.needs else tokens.fg2)
+            if (row.isPrivate) StatusPill(row.statusLabel, StatusTone.FAILED) else StatusPill(row.statusLabel, tokens.fg2)
         }
         Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
         Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

@@ -46,7 +46,7 @@ public struct ThreadsView: View {
                         onOpenBot(bot)
                     } label: {
                         HStack(spacing: AgentFlowSpace.u3) {
-                            RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 38)
+                            RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(bot.displayName)
                                     .font(AgentFlowFont.ui.weight(.semibold))
@@ -153,7 +153,8 @@ public struct BotLiveRunView: View {
                     BotCharacterView(
                         seed: botId,
                         state: state.activeInterrupt != nil ? .needsYou : (state.isRunning ? .working : .idle),
-                        size: 38
+                        size: 38,
+                        groundColor: palette.bg
                     )
                     VStack(alignment: .leading, spacing: 3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
@@ -247,9 +248,12 @@ public struct BotLiveRunView: View {
             HStack(spacing: AgentFlowSpace.u2) {
                 TextField("\(botName)에게 지시", text: $draft)
                     .focused($composerFocused)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
-                    .background(Capsule().fill(palette.s2))
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                 Button {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return }
@@ -257,16 +261,23 @@ public struct BotLiveRunView: View {
                     draft = ""
                     composerFocused = false
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 30))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.actionInk)
                         .frame(width: 44, height: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                 }
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .buttonStyle(.plain)
+                .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.36 : 1.0)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("보내기")
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u2)
-            .background(.ultraThinMaterial)
+            .background(palette.s2)
+            .overlay(alignment: .top) {
+                Rectangle().fill(palette.line2).frame(height: 0.5)
+            }
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
             // 읽어 주기: the turn just ended, so read the bot's last message once.

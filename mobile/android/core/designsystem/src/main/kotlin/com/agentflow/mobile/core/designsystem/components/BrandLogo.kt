@@ -27,8 +27,9 @@ fun BrandLogo(
     size: Dp = 28.dp,
     withTileBackground: Boolean = true,
 ) {
-    val ember = Color(0xFFF5A93C)
-    val tileBg = Color(0xFF0B0D12)
+    val tokens = AgentFlowTokens.colors
+    val markColor = if (withTileBackground) tokens.tileFg else tokens.ember
+    val tileBg = tokens.tileBg
     Canvas(modifier = modifier.size(size)) {
         val scale = this.size.minDimension / 1024f
         if (withTileBackground) {
@@ -54,9 +55,9 @@ fun BrandLogo(
             lineTo(437f * scale, 218f * scale)
             close()
         }
-        drawPath(path = aPath, color = ember)
+        drawPath(path = aPath, color = markColor)
         drawRoundRect(
-            color = ember,
+            color = markColor,
             topLeft = Offset(372f * scale, 588f * scale),
             size = Size(280f * scale, 90f * scale),
             cornerRadius = CornerRadius(45f * scale, 45f * scale),

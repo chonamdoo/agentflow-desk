@@ -1,0 +1,811 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::composer::ComposerBuffer;
+use crate::theme::{
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
+    status_badge,
+};
+
+actions!(desk_new_session, [NewSessionPaste]);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionSubmit {
+    pub project_id: Option<String>,
+    pub provider: Option<String>,
+    pub create_worktree: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewSessionState {
+    pub projects: Vec<ProjectOption>,
+    pub selected_project_id: Option<String>,
+    pub providers: Vec<String>,
+    pub selected_provider_id: Option<String>,
+    pub create_worktree: bool,
+    pub composer: ComposerBuffer,
+    pub submitting: bool,
+    pub error_message: Option<String>,
+}
+
+impl NewSessionState {
+    pub fn sync_options(&mut self, projects: Vec<ProjectOption>, providers: Vec<String>) {
+        self.projects = projects;
+        let project_still_valid = self
+            .selected_project_id
+            .as_ref()
+            .is_some_and(|id| self.projects.iter().any(|p| &p.id == id));
+        if !project_still_valid {
+            self.selected_project_id = self.projects.first().map(|p| p.id.clone());
+        }
+        let mut all_providers = vec!["auto".to_string()];
+        for p in providers {
+            if !all_providers.contains(&p) {
+                all_providers.push(p);
+            }
+        }
+        self.providers = all_providers;
+        if let Some(pid) = &self.selected_provider_id
+            && !self.providers.iter().any(|p| p == pid)
+        {
+            self.selected_provider_id = None;
+        }
+    }
+
+    pub fn cycle_project(&mut self) {
+        if self.projects.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_project_id
+            .as_ref()
+            .and_then(|id| self.projects.iter().position(|p| &p.id == id))
+            .unwrap_or(0);
+        let next = (cur + 1) % self.projects.len();
+        self.selected_project_id = Some(self.projects[next].id.clone());
+    }
+
+    pub fn cycle_provider(&mut self) {
+        if self.providers.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_provider_id
+            .as_ref()
+            .and_then(|id| self.providers.iter().position(|p| p == id))
+            .unwrap_or(0);
+        let next = (cur + 1) % self.providers.len();
+        self.selected_provider_id = if self.providers[next] == "auto" {
+            None
+        } else {
+            Some(self.providers[next].clone())
+        };
+    }
+
+    pub fn selected_project(&self) -> Option<&ProjectOption> {
+        let id = self.selected_project_id.as_deref()?;
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn selected_provider_label(&self) -> &str {
+        self.selected_provider_id.as_deref().unwrap_or("auto")
+    }
+
+    pub fn build_submit(&mut self) -> Option<NewSessionSubmit> {
+        let text = self.composer.clone_for_send()?;
+        Some(NewSessionSubmit {
+            project_id: self.selected_project().map(|p| p.id.clone()),
+            provider: self.selected_provider_id.clone(),
+            create_worktree: self.create_worktree,
+            text,
+        })
+    }
+
+    pub fn clear_after_submit(&mut self) {
+        self.composer.clear();
+        self.submitting = false;
+        self.error_message = None;
+    }
+}
+
+pub fn format_conflict_feedback(
+    message: &str,
+    existing_session_id: Option<&str>,
+    conflict_kind: Option<&str>,
+) -> String {
+    let mut parts = vec![format!("Session conflict: {message}")];
+    if let Some(kind) = conflict_kind {
+        parts.push(format!("kind={kind}"));
+    }
+    if let Some(sid) = existing_session_id {
+        parts.push(format!("existingSession={sid}"));
+    }
+    parts.join(" | ")
+}
+
+pub type SubmitSessionHandler = Arc<dyn Fn(NewSessionSubmit) + Send + Sync>;
+pub type CloseModalHandler = Arc<dyn Fn() + Send + Sync>;
+
+pub struct NewSessionModal {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub state: NewSessionState,
+    input_bounds: Option<Bounds<Pixels>>,
+    input_caret_x: Option<Pixels>,
+    on_submit: SubmitSessionHandler,
+    on_close: CloseModalHandler,
+}
+
+impl NewSessionModal {
+    pub fn new(
+        cx: &mut Context<Self>,
+        on_submit: SubmitSessionHandler,
+        on_close: CloseModalHandler,
+    ) -> Self {
+        let mut state = NewSessionState::default();
+        state.sync_options(Vec::new(), Vec::new());
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            state,
+            input_bounds: None,
+            input_caret_x: None,
+            on_submit,
+            on_close,
+        }
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        if let Some(payload) = self.state.build_submit() {
+            self.state.submitting = true;
+            self.state.error_message = None;
+            (self.on_submit)(payload);
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // Printable text (ASCII, Space, Korean IME) must flow solely through
+        // `EntityInputHandler`; forwarding `key_char` here breaks Hangul composition.
+        let ks = &event.keystroke;
+        if ks.modifiers.platform {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => {
+                self.state.composer.unmark_text();
+                (self.on_close)();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if ks.modifiers.shift {
+                    self.state.composer.insert_newline();
+                } else {
+                    self.submit(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "backspace" => {
+                if self.state.composer.backspace() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.state.composer.delete() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "left" => {
+                self.state.composer.move_left();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                self.state.composer.move_right();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.state.composer.move_home();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                self.state.composer.move_end();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, _: &NewSessionPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.state.composer.replace_text_in_range(None, &text);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+}
+
+impl Focusable for NewSessionModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for NewSessionModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.state
+            .composer
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.state.composer.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.state.composer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.composer.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.composer.replace_text_in_range(range_utf16, text);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .composer
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let base = self.input_bounds.unwrap_or(element_bounds);
+        let x = self.input_caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(16.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct ModalPromptHook {
+    modal: Entity<NewSessionModal>,
+    palette: &'static ThemePalette,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+}
+
+impl IntoElement for ModalPromptHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for ModalPromptHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(56.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let single_line = self.text.replace('\n', " ↵ ");
+        let display: SharedString = if single_line.is_empty() {
+            "할 일을 적어 주세요 (Enter 시작 · Shift+Enter 줄바꿈 · Esc 닫기)".into()
+        } else {
+            single_line.clone().into()
+        };
+        let color = if single_line.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(".SystemUIFont");
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = map_newline_offset(&self.text, marked.start);
+            let m_end = map_newline_offset(&self.text, marked.end);
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(13.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            map_newline_offset(&self.text, self.selected.end)
+        };
+        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        self.modal.update(cx, |m, _| {
+            m.input_bounds = Some(bounds);
+            m.input_caret_x = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.modal.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.modal.clone()),
+            cx,
+        );
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
+            let _ = line.paint(origin, px(20.0), window, cx);
+            if self.focused {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    map_newline_offset(&self.text, self.selected.end)
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
+    let prefix = &raw[..raw_offset.min(raw.len())];
+    prefix.replace('\n', " ↵ ").len()
+}
+
+impl Render for NewSessionModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let project_label = self
+            .state
+            .selected_project()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "default home".to_string());
+        let provider_label = self.state.selected_provider_label().to_string();
+        let worktree_label = if self.state.create_worktree {
+            "새 워크트리 · ON"
+        } else {
+            "기본 경로 · OFF"
+        };
+        let submitting = self.state.submitting;
+        let on_close = self.on_close.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut card = div()
+            .id("new-session-modal")
+            .key_context("NewSessionModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(640.0))
+            .rounded_2xl()
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("새 세션 · New Session"),
+                            )
+                            .child(status_badge(
+                                palette,
+                                StatusBadgeSpec {
+                                    glyph: "+",
+                                    label: "Cmd+N",
+                                    tone: StatusTone::Idle,
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("new-session-close")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close())
+                            .child("Esc"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg3))
+                    .child("에이전트는 자기 워크트리와 브랜치에서 일합니다. 시작하기 전까지는 아무것도 만들어지지 않습니다."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .id("cycle-project-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.cycle_project();
+                                cx.notify();
+                            }))
+                            .child(format!("Project: {project_label}")),
+                    )
+                    .child(
+                        div()
+                            .id("cycle-provider-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_color(rgb(palette.running))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.cycle_provider();
+                                cx.notify();
+                            }))
+                            .child(format!("Provider: {provider_label}")),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-worktree-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if self.state.create_worktree {
+                                palette.tint_bg(palette.done)
+                            } else {
+                                rgb(palette.s2)
+                            })
+                            .border_1()
+                            .border_color(if self.state.create_worktree {
+                                palette.tint_border(palette.done)
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .text_color(if self.state.create_worktree {
+                                rgb(palette.done)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.create_worktree = !this.state.create_worktree;
+                                cx.notify();
+                            }))
+                            .child(worktree_label),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_xl()
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(if is_focused {
+                        rgb(palette.ring)
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .child(ModalPromptHook {
+                        modal: cx.entity().clone(),
+                        palette,
+                        text: self.state.composer.text().to_string(),
+                        selected: self.state.composer.selected_range(),
+                        marked: self.state.composer.marked_range(),
+                        focused: is_focused,
+                    }),
+            );
+
+        if let Some(err) = &self.state.error_message {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .id("new-session-start-btn")
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(action_bg)
+                        .text_color(action_fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit(cx);
+                        }))
+                        .child(if submitting {
+                            "Starting..."
+                        } else {
+                            "Start Session"
+                        }),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_session_ime_composer_and_option_cycling() {
+        let mut state = NewSessionState::default();
+        state.sync_options(
+            vec![
+                ProjectOption {
+                    id: "p1".to_string(),
+                    name: "Alpha".to_string(),
+                },
+                ProjectOption {
+                    id: "p2".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+            vec!["claude".to_string(), "codex".to_string()],
+        );
+
+        state.cycle_project();
+        state.cycle_provider();
+        state.create_worktree = true;
+
+        state
+            .composer
+            .replace_and_mark_text_in_range(None, "ㅎ", Some(1..1));
+        state
+            .composer
+            .replace_and_mark_text_in_range(None, "하", Some(1..1));
+        assert!(state.composer.is_composing());
+        state.composer.insert_newline();
+        state.composer.replace_text_in_range(None, "테스트");
+
+        let sub = state.build_submit().expect("submit payload");
+        assert_eq!(sub.project_id.as_deref(), Some("p2"));
+        assert_eq!(sub.provider.as_deref(), Some("claude"));
+        assert!(sub.create_worktree);
+        assert_eq!(sub.text, "하\n테스트");
+        // Draft stays preserved across failed/409 attempts until clear_after_submit().
+        assert_eq!(state.composer.text(), "하\n테스트");
+        state.sync_options(
+            vec![
+                ProjectOption {
+                    id: "p0".to_string(),
+                    name: "Zero".to_string(),
+                },
+                ProjectOption {
+                    id: "p2".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+            vec!["codex".to_string(), "claude".to_string()],
+        );
+        assert_eq!(state.selected_project().map(|p| p.id.as_str()), Some("p2"));
+        assert_eq!(state.selected_provider_label(), "claude");
+        state.clear_after_submit();
+        assert_eq!(state.composer.text(), "");
+    }
+
+    #[test]
+    fn formats_conflict_feedback_clearly() {
+        let msg = format_conflict_feedback(
+            "Overlapping work in project",
+            Some("sess-99"),
+            Some("project_lock"),
+        );
+        assert!(msg.contains("Overlapping work in project"));
+        assert!(msg.contains("kind=project_lock"));
+        assert!(msg.contains("existingSession=sess-99"));
+    }
+}

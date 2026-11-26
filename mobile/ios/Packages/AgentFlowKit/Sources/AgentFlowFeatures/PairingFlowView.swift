@@ -155,9 +155,9 @@ public struct PairingFlowView: View {
             Button(PairingVerification.comparison(for: payload) == nil ? "호스트를 확인했습니다" : "코드가 같습니다") { connection.send(.hostCodeMatches) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
             Button { connection.send(.hostCodeMismatch) } label: {
-                Text("다릅니다 · 중단").foregroundStyle(palette.failed).frame(maxWidth: .infinity)
+                Text("다릅니다 · 중단").frame(maxWidth: .infinity)
             }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .buttonStyle(DangerButtonStyle())
         }
     }
 
@@ -208,8 +208,8 @@ public struct PairingFlowView: View {
 
     private func scopeCard(title: String, label: String, detail: String, selected: Bool, palette: AgentFlowPalette) -> some View {
         HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                .foregroundStyle(selected ? palette.fg : palette.fg4)
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(selected ? palette.done : palette.fg4)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)

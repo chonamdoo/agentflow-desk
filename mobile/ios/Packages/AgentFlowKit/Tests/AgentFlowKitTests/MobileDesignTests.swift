@@ -1,6 +1,7 @@
 import AgentFlowAGUI
 import AgentFlowDesignSystem
 import AgentFlowDomain
+import SwiftUI
 import XCTest
 
 final class MobileDesignTests: XCTestCase {
@@ -383,5 +384,47 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(state.errorMessage, "offline")
         state = reducer.reduce(state: state, intent: .updated(.inactive)).state
         XCTAssertTrue(state.statusKnown)
+    }
+
+    // MARK: - Design v2 tokens & shapes
+
+    func testDesignV2PaletteTokensAndWcagBadgeTextFallback() {
+        func srgb(_ color: Color) -> (Double, Double, Double) {
+            let resolved = color.resolve(in: EnvironmentValues())
+            return (Double(resolved.red), Double(resolved.green), Double(resolved.blue))
+        }
+        func luminance(_ c: (Double, Double, Double)) -> Double {
+            func linear(_ v: Double) -> Double {
+                v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+        }
+        func wcag(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            let l1 = luminance(a)
+            let l2 = luminance(b)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        func blend(_ fg: (Double, Double, Double), over bg: (Double, Double, Double), alpha: Double) -> (Double, Double, Double) {
+            (alpha * fg.0 + (1 - alpha) * bg.0, alpha * fg.1 + (1 - alpha) * bg.1, alpha * fg.2 + (1 - alpha) * bg.2)
+        }
+
+        for (isDark, palette) in [(true, AgentFlowPalette.dark), (false, AgentFlowPalette.light)] {
+            let s1 = srgb(palette.s1)
+            for tone in StatusTone.allCases {
+                let pillBg = blend(srgb(palette.color(for: tone)), over: s1, alpha: 0.15)
+                let text = srgb(palette.badgeTextColor(for: tone, isDark: isDark))
+                let ratio = wcag(text, pillBg)
+                XCTAssertGreaterThanOrEqual(ratio, 4.5, "Tone \(tone) in dark=\(isDark) contrast \(ratio) < 4.5")
+            }
+        }
+        XCTAssertEqual(AgentFlowPalette.dark.agents.count, 7)
+        XCTAssertEqual(AgentFlowPalette.light.agents.count, 7)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .idle, isDark: true), AgentFlowPalette.dark.fg2)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .idle, isDark: false), AgentFlowPalette.light.fg2)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .needs, isDark: false), AgentFlowPalette.light.fg2)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .done, isDark: false), AgentFlowPalette.light.fg2)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .needs, isDark: true), AgentFlowPalette.dark.needs)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .done, isDark: true), AgentFlowPalette.dark.done)
+        XCTAssertFalse(BrandMonogramShape().path(in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
     }
 }

@@ -53,7 +53,14 @@ public struct SettingsView: View {
         }
     }
 
-    private static let desktopOnly = ["프로바이더와 모델", "자율성 기본값", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키"]
+    private static let desktopOnly: [(name: String, icon: String)] = [
+        ("프로바이더와 모델", "bubble.left.and.bubble.right"),
+        ("자율성 기본값", "shield"),
+        ("이미지 생성", "paintbrush"),
+        ("네트워크 접근", "qrcode"),
+        ("에이전트 구성", "gearshape"),
+        ("단축키", "keyboard")
+    ]
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -71,6 +78,7 @@ public struct SettingsView: View {
                                 Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                             }
                         }
+                        .tint(palette.ember)
                         .frame(minHeight: 52)
                         .accessibilityIdentifier("read-aloud-toggle")
                     ),
@@ -90,7 +98,9 @@ public struct SettingsView: View {
                                 .accessibilityIdentifier("quiet-hours-row")
                             }
                             Spacer(minLength: 0)
-                            Toggle("조용한 시간", isOn: $quietEnabled).labelsHidden()
+                            Toggle("조용한 시간", isOn: $quietEnabled)
+                                .labelsHidden()
+                                .tint(palette.ember)
                         }
                         .frame(minHeight: 52)
                     )
@@ -117,15 +127,19 @@ public struct SettingsView: View {
                 navRow("모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities, palette: palette)
 
                 SectionHeading(text: "데스크톱에서만")
-                group(Self.desktopOnly.map { name in
+                group(Self.desktopOnly.map { item in
                     AnyView(
-                        HStack {
-                            Text(name).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(palette.fg4)
+                                .frame(width: 18)
+                            Text(item.name).font(AgentFlowFont.ui).foregroundStyle(palette.fg4)
                             Spacer(minLength: 0)
-                            Image(systemName: "lock.fill").font(.system(size: 12)).foregroundStyle(palette.fg4)
+                            Image(systemName: "lock").font(.system(size: 13)).foregroundStyle(palette.fg4)
                         }
                         .frame(minHeight: 44)
-                        .accessibilityLabel("\(name), 데스크톱에서만 바꿀 수 있습니다")
+                        .accessibilityLabel("\(item.name), 데스크톱에서만 바꿀 수 있습니다")
                     )
                 }, palette: palette)
                 Text("기기를 바꾸는 설정이라 모바일에서는 잠가 둡니다.")
@@ -311,6 +325,14 @@ public struct ResultCodesView: View {
                     title: "낙관적 표시 금지",
                     detail: "모바일은 네트워크 왕복이 끼므로 이 상태가 데스크톱보다 자주 보입니다. 서버가 답하기 전에는 완료로 표시하지 않습니다."
                 )
+                SectionHeading(text: "버튼 상태")
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    ResultButton(title: "승인", phase: .idle) {}
+                    ResultButton(title: "승인", phase: .accepted) {}
+                    ResultButton(title: "승인", phase: .awaitingSnapshot) {}
+                    ResultButton(title: "승인", phase: .refused(code: "busy · 나중에 다시")) {}
+                }
+                .allowsHitTesting(false)
                 SectionHeading(text: "종료 코드")
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     ForEach(AfExitCode.allCases, id: \.self) { code in

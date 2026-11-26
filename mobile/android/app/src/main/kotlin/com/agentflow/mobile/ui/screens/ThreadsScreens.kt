@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotSummary
@@ -52,6 +53,7 @@ import com.agentflow.mobile.core.model.GenUiFormPlacement
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.FormSubmitState
@@ -92,7 +94,7 @@ fun ThreadsScreen(
                             color = tokens.fg3,
                         )
                     }
-                    if (bot.pendingCount > 0) StatusPill("승인 ${bot.pendingCount}", tokens.needs)
+                    if (bot.pendingCount > 0) StatusPill("승인 ${bot.pendingCount}", StatusTone.NEEDS)
                 }
                 CardStateBadge(bot.cardState)
             }
@@ -159,7 +161,7 @@ fun BotThreadScreen(
             }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp)
+                    BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
                     Column {
                         ScreenTitle(bot.displayName)
                         Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -169,14 +171,13 @@ fun BotThreadScreen(
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CardStateBadge(bot.cardState)
-                    val (label, color) = when (stream.connectionStatus) {
-                        AgUiConnectionStatus.LIVE -> "실시간" to tokens.done
-                        AgUiConnectionStatus.RECONNECTING -> "다시 연결 중" to tokens.needs
-                        AgUiConnectionStatus.FAILED -> "연결 끊김" to tokens.refusal
-                        AgUiConnectionStatus.CONNECTING -> "연결 중" to tokens.fg3
-                        AgUiConnectionStatus.IDLE -> "대기" to tokens.fg3
+                    when (stream.connectionStatus) {
+                        AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
+                        AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중", StatusTone.NEEDS)
+                        AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.REFUSAL)
+                        AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
+                        AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
                     }
-                    StatusPill(label, color)
                 }
             }
             stream.lastError?.let { item { NoticeBox("스트림 알림", it, tone = NoticeTone.WARN, emphasized = false) } }
@@ -316,7 +317,8 @@ fun BotThreadScreen(
         ModalBottomSheet(
             onDismissRequest = { sheetFormId = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = tokens.s1,
+            containerColor = tokens.s3,
+            shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).imePadding(),

@@ -41,15 +41,24 @@ public struct NotificationsView: View {
                         onOpen(item)
                     } label: {
                         HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-                            Circle()
-                                .fill(unread ? palette.needs : Color.clear)
-                                .frame(width: 8, height: 8)
-                                .padding(.top, 6)
+                            DsGlyphView(
+                                item.kind.cardState.glyph,
+                                size: 16,
+                                color: palette.color(for: item.kind.cardState.tone)
+                            )
+                            .padding(.top, 2)
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(item.title)
-                                    .font(AgentFlowFont.ui.weight(unread ? .semibold : .regular))
-                                    .foregroundStyle(palette.fg)
-                                    .multilineTextAlignment(.leading)
+                                HStack(spacing: 6) {
+                                    if unread {
+                                        Circle()
+                                            .fill(palette.needs)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text(item.title)
+                                        .font(AgentFlowFont.ui.weight(unread ? .semibold : .regular))
+                                        .foregroundStyle(palette.fg)
+                                        .multilineTextAlignment(.leading)
+                                }
                                 HStack(spacing: 6) {
                                     if let rawKind = item.rawKind {
                                         KindTag(rawKind)
@@ -60,7 +69,7 @@ public struct NotificationsView: View {
                                     if let createdAt = item.createdAt {
                                         Text(RelativeAge.label(from: createdAt, now: Date()))
                                             .font(AgentFlowFont.monoSmall)
-                                            .foregroundStyle(palette.fg3)
+                                            .foregroundStyle(palette.fg4)
                                     }
                                 }
                             }

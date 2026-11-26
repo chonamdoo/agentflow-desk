@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
@@ -133,7 +134,7 @@ fun ApprovalPanel(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusPill(
                     text = if (it.exitCode == AfExitCode.BUSY) "busy · 잠시 후 다시" else "${it.exitCode.code} · ${it.detail}",
-                    color = tokens.refusal,
+                    tone = StatusTone.REFUSAL,
                 )
             }
         }
@@ -176,7 +177,7 @@ fun ApprovalScreen(
                         Text(
                             code.code.toString(),
                             style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.toneColor(code.tone),
+                            color = tokens.accessibleToneTextColor(code.tone),
                             modifier = Modifier.width(28.dp),
                         )
                         Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)

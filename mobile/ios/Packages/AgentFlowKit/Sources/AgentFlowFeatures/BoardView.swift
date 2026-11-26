@@ -88,7 +88,7 @@ public struct BoardView: View {
 
     private func header(palette: AgentFlowPalette) -> some View {
         HStack(spacing: AgentFlowSpace.u2) {
-            BrandLogoView(size: 26, showTile: false)
+            BrandLogoView(size: 22, showTile: false)
             Spacer(minLength: 0)
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
@@ -110,6 +110,7 @@ public struct BoardView: View {
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
                 .background(Capsule(style: .continuous).fill(palette.s2))
+                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
             }
             .buttonStyle(.plain)
@@ -124,7 +125,7 @@ public struct BoardView: View {
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
                 .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.failed.opacity(0.14)))
-                .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: 1))
+                .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
@@ -162,7 +163,12 @@ public struct BoardView: View {
         } label: {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-                    BotCharacterView(seed: card.characterSeed, state: estopActive ? .estopped : card.botCharacterState, size: 36)
+                    BotCharacterView(
+                        seed: card.characterSeed,
+                        state: estopActive ? .estopped : card.botCharacterState,
+                        size: 32,
+                        groundColor: palette.s1
+                    )
                     VStack(alignment: .leading, spacing: 3) {
                         Text(card.title)
                             .font(AgentFlowFont.ui.weight(.semibold))

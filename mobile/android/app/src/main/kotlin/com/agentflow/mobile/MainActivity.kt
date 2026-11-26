@@ -1,10 +1,13 @@
 package com.agentflow.mobile
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -30,7 +33,16 @@ class MainActivity : FragmentActivity() {
         capturePairingIntent(intent)
 
         setContent {
-            AgentFlowTheme(darkTheme = isSystemInDarkTheme()) {
+            val darkTheme = isSystemInDarkTheme()
+            LaunchedEffect(darkTheme) {
+                val style = if (darkTheme) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+            AgentFlowTheme(darkTheme = darkTheme) {
                 AgentFlowAppShell(
                     incomingPairingUri = pendingPairingUri,
                     onPairingUriConsumed = { pendingPairingUri = null },

@@ -14,12 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -27,15 +27,47 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.addOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.StatusTone
+
+fun Modifier.innerTopHighlight(
+    highlightColor: Color,
+    shape: Shape = RoundedCornerShape(AgentFlowRadius.lg),
+    borderColor: Color? = null,
+    borderWidth: Dp = 1.dp,
+): Modifier = drawWithContent {
+    drawContent()
+    val inset = borderWidth.toPx()
+    val path = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithContent)) }
+    clipPath(path) {
+        drawRect(
+            color = highlightColor,
+            topLeft = Offset(0f, inset),
+            size = Size(size.width, inset),
+        )
+    }
+}.let { if (borderColor != null) it.border(borderWidth, borderColor, shape) else it }
 
 @Composable
 fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? = null) {
@@ -107,16 +139,20 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 fun DsCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
+    selected: Boolean = false,
     contentPadding: Int = 14,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val bgColor = if (selected) tokens.s2 else tokens.s1
+    val highlight = if (selected) tokens.hl2 else tokens.hl
+    val borderColor = if (selected) tokens.fg.copy(alpha = 0.30f) else tokens.line
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(tokens.s1, shape)
-            .border(1.dp, tokens.line2, shape)
+            .background(bgColor, shape)
+            .innerTopHighlight(highlightColor = highlight, shape = shape, borderColor = borderColor)
             .let { if (onClick != null) it.clickable(role = Role.Button, onClick = onClick) else it }
             .padding(contentPadding.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -141,20 +177,49 @@ fun NoticeBox(
         NoticeTone.WARN -> tokens.needs
         NoticeTone.INFO -> tokens.fg2
     }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val fillAlpha = when (tone) {
+        NoticeTone.DANGER -> 0.11f
+        NoticeTone.WARN -> 0.10f
+        NoticeTone.INFO -> if (emphasized) 0.05f else 0f
+    }
     val resolvedIcon = icon ?: when (tone) {
         NoticeTone.DANGER, NoticeTone.WARN -> DsIcons.Warning
         NoticeTone.INFO -> DsIcons.Info
     }
+    val borderModifier = if (tone == NoticeTone.INFO && !emphasized) {
+        Modifier.drawBehind {
+            drawRoundRect(
+                color = tokens.fg.copy(alpha = 0.26f),
+                cornerRadius = CornerRadius(AgentFlowRadius.lg.toPx(), AgentFlowRadius.lg.toPx()),
+                style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)),
+            )
+        }
+    } else {
+        Modifier.border(
+            1.dp,
+            when (tone) {
+                NoticeTone.DANGER -> tokens.failed.copy(alpha = 0.32f)
+                NoticeTone.WARN -> tokens.needs.copy(alpha = 0.32f)
+                NoticeTone.INFO -> tokens.line2
+            },
+            shape,
+        )
+    }
+    val resolvedTint = when (tone) {
+        NoticeTone.DANGER -> tokens.accessibleToneTextColor(StatusTone.FAILED)
+        NoticeTone.WARN -> tokens.accessibleToneTextColor(StatusTone.NEEDS)
+        NoticeTone.INFO -> tokens.fg2
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(color.copy(alpha = if (tone == NoticeTone.INFO) 0.06f else 0.10f), shape)
-            .border(1.dp, color.copy(alpha = if (emphasized) 0.5f else 0.2f), shape)
+            .background(color.copy(alpha = fillAlpha), shape)
+            .then(borderModifier)
             .padding(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(resolvedIcon, null, tint = color, modifier = Modifier.size(22.dp))
+        Icon(resolvedIcon, null, tint = resolvedTint, modifier = Modifier.size(22.dp))
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             if (body.isNotBlank()) Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -222,14 +287,43 @@ fun SettingsRow(
 }
 
 @Composable
+fun StatusPill(text: String, tone: StatusTone, modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    StatusPillInternal(
+        text = text,
+        containerTone = tokens.toneColor(tone),
+        textColor = tokens.accessibleToneTextColor(tone),
+        modifier = modifier,
+    )
+}
+
+@Composable
 fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    val matchedTone = StatusTone.entries.firstOrNull { tokens.toneColor(it) == color }
+    StatusPillInternal(
+        text = text,
+        containerTone = color,
+        textColor = if (matchedTone != null) tokens.accessibleToneTextColor(matchedTone) else color,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun StatusPillInternal(
+    text: String,
+    containerTone: Color,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Text(
         text,
         style = MaterialTheme.typography.labelLarge,
-        color = color,
+        color = textColor,
         modifier = modifier
-            .background(color.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
-            .border(1.dp, color.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+            .background(containerTone.copy(alpha = 0.15f), pillShape)
+            .border(1.dp, containerTone.copy(alpha = 0.30f), pillShape)
             .padding(horizontal = 10.dp, vertical = 4.dp),
     )
 }
@@ -260,14 +354,16 @@ fun HeaderActionButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     tint: Color = AgentFlowTokens.colors.fg,
-    container: Color = AgentFlowTokens.colors.s1,
+    container: Color = AgentFlowTokens.colors.s2,
     border: Color = AgentFlowTokens.colors.line2,
 ) {
+    val tokens = AgentFlowTokens.colors
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Row(
         modifier = modifier
             .heightIn(min = 48.dp)
-            .background(container, RoundedCornerShape(999.dp))
-            .border(1.dp, border, RoundedCornerShape(999.dp))
+            .background(container, pillShape)
+            .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -289,21 +385,24 @@ fun AgentFlowTabBar(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    NavigationBar(modifier = modifier, containerColor = tokens.s1, contentColor = tokens.fg) {
-        tabs.forEachIndexed { index, tab ->
-            NavigationBarItem(
-                selected = index == selectedIndex,
-                onClick = { onSelect(index) },
-                icon = { Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp)) },
-                label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = tokens.fg,
-                    selectedTextColor = tokens.fg,
-                    unselectedIconColor = tokens.fg3,
-                    unselectedTextColor = tokens.fg3,
-                    indicatorColor = tokens.s3,
-                ),
-            )
+    Column(modifier = modifier) {
+        HorizontalDivider(thickness = 1.dp, color = tokens.line)
+        NavigationBar(containerColor = tokens.s1, contentColor = tokens.fg) {
+            tabs.forEachIndexed { index, tab ->
+                NavigationBarItem(
+                    selected = index == selectedIndex,
+                    onClick = { onSelect(index) },
+                    icon = { Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp)) },
+                    label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = tokens.fg,
+                        selectedTextColor = tokens.fg,
+                        unselectedIconColor = tokens.fg4,
+                        unselectedTextColor = tokens.fg3,
+                        indicatorColor = tokens.fg.copy(alpha = 0.13f),
+                    ),
+                )
+            }
         }
     }
 }
@@ -318,12 +417,13 @@ fun AgentFlowSnackbar(data: SnackbarData) {
 @Composable
 fun SnackbarSurface(message: String, actionLabel: String?, onAction: () -> Unit, modifier: Modifier = Modifier) {
     val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
     Row(
         modifier = modifier
             .padding(horizontal = 16.dp, vertical = 8.dp)
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .background(tokens.action, RoundedCornerShape(14.dp))
+            .background(tokens.action, shape)
             .padding(start = 16.dp, end = if (actionLabel != null) 4.dp else 16.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,

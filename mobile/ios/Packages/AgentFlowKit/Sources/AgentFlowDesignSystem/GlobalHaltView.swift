@@ -26,7 +26,7 @@ public struct GlobalHaltView: View {
                     HStack {
                         Spacer()
                         VStack(spacing: 8) {
-                            BotCharacterView(seed: "global-halt", state: .estopped, size: 88)
+                            BotCharacterView(seed: "global-halt", state: .estopped, size: 88, groundColor: palette.bg)
                             Text("캐릭터의 빈 눈이 정지 상태를 보여 줍니다.")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
@@ -176,15 +176,10 @@ public struct GlobalHaltView: View {
                     Image(systemName: "faceid")
                     Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 해제")
                 }
-                .font(AgentFlowFont.ui.weight(.bold))
-                .foregroundStyle(palette.failed)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.12)))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: 1))
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DangerButtonStyle())
             .disabled(state.releaseStep != .step2Biometric || state.isSubmitting)
-            .opacity(state.releaseStep == .step2Biometric ? 1 : 0.45)
 
             Text("모바일에서는 생체 인증으로만 해제됩니다.")
                 .font(AgentFlowFont.xxs)

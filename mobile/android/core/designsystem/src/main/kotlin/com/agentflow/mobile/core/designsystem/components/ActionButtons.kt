@@ -27,11 +27,12 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val PillShape = RoundedCornerShape(999.dp)
+private val PillShape = RoundedCornerShape(AgentFlowRadius.pill)
 private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
 
 @Composable
@@ -79,7 +80,9 @@ fun SecondaryActionButton(
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 52.dp),
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .innerTopHighlight(highlightColor = tokens.hl, shape = PillShape),
         shape = PillShape,
         border = BorderStroke(1.dp, tokens.line2),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -105,7 +108,7 @@ fun DangerActionButton(
         enabled = enabled,
         modifier = modifier.heightIn(min = 52.dp),
         shape = PillShape,
-        border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.45f else 0.18f)),
+        border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.failed.copy(alpha = 0.14f),
             contentColor = tokens.failed,

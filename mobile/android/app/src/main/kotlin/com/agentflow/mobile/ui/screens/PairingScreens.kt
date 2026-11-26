@@ -59,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.PairingStep
@@ -390,7 +391,7 @@ fun ScopeCards(scope: String) {
             DsCard {
                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    if (current) StatusPill("현재", tokens.done)
+                    if (current) StatusPill("현재", StatusTone.DONE)
                 }
                 Text(wire, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -454,7 +455,7 @@ private fun PermissionsStep(
                 color = tokens.fg2,
             )
             if (keyRegistered == true) {
-                StatusPill("등록됨", tokens.done)
+                StatusPill("등록됨", StatusTone.DONE)
             } else if (keyRegistered == null) {
                 StatusPill("확인 중", tokens.fg3)
             } else if (strongAvailable) {
@@ -532,7 +533,7 @@ private fun PairedHeader(
 ) {
     val tokens = AgentFlowTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        StatusPill("연결됨", tokens.done)
+        StatusPill("연결됨", StatusTone.DONE)
         ScreenTitle(host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다")
         host?.let {
             val registered = (devices as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered

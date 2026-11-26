@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 data class AuthorityEntry(
@@ -41,12 +42,16 @@ fun AuthoritySummaryCard(
     footer: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(tokens.s2, shape)
-            .border(1.dp, tokens.fg.copy(alpha = 0.20f), shape)
+            .innerTopHighlight(
+                highlightColor = tokens.hl,
+                shape = shape,
+                borderColor = tokens.fg.copy(alpha = 0.20f),
+            )
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -57,7 +62,7 @@ fun AuthoritySummaryCard(
             Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(16.dp))
             Text(
                 text = headerTitle.uppercase(),
-                style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 1.2.sp),
+                style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 1.sp),
                 color = tokens.fg2,
             )
         }
@@ -69,7 +74,7 @@ fun AuthoritySummaryCard(
             ) {
                 Text(
                     text = entry.label,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    style = MaterialTheme.typography.labelLarge,
                     color = tokens.fg3,
                     modifier = Modifier.widthIn(min = labelWidth.dp),
                 )
@@ -97,16 +102,17 @@ fun BotProseCard(
     headerLabel: String = "봇이 쓴 글 (참고용, 판단 근거 아님)",
 ) {
     val tokens = AgentFlowTokens.colors
-    val dashColor = tokens.fg.copy(alpha = 0.24f)
+    val dashColor = tokens.fg.copy(alpha = 0.22f)
     val bgTint = tokens.fg.copy(alpha = 0.04f)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(bgTint, RoundedCornerShape(14.dp))
+            .background(bgTint, shape)
             .drawBehind {
                 drawRoundRect(
                     color = dashColor,
-                    cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+                    cornerRadius = CornerRadius(AgentFlowRadius.lg.toPx(), AgentFlowRadius.lg.toPx()),
                     style = Stroke(
                         width = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f),
@@ -117,8 +123,8 @@ fun BotProseCard(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = headerLabel,
-            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+            text = headerLabel.uppercase(),
+            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.8.sp),
             color = tokens.fg4,
         )
         Text(

@@ -48,7 +48,7 @@ public struct ApprovalDetailView: View {
             CardStateBadge(state: .needsYou)
         }
         HStack(spacing: AgentFlowSpace.u3) {
-            BotCharacterView(seed: approval.botId, state: .needsYou, size: 34)
+            BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.bg)
             VStack(alignment: .leading, spacing: 2) {
                 Text(approval.botName)
                     .font(AgentFlowFont.ui.weight(.semibold))
@@ -59,7 +59,21 @@ public struct ApprovalDetailView: View {
             }
             Spacer(minLength: 0)
             if approval.source == .botApproval {
-                KindTag(Self.ttlLabel(until: approval.expiresAt))
+                let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
+                let ttlTextColor = palette.badgeTextColor(
+                    for: approval.requiresBiometric ? .failed : .needs,
+                    isDark: colorScheme == .dark
+                )
+                HStack(spacing: 4) {
+                    DsGlyphView(.ci, size: 12, color: ttlTone)
+                    Text(Self.ttlLabel(until: approval.expiresAt))
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(ttlTextColor)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule(style: .continuous).fill(ttlTone.opacity(0.13)))
+                .overlay(Capsule(style: .continuous).strokeBorder(ttlTone.opacity(0.26), lineWidth: 1))
             }
         }
 
@@ -76,14 +90,12 @@ public struct ApprovalDetailView: View {
                 ? AuthoritySummary(
                     title: "",
                     runId: approval.runId,
-                    cardState: .needsYou,
                     sha256: "",
                     facts: [AuthorityFact(label: "세션", value: approval.authorityTarget)]
                 )
                 : AuthoritySummary(
                     title: "",
                     runId: approval.runId,
-                    cardState: .needsYou,
                     sha256: approval.payloadSha256,
                     facts: Self.verifiedFacts(approval)
                 )
@@ -149,7 +161,7 @@ public struct ApprovalDetailView: View {
                 .lineLimit(2...5)
                 .font(AgentFlowFont.ui)
                 .padding(AgentFlowSpace.u3)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                 .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                 .accessibilityIdentifier("deny-reason-field")
             Button {
@@ -158,14 +170,19 @@ public struct ApprovalDetailView: View {
             } label: {
                 Text("거절 보내기").frame(maxWidth: .infinity)
             }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .buttonStyle(DangerButtonStyle())
             .disabled(isWorking(phase))
             .accessibilityIdentifier("deny-send")
         } else {
             Button { reasonOpen = true } label: {
-                Text("거절하고 이유 적기").frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("거절하고 이유 적기")
+                }
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .buttonStyle(DangerButtonStyle())
             .disabled(isWorking(phase))
             .accessibilityIdentifier("deny-open")
         }

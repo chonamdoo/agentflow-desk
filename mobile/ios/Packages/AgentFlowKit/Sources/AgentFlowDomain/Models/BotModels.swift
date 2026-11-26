@@ -95,7 +95,6 @@ public struct DeliverableReceipt: Identifiable, Codable, Sendable, Equatable, Ha
 public struct AuthoritySummary: Sendable, Equatable, Hashable {
     public let title: String
     public let runId: String
-    public let cardState: CardState
     public let sha256: String
     public let gitSha: String?
     public let facts: [AuthorityFact]
@@ -104,7 +103,6 @@ public struct AuthoritySummary: Sendable, Equatable, Hashable {
     public init(
         title: String,
         runId: String,
-        cardState: CardState,
         sha256: String,
         gitSha: String? = nil,
         facts: [AuthorityFact],
@@ -112,7 +110,6 @@ public struct AuthoritySummary: Sendable, Equatable, Hashable {
     ) {
         self.title = title
         self.runId = runId
-        self.cardState = cardState
         self.sha256 = sha256
         self.gitSha = gitSha
         self.facts = facts
