@@ -51,6 +51,8 @@ function normalizeMcpToolName(toolName: string): readonly string[] {
   const candidates = [toolName];
   if (toolName.startsWith("mcp__codeden__")) {
     candidates.push(toolName.slice("mcp__codeden__".length));
+  } else if (toolName.startsWith("codeden__")) {
+    candidates.push(toolName.slice("codeden__".length));
   } else if (toolName.startsWith("codeden_")) {
     candidates.push(toolName.slice("codeden_".length));
   }
@@ -156,6 +158,9 @@ async function runEphemeralSessionOneShot(
     autonomy: hasAllowedMcpTools ? "supervised" : "read_only",
     ...(command.system ? { systemPrompt: command.system } : {}),
     mcpServers,
+    ...(command.allowedMcpTools !== undefined
+      ? { allowedMcpTools: [...command.allowedMcpTools] }
+      : {}),
     ...(typeof core.home === "string" && core.home.length > 0 ? { codedenHome: core.home } : {}),
     additionalDirectories: [],
     planMode: false,
@@ -199,12 +204,16 @@ async function runEphemeralSessionOneShot(
           if (event.item.kind === "assistant_message") {
             ensureMessage(event.item.id, event.item.text);
           } else if (event.item.kind === "tool_call") {
-            if (!isToolPermitted(command.allowedMcpTools, event.item.toolName)) {
+            const toolId =
+              event.item.toolKind === "mcp" && event.item.tool
+                ? event.item.tool
+                : event.item.toolName;
+            if (!isToolPermitted(command.allowedMcpTools, toolId)) {
               void session.interrupt().catch(() => undefined);
               void closeSession();
               throw new CommandError(
                 "unsupported",
-                `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
+                `capability_unavailable: Tool '${toolId}' is not permitted by allowedMcpTools`,
               );
             }
           } else if (event.item.kind === "approval_request") {
@@ -249,16 +258,19 @@ async function runEphemeralSessionOneShot(
           continue;
         }
         if (event.type === "item.updated" || event.type === "item.completed") {
-          if (
-            event.item.kind === "tool_call" &&
-            !isToolPermitted(command.allowedMcpTools, event.item.toolName)
-          ) {
-            void session.interrupt().catch(() => undefined);
-            void closeSession();
-            throw new CommandError(
-              "unsupported",
-              `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
-            );
+          if (event.item.kind === "tool_call") {
+            const toolId =
+              event.item.toolKind === "mcp" && event.item.tool
+                ? event.item.tool
+                : event.item.toolName;
+            if (!isToolPermitted(command.allowedMcpTools, toolId)) {
+              void session.interrupt().catch(() => undefined);
+              void closeSession();
+              throw new CommandError(
+                "unsupported",
+                `capability_unavailable: Tool '${toolId}' is not permitted by allowedMcpTools`,
+              );
+            }
           }
           if (event.item.kind === "assistant_message") {
             if (event.item.text.length > 0 || !messages.has(event.item.id)) {

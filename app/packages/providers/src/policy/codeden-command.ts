@@ -41,7 +41,7 @@ export function codedenCommand(
   ctx: PathContext,
   feeds: boolean,
 ): RiskAssessment | undefined {
-  const { tokens } = unwrap(cmd.words);
+  const { tokens, detached } = unwrap(cmd.words);
   const bin = binName(tokens[0]);
   const args = tokens.slice(1);
   for (const target of cmd.writes) {
@@ -64,7 +64,7 @@ export function codedenCommand(
   if (touched) return credentialsRisk(`Accesses CodeDen's own credentials: ${touched}`);
   const through = reachesThroughFolder(bin, args, ctx, feeds, paths);
   if (through) return credentialsRisk(`Reaches CodeDen's own credentials from ${through}`);
-  const home = !feeds && onlyReads(bin, args) ? forReading(ctx) : ctx;
+  const home = !feeds && !detached && onlyReads(bin, args) ? forReading(ctx) : ctx;
   const inHome = (a: string) => touchesCodedenHome(a, home);
   const opened = secretArgument(bin, args, [], inHome, paths);
   if (opened) return credentialsRisk(`Accesses CodeDen's own home: ${opened}`);

@@ -156,12 +156,12 @@ export function runFolders(cmd: SimpleCommand, ctx: PathContext): string[] {
  * folders, CodeDen's home wins over the rest (`mostSevere`).
  */
 export function folderRisk(cmd: SimpleCommand, ctx: PathContext): RiskAssessment | undefined {
-  const { tokens } = unwrap(cmd.words);
+  const { tokens, detached } = unwrap(cmd.words);
   // Only assignments (`X=1`, PowerShell's `$x = 'a'` after `./ps-assignments`): nothing runs.
   if (tokens.length === 0) return undefined;
   const bin = binName(tokens[0]);
   if (NAVIGATION.has(bin)) return undefined;
-  const reads = programDenial(bin, tokens.slice(1)) === undefined;
+  const reads = !detached && programDenial(bin, tokens.slice(1)) === undefined;
   const risks = runFolders(cmd, ctx).flatMap((dir) => runsInRisk(dir, reads, ctx) ?? []);
   return risks.length > 0 ? mostSevere(risks) : undefined;
 }

@@ -186,6 +186,11 @@ const inShell = (line: string): string[] => ["sh", "-c", line];
 /** True for a program that runs a command with other privileges (`sudo`, `doas`, `runas`). */
 export const elevates = (bin: string): boolean => ELEVATORS.has(bin);
 
+const DETACHING_WRAPPERS = new Set(["nohup", "setsid"]);
+
+/** True for a wrapper that detaches a child from signals or process groups (`nohup`, `setsid`). */
+export const detaches = (bin: string): boolean => DETACHING_WRAPPERS.has(bin);
+
 /**
  * The command `bin` runs, given the words after it: those after its options and operands. Empty
  * when it runs none (`sudo -v`); undefined when `bin` is no wrapper, or only describes a command

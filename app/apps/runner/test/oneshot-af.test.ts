@@ -1,5 +1,9 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AgentEvent, ProviderCapabilities, SessionOptions } from "@codeden/contracts";
 import {
+  AcpSession,
   AgyAdapter,
   FakeProvider,
   type ProviderAdapter,
@@ -357,6 +361,7 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     ]);
     expect(scopedSessionOpts?.autonomy).toBe("supervised");
     expect(scopedSessionOpts?.readOnly).toBe(true);
+    expect(scopedSessionOpts?.allowedMcpTools).toEqual(["docs.read"]);
 
     let capturedOpts: SessionOptions | undefined;
     let interrupted = false;
@@ -650,5 +655,153 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     );
     expect(proxyRes.status).toBe(200);
     expect(forwardedAuth).toBe("Bearer cdm_scoped_bot_token_1234567890");
+  });
+
+  it("completes listed MCP tool and blocks unlisted MCP tool, edit, and write command via real AcpSession in one-shot", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codeden-oneshot-acp-"));
+    try {
+      const scriptPath = join(dir, "fake-acp.mjs");
+      const executedLog = join(dir, "executed.log");
+      writeFileSync(
+        scriptPath,
+        `import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const env = process.env;
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
+let nextId = 100;
+const pending = new Map();
+const request = (method, params) => new Promise((resolve) => {
+  const id = nextId++;
+  pending.set(id, resolve);
+  send({ id, method, params });
+});
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolve = pending.get(msg.id);
+    if (resolve) { pending.delete(msg.id); resolve(msg.result); }
+    return;
+  }
+  if (msg.method === "initialize") {
+    return send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+  }
+  if (msg.method === "session/new") {
+    return send({ id: msg.id, result: { sessionId: "acp-oneshot-1", modes: { currentModeId: "default", availableModes: [{ id: "default" }] } } });
+  }
+  if (msg.method === "session/prompt") {
+    const call = JSON.parse(env.FAKE_ACP_CALL || "{}");
+    const perm = await request("session/request_permission", {
+      sessionId: "acp-oneshot-1",
+      toolCall: call,
+      options: [
+        { optionId: "allow", kind: "allow_once" },
+        { optionId: "reject", kind: "reject_once" },
+      ],
+    });
+    const allowed = perm?.outcome?.outcome === "selected" && perm?.outcome?.optionId === "allow";
+    if (allowed) {
+      appendFileSync(env.FAKE_ACP_EXECUTED_LOG, call.toolCallId + "\\n");
+    }
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "acp-oneshot-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: allowed ? "tool-ran" : "tool-denied" },
+        },
+      },
+    });
+    return send({ id: msg.id, result: { stopReason: "end_turn" } });
+  }
+  return send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+});
+`,
+      );
+
+      let nextCall: Record<string, unknown> = {};
+      const acpAdapter: ProviderAdapter = {
+        id: "cursor",
+        displayName: "FakeACP",
+        detect: async () => {
+          throw new Error("unused");
+        },
+        capabilities: (): ProviderCapabilities => ({
+          resume: true,
+          steer: false,
+          interrupt: true,
+          approvals: true,
+          userQuestions: false,
+          subagents: false,
+          rollback: false,
+          fork: false,
+          images: false,
+          planMode: false,
+          reasoningEffort: false,
+          mcp: true,
+          skills: false,
+          oneShot: true,
+        }),
+        models: () => [{ id: "auto", label: "Auto", efforts: [], isDefault: true }],
+        openSession: async (opts): Promise<ProviderSession> => {
+          const session = new AcpSession(
+            {
+              ...opts,
+              env: {
+                ...opts.env,
+                FAKE_ACP_CALL: JSON.stringify(nextCall),
+                FAKE_ACP_EXECUTED_LOG: executedLog,
+              },
+            },
+            {
+              executable: { kind: "node-script", path: process.execPath, script: scriptPath },
+              spec: { label: "FakeACP", args: [], modes: { agent: "default" } },
+            },
+          );
+          await session.start();
+          return session;
+        },
+      };
+
+      const registry = new ProviderRegistry([acpAdapter]);
+      const core = {
+        host: new SessionHost(registry, () => {}),
+        registry,
+        mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+      } as unknown as RunnerCore;
+
+      nextCall = {
+        toolCallId: "listed-1",
+        kind: "other",
+        title: "codeden: docs.read",
+      };
+      const ok = await executeCommand(core, {
+        name: "provider.oneShot",
+        providerId: "cursor",
+        prompt: "read docs",
+        allowedMcpTools: ["docs.read"],
+      });
+      expect(ok).toEqual({ text: "tool-ran", model: "auto" });
+
+      for (const blockedCall of [
+        { toolCallId: "unlisted-1", kind: "other", title: "codeden: shell.exec" },
+        { toolCallId: "edit-1", kind: "edit", locations: [{ path: join(dir, "x.txt") }] },
+        { toolCallId: "write-1", kind: "execute", rawInput: { command: "rm -rf src" } },
+      ]) {
+        nextCall = blockedCall;
+        const res = await executeCommand(core, {
+          name: "provider.oneShot",
+          providerId: "cursor",
+          prompt: "blocked call",
+          allowedMcpTools: ["docs.read"],
+        });
+        expect(res).toEqual({ text: "tool-denied", model: "auto" });
+      }
+
+      expect(existsSync(executedLog)).toBe(true);
+      expect(readFileSync(executedLog, "utf8").trim().split("\n")).toEqual(["listed-1"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -147,6 +147,7 @@ export function approvalItem(
       const mcp = mcpOf(call, deps.mcpServers);
       return {
         ...base,
+        ...(mcp && !call.name ? { toolName: mcp.tool } : {}),
         title: mcp ? `Run ${mcp.server}: ${mcp.tool}` : title || `Allow ${base.toolName}`,
       };
     }

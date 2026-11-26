@@ -1,17 +1,22 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  collectDarwinDescendants,
   isElectronRuntime,
+  killTree,
   MAX_RUN_OUTPUT_BYTES,
   ownNodeEnv,
+  parseDarwinPsTable,
   quoteCmdArg,
   resolveExecutable,
   runCommand,
   scriptFromCmdShim,
   scriptRuntime,
   spawnArgs,
+  spawnResolved,
+  survivingDarwinDescendantPids,
 } from "../src/util/exec";
 
 describe("the desktop app's runtime", () => {
@@ -152,5 +157,100 @@ describe("versions", () => {
     expect(compareVersions("2.1.318", "2.1.250")).toBeGreaterThan(0);
     expect(compareVersions("0.99.0", "0.160.0")).toBeLessThan(0);
     expect(compareVersions("1.0.0", "1.0.0")).toBe(0);
+  });
+});
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+describe("darwin descendant-tracking killTree", () => {
+  it("matches surviving descendants by exact lstart and skips reused or unrelated PIDs", () => {
+    const initial = parseDarwinPsTable(
+      [
+        "  100     1 Tue Nov 24 13:32:28 2026",
+        "  200   100 Tue Nov 24 13:32:29 2026",
+        "  300   200 Tue Nov 24 13:32:30 2026",
+        "  400     1 Tue Nov 24 13:32:31 2026",
+      ].join("\n"),
+    );
+    const snapshot = collectDarwinDescendants(100, initial);
+    expect(snapshot).toEqual([
+      { pid: 200, lstart: "Tue Nov 24 13:32:29 2026" },
+      { pid: 300, lstart: "Tue Nov 24 13:32:30 2026" },
+    ]);
+
+    const after = parseDarwinPsTable(
+      [
+        "  200     1 Tue Nov 24 13:32:35 2026",
+        "  300     1 Tue Nov 24 13:32:30 2026",
+        "  400     1 Tue Nov 24 13:32:31 2026",
+      ].join("\n"),
+    );
+    expect(survivingDarwinDescendantPids(snapshot, after)).toEqual([300]);
+  });
+
+  it("kills a detached/setsid grandchild on darwin while leaving unrelated PIDs untouched", async () => {
+    if (process.platform !== "darwin") return;
+    const dir = mkdtempSync(path.join(tmpdir(), "cd-darwin-killtree-"));
+    const grandchildPidFile = path.join(dir, "grandchild.pid");
+    const node = { kind: "native" as const, path: process.execPath };
+    let grandchildPid: number | undefined;
+
+    const unrelated = spawnResolved(
+      node,
+      ["-e", "setInterval(() => {}, 1000)"],
+      { stdio: ["ignore", "ignore", "ignore"] },
+      { ownedProcessGroup: true },
+    );
+    const parent = spawnResolved(
+      node,
+      [
+        "-e",
+        `const { spawn } = require("node:child_process");
+         const { writeFileSync } = require("node:fs");
+         const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+           detached: true,
+           stdio: "ignore",
+         });
+         writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ["ignore", "ignore", "ignore"] },
+      { ownedProcessGroup: true },
+    );
+
+    try {
+      await vi.waitFor(() => expect(existsSync(grandchildPidFile)).toBe(true), { timeout: 3_000 });
+      grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+      expect(grandchildPid).toBeGreaterThan(1);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+      expect(unrelated.pid).toBeGreaterThan(1);
+      expect(isPidAlive(unrelated.pid as number)).toBe(true);
+
+      const parentExited = new Promise<void>((resolve) => parent.once("exit", () => resolve()));
+      killTree(parent, { graceMs: 150 });
+      await parentExited;
+      await vi.waitFor(() => expect(isPidAlive(grandchildPid as number)).toBe(false), {
+        timeout: 3_000,
+      });
+      expect(isPidAlive(unrelated.pid as number)).toBe(true);
+    } finally {
+      for (const pid of [parent.pid, grandchildPid, unrelated.pid]) {
+        if (pid !== undefined && pid > 1) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

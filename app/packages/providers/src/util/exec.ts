@@ -1,4 +1,4 @@
-import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, type SpawnOptions, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -208,7 +208,9 @@ export function logSpawn(pid: number | undefined, argv0: string, session?: strin
     mkdirSync(path.dirname(file), { recursive: true });
     const line = `${JSON.stringify({ pid, argv0, session: session ?? currentSession() ?? null })}\n`;
     appendFileSync(file, line);
-  } catch {}
+  } catch {
+    return;
+  }
 }
 
 export const DEFAULT_KILL_GRACE_MS = 1_500;
@@ -362,6 +364,119 @@ export function runCommand(
   });
 }
 
+export interface DarwinProcessEntry {
+  pid: number;
+  ppid: number;
+  lstart: string;
+}
+
+export interface DarwinDescendantSnapshot {
+  pid: number;
+  lstart: string;
+}
+
+export function parseDarwinPsTable(output: string): DarwinProcessEntry[] {
+  const entries: DarwinProcessEntry[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const lstart = match[3]?.trim() ?? "";
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || !lstart) continue;
+    entries.push({ pid, ppid, lstart });
+  }
+  return entries;
+}
+
+export function collectDarwinDescendants(
+  rootPid: number,
+  entries: readonly DarwinProcessEntry[],
+): DarwinDescendantSnapshot[] {
+  const childrenByParent = new Map<number, DarwinProcessEntry[]>();
+  for (const entry of entries) {
+    let list = childrenByParent.get(entry.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(entry.ppid, list);
+    }
+    list.push(entry);
+  }
+  const descendants: DarwinDescendantSnapshot[] = [];
+  const seen = new Set<number>([rootPid]);
+  const queue: number[] = [rootPid];
+  while (queue.length > 0) {
+    const current = queue.shift() as number;
+    const children = childrenByParent.get(current);
+    if (!children) continue;
+    for (const child of children) {
+      if (seen.has(child.pid)) continue;
+      seen.add(child.pid);
+      if (child.pid > 1 && child.pid !== process.pid) {
+        descendants.push({ pid: child.pid, lstart: child.lstart });
+      }
+      queue.push(child.pid);
+    }
+  }
+  return descendants;
+}
+
+export function survivingDarwinDescendantPids(
+  snapshot: readonly DarwinDescendantSnapshot[],
+  currentEntries: readonly DarwinProcessEntry[],
+): number[] {
+  const currentStartByPid = new Map<number, string>();
+  for (const entry of currentEntries) {
+    currentStartByPid.set(entry.pid, entry.lstart);
+  }
+  const surviving: number[] = [];
+  for (const target of snapshot) {
+    if (target.pid <= 1 || target.pid === process.pid) continue;
+    if (currentStartByPid.get(target.pid) === target.lstart) {
+      surviving.push(target.pid);
+    }
+  }
+  return surviving;
+}
+
+function readDarwinPsTable(): DarwinProcessEntry[] {
+  try {
+    const output = execFileSync("/bin/ps", ["-eo", "pid=,ppid=,lstart="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseDarwinPsTable(output);
+  } catch {
+    return [];
+  }
+}
+
+function signalProcess(target: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(target, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killChild(child: ChildProcess, signal: NodeJS.Signals): boolean {
+  try {
+    return child.kill(signal);
+  } catch {
+    return false;
+  }
+}
+
+function killSurvivingDarwinDescendants(snapshot: readonly DarwinDescendantSnapshot[]): void {
+  if (snapshot.length === 0) return;
+  const currentEntries = readDarwinPsTable();
+  for (const pid of survivingDarwinDescendantPids(snapshot, currentEntries)) {
+    signalProcess(pid, "SIGKILL");
+  }
+}
+
 function isProcessGroupAlive(pid: number): boolean {
   try {
     process.kill(-pid, 0);
@@ -393,19 +508,21 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
     }
   }
   if (!owned) {
-    try {
-      child.kill("SIGTERM");
-    } catch {}
+    killChild(child, "SIGTERM");
     return;
   }
   const existingCleanup = pendingKillCleanups.get(child);
   if (existingCleanup) existingCleanup();
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      child.kill("SIGTERM");
-    } catch {}
+  const darwinDescendants =
+    process.platform === "darwin" ? collectDarwinDescendants(pid, readDarwinPsTable()) : [];
+  let darwinDescendantsHandled = false;
+  const finishDarwinDescendants = () => {
+    if (darwinDescendantsHandled || darwinDescendants.length === 0) return;
+    darwinDescendantsHandled = true;
+    killSurvivingDarwinDescendants(darwinDescendants);
+  };
+  if (!signalProcess(-pid, "SIGTERM")) {
+    killChild(child, "SIGTERM");
   }
   const graceMs = opts.graceMs ?? DEFAULT_KILL_GRACE_MS;
   if (!Number.isFinite(graceMs) || graceMs < 0) return;
@@ -419,15 +536,15 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
   };
   const maybeCleanup = () => {
     if (!isProcessGroupAlive(pid)) {
+      finishDarwinDescendants();
       ownedProcessGroups.delete(child);
       cleanup();
     }
   };
   const escalationTimer = setTimeout(() => {
     cleanup();
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {}
+    signalProcess(-pid, "SIGKILL");
+    finishDarwinDescendants();
     if (!isProcessGroupAlive(pid)) ownedProcessGroups.delete(child);
   }, graceMs);
   escalationTimer.unref?.();

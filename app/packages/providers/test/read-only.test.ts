@@ -6,6 +6,7 @@ import { codexPolicy } from "../src/codex/config";
 import { FakeProvider } from "../src/fake/adapter";
 import type { FakeSession } from "../src/fake/session";
 import { readOnlyCommandDenial } from "../src/policy/read-only";
+import { classifyCommand, type RiskContext } from "../src/policy/risk";
 
 const base: SessionOptions = {
   sessionId: "pm1",
@@ -310,6 +311,45 @@ describe("read-only sessions (orchestrator and PMs, §11.2)", () => {
       networkAccess: false,
     });
     expect(codexPolicy("auto").sandbox).toBe("workspace-write");
+  });
+
+  it("denies setsid and nohup wrappers in read-only policy and read-only risk checks", () => {
+    for (const bad of [
+      "setsid ls",
+      "setsid -f git status",
+      "/usr/bin/setsid cat README.md",
+      "setsid pnpm test",
+      "nohup ls",
+      "/usr/bin/nohup git status",
+      "nohup pnpm test",
+      "git status && setsid sleep 10",
+      "git status && nohup sleep 10",
+    ]) {
+      expect(readOnlyCommandDenial(bad), bad).toMatch(/not allowed in a read-only session/);
+      expect(readOnlyCommandDenial(bad, { allowChecks: true }), bad).toMatch(
+        /not allowed in a read-only session/,
+      );
+    }
+
+    const posix: RiskContext = {
+      cwd: "/work/repo",
+      platform: "linux",
+      home: "/home/me",
+      tempRoots: ["/tmp"],
+      shell: "posix",
+      codedenHome: "/home/me/.codeden",
+      artifactsDir: "/home/me/.codeden/artifacts/s1",
+    };
+    for (const bypass of [
+      "cd /other && setsid git log",
+      "cd /other && nohup git log",
+      'eval "setsid git log $REF"',
+      'eval "nohup ls $DIR"',
+      "setsid cat /home/me/.codeden/artifacts/s1/shot.png",
+      "nohup cat /home/me/.codeden/artifacts/s1/shot.png",
+    ]) {
+      expect(classifyCommand(bypass, posix).risky, bypass).toBe(true);
+    }
   });
 });
 

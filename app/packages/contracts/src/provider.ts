@@ -307,6 +307,8 @@ export const SessionOptions = z.object({
    * are denied natively (Claude permission policy, Codex read-only sandbox).
    */
   readOnly: z.boolean().optional(),
+  /** MCP tool names or `<prefix>.*` patterns allowed to prompt for approval in a read-only session. */
+  allowedMcpTools: z.array(z.string().min(1)).optional(),
   /**
    * CodeDen's data directory (§6). Touching its credential files (`CODEDEN_CREDENTIAL_FILES`)
    * asks at every level and is refused for read-only sessions (§11.2, §15); `$CODEDEN_HOME` in
