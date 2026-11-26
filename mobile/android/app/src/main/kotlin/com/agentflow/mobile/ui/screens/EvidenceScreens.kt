@@ -291,7 +291,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                 add(AuthorityEntry("projectId", detail.target.projectId))
                 add(AuthorityEntry("runId", facts?.afRunId ?: detail.target.runId))
                 detail.target.sessionId?.let { add(AuthorityEntry("sessionId", it)) }
-                add(AuthorityEntry("run.done", if (facts?.verified == true) "verified" else "pending"))
+                add(AuthorityEntry("완료 검증", if (facts?.verified == true) "완료 검증됨" else "검증 대기 중"))
                 add(AuthorityEntry("card_state", facts?.cardState ?: detail.target.cardState.name))
                 (facts?.headCommitSha ?: detail.target.headSha)?.let { add(AuthorityEntry("headCommitSha", it.take(12))) }
                 detail.visual.forEachIndexed { idx, v ->

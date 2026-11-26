@@ -440,7 +440,7 @@ fun DsSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: B
 fun CollapsibleDiagnosticsCard(
     entries: List<AuthorityEntry>,
     modifier: Modifier = Modifier,
-    title: String = "진단",
+    title: String = "문제 해결 정보",
     subtitle: String = "기술 식별자·원문 영수증 보기",
     footer: (@Composable () -> Unit)? = null,
 ) {
@@ -468,7 +468,7 @@ fun CollapsibleDiagnosticsCard(
             }
             Icon(
                 if (expanded) DsIcons.ChevronDown else DsIcons.Chevron,
-                contentDescription = if (expanded) "진단 접기" else "진단 펼치기",
+                contentDescription = if (expanded) "문제 해결 정보 접기" else "문제 해결 정보 펼치기",
                 tint = tokens.fg3,
                 modifier = Modifier.size(18.dp),
             )

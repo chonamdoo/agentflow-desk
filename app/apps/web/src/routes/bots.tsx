@@ -1069,10 +1069,10 @@ export function BotsPage({
             className={`rounded-[9px] border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
               status?.estop
                 ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_45%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_16%,transparent)] text-[var(--done,var(--status-done))] hover:opacity-90"
-                : "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_45%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] hover:bg-[var(--failed,var(--status-failed))] hover:text-white"
+                : "border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground hover:text-foreground"
             }`}
           >
-            {status?.estop ? "긴급 정지 해제" : "긴급 정지"}
+            {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
           </button>
         </header>
 
@@ -1086,16 +1086,18 @@ export function BotsPage({
             data-testid="bots-status-bar"
           >
             <span className="font-semibold">
-              {status.estop ? "긴급 정지 활성" : "정상 동작 중"}
+              {status.estop ? "전체 봇 멈춤 활성" : "정상 동작 중"}
             </span>
             {status.estop ? (
               <>
-                <span>모든 봇 실행이 긴급 정지되었습니다.</span>
+                <span>모든 봇 실행이 멈췄습니다.</span>
                 <details
                   data-diagnostics-drawer="true"
                   className="text-[11px] text-muted-foreground"
                 >
-                  <summary className="cursor-pointer select-none font-medium">진단 정보</summary>
+                  <summary className="cursor-pointer select-none font-medium">
+                    문제 해결 정보
+                  </summary>
                   <div className="mt-1 flex flex-wrap gap-3 font-mono">
                     <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
                     <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>

@@ -65,7 +65,7 @@ class ResolveApprovalUseCase @Inject constructor(
                     accepted = false,
                     exitCode = AfExitCode.REFUSED,
                     awaitingSnapshot = false,
-                    detail = "${actionClass.wireName} 작업은 항상 허용으로 승격할 수 없습니다",
+                    detail = "${actionClass.wireName} 작업은 자동 실행 불가 (매번 확인 필수)",
                 ),
             )
         }
@@ -93,14 +93,14 @@ class ToggleGlobalHaltUseCase @Inject constructor(
      */
     suspend fun release(releaseStepOneConfirmed: Boolean, prompt: String, reason: String): Result<EstopState> {
         if (!releaseStepOneConfirmed) {
-            return Result.failure(IllegalStateException("전체 정지 해제는 1단계 확인이 필요합니다"))
+            return Result.failure(IllegalStateException("전체 봇 멈춤 해제는 1단계 확인이 필요합니다"))
         }
         val challenge = estopRepository.requestReleaseChallenge().getOrElse { return Result.failure(it) }
         if (challenge.signingPayload.isBlank()) {
-            return Result.failure(IllegalStateException("서버가 서명할 내용을 보내지 않아 정지를 유지합니다"))
+            return Result.failure(IllegalStateException("서버가 서명할 내용을 보내지 않아 멈춤을 유지합니다"))
         }
         val signature = signer.sign(BiometricSignRequest("지문 인증", prompt, challenge.signingPayload))
-            .getOrElse { return Result.failure(IllegalStateException("${it.message ?: "지문 인증을 마치지 못했습니다"} · 전체 정지를 유지합니다")) }
+            .getOrElse { return Result.failure(IllegalStateException("${it.message ?: "지문 인증을 마치지 못했습니다"} · 전체 봇 멈춤을 유지합니다")) }
         return estopRepository.release(challenge.id, signature, reason.ifBlank { "mobile_estop_release" })
     }
 }

@@ -222,7 +222,7 @@ public struct BriefingView: View {
             Button(action: onOpenHalt) {
                 HStack(spacing: 5) {
                     Image(systemName: "stop.fill").font(.system(size: 11))
-                    Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
+                    Text(estopActive ? "멈춤 중" : "전체 멈춤").font(AgentFlowFont.xxs.weight(.bold))
                 }
                 .foregroundStyle(estopActive ? Color.white : palette.failed)
                 .padding(.horizontal, 12)
@@ -231,7 +231,7 @@ public struct BriefingView: View {
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
             }
             .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
+            .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
         }
         .padding(.top, AgentFlowSpace.u2)
     }

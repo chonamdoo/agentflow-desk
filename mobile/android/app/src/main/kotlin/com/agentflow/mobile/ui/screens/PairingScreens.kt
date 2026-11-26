@@ -97,7 +97,7 @@ private val ScopeBlocked = listOf(
     "작업 넘겨받기" to "데스크톱 로컬 전용",
     "시크릿 원문 보기" to "차단",
     "백업 원본 API" to "403",
-    "승인 방식·안전 규칙 편집" to "금지",
+    "확인 기준·안전 규칙 편집" to "금지",
 )
 
 @Composable
@@ -451,7 +451,7 @@ private fun PermissionsStep(
                 }
             }
             Text(
-                "등록하지 않으면 결제와 영구 삭제 승인, 전체 정지 해제, Diff·증거 열람을 이 기기에서 할 수 없습니다. 나머지 기능은 그대로 쓸 수 있습니다.",
+                "등록하지 않으면 결제와 영구 삭제 승인, 전체 봇 멈춤 해제, Diff·증거 열람을 이 기기에서 할 수 없습니다. 나머지 기능은 그대로 쓸 수 있습니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )

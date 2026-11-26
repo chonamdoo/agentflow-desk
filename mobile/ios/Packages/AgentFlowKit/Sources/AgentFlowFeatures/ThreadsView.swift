@@ -174,7 +174,7 @@ public struct BotLiveRunView: View {
                 if let botSummary {
                     HStack(spacing: AgentFlowSpace.u2) {
                         KindTag(UserFacingCopy.botRoleLabelKo(botSummary.role))
-                        KindTag("승인 방식 · \(botSummary.approvalMode.labelKo)")
+                        KindTag("확인 기준 · \(botSummary.approvalMode.labelKo)")
                     }
                 }
 
@@ -355,8 +355,8 @@ public struct BotLiveRunView: View {
         switch status {
         case .disconnected: return "연결 끊김"
         case .connecting: return "연결 중"
-        case .connected: return "실시간 연결됨"
-        case .reconnecting(let attempt): return "다시 연결 중 (\(attempt)회)"
+        case .connected: return "연결됨"
+        case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
         case .failed(let message): return "연결 실패 · \(message)"
         }
     }

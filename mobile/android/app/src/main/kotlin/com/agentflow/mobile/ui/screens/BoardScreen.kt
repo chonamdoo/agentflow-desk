@@ -112,7 +112,7 @@ fun BoardHeader(
         HeaderActionButton(
             icon = DsIcons.Stop,
             label = if (estopActive) "정지 중" else "정지",
-            contentDescription = "전체 정지 열기",
+            contentDescription = "전체 봇 멈춤 열기",
             onClick = onOpenHalt,
             tint = if (estopActive) tokens.fg else tokens.failed,
             container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),

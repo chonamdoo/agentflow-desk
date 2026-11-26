@@ -388,7 +388,7 @@ public struct EvidenceDetailView: View {
 
         var diagnostics: [AuthorityFact] = [
             AuthorityFact(label: "작업 ID", value: item.runId),
-            AuthorityFact(label: "검증 원문", value: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done UNVERIFIED")
+            AuthorityFact(label: "완료 검증", value: item.isRunDoneVerified ? "완료 검증됨" : "검증 대기 중")
         ]
         if let pr = item.pullRequest {
             diagnostics.append(AuthorityFact(label: "커밋 SHA", value: String(pr.sha.prefix(12))))

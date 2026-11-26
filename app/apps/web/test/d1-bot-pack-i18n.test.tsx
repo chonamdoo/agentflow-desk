@@ -559,7 +559,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     const ccKo = resolveLocalizedPackCopy({ packId: "coding_coordinator" }, "ko").summary;
     expect(ccKo).toContain("읽기 전용");
-    expect(ccKo).toContain("위임");
+    expect(ccKo).toContain("맡깁니다");
     expect(ccKo).not.toContain("run.done");
 
     const inboxKo = resolveLocalizedPackCopy({ packId: "inbox_triage" }, "ko").summary;

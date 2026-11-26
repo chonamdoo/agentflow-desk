@@ -568,7 +568,7 @@ private fun BotThreadHeader(
             CardStateBadge(bot.cardState)
             when (connectionStatus) {
                 AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
-                AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중", StatusTone.NEEDS)
+                AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중…", StatusTone.NEEDS)
                 AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.REFUSAL)
                 AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
                 AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)

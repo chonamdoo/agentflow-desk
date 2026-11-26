@@ -131,7 +131,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                 if (intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion) {
                     Reduction(
                         state,
-                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 항상 허용 승격이 금지되어 있습니다", isRefusal = true)),
+                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 자동 실행 불가 (매번 확인 필수)", isRefusal = true)),
                     )
                 } else {
                     Reduction(

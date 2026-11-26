@@ -264,7 +264,7 @@ class DomainUseCasesAndReducersTest {
         signerResult = Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다"))
         val cancelled = toggle.release(releaseStepOneConfirmed = true, prompt = "p", reason = "r")
         assertTrue(cancelled.isFailure)
-        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 정지를 유지"))
+        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 봇 멈춤을 유지"))
         assertNull(releasedWith)
 
         signerResult = Result.success("c2ln")

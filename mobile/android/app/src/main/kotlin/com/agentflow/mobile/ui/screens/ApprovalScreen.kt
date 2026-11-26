@@ -201,7 +201,7 @@ fun ApprovalScreen(
         item { ApprovalPanel(item, inbox, nowMs, dispatch) }
         item {
             CollapsibleDiagnosticsCard(
-                title = "진단 · 종료 코드 안내",
+                title = "문제 해결 정보 · 종료 코드 안내",
                 subtitle = "서버 응답 코드 원문 보기",
                 entries = emptyList(),
                 footer = {

@@ -311,10 +311,10 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     expect(primaryText).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
 
     const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
     expect(collectPrimaryTextExcludingDiagnostics(container)).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
     expect(within(inspector).getByTestId("inspector-panel-permissions").textContent).toContain(
-      "묻지 않음",
+      "바로 실행",
     );
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "설정" }));
@@ -845,7 +845,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         wrapper: clientWrapper,
       });
       const statusBar = await screen.findByTestId("bots-status-bar");
-      expect(statusBar.textContent).toContain("긴급 정지 활성");
+      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       const primaryTextWithoutDetails = Array.from(statusBar.childNodes)
         .filter((node) => !(node instanceof Element && node.tagName.toLowerCase() === "details"))
         .map((node) => node.textContent ?? "")

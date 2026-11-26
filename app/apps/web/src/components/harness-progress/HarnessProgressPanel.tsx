@@ -39,7 +39,7 @@ const CHILD_STATUS_LABELS: Readonly<Record<HarnessChildStatus, string>> = {
   discovered: "발견",
   completed: "완료",
   failed: "실패",
-  interrupted: "중단됨",
+  interrupted: "종료됨",
   last_observed: "마지막 관측",
   previous_connection: "이전 연결",
   order_uncertain: "순서 불명",

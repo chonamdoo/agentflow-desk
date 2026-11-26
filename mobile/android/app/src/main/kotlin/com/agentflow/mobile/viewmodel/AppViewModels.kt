@@ -557,7 +557,7 @@ class GlobalHaltViewModel @Inject constructor(
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
-                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 요청 실패"),
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 봇 멈춤 요청 실패"),
                     ).state
                 }
         }
@@ -569,12 +569,12 @@ class GlobalHaltViewModel @Inject constructor(
         if (current.isSubmitting) return
         mutableState.value = GlobalHaltReducer.reduce(current, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
-            toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 정지 해제 (2단계)", "mobile_estop_release")
+            toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 봇 다시 켜기 (2단계)", "mobile_estop_release")
                 .onSuccess { next -> syncFromSnapshot(next) }
                 .onFailure { error ->
                     mutableState.value = GlobalHaltReducer.reduce(
                         mutableState.value,
-                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 해제 거부"),
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 봇 멈춤 해제 거부"),
                     ).state
                 }
         }
