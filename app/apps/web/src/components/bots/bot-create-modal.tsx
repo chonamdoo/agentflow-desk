@@ -39,6 +39,13 @@ export interface BotCreateModalProps {
   readonly initialHosts?: readonly BotExecHost[];
   readonly initialAgents?: BotCreateOptions["agents"];
   readonly initialImportCandidates?: readonly BringItOverSource[];
+  readonly initialDraft?: {
+    readonly displayName: string;
+    readonly role: string;
+    readonly instructionsMd?: string;
+    readonly originTemplateId?: string;
+  } | null;
+  readonly onOpenTemplates?: () => void;
   readonly onSubmit: (values: CreateBotFormValues) => void;
   readonly onCancel: () => void;
 }
@@ -89,19 +96,23 @@ export function BotCreateModal({
   initialHosts,
   initialAgents,
   initialImportCandidates,
+  initialDraft = null,
+  onOpenTemplates,
   onSubmit,
   onCancel,
 }: BotCreateModalProps) {
   const [slugSalt] = useState(generateSlugSalt);
-  const [displayName, setDisplayName] = useState("");
+  const [displayName, setDisplayName] = useState(initialDraft?.displayName ?? "");
   const [slugTouched, setSlugTouched] = useState(false);
   const [slug, setSlug] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [role, setRole] = useState("");
+  const [role, setRole] = useState(initialDraft?.role ?? "");
   const [kind, setKind] = useState<"primary" | "specialist">("specialist");
-  const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3>(1);
+  const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3>(
+    initialDraft?.originTemplateId ? 0 : 1,
+  );
   const [execTier, setExecTier] = useState<1 | 2>(1);
-  const [instructionsMd, setInstructionsMd] = useState("");
+  const [instructionsMd, setInstructionsMd] = useState(initialDraft?.instructionsMd ?? "");
   const [avatarStyleSalt, setAvatarStyleSalt] = useState<string>(AVATAR_STYLE_SALTS[0]);
   const [nlSentence, setNlSentence] = useState("");
   const [nlHint, setNlHint] = useState<string | null>(null);
@@ -129,7 +140,9 @@ export function BotCreateModal({
     initialAgents?.[0]?.harness ?? "",
   );
   const [preferredModel, setPreferredModel] = useState("");
-  const [originTemplateId, setOriginTemplateId] = useState<string | undefined>(undefined);
+  const [originTemplateId, setOriginTemplateId] = useState<string | undefined>(
+    initialDraft?.originTemplateId,
+  );
 
   useEffect(() => {
     if (!open || (initialHosts && initialAgents && initialImportCandidates)) {
@@ -263,10 +276,10 @@ export function BotCreateModal({
               size={30}
               ground="var(--s1, var(--card))"
             />
-            <h2 className="text-[15.5px] font-semibold tracking-tight">새 봇 만들기</h2>
+            <h2 className="text-[15.5px] font-semibold tracking-tight">새 봇</h2>
           </div>
           <ToneBadge tone="idle" glyph="shield">
-            {CREATE_AUTONOMY_BADGES[autonomyLevel]}
+            {autonomyLevel === 0 ? "물어보는 상태로" : CREATE_AUTONOMY_BADGES[autonomyLevel]}
           </ToneBadge>
         </div>
 
@@ -396,15 +409,18 @@ export function BotCreateModal({
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="font-semibold text-muted-foreground">하는 일</span>
+            <span className="font-semibold text-muted-foreground">무엇을 하는 봇인가요</span>
             <input
               type="text"
               aria-label="Bot role"
               value={role}
               onChange={(e) => setRole(e.target.value)}
-              placeholder="예: 자료를 조사하고 초안을 작성합니다"
+              placeholder="누구이고 무엇을 하는지 한두 문장으로"
               className={AF_INPUT_CLASS}
             />
+            <span className="text-[10.5px] leading-[1.4] text-muted-foreground">
+              이 글이 봇의 지시문이 됩니다. 나중에 고칠 수 있습니다.
+            </span>
           </label>
 
           <BotCreateSelectors
@@ -511,18 +527,35 @@ export function BotCreateModal({
             </div>
           </details>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
-              취소
-            </button>
-            <button
-              type="submit"
-              aria-label="Create Bot"
-              disabled={!canSubmit}
-              className={AF_BTN_ACTION}
-            >
-              {busy ? "만드는 중..." : "만들기"}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              {onOpenTemplates ? (
+                <button
+                  type="button"
+                  data-testid="create-bot-from-templates-btn"
+                  onClick={onOpenTemplates}
+                  className={AF_BTN_SECONDARY}
+                >
+                  템플릿에서
+                </button>
+              ) : null}
+              <span className="text-[10.5px] text-muted-foreground">
+                바깥에 남기는 동작마다 물어보는 상태로 만들어집니다
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
+                취소
+              </button>
+              <button
+                type="submit"
+                aria-label="Create Bot"
+                disabled={!canSubmit}
+                className={AF_BTN_ACTION}
+              >
+                {busy ? "만드는 중..." : "만들기"}
+              </button>
+            </div>
           </div>
         </form>
       </div>

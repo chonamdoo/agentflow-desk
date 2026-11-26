@@ -70,8 +70,7 @@ use crate::remote_attach::RemoteAttachProgress;
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
-    TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title,
-    project_live_status_badge,
+    TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title, project_live_status_badge,
 };
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::theme::{
@@ -492,8 +491,9 @@ impl DeskApp {
 
         let backend_for_add_bot = backend.clone();
         let add_bot_close_tx = backend.ui_tx.clone();
+        let add_bot_open_tx = backend.ui_tx.clone();
         let add_bot_modal = cx.new(|cx| {
-            AddBotModal::new(
+            let mut modal = AddBotModal::new(
                 cx,
                 Arc::new(move |req| {
                     backend_for_add_bot.create_bot(req);
@@ -501,7 +501,12 @@ impl DeskApp {
                 Arc::new(move || {
                     let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
                 }),
-            )
+            );
+            modal.set_on_open_bot(Arc::new(move |bot_id| {
+                let _ = add_bot_open_tx.try_send(BackendMsg::CloseAddBotModal);
+                let _ = add_bot_open_tx.try_send(BackendMsg::SelectBot(bot_id));
+            }));
+            modal
         });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
@@ -1072,8 +1077,11 @@ impl DeskApp {
                 reason,
             } => {
                 self.surface_state.on_transport_closed(reason.clone());
-                self.remote_attach_progress =
-                    Some(RemoteAttachProgress::forward_failed(destination, None, reason));
+                self.remote_attach_progress = Some(RemoteAttachProgress::forward_failed(
+                    destination,
+                    None,
+                    reason,
+                ));
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = false;
                     cx.notify();
@@ -1103,7 +1111,8 @@ impl DeskApp {
                         self.surface_state.on_heartbeat_ok(current_hms());
                     }
                     ConnectionState::Disconnected => {
-                        self.surface_state.on_transport_closed("realtime disconnected");
+                        self.surface_state
+                            .on_transport_closed("realtime disconnected");
                     }
                     ConnectionState::Connecting => {}
                 }
@@ -1126,8 +1135,8 @@ impl DeskApp {
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
-                let headless = self.surface_state.host_mode.headless_host
-                    || self.connection_mode.is_remote();
+                let headless =
+                    self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
                 cx.notify();
             }
@@ -1404,7 +1413,9 @@ impl DeskApp {
                 });
                 if let Some(err) = err_msg {
                     self.thread_pane.update(cx, |pane, cx| {
-                        pane.mark_last_approval_outcome(desk_protocol::ApprovalOutcome::OutcomeUnknown);
+                        pane.mark_last_approval_outcome(
+                            desk_protocol::ApprovalOutcome::OutcomeUnknown,
+                        );
                         pane.error_message = Some(err);
                         cx.notify();
                     });
@@ -1424,8 +1435,10 @@ impl DeskApp {
             BackendMsg::OpenAddBotModal => {
                 self.show_add_bot_modal = true;
                 self.pending_add_bot_focus = true;
+                let snapshot = self.bots_pane.read(cx).picker_snapshot();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.reset();
+                    modal.state.set_existing_bots(snapshot);
                     cx.notify();
                 });
                 cx.notify();
@@ -1690,6 +1703,13 @@ impl DeskApp {
                 self.active_bot_id = next_selected.clone();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
+                let distinct_levels = {
+                    let mut levels: Vec<u8> = views.iter().map(|b| b.autonomy_level).collect();
+                    levels.sort_unstable();
+                    levels.dedup();
+                    levels.len()
+                };
+                let mixed_permissions = distinct_levels > 1;
                 let sidebar_bots: Vec<BotSidebarItem> = views
                     .iter()
                     .map(|bot| BotSidebarItem {
@@ -1706,6 +1726,14 @@ impl DeskApp {
                         paused: bot.state.trim().eq_ignore_ascii_case("paused"),
                         estopped: estop || bot.state.trim().eq_ignore_ascii_case("estopped"),
                         is_primary: bot.is_primary,
+                        permission_hint: mixed_permissions.then(|| {
+                            crate::bots_pane::BotApprovalMode::from_bot(
+                                bot.approval_mode.as_deref(),
+                                bot.autonomy_level,
+                            )
+                            .short_label()
+                            .to_string()
+                        }),
                     })
                     .collect();
                 self.task_pane.update(cx, |pane, cx| {
@@ -1716,6 +1744,10 @@ impl DeskApp {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
                     pane.set_error(None, cx);
+                });
+                let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.sync_picker_bots(picker_snapshot, cx);
                 });
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -1737,6 +1769,10 @@ impl DeskApp {
                     pane.set_messages(&bot_id, msg_views, cx);
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
+                });
+                let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.sync_picker_bots(picker_snapshot, cx);
                 });
                 cx.notify();
             }
@@ -1823,8 +1859,8 @@ impl DeskApp {
 
         if let Some(snap) = &state.snapshot {
             if let Some(mode) = snap.host_mode {
-                let headless = self.surface_state.host_mode.headless_host
-                    || self.connection_mode.is_remote();
+                let headless =
+                    self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
             }
             for prov in &snap.runner.providers {
@@ -1884,13 +1920,14 @@ impl DeskApp {
                     name: p.name.clone(),
                 });
 
-                let af_proj = snap
-                    .af
-                    .as_ref()
-                    .and_then(|af| af.projects.iter().find(|ap| ap.id == p.id || ap.path == p.path));
-                let held = af_proj
-                    .and_then(|ap| ap.hold.as_ref())
-                    .is_some_and(|h| !h.mode.trim().eq_ignore_ascii_case("off") && !h.mode.trim().is_empty());
+                let af_proj = snap.af.as_ref().and_then(|af| {
+                    af.projects
+                        .iter()
+                        .find(|ap| ap.id == p.id || ap.path == p.path)
+                });
+                let held = af_proj.and_then(|ap| ap.hold.as_ref()).is_some_and(|h| {
+                    !h.mode.trim().eq_ignore_ascii_case("off") && !h.mode.trim().is_empty()
+                });
 
                 let mut tasks = Vec::new();
                 let mut working_count = 0usize;
@@ -1909,7 +1946,10 @@ impl DeskApp {
                             .iter()
                             .find(|s| {
                                 s.project_id.as_deref() == Some(p.id.as_str())
-                                    && card.run.as_deref().is_some_and(|r| s.af_run.as_deref() == Some(r))
+                                    && card
+                                        .run
+                                        .as_deref()
+                                        .is_some_and(|r| s.af_run.as_deref() == Some(r))
                             })
                             .map(|s| s.id.clone());
                         tasks.push(ProjectTaskItem {
@@ -1936,7 +1976,10 @@ impl DeskApp {
                         });
                     }
                     for run in &ap.runs {
-                        if tasks.iter().any(|t| t.branch_or_worktree.as_deref() == Some(run.run.as_str())) {
+                        if tasks
+                            .iter()
+                            .any(|t| t.branch_or_worktree.as_deref() == Some(run.run.as_str()))
+                        {
                             continue;
                         }
                         let st = run.card_state.trim().to_ascii_uppercase();
@@ -2013,10 +2056,7 @@ impl DeskApp {
                     .iter()
                     .filter(|item| {
                         item.status == InboxItemStatus::Open
-                            && !matches!(
-                                item.kind.as_str(),
-                                "message" | "automation_result"
-                            )
+                            && !matches!(item.kind.as_str(), "message" | "automation_result")
                             && item.project_id.as_deref() == Some(p.id.as_str())
                     })
                     .count();
@@ -2432,9 +2472,7 @@ impl DeskApp {
 
     fn open_web_ui(&mut self, path_suffix: Option<&str>, cx: &mut Context<Self>) {
         if self.connection_mode.is_remote() {
-            self.server_error = Some(format!(
-                "로컬 브라우저 열기: {REMOTE_LOCAL_ONLY_BADGE}"
-            ));
+            self.server_error = Some(format!("로컬 브라우저 열기: {REMOTE_LOCAL_ONLY_BADGE}"));
             cx.notify();
             return;
         }
@@ -2542,11 +2580,9 @@ impl DeskApp {
             let pane = self.thread_pane.read(cx);
             (pane.controls_ready(), pane.session_status.clone())
         };
-        let show_interrupt = (in_home || in_project)
-            && thread_ready
-            && can_interrupt_session(&thread_status);
-        let show_stop =
-            (in_home || in_project) && thread_ready && can_stop_session(&thread_status);
+        let show_interrupt =
+            (in_home || in_project) && thread_ready && can_interrupt_session(&thread_status);
+        let show_stop = (in_home || in_project) && thread_ready && can_stop_session(&thread_status);
         let (status_glyph, status_label, status_tone) = if self.bots_estop {
             ("⊘", "전체 봇 멈춤", StatusTone::Failed)
         } else if self.server_error.is_some() {
@@ -2607,7 +2643,12 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .child(context_label),
             )
-            .child(status_pill(palette, status_glyph, status_label, status_tone));
+            .child(status_pill(
+                palette,
+                status_glyph,
+                status_label,
+                status_tone,
+            ));
 
         if in_home {
             left = left.child(
@@ -2619,9 +2660,7 @@ impl DeskApp {
                     .text_color(rgb(palette.text_disabled))
                     .child("바로 말하기 · 필요한 프로젝트에 작업 맡기기"),
             );
-        } else if in_project
-            && let Some(branch) = project_branch
-        {
+        } else if in_project && let Some(branch) = project_branch {
             left = left.child(
                 div()
                     .px(px(7.0))
@@ -2976,12 +3015,11 @@ impl DeskApp {
                     }),
             );
 
-        let header_pad_left =
-            if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
-                16.0
-            } else {
-                crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
-            };
+        let header_pad_left = if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
+            16.0
+        } else {
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
+        };
         div()
             .h(px(TOP_HEADER_HEIGHT_PX))
             .w_full()
@@ -3563,7 +3601,9 @@ impl DeskApp {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다."),
+                                .child(
+                                    "새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다.",
+                                ),
                         )
                 } else {
                     let task_len = tasks.len();
@@ -3597,10 +3637,12 @@ impl DeskApp {
                                     run: run_id,
                                 })
                             } else {
-                                task.af_request_id.clone().map(|request_id| AbortTarget::Request {
-                                    project: task.project_id.clone(),
-                                    request_id,
-                                })
+                                task.af_request_id
+                                    .clone()
+                                    .map(|request_id| AbortTarget::Request {
+                                        project: task.project_id.clone(),
+                                        request_id,
+                                    })
                             }
                         } else {
                             None
@@ -3651,9 +3693,7 @@ impl DeskApp {
                             );
                         }
 
-                        if can_abort_row
-                            && let Some(target) = pinned_abort_target
-                        {
+                        if can_abort_row && let Some(target) = pinned_abort_target {
                             trailing = trailing.child(
                                 div()
                                     .id(("project-task-abort-btn", ix))
@@ -3746,7 +3786,11 @@ impl DeskApp {
                                                 .child(task.origin)
                                                 .when_some(task.branch_or_worktree, |d, br| {
                                                     d.child("·").child(
-                                                        div().font_family(crate::theme::MONO_FONT_FAMILY).child(br),
+                                                        div()
+                                                            .font_family(
+                                                                crate::theme::MONO_FONT_FAMILY,
+                                                            )
+                                                            .child(br),
                                                     )
                                                 }),
                                         ),
@@ -3827,8 +3871,16 @@ impl DeskApp {
         let web_sections: &[(&str, &str, &str)] = &[
             ("일반", "앱 기본 환경과 작업 경로", "/settings"),
             ("프로바이더", "AI 모델과 API 키 설정", "/settings/providers"),
-            ("연결 · 채널", "메신저 및 외부 알림 연동", "/settings/connections"),
-            ("개발 환경", "프로바이더별 도구와 권한 설정", "/settings/developer"),
+            (
+                "연결 · 채널",
+                "메신저 및 외부 알림 연동",
+                "/settings/connections",
+            ),
+            (
+                "개발 환경",
+                "프로바이더별 도구와 권한 설정",
+                "/settings/developer",
+            ),
             ("사용량", "세션별 사용량과 한도 확인", "/settings/usage"),
         ];
 
@@ -3975,7 +4027,9 @@ impl DeskApp {
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.surface_elevated))
                             .hover(|s| s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2()))
-                            .active(|s| s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1()))
+                            .active(|s| {
+                                s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
+                            })
                             .border_1()
                             .border_color(rgba(palette.border_strong))
                             .shadow(palette.lift_1())
@@ -4128,7 +4182,11 @@ impl DeskApp {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.text_tertiary))
-                            .child(if diag_open { "접기 ▾" } else { "펼치기 ▸" }),
+                            .child(if diag_open {
+                                "접기 ▾"
+                            } else {
+                                "펼치기 ▸"
+                            }),
                     ),
             );
 
@@ -4251,11 +4309,7 @@ impl DeskApp {
         self.projects.iter().map(|p| p.working_count).sum()
     }
 
-    fn render_status_bar(
-        &self,
-        palette: &'static ThemePalette,
-        confirm_count: usize,
-    ) -> gpui::Div {
+    fn render_status_bar(&self, palette: &'static ThemePalette, confirm_count: usize) -> gpui::Div {
         let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
         let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
@@ -4481,7 +4535,9 @@ impl Render for DeskApp {
         }
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_cloud_context(
-                self.connection_mode.remote_destination().map(str::to_string),
+                self.connection_mode
+                    .remote_destination()
+                    .map(str::to_string),
                 self.surface_state.host_mode.mode,
                 self.surface_state.connection.connected,
                 cx,
@@ -4767,7 +4823,11 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
 
     #[cfg(target_os = "macos")]
     {
-        bindings.push(KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")));
+        bindings.push(KeyBinding::new(
+            "cmd-v",
+            PasteClipboard,
+            Some("TerminalPane"),
+        ));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -5101,7 +5161,14 @@ mod tests {
             "결제 웹훅 정리"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Terminal, Some("agentflow-desk"), None, None, None, 0),
+            resolve_context_label(
+                CenterMode::Terminal,
+                Some("agentflow-desk"),
+                None,
+                None,
+                None,
+                0
+            ),
             "agentflow-desk · 터미널"
         );
     }
@@ -5160,7 +5227,10 @@ mod tests {
     #[test]
     fn normalizes_dynamic_server_session_titles_for_display() {
         assert_eq!(normalize_session_title("Orchestrator"), "홈");
-        assert_eq!(normalize_session_title("PM · agentflow-desk"), "agentflow-desk 대화");
+        assert_eq!(
+            normalize_session_title("PM · agentflow-desk"),
+            "agentflow-desk 대화"
+        );
         assert_eq!(normalize_session_title("PM: mobile"), "mobile 대화");
         assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
         assert_eq!(SIDEBAR_WIDTH_PX, 260.0);

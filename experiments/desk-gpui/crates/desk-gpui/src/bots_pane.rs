@@ -52,81 +52,136 @@ const COMPOSER_LINE_HEIGHT_PX: f32 = 20.0;
 const COMPOSER_PAD_X_PX: f32 = 12.0;
 const COMPOSER_PAD_Y_PX: f32 = 10.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotsInspectorTab {
+    #[default]
+    Overview,
+    Permissions,
+    History,
+}
+
+impl BotsInspectorTab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Permissions, Self::History];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "개요",
+            Self::Permissions => "권한",
+            Self::History => "기록",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotApprovalMode {
     AskEveryTime,
-    AutoReview,
-    DoNotAsk,
+    DraftOnly,
+    AllowListed,
+    AskDangerousOnly,
 }
 
 impl BotApprovalMode {
-    pub const ALL: [Self; 3] = [Self::AskEveryTime, Self::AutoReview, Self::DoNotAsk];
+    pub const ALL: [Self; 4] = [
+        Self::AskEveryTime,
+        Self::DraftOnly,
+        Self::AllowListed,
+        Self::AskDangerousOnly,
+    ];
 
     pub fn from_bot(approval_mode: Option<&str>, autonomy_level: u8) -> Self {
         if let Some(raw) = approval_mode {
             match raw.trim().to_ascii_lowercase().as_str() {
-                "ask_every_time" | "ask" | "manual" | "매번 묻기" | "매번 확인" => {
+                "ask_every_time"
+                | "ask"
+                | "manual"
+                | "매번 묻기"
+                | "매번 확인"
+                | "할 때마다 물어봄" => {
                     return Self::AskEveryTime;
                 }
-                "auto_review" | "review" | "policy" | "자동 검토" | "위험할 때만 확인" => {
-                    return Self::AutoReview;
+                "auto_review"
+                | "draft_only"
+                | "review"
+                | "policy"
+                | "자동 검토"
+                | "위험할 때만 확인"
+                | "초안만 만들고 멈춤" => {
+                    return Self::DraftOnly;
                 }
-                "do_not_ask" | "auto" | "preapproved" | "묻지 않음" | "바로 실행" => {
-                    return Self::DoNotAsk;
+                "allow_listed"
+                | "do_not_ask"
+                | "auto"
+                | "preapproved"
+                | "묻지 않음"
+                | "바로 실행"
+                | "정해 둔 것만 알아서" => {
+                    return Self::AllowListed;
+                }
+                "ask_dangerous_only" | "delegated" | "맡김" | "맡김 — 위험한 것만 물어봄" =>
+                {
+                    return Self::AskDangerousOnly;
                 }
                 _ => {}
             }
         }
         match autonomy_level {
             0 => Self::AskEveryTime,
-            1 => Self::AutoReview,
-            _ => Self::DoNotAsk,
+            1 => Self::DraftOnly,
+            2 => Self::AllowListed,
+            _ => Self::AskDangerousOnly,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AskEveryTime => "매번 확인",
-            Self::AutoReview => "위험할 때만 확인",
-            Self::DoNotAsk => "바로 실행",
+            Self::AskEveryTime => "할 때마다 물어봄",
+            Self::DraftOnly => "초안만 만들고 멈춤",
+            Self::AllowListed => "정해 둔 것만 알아서",
+            Self::AskDangerousOnly => "맡김 — 위험한 것만 물어봄",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AskEveryTime => "물어봄",
+            Self::DraftOnly => "초안까지",
+            Self::AllowListed => "정해 둔 것만",
+            Self::AskDangerousOnly => "맡김",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::AskEveryTime => {
-                "일반 대화와 안전한 조회는 즉시 수행하고, 쓰기·외부 전송은 행동마다 확인을 요청합니다."
-            }
-            Self::AutoReview => {
-                "제안된 실제 도구와 대상을 정책으로 검토해 허용·확인·거부를 결정합니다."
-            }
-            Self::DoNotAsk => {
-                "사전 허용한 행동과 대상만 추가 확인을 생략합니다. 필수 안전 규칙은 그대로 유지됩니다."
-            }
+            Self::AskEveryTime => "바깥에 무언가를 남기는 동작은 전부 먼저 묻습니다.",
+            Self::DraftOnly => "만들어 두기까지 하고, 내보내지는 않습니다.",
+            Self::AllowListed => "허용해 둔 동작은 묻지 않고, 나머지는 묻습니다.",
+            Self::AskDangerousOnly => "돈·삭제·자격 증명만 남기고 알아서 합니다.",
         }
     }
 
     pub fn wire_value(self) -> &'static str {
         match self {
             Self::AskEveryTime => "ask_every_time",
-            Self::AutoReview => "auto_review",
-            Self::DoNotAsk => "do_not_ask",
+            Self::DraftOnly => "auto_review",
+            Self::AllowListed => "do_not_ask",
+            Self::AskDangerousOnly => "do_not_ask",
         }
     }
 
     pub fn autonomy_level(self) -> u8 {
         match self {
             Self::AskEveryTime => 0,
-            Self::AutoReview => 1,
-            Self::DoNotAsk => 2,
+            Self::DraftOnly => 1,
+            Self::AllowListed => 2,
+            Self::AskDangerousOnly => 3,
         }
     }
 
     pub fn tone(self) -> StatusTone {
         match self {
             Self::AskEveryTime => StatusTone::Needs,
-            Self::AutoReview => StatusTone::Running,
-            Self::DoNotAsk => StatusTone::Done,
+            Self::DraftOnly => StatusTone::Running,
+            Self::AllowListed | Self::AskDangerousOnly => StatusTone::Done,
         }
     }
 }
@@ -360,7 +415,12 @@ pub struct WalkthroughStageSummary {
 
 const PIPELINE_STAGES: [(&str, &str, &str, StatusTone); 5] = [
     ("entry", "본체", "봇 기본 지침", StatusTone::Running),
-    ("guard", "안전 규칙", "확인 기준에서 설정", StatusTone::Failed),
+    (
+        "guard",
+        "안전 규칙",
+        "확인 기준에서 설정",
+        StatusTone::Failed,
+    ),
     ("module", "실행", "작업 실행 시 생성", StatusTone::Done),
     ("store", "산출물", "완료 산출물·증거", StatusTone::Sealed),
     ("ui", "페이지", "생성된 결과 페이지", StatusTone::Needs),
@@ -813,9 +873,7 @@ fn strip_empty_inline_backticks(input: &str) -> String {
             while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            if j < bytes.len()
-                && bytes[j] == b'`'
-                && (j + 1 >= bytes.len() || bytes[j + 1] != b'`')
+            if j < bytes.len() && bytes[j] == b'`' && (j + 1 >= bytes.len() || bytes[j + 1] != b'`')
             {
                 i = j + 1;
                 continue;
@@ -957,6 +1015,7 @@ pub struct BotsPane {
     selected_node_id: Option<String>,
     dismissed_confirm_run_ids: Vec<String>,
     inspector_open: bool,
+    inspector_tab: BotsInspectorTab,
     diagnostics_open: bool,
     estop_active: bool,
     busy: bool,
@@ -1008,6 +1067,7 @@ impl BotsPane {
             selected_node_id: None,
             dismissed_confirm_run_ids: Vec::new(),
             inspector_open: false,
+            inspector_tab: BotsInspectorTab::Overview,
             diagnostics_open: false,
             estop_active: false,
             busy: false,
@@ -1250,6 +1310,60 @@ impl BotsPane {
             .map(|bot| display_bot_title(bot).to_string())
     }
 
+    pub fn picker_snapshot(&self) -> Vec<crate::add_bot_modal::PickerBotEntry> {
+        use crate::add_bot_modal::{PickerBotEntry, PickerBotMessageEntry, PickerBotRunEntry};
+        self.bots
+            .iter()
+            .map(|bot| {
+                let runs = self
+                    .runs_by_bot
+                    .get(&bot.bot_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let active_runs = runs
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.state.trim().to_ascii_uppercase().as_str(),
+                            "RUNNING" | "QUEUED" | "WAITING_APPROVAL" | "NEEDS_YOU"
+                        )
+                    })
+                    .take(3)
+                    .map(|r| {
+                        let running = r.state.trim().eq_ignore_ascii_case("RUNNING");
+                        PickerBotRunEntry {
+                            title: r.prompt.clone(),
+                            state_label: if running { "진행 중" } else { "대기" }.to_string(),
+                            running,
+                        }
+                    })
+                    .collect();
+                let last_message = self
+                    .messages_by_bot
+                    .get(&bot.bot_id)
+                    .and_then(|msgs| msgs.last())
+                    .map(|msg| PickerBotMessageEntry {
+                        preview: humanize_bot_summary(&msg.content),
+                        timestamp_label: msg
+                            .created_label
+                            .clone()
+                            .unwrap_or_else(|| "최근 대화".to_string()),
+                    });
+                PickerBotEntry {
+                    bot_id: bot.bot_id.clone(),
+                    name: display_bot_title(bot).to_string(),
+                    role: bot_role_subtitle(bot).to_string(),
+                    origin_template_id: bot.origin_template_id.clone(),
+                    state: bot.state.clone(),
+                    autonomy_level: bot.autonomy_level,
+                    exec_host_id: None,
+                    active_runs,
+                    last_message,
+                }
+            })
+            .collect()
+    }
+
     pub fn set_walkthrough(
         &mut self,
         bot_id: &str,
@@ -1364,8 +1478,8 @@ impl BotsPane {
                 .get(&bot.bot_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let active = !self.estop_active
-                && roster_status_badge(bot, runs).tone == StatusTone::Running;
+            let active =
+                !self.estop_active && roster_status_badge(bot, runs).tone == StatusTone::Running;
             if active {
                 let watcher = self.quiet_watchers.entry(bot.bot_id.clone()).or_default();
                 if !watcher.is_active() {
@@ -1403,9 +1517,7 @@ impl BotsPane {
         let poll_gen = self.liveness_poll_gen;
         let task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(5))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(5)).await;
                 let keep_going = this
                     .update(cx, |pane, cx| pane.on_liveness_poll_tick(poll_gen, cx))
                     .unwrap_or(false);
@@ -2089,7 +2201,10 @@ impl EntityInputHandler for BotsPane {
         if self.search_open && self.search_focused {
             let base = self.search_bounds.unwrap_or(element_bounds);
             let x = self.search_caret_x.unwrap_or_else(|| base.left());
-            return Some(Bounds::new(gpui::point(x, base.top()), size(px(12.0), px(18.0))));
+            return Some(Bounds::new(
+                gpui::point(x, base.top()),
+                size(px(12.0), px(18.0)),
+            ));
         }
         let base = self.composer_bounds.unwrap_or(element_bounds);
         let pos = self.composer_caret_pos.unwrap_or_else(|| {
@@ -2371,13 +2486,17 @@ impl gpui::Element for BotsComposerInputHook {
             |window| {
                 let mut y = bounds.top() + px(COMPOSER_PAD_Y_PX) - prepaint.scroll_y;
                 let origin_x = bounds.left() + px(COMPOSER_PAD_X_PX);
-                if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end {
+                if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end
+                {
                     let mut highlight_y = y;
                     for line in &prepaint.lines {
                         let line_sz = line.size(line_height);
                         let w = line_sz.width.max(px(4.0));
                         window.paint_quad(gpui::fill(
-                            Bounds::new(gpui::point(origin_x, highlight_y), size(w, line_sz.height)),
+                            Bounds::new(
+                                gpui::point(origin_x, highlight_y),
+                                size(w, line_sz.height),
+                            ),
                             selection_highlight_color(self.palette.mode),
                         ));
                         highlight_y += line_sz.height;
@@ -2590,10 +2709,7 @@ impl Render for BotsPane {
             .bg(rgb(palette.bg));
 
         if self.remote_destination.is_some() || self.host_mode != HostMode::Normal {
-            let dest = self
-                .remote_destination
-                .as_deref()
-                .unwrap_or("헤드리스 VM");
+            let dest = self.remote_destination.as_deref().unwrap_or("헤드리스 VM");
             root = root.child(crate::banners::render_vm_runtime_notice(
                 "봇",
                 dest,
@@ -2673,17 +2789,18 @@ impl Render for BotsPane {
                 .map(|b| (b.bot_id.clone(), display_bot_title(b).to_string()))
                 .collect();
 
-            let mut popover = crate::selectable_text::context_menu_container("bots-context-menu", palette)
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.notify();
-                }))
-                .child(crate::selectable_text::context_menu_header(
-                    source_bot_title.clone(),
-                    Some(item_id.clone()),
-                    palette,
-                ))
-                .child(context_menu_section_label("복사", palette));
+            let mut popover =
+                crate::selectable_text::context_menu_container("bots-context-menu", palette)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }))
+                    .child(crate::selectable_text::context_menu_header(
+                        source_bot_title.clone(),
+                        Some(item_id.clone()),
+                        palette,
+                    ))
+                    .child(context_menu_section_label("복사", palette));
 
             if has_selection {
                 let p = pane_entity.clone();
@@ -3023,9 +3140,9 @@ impl BotsPane {
     ) -> gpui::Div {
         let display_title = display_bot_title(bot).to_string();
         let status_text = match liveness {
-            SessionLiveness::QuietProbing | SessionLiveness::Stalled | SessionLiveness::NeedsYou => {
-                liveness.label_ko()
-            }
+            SessionLiveness::QuietProbing
+            | SessionLiveness::Stalled
+            | SessionLiveness::NeedsYou => liveness.label_ko(),
             SessionLiveness::Active | SessionLiveness::Idle | SessionLiveness::Stopped => {
                 roster_status_badge(bot, runs).label
             }
@@ -3033,7 +3150,11 @@ impl BotsPane {
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
         let next_state = if paused { "active" } else { "paused" }.to_string();
-        let toggle_label = if paused { "다시 켜기" } else { "이 봇 멈추기" };
+        let toggle_label = if paused {
+            "다시 켜기"
+        } else {
+            "이 봇 멈추기"
+        };
         let bot_id = bot.bot_id.clone();
         let on_toggle_state = self.callbacks.on_toggle_state.clone();
         let busy = self.busy;
@@ -3654,21 +3775,17 @@ impl BotsPane {
                                 13.0,
                                 Hsla::from(rgb(palette.fg3)),
                             ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(BotsSearchInputHook {
-                                        pane: cx.entity().clone(),
-                                        palette,
-                                        text: raw_query,
-                                        selected: self.search_composer.selected_range(),
-                                        marked: self.search_composer.marked_range(),
-                                        focused: search_focused,
-                                        caret_visible: search_caret_visible,
-                                    }),
-                            )
+                            .child(div().flex_1().min_w_0().overflow_hidden().child(
+                                BotsSearchInputHook {
+                                    pane: cx.entity().clone(),
+                                    palette,
+                                    text: raw_query,
+                                    selected: self.search_composer.selected_range(),
+                                    marked: self.search_composer.marked_range(),
+                                    focused: search_focused,
+                                    caret_visible: search_caret_visible,
+                                },
+                            ))
                             .child(
                                 div()
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
@@ -3773,7 +3890,12 @@ impl BotsPane {
         if runs_len == 0
             && let Some(copy) = pack_copy
         {
-            let mut chips = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
+            let mut chips = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0));
             for (idx, starter) in copy.starters.iter().enumerate() {
                 let is_active_chip = current_text == *starter;
                 let starter_text = *starter;
@@ -3864,7 +3986,34 @@ impl BotsPane {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
                     .child("/ 스킬"),
-            );
+            )
+            .child({
+                let on_open_new_session = self.callbacks.on_open_new_session.clone();
+                div()
+                    .id("bots-open-coding-session-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if disabled {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if !disabled {
+                            on_open_new_session();
+                        }
+                    })
+                    .child("코딩 세션으로")
+            });
 
         if has_text {
             left_hints = left_hints.child(
@@ -3894,8 +4043,12 @@ impl BotsPane {
         }
 
         if self.estop_active || is_bot_estopped(bot) {
-            left_hints =
-                left_hints.child(status_pill(palette, "⊘", "전체 봇 멈춤", StatusTone::Failed));
+            left_hints = left_hints.child(status_pill(
+                palette,
+                "⊘",
+                "전체 봇 멈춤",
+                StatusTone::Failed,
+            ));
         } else if is_bot_archived(bot) {
             left_hints = left_hints.child(status_pill(palette, "▣", "숨김", StatusTone::Refusal));
         } else if is_bot_paused(bot) {
@@ -4031,7 +4184,59 @@ impl BotsPane {
                     .child("닫기"),
             );
 
-        let scroll_body = div()
+        let mut tab_bar = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+
+        for (idx, tab) in BotsInspectorTab::ALL.iter().copied().enumerate() {
+            let active = self.inspector_tab == tab;
+            tab_bar = tab_bar.child(
+                div()
+                    .id(("bots-inspector-tab", idx))
+                    .flex_1()
+                    .py(px(5.0))
+                    .px(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(if active {
+                        rgb(palette.s2)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(if active {
+                        rgba(palette.line2)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .text_center()
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.inspector_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let mut scroll_body = div()
             .id("bots-inspector-scroll")
             .flex_1()
             .min_h_0()
@@ -4040,12 +4245,21 @@ impl BotsPane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .p(px(14.0))
-            .child(self.render_approval_mode_card(bot, palette))
-            .child(render_inspector_summary_card(bot, runs, palette))
-            .child(render_inspector_description_card(bot, pack_copy, palette))
-            .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
-            .child(self.render_diagnostics_card(bot, runs, palette, cx));
+            .p(px(14.0));
+
+        scroll_body = match self.inspector_tab {
+            BotsInspectorTab::Overview => scroll_body
+                .child(render_inspector_summary_card(bot, runs, palette))
+                .child(render_inspector_description_card(bot, pack_copy, palette))
+                .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
+                .child(self.render_diagnostics_card(bot, runs, palette, cx)),
+            BotsInspectorTab::Permissions => scroll_body
+                .child(self.render_approval_mode_card(bot, palette))
+                .child(render_inspector_permissions_summary_card(bot, palette)),
+            BotsInspectorTab::History => {
+                scroll_body.child(render_inspector_history_card(runs, palette))
+            }
+        };
 
         div()
             .h_full()
@@ -4057,6 +4271,7 @@ impl BotsPane {
             .border_color(rgba(palette.line))
             .overflow_hidden()
             .child(top_bar)
+            .child(tab_bar)
             .child(scroll_body)
             .with_animation(
                 "bots-inspector-slide",
@@ -4078,9 +4293,9 @@ impl BotsPane {
 
         let mut seg = div()
             .flex()
-            .items_center()
-            .gap(px(3.0))
-            .p(px(3.0))
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(4.0))
             .rounded(px(8.0))
             .bg(rgb(palette.bg))
             .border_1()
@@ -4093,9 +4308,9 @@ impl BotsPane {
             seg = seg.child(
                 div()
                     .id(("bots-approval-mode", idx))
-                    .flex_1()
-                    .py(px(5.0))
-                    .px(px(4.0))
+                    .w_full()
+                    .py(px(6.0))
+                    .px(px(8.0))
                     .rounded(px(6.0))
                     .bg(if active {
                         rgb(palette.s2)
@@ -4108,8 +4323,11 @@ impl BotsPane {
                     } else {
                         rgba(0x00000000)
                     })
-                    .text_center()
-                    .text_size(px(10.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .text_size(px(11.0))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -4120,7 +4338,6 @@ impl BotsPane {
                     } else {
                         rgb(palette.fg3)
                     })
-                    .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
                         if !busy {
@@ -4131,7 +4348,15 @@ impl BotsPane {
                             );
                         }
                     })
-                    .child(mode.label()),
+                    .child(mode.label())
+                    .when(active, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(palette.tone_hex(mode.tone()))),
+                        )
+                    }),
             );
         }
 
@@ -4155,13 +4380,13 @@ impl BotsPane {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
-                            .child("확인 기준"),
+                            .child("권한 기준"),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(palette.fg4))
-                            .child("모드 3종"),
+                            .child("4단계"),
                     ),
             )
             .child(seg)
@@ -4538,7 +4763,11 @@ impl BotsPane {
                             .text_size(px(11.5))
                             .text_color(rgb(accent))
                             .flex_shrink_0()
-                            .child(if liveness.needs_resync() { "◉" } else { "◐" }),
+                            .child(if liveness.needs_resync() {
+                                "◉"
+                            } else {
+                                "◐"
+                            }),
                     )
                     .child(
                         div()
@@ -4632,6 +4861,7 @@ impl BotsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inspector_open = true;
+                        this.inspector_tab = BotsInspectorTab::Permissions;
                         cx.notify();
                     }))
                     .child("권한 바꾸기"),
@@ -4707,7 +4937,10 @@ fn render_selectable_markdown_blocks(
                     palette.mode,
                 )));
             }
-            MessageBlock::Code { lang, content: code } => {
+            MessageBlock::Code {
+                lang,
+                content: code,
+            } => {
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
@@ -4896,11 +5129,7 @@ fn render_chat_message_bubble(
                         .items_center()
                         .gap(px(8.0))
                         .child(bot_character_avatar(
-                            bot_idx,
-                            bot_hue,
-                            None,
-                            20.0,
-                            palette.s1,
+                            bot_idx, bot_hue, None, 20.0, palette.s1,
                         ))
                         .child(
                             div()
@@ -5171,13 +5400,7 @@ fn render_run_card(
                 .flex()
                 .items_start()
                 .gap(px(9.0))
-                .child(bot_character_avatar(
-                    bot_idx,
-                    bot_hue,
-                    None,
-                    20.0,
-                    card_bg,
-                ))
+                .child(bot_character_avatar(bot_idx, bot_hue, None, 20.0, card_bg))
                 .child(
                     div()
                         .flex_1()
@@ -5250,8 +5473,7 @@ fn render_inspector_summary_card(
     palette: &'static ThemePalette,
 ) -> gpui::Div {
     let state_spec = roster_status_badge(bot, runs);
-    let approval_mode =
-        BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+    let approval_mode = BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
 
     div()
         .flex_shrink_0()
@@ -5308,6 +5530,194 @@ fn render_inspector_summary_card(
             palette,
             true,
         ))
+}
+
+fn render_inspector_permissions_summary_card(
+    bot: &BotListItemView,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let current = BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+    let can_draft_without_ask = current.autonomy_level() >= 1;
+    let can_allowlisted_write = current.autonomy_level() >= 2;
+    let can_delegate = current.autonomy_level() >= 3;
+
+    let items: [(&str, &str, StatusTone); 6] = [
+        ("자료 읽기·검색", "바로 실행", StatusTone::Done),
+        (
+            "파일 초안 작성",
+            if can_draft_without_ask {
+                "바로 실행"
+            } else {
+                "먼저 물어봄"
+            },
+            if can_draft_without_ask {
+                StatusTone::Done
+            } else {
+                StatusTone::Needs
+            },
+        ),
+        (
+            "허용된 외부 기록",
+            if can_allowlisted_write {
+                "바로 실행"
+            } else {
+                "먼저 물어봄"
+            },
+            if can_allowlisted_write {
+                StatusTone::Done
+            } else {
+                StatusTone::Needs
+            },
+        ),
+        (
+            "코딩 세션 위임",
+            if can_delegate {
+                "바로 실행"
+            } else {
+                "먼저 물어봄"
+            },
+            if can_delegate {
+                StatusTone::Done
+            } else {
+                StatusTone::Needs
+            },
+        ),
+        ("결제·삭제 실행", "항상 물어봄", StatusTone::Needs),
+        ("자격 증명 평문 접근", "차단", StatusTone::Refusal),
+    ];
+
+    let mut card = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("허용·묻기 목록"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg4))
+                        .child("6개 항목"),
+                ),
+        );
+
+    for (idx, (label, status, tone)) in items.into_iter().enumerate() {
+        card = card.child(render_inspector_kv_row(
+            label,
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.tone_hex(tone)))
+                .child(status)
+                .into_any_element(),
+            palette,
+            idx > 0,
+        ));
+    }
+
+    card
+}
+
+fn render_inspector_history_card(
+    runs: &[BotRunItemView],
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let mut card = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("최근 기록"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg4))
+                        .child(format!("{}건", runs.len())),
+                ),
+        );
+
+    if runs.is_empty() {
+        return card.child(
+            div()
+                .py(px(8.0))
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg4))
+                .child("아직 실행 기록이 없습니다."),
+        );
+    }
+
+    for (idx, run) in runs.iter().take(12).enumerate() {
+        let badge = badge_for_run_state(&run.state);
+        card = card.child(
+            div()
+                .when(idx > 0, |d| {
+                    d.pt(px(8.0)).border_t_1().border_color(rgba(palette.line))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(run.prompt.clone()),
+                        )
+                        .child(status_badge(palette, badge)),
+                )
+                .when_some(run.summary.as_ref(), |d, summary| {
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(humanize_bot_summary(summary)),
+                    )
+                }),
+        );
+    }
+
+    card
 }
 
 fn render_inspector_kv_row(
@@ -5854,11 +6264,11 @@ mod tests {
 
     #[test]
     fn inspector_autonomy_labels_tier_and_safety_banner_match_spec() {
-        assert_eq!(autonomy_mode_label(0), "매번 확인");
-        assert_eq!(autonomy_mode_label(1), "위험할 때만 확인");
-        assert_eq!(autonomy_mode_label(2), "바로 실행");
-        assert_eq!(autonomy_mode_label(3), "바로 실행");
-        assert_eq!(autonomy_mode_label(9), "바로 실행");
+        assert_eq!(autonomy_mode_label(0), "할 때마다 물어봄");
+        assert_eq!(autonomy_mode_label(1), "초안만 만들고 멈춤");
+        assert_eq!(autonomy_mode_label(2), "정해 둔 것만 알아서");
+        assert_eq!(autonomy_mode_label(3), "맡김 — 위험한 것만 물어봄");
+        assert_eq!(autonomy_mode_label(9), "맡김 — 위험한 것만 물어봄");
 
         assert_eq!(autonomy_tone(0), StatusTone::Needs);
         assert_eq!(autonomy_tone(1), StatusTone::Running);
@@ -5867,15 +6277,19 @@ mod tests {
 
         assert_eq!(
             BotApprovalMode::from_bot(Some("auto_review"), 0),
-            BotApprovalMode::AutoReview
+            BotApprovalMode::DraftOnly
         );
         assert_eq!(
             BotApprovalMode::from_bot(Some("do_not_ask"), 0),
-            BotApprovalMode::DoNotAsk
+            BotApprovalMode::AllowListed
         );
         assert_eq!(
             BotApprovalMode::from_bot(Some("ask_every_time"), 2),
             BotApprovalMode::AskEveryTime
+        );
+        assert_eq!(
+            BotsInspectorTab::ALL.map(|t| t.label()),
+            ["개요", "권한", "기록"]
         );
 
         assert_eq!(format_exec_tier(0), "tier-0");
@@ -5892,6 +6306,10 @@ mod tests {
         assert!(shows_safety_banner(&bot));
         bot.autonomy_level = 1;
         assert!(!shows_safety_banner(&bot));
+        assert_eq!(BotApprovalMode::AskEveryTime.short_label(), "물어봄");
+        assert_eq!(BotApprovalMode::DraftOnly.short_label(), "초안까지");
+        assert_eq!(BotApprovalMode::AllowListed.short_label(), "정해 둔 것만");
+        assert_eq!(BotApprovalMode::AskDangerousOnly.short_label(), "맡김");
     }
 
     #[test]
@@ -6105,7 +6523,9 @@ mod tests {
             "실제 코딩은 로 위임하고, 영수증으로 완료를 확인합니다"
         );
         assert_eq!(
-            humanize_bot_summary("실제 코딩은 ` `로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"),
+            humanize_bot_summary(
+                "실제 코딩은 ` `로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"
+            ),
             "실제 코딩은 로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"
         );
         let framed_routine = desk_protocol::frame_firing("매일 오전 9시에 PR 현황 요약해 주세요.");
