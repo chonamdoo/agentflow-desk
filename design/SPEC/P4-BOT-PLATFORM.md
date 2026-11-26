@@ -1,6 +1,6 @@
 # AgentFlow Bot Platform — Phase 4 규범 명세 (`P4-BOT-PLATFORM`)
 
-- **상태:** Wave 0.2 정본 (`2026-11-25`). 인터페이스의 유일한 정본은 `CONTRACTS.md`(특히 `§2.1`, `§7.1`, `§9`, `§10`, `§20.2`, `§26`)이며, 본 문서와 `CONTRACTS.md`가 다르면 `CONTRACTS.md`가 우선한다.
+- **상태:** Wave 0.2 정본 (`2026-11-25`) · `ADR-0005` `DC1`–`DC3` 반영 (`2026-11-27`). 인터페이스의 유일한 정본은 `CONTRACTS.md`(특히 `§2.1`, `§7.1`, `§9`, `§10`, `§20.2`, `§25.1`, `§26`)이며, 본 문서와 `CONTRACTS.md`가 다르면 `CONTRACTS.md`가 우선한다.
 - **경로 표기:** 모든 Desk 소스 경로는 모노레포 `app/` 기준 상대 경로(`apps/server/...`, `apps/desktop/...`, `apps/web/...`, `packages/contracts/...`, `scripts/...`)로 통일한다. 호스트 상태 디렉터리는 `CONTRACTS.md` §20.1과 동일한 `<home>`으로 통일한다(서버 DB = `<home>/desk.db`, 투영 DB = `<home>/projection.db`).
 - **범위:** AgentFlow Desk + Core(`af`) + Mobile 위에서 동작하는 범용 자율 봇 운영 플랫폼(비코딩 일상·비즈니스·미디어·운영 작업 + 코딩 Outer-Loop 위임).
 - **라이선스 원칙:** 외부 공개 프로젝트의 코드·식별자·문구는 가져오지 않으며, 독립 설계 패턴만 반영한다.
@@ -60,10 +60,12 @@
 - **Provenance 규칙:** `owner`(UI 직접 편집 → `active`), `bot_proposed`(`taint=0` → `pending`, `taint=1` → `quarantined` + `source_ref` 필수; `CHECK (NOT (provenance='bot_proposed' AND status='active'))`), `verified`(owner가 `body_sha256` 결속 승인 → `active`, 90일 TTL).
 - **결정적 주입 팩:** `status='active' AND provenance IN ('owner','verified')`를 `pinned DESC, (provenance='owner') DESC, priority DESC, updated_at DESC, note_id ASC`로 정렬해 UTF-8 `6,144 B` / `24`건 상한 안에 통째로 포함(중간 절단 금지)하고 `memory_pack_sha256`을 스텝에 기록한다.
 - **Skills 분리:** 절차·스크립트는 Git 저장소의 `40`-hex `git_commit` + `tree_sha256`으로 `pinned_by='owner'` 고정하며 로드 시 트리 해시 불일치를 fail-closed 거부한다.
+- **다중 프로젝트 봇·스킬 핀 및 호스트 읽기 전용 도구 (`ADR-0005` `DC3`):** 봇과 기본 스킬 핀은 여러 프로젝트에서 재사용하며 `bots`와 `bot_skills`에 `project_id`를 추가하지 않는다. 요청 대상 프로젝트는 호출별로 해석한다. 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공하며, `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 밖의 절대경로·`..`·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고 읽은 내용은 출처 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립 권한 3축이며, 카탈로그나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
 
 ### 1.4 순수 정책 엔진(`decide`), 직교 Guard & 승인 CAS (`F-13`, `F-14`, `F-15`)
 - **닫힌 `ActionClass` 12종:** `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`.
 - **레벨 행렬 (`L0`–`L3`) 및 직교 Guard:** `financial`과 `destructive`는 DB CHECK와 `policy-engine` 양쪽에서 `daily_allowance` 설정이 금지되며 레벨과 무관하게 항상 `ask` 또는 `deny`다. 최종 판정은 `mostRestrictive(levelMatrix, guard, chainCeiling, taintRule, estop)`(`deny > ask > allow`)다.
+- **L0 행동 단위 게이팅 및 승인 재개 (`ADR-0005` `DC2`):** L0는 모델 호출 전체를 선차단하지 않는다. 활성 봇의 일반 대화와 허용된 읽기(`read_local`, `read_remote_verified`)는 즉시 수행하며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책(`decide()`)을 적용한다(L0의 `read_remote`·`draft_local` 및 부작용 행동은 확인 요청). 행동 확인은 해당 행동만 `WAITING_APPROVAL`에 두며(확인 대기 중 독립 대화 턴 허용, 대기 중 run의 새 스텝 실행 금지), 1회용 SQLite 트랜잭션 CAS 소비(`bot_approvals`) 후 실제 실행을 재개한다. 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처/taint 제약은 턴과 도구 양쪽에 적용하고, 팩 설치 불변식(`L0`, 미바인딩, 활성 기능 0, 루틴 일시정지, `scriptsInert: true`, 내장 검증 스킬 한정 자동 핀, 스타터 자동 제출 금지)은 보존한다.
 - **엄격한 스키마 경계 (`F-14`, `F-15`):** `authority_ceiling BETWEEN 0 AND 3`, `policy_epoch >= 1`, `taint IN (0, 1)`, `bots(bot_id)` FK를 Zod와 SQLite DDL 양쪽에서 동일하게 강제한다. `ActionTicketSchema`는 `policyEpoch >= 1`과 고정 64자 소문자 hex MAC 규칙으로 `P4-1`·`P4-8`·`ChannelGateway`를 단일화한다.
 - **테스트 장애점 격리 (`F-13`):** `PolicyFaults`, `disableTaintPropagation`, `guardDisabledForTest`, `disableRouteFenceForTest`, `disableSecretSwapForTest`, `allowSelfReportDoneForTest`, `humanOverride`는 프로덕션 공개 옵션에서 제거하고 `VITEST` 전용 헬퍼로만 격리한다.
 
@@ -71,7 +73,8 @@
 
 ## 2. 비코딩 Bot Runtime, Receipts 및 Outer-Loop `af` 위임 (`P4-2`, `P4-6`)
 
-### 2.1 정본 Run FSM, 영수증 FSM & `deliverable.sealed` (`F-01`, `M-03`, `M-06`, `F-14`)
+### 2.1 정본 Run FSM, 영수증 FSM & `deliverable.sealed` (`F-01`, `M-03`, `M-06`, `F-14`, `ADR-0005` `DC1`)
+- **지속 대화 메시지와 공식 산출물 분리 (`ADR-0005` `DC1`):** `<home>/agentflow.db`(레거시 계약 명칭 `desk.db`) 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있으며 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서 및 프롬프트 기반 `research_report` 자동 봉인 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 - **도메인 분리:** `bot_runs.domain`은 `('research','browser_ops','studio','inbox','calendar','finance','crm','hardware','custom')`만 허용하며 `coding`을 금지한다.
 - **해시 체인 이벤트 로그:** `bot_run_events`는 `<home>/desk.db` 전용 `bot.*`/`deliverable.*` 이름 공간의 append-only 체인(`GENESIS_EVENT_SHA256 = "0".repeat(64)`, `sha256 = SHA-256(UTF-8(JSON.stringify([prevSha256, type, payloadJson, at])))`, `payload_json <= 8192 B`)이며 런타임 내부에서만 기록한다(가변 `eventLog` 필드는 비공개, 읽기 전용 조회자만 노출, `F-14`).
 - **정본 `bot_runs.state` 전이표 (`ALLOWED_RUN_TRANSITIONS`):**

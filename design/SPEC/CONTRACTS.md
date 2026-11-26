@@ -933,6 +933,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 | `schedule`, `external` | (M7) 예약, 이슈·Slack | 안 된다 |
 
 - "사용자 턴인가"의 검사(`M2.md` C16, `M3.md` C21)는 **이 값 하나만** 본다. 다른 경로로 역할 세션에 입력을 넣는 코드를 두지 않는다(lint).
+- **홈 직접 사용자 전달 경로 (`ADR-0005` `DC4`).** 홈에서 사용자가 특정 프로젝트에 직접 맡긴 원문은, 서버가 대상 프로젝트와 요청 ID를 결속한 경우 해당 프로젝트 화면의 직접 사용자 메시지와 같은 `wakeRole` 경로(`provenance: user`)로 전달하며 원래 대화 위치를 보존한다. 기존 `message_pm`의 `noSpawn`, 공유 턴 상한 3, 취소된 origin 보호, 비사용자 출처 제한(`ledger`/`schedule`/`external`)은 유지한다.
 - 중복 제거의 열쇠는 `(project, origin, card_state)`다(같은 전이로 두 번 깨우지 않는다).
 - 구독 목록, 필터, 라우팅 같은 일반 기계는 만들지 않는다(M7, DESIGN §0.8).
 
@@ -1000,6 +1001,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
 - 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `apps/server/src/db/client.ts` Drizzle 관리)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
+- **지속 대화 저장 경계 (`ADR-0005` `DC1`).** `<home>/agentflow.db` 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있다. 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 
 ## 21. 등급 C·D의 계약 (M4)
 
@@ -1081,6 +1083,7 @@ gates:
 | 다르다 | 그 밖(시작, 진행, 재개, 병합 …) | 78(`state_root_mismatch`). 두 경로와 고치는 법(환경을 맞추거나 `af project add --rebind`)을 낸다 |
 
   그래서 한 저장소를 두 상태 뿌리가 동시에 다루는 일이 없고, 터미널과 앱이 서로의 전체 보류를 못 보는 일이 없다. run의 범위와 verify 디렉터리는 M0부터 run에 고정돼 있다(§4.2).
+- **다중 프로젝트 봇·스킬 핀 및 호스트 카탈로그 경계 (`ADR-0005` `DC3`).** 기계 층의 봇과 기본 스킬 핀은 여러 프로젝트에서 재사용하며 요청 대상은 호출별로 해석한다(`bots`와 `bot_skills`에 `project_id`를 추가하지 않는다). 호스트는 인증된 대화에 최소 등록 카탈로그를 제공하고 별도의 열람권 범위에서 상태·파일을 읽어 주며, 카탈로그는 설치 capability, 파일 열람권, 코딩 위임권(`af_delegate`)을 부여하지 않는다.
 
 ### 25.2 대상 지정 — CLI는 현재 디렉터리가 기본이다
 
@@ -1137,10 +1140,14 @@ gates:
 - **샌드박스·저장소 비접촉 경계.** Desk 봇 런타임과 봇 샌드박스(Tier 1/2)는 `.agent-flow/`에 쓰기 파일 디스크립터를 열지 않으며, `af`가 관리하는 저장소 작업 트리를 봇 워크스페이스(`<home>/bots/<bot_id>/workspace`)에 쓰기 가능으로 마운트하지 않는다. 봇 샌드박스 안에서는 `af`/`afx` 실행 파일 호출을 금지한다.
 - **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events.type`은 `<home>/desk.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며 `af` 원장 `run.*`과 섞이지 않는다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
 - **비교차 투영 금지.** `deliverable.sealed` / `SEALED` 및 `bot_runs.state = 'DONE'`은 비코딩 Desk 도메인 전용 영수증이며, 결코 `af` 게이트 입력·`af` 원장 레코드·코딩 카드의 `DONE`/`READY_TO_MERGE`로 투영될 수 없다.
+- **지속 대화 메시지·L0 행동 단위 게이팅·다중 프로젝트 봇 경계 (`ADR-0005` `DC1`–`DC3`).**
+  - **대화 vs 산출물(`DC1`):** 평문 응답은 `<home>/agentflow.db`의 지속 대화 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 기존 세션 기록은 참조로 재사용하고 코딩 상태·승인 답·완료의 사본을 두지 않는다.
+  - **L0 행동 단위 게이팅(`DC2`):** L0는 모델 호출 전체를 차단하지 않는다. 활성 봇의 일반 대화와 허용된 읽기는 가능하며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책을 적용한다. 팩 설치 불변식(`L0`, 미바인딩, 활성 기능 0, 루틴 일시정지, `scriptsInert: true`, 내장 검증 스킬 한정 자동 핀, 스타터 자동 제출 금지)은 보존한다.
+  - **다중 프로젝트 봇·스킬(`DC3`):** 봇과 기본 스킬 핀은 여러 프로젝트에서 재사용하고 요청 대상은 호출별로 해석한다(`bots`와 `bot_skills`에 `project_id`를 추가하지 않는다). 호스트는 인증된 대화에 최소 등록 카탈로그를 제공하고 별도의 열람권 범위에서 상태·파일을 읽어 주며, 카탈로그는 설치 capability, 파일 열람권, 위임권을 부여하지 않는다.
 
 ### 26.2 Outer-Loop 코딩 위임과 승인 CAS (`M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`)
 
-- **닫힌 `ActionClass` 집합과 강제 부작용·상태 가드(`M-06`).** 닫힌 `ActionClass` 12종은 `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`다. `bot_run_steps`에서 `kind = 'af_delegate'` 또는 부작용 8종(`write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`)은 호출자 입력과 무관하게 `side_effect = 1`을 강제한다. `startStep`은 `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 `WAITING_APPROVAL`·`WAITING_HUMAN_WALL`·`WAITING_DELEGATION`·`NEEDS_YOU` 및 종결 상태에서는 거부한다.
+- **닫힌 `ActionClass` 집합과 강제 부작용·상태 가드(`M-06`, `ADR-0005` `DC2`).** 닫힌 `ActionClass` 12종은 `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`다. L0는 모델 호출 전체를 선차단하지 않으며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책(`decide()`)을 적용한다. 행동 확인은 해당 행동을 `WAITING_APPROVAL`에 두고 단일 SQLite 트랜잭션에서 1회 CAS 소비(`bot_approvals`) 후 실제 실행을 재개한다(대기 중에도 독립 대화 턴은 허용하되 대기 중인 run의 새 스텝은 금지). `bot_run_steps`에서 `kind = 'af_delegate'` 또는 부작용 8종(`write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`)은 호출자 입력과 무관하게 `side_effect = 1`을 강제한다. `startStep`은 `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 `WAITING_APPROVAL`·`WAITING_HUMAN_WALL`·`WAITING_DELEGATION`·`NEEDS_YOU` 및 종결 상태에서는 거부한다.
 - **위임 제출 경로·`origin` 분리·멱등성·원문 승인 결속(`M-04`, `M-08`).** 위임 승인 `payloadSha256`은 UTF-8 문자열 3-튜플 `JSON.stringify([repoId, rawTask, rawAcceptance])`의 무손실 SHA-256으로 계산한다(정규화 해시는 반복 실패 탐지 전용; `--composition`/`--model`/`--effort`/`--managed` 옵션이 추가되어도 3-튜플 승인 해시는 변경하지 않는다). `bot_approvals`의 `af_delegate` 승인 소비는 반드시 현재 위임의 `run_id === req.runId`(및 저장된 `action_id`가 있을 때 `action_id === req.stepId`)에 결속 검증한 뒤 수행한다. 위임 제출은 `apps/server/src/af/invoke.ts`를 통해 `cwd = <repoPath>`에서 기존 `af start --composition <name> [--provider claude|codex] [--model worker=<model>] [--effort worker=<level>] [--managed] --request-id <uuid> --origin bot:<stepId> <task>` 경로(미지정 시 기본 `--composition core-stage1@1`, `--provider`는 `claude | codex` 한정(ADR-0002 C-2), `--effort worker=...`는 `--model worker=...` 동반 필수, `orchestrate@1`·`--model worker=...`는 `--managed` 필수, §1 `origin` 규칙 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`, §3.4 멱등성·§15.2 제어 원장·§16.7 동시 실행 상한·§25.2 대상 지정 적용)로만 호출한다. `stepId`는 모든 봇과 봇 run에 걸쳐 **전역 고유**(UUID/ULID 등 `^[A-Za-z0-9_-]{1,64}$`, `<= 64`자)여야 하므로 같은 봇의 다른 위임이나 `estop` 이후 새 위임이 §3.4 4단계 `conflict_state`에 걸리지 않는다. `--request-id`는 `@codeden/contracts/bots`에 정의한 고정 네임스페이스 상수(`AF_DELEGATION_REQUEST_ID_NAMESPACE`)와 UTF-8 `botRunId + ":" + stepId`로 생성한 결정적 RFC 9562 UUIDv5(36자 소문자 `8-4-4-4-12`)를 `<home>/desk.db`에 먼저 영속한 뒤 직후 `desk_flags.estop`을 재확인한다. 생성된 코딩 run은 §8 `card_state`에 `bot:<stepId>` origin 카드로 투영되며, 인간 승인·병합은 기존 `af-board/1` `actions[].argv` 경로(§7.2, §19)만 사용한다.
 - **위임 완료 검증과 정본 `AfRunReceipt`(`M-01`, `M-02`, `F-07`).** `af_delegate` 스텝의 `DONE_VERIFIED` 및 `type = 'af_run'` 산출물 봉인은 캐시가 아닌 새 `af` CLI 읽기(`invoke.ts` 경유)에서 다음 세 조건을 모두 확인할 때만 허용한다:
   1. §3.7·§19·§25.2의 `af status --project <repoId> --board --run <afRunId>`와 `af status --project <repoId> --run <afRunId> --summary`를 호출해 반환된 최상위 `project.id`(§19)가 `record.repoId`와 일치하고, `runs[0].run === record.afRunId`, `runs[0].desired === "done"`이며, `.summary.sha`(40자 소문자 hex `headCommitSha`)와 `.summary.verify` 배열이 존재함을 확인한다.
@@ -1156,13 +1163,13 @@ gates:
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
-- **코딩 `af` 비침범(`M-07`).** Desk 봇 `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 봇 도메인(봇 턴, 루틴 디스패치, 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)만 즉시 정지**(`WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
+- **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk 봇 `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 봇 도메인(봇 턴, 루틴 디스패치, 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)만 즉시 정지**(`WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
 - **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
 - **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/abort_model.py`·`gates_model.py`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
 
 ### 26.4 서버 DB(`<home>/agentflow.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`, `C-1`)
 
-- **단일 Drizzle 스키마와 트랜잭션(`F-04`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·룸·메모리·위임·트리거·티켓)은 `apps/server/src/db/schema.ts`와 Drizzle 마이그레이션으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터).
+- **단일 Drizzle 스키마와 트랜잭션(`F-04`, `ADR-0005` `DC1`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·지속 대화·룸·메모리·위임·트리거·티켓)은 `apps/server/src/db/schema.ts`와 Drizzle 마이그레이션으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터). 지속 대화 식별자·메시지·재전송 방지 키·원본 작업 참조는 이 단일 스키마에 보존하고 기존 세션 기록은 참조로 재사용하되, 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 - **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/agentflow.db`(레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기·백업 복원 호환 유지) 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
 - **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
   1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
@@ -1175,6 +1182,7 @@ gates:
 
 - **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
 - **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다.
+- **호스트 읽기 전용 프로젝트 발견 도구 경계(`ADR-0005` `DC3`).** 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공할 수 있다. `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 내부만 허용하며 절대경로·상위 디렉터리 탈출(`..`)·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고, 읽은 파일 내용은 출처가 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립된 권한이며, 카탈로그 조회나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
 
@@ -1191,6 +1199,16 @@ gates:
 ---
 
 ## 변경 기록
+
+### 2026-11-27, 설계 변경 (`ADR-0005` `DC1`–`DC5`: 단일 제품 IA·지속 대화·L0 행동 단위 승인·다중 프로젝트 봇/스킬·홈 직접 전달·표시 언어 경계)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§20.2`·`§26.1`·`§26.4`와 `P4-BOT-PLATFORM.md` §2.1에 지속 대화 식별자·메시지·재전송 방지 키·원본 작업 참조의 `<home>/agentflow.db` 단일 Drizzle 보존과 평문 응답의 메시지 종결(`bot_run`·산출물 행·`deliverable.sealed`·`required = 0` 가짜 보고서 금지, 코딩 상태 사본 금지)을 명시했다(`DC1`) | 채팅 입력마다 단발 `bot_run`과 가짜 `research_report` 봉인이 생성되는 구조 결함을 닫고 지속 대화와 공식 산출물 경계를 고정하기 위함(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md` §5.1) | Desk `packages/contracts`, `apps/server/src/db/`, `apps/server/src/bots/runtime/`, `P0` |
+| 2 | `§26.1`–`§26.3`, `P4-BOT-PLATFORM.md` §1.4, `ADR-0004` §2.1·§2.3에 L0의 모델 호출 일괄 선차단 폐기와 제안 도구별 닫힌 `ActionClass`·`decide()` 적용, `WAITING_APPROVAL` 1회 CAS 소비 후 실행 재개, `estop`·일시정지·`policy_epoch`·출처 제약의 턴·도구 양쪽 적용 및 팩 설치 불변식 보존을 명시했다(`DC2`) | L0 기본 팩이 인사에도 막히고 승인 후 실행이 재개되지 않는 결함을 해소하면서 팩 설치 fail-closed 불변식과 단일 코어 경계를 유지하기 위함(`abort_model.py`·`gates_model.py` 변경 0, 반례 0) | Desk `apps/server/src/bots/{runtime,policy}/`, `apps/server/src/routes/bots.ts`, `P0` |
+| 3 | `§25.1`·`§26.1`·`§26.5`와 `P4-BOT-PLATFORM.md` §1.3에 봇·기본 스킬 핀의 다중 프로젝트 재사용(`bots`·`bot_skills` `project_id` 미추가), 호출별 대상 해석, 호스트 읽기 전용 발견 도구(`list_registered_projects`·`inspect_project_status`·`read_project_file`) 및 목록 조회·파일 열람·코딩 위임 3축 권한 분리를 명시했다(`DC3`) | 봇·스킬 화면의 전역/프로젝트 범위 선택을 제거하고 등록 프로젝트 변경을 재시작·스킬 복제 없이 안전하게 반영하기 위함 | Desk `apps/server/src/bots/`, `apps/server/src/services/projects/`, `P0` |
+| 4 | `§18.4`와 `M3.md` C21에 홈에서 사용자가 특정 프로젝트에 직접 맡긴 원문의 `wakeRole`(`provenance: user`, 원래 홈 대화 위치 보존) 경로를 추가하고, 기존 `message_pm` `noSpawn`·공유 턴 상한 3·취소 origin 보호를 유지하며 C21 노출 도구를 실제 4종(`get_all_status`, `message_pm`, `list_bots`, `dispatch_bot`)으로 정합했다(`DC4`) | 홈 제자리 응답과 꺼진 PM 직접 기동 권한을 사용자 원문 경로에만 부여하고 `M3.md` 도구 명세를 현행 적합성 시험(`tools-list.test.ts`)과 일치시키기 위함 | Desk `apps/server/src/services/orchestration/`, `apps/server/src/mcp/tools/orchestrator/`, `P0`·`P1` |
+| 5 | `ADR-0003` 원칙 2·5와 `ADR-0004` §2.1에 기본 화면의 평문 한국어 행동·대상·영향 표시, 프로토콜 식별자·해시·원문 영수증의 `진단` 서랍·기술 원문 격리, `PR`·`CI`·`Diff`·`머지` 및 고정 탭명 `작업 · PR` 유지, 저장 `SOUL`·팩 해시·`policy_epoch` 불변을 반영했다(`DC5`) | 기본 UI와 서버 요약에서 `af`·`run.done`·`L0–L3`·`no_git_sha` 등 내부 코어 용어 노출을 차단하면서 진단 근거와 플랫폼 공통 라벨 정합을 유지하기 위함 | Desk `apps/web`, `apps/server`, `mobile/android`, `mobile/ios`, `P0`·`P1` |
 
 ### 2026-11-26, 설계 변경 (원격 HTTPS API 키 프로바이더·`http-media`·비동기 미디어 실행 경계 소유자 승인 #1–#5)
 
