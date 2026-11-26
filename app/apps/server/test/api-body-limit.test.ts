@@ -10,6 +10,7 @@ import {
   AUTOMATION_IMPORT_BODY_LIMIT_BYTES,
   DEFAULT_API_BODY_LIMIT_BYTES,
   FILE_WRITE_BODY_LIMIT_BYTES,
+  QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES,
   resolveApiBodyLimit,
 } from "../src/routes/body-limit";
 import type { Exec } from "../src/services/exec";
@@ -68,6 +69,12 @@ describe("API body limit middleware", () => {
     expect(resolveApiBodyLimit("POST", "/api/orchestration/projects/p-1/pm/messages")).toBe(
       ATTACHMENT_API_BODY_LIMIT_BYTES,
     );
+    expect(
+      resolveApiBodyLimit("PUT", "/api/qa-node/jobs/req-1/android/1/artifacts/summary.json"),
+    ).toBe(QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES);
+    expect(
+      resolveApiBodyLimit("PUT", "/qa-node/jobs/req-1/android/1/artifacts/screenshot.png"),
+    ).toBe(QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES);
   });
 
   describe("HTTP integration", () => {
@@ -196,6 +203,32 @@ describe("API body limit middleware", () => {
         body: largeAgentConfigDiff,
       });
       expect(agentConfigRes.status).not.toBe(413);
+
+      const qaArtifactRes = await fetch(
+        `${server.url}/api/qa-node/jobs/req-1/android/1/artifacts/screenshot.png`,
+        {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            "content-type": "application/octet-stream",
+          },
+          body: new Uint8Array(DEFAULT_API_BODY_LIMIT_BYTES + 16_384),
+        },
+      );
+      expect(qaArtifactRes.status).not.toBe(413);
+
+      const oversizedQaArtifactRes = await fetch(
+        `${server.url}/api/qa-node/jobs/req-1/android/1/artifacts/too-big.png`,
+        {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            "content-type": "application/octet-stream",
+          },
+          body: new Uint8Array(QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES + 1024),
+        },
+      );
+      expect(oversizedQaArtifactRes.status).toBe(413);
     });
   });
 });

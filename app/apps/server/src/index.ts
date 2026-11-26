@@ -132,6 +132,18 @@ export {
 export { PasswordRuleError, RemoteAccessStore } from "./network/store";
 export { ensureHome, type HomePaths, homePaths, resolveHome } from "./paths";
 export {
+  DEFAULT_QA_LEASE_SWEEP_INTERVAL_MS,
+  DEFAULT_QA_LEASE_TTL_MS,
+  type QaLeaseSweepResult,
+  QaNodeLeaseManager,
+  type QaNodeLeaseManagerOptions,
+  type QaNodeLeaseTargetInput,
+  type QaNodeRecord,
+  type QaNodeReportInput,
+  type QaNodeStartedResponse,
+  type QaNodeUploadArtifactInput,
+} from "./qa";
+export {
   type BotEventStoreSink,
   BotRealtimeBroadcaster,
   type BotRealtimeBroadcasterOptions,

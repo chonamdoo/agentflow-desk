@@ -23,7 +23,13 @@ import type { SshAttachManager } from "./network/ssh-attach";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
 import type { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
-import type { QaP0Executor, QaP0LocalRunner, QaService, QaSuiteCatalog } from "./qa";
+import type {
+  QaNodeLeaseManager,
+  QaP0Executor,
+  QaP0LocalRunner,
+  QaService,
+  QaSuiteCatalog,
+} from "./qa";
 import type { createApi } from "./routes/api";
 import type { RunnerClient } from "./runner/client";
 import type { RunnerHub } from "./runner/hub";
@@ -173,6 +179,7 @@ export interface StartServerOptions {
     executor?: QaP0Executor;
     catalog?: QaSuiteCatalog;
     appQaSha?: string;
+    leaseTtlMs?: number;
   };
   host?: {
     modeFile?: string;
@@ -215,6 +222,7 @@ export interface RunningServer {
   projector?: Projector;
   qaService?: QaService;
   qaRunner?: QaP0LocalRunner;
+  qaNodeLease?: QaNodeLeaseManager;
   broadcastResync?: (
     reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
   ) => void;

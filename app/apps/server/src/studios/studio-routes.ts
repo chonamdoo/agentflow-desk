@@ -144,6 +144,22 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.use("*", async (c, next) => {
     const method = c.req.method.toUpperCase();
     const session = resolveMobileSession(c);
+    if (
+      session &&
+      session.scope !== "mobile:standard" &&
+      session.scope !== "mobile:readonly" &&
+      session.scope !== "desktop:attach"
+    ) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "Session scope is not permitted on studio routes.",
+          },
+        },
+        403,
+      );
+    }
     if (session && isHostAdminBackupPath(c.req.path)) {
       return c.json(
         {
@@ -262,7 +278,10 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     const input = parseStrict(BotCommandRequestSchema, raw);
     assertNoStudioPlaintextSecrets(input);
     const session = resolveMobileSession(c);
-    const readOnly = session?.scope === "mobile:readonly";
+    const readOnly =
+      session !== undefined &&
+      session.scope !== "mobile:standard" &&
+      session.scope !== "desktop:attach";
     const verifiedActor = resolveActor(c);
     const result = dispatchBotCommand(
       { store: deps.store, recipes, readOnly, verifiedActor },
