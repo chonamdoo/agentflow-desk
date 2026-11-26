@@ -367,11 +367,11 @@ const AUTONOMY_MODE_MAP: Record<0 | 1 | 2 | 3, AutonomyModeMeta> = {
   },
   3: {
     level: 3,
-    title: "바로 실행 (작업 맡기기 포함)",
-    short: "바로 실행",
-    badge: "작업 맡기기 포함",
+    title: "맡김 — 위험한 것만 물어봄",
+    short: "맡김",
+    badge: "위험한 것만 물어봄",
     description:
-      "허용된 외부 발송과 프로젝트 작업 맡기기까지 바로 실행합니다. 결제·삭제만 확인합니다.",
+      "돈·삭제·자격 증명만 남기고 알아서 합니다. 허용된 외부 발송과 프로젝트 작업 맡기기까지 바로 실행합니다.",
   },
 };
 
@@ -1852,7 +1852,7 @@ export function BotWorkspace({
                     placeholder={
                       activeBot.status === "paused"
                         ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
-                        : "메시지를 입력하세요… (Enter 전송 · Shift+Enter 줄바꿈 · / 스킬)"
+                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈 · / 스킬)`
                     }
                     className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
                   />
@@ -1984,8 +1984,8 @@ export function BotWorkspace({
                 </ToneBadge>
                 <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
                   {activeRoom.activeChainStatus === "halted_loop"
-                    ? "외부 입력 감지 · 확인 필수"
-                    : "외부 입력 감시 중"}
+                    ? "오염 전파 · 권한을 초안까지로 내림"
+                    : "오염 0 · 권한 상한 없음"}
                 </ToneBadge>
                 {activeBot ? (
                   <button
@@ -2049,7 +2049,7 @@ export function BotWorkspace({
                 className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
               >
                 <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                  무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
+                  반복 방지 링 · 무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
                 </p>
                 <dl className="kv text-[11px]">
                   {ANTI_LOOP_CONDITIONS.map((cond) => (
@@ -2073,7 +2073,7 @@ export function BotWorkspace({
                 className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
               >
                 <summary className="cursor-pointer select-none text-[11px] font-semibold text-muted-foreground hover:text-foreground">
-                  보안 실행 기록
+                  체인 보안 원장 · 보안 실행 기록
                 </summary>
                 <dl className="kv mt-2 text-[11px]">
                   <dt className="text-muted-foreground">그룹 ID</dt>
@@ -2429,7 +2429,7 @@ export function BotWorkspace({
                         onClick={() => onDeleteBot(activeBot.botId)}
                         className={AF_BTN_DANGER}
                       >
-                        봇 숨기기
+                        이 봇 보관하기
                       </button>
                     ) : null}
                   </div>

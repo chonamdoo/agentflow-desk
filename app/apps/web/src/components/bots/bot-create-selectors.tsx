@@ -48,6 +48,7 @@ export function BotCreateSelectors({
   const [hostKind, setHostKind] = useState<"ssh" | "remote_agentflow">("remote_agentflow");
   const [hostBusy, setHostBusy] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
+  const [resolvingHostId, setResolvingHostId] = useState<string | null>(null);
 
   const selectedHost = hosts.find((h) => h.hostId === selectedHostId);
   const blockedHosts = hosts.filter((h) => !h.selectable);
@@ -79,7 +80,7 @@ export function BotCreateSelectors({
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className="flex flex-col gap-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-muted-foreground">컴퓨터</span>
+            <span className="font-semibold text-muted-foreground">어디서 돌까요</span>
             <button
               type="button"
               data-testid="add-exec-host-toggle"
@@ -154,7 +155,7 @@ export function BotCreateSelectors({
         </div>
 
         <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">에이전트</span>
+          <span className="font-semibold text-muted-foreground">어느 에이전트로</span>
           <select
             aria-label="에이전트"
             data-testid="bot-agent-harness-select"
@@ -189,6 +190,7 @@ export function BotCreateSelectors({
           <ul className="flex flex-col gap-1.5">
             {blockedHosts.map((host) => {
               const reason = blockedHostReason(host);
+              const isResolving = resolvingHostId === host.hostId;
               return (
                 <li
                   key={host.hostId}
@@ -196,11 +198,25 @@ export function BotCreateSelectors({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-foreground">{host.label}</div>
-                    <div className="text-[10.5px] text-muted-foreground">{reason.resolveHint}</div>
+                    <div className="text-[10.5px] text-muted-foreground">
+                      {isResolving ? reason.resolveHint : reason.label}
+                    </div>
                   </div>
-                  <ToneBadge tone="refusal" glyph="blocked">
-                    {reason.label}
-                  </ToneBadge>
+                  <div className="flex items-center gap-1.5">
+                    <ToneBadge tone="refusal" glyph="blocked">
+                      {reason.label}
+                    </ToneBadge>
+                    <button
+                      type="button"
+                      data-testid={`blocked-host-resolve-${host.hostId}`}
+                      onClick={() =>
+                        setResolvingHostId((prev) => (prev === host.hostId ? null : host.hostId))
+                      }
+                      className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[10px]`}
+                    >
+                      {isResolving ? "닫기" : "해결"}
+                    </button>
+                  </div>
                 </li>
               );
             })}

@@ -127,7 +127,7 @@ export function BotPackInstallerModal({
                 onClick={() => setShowFullHashes((prev) => !prev)}
                 className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[10px]`}
               >
-                {showFullHashes ? "해시 접기" : "전체 해시 펼치기"}
+                {showFullHashes ? "해시 접기" : "해시 전체 보기"}
               </button>
             </div>
             <div className="overflow-x-auto">
@@ -229,6 +229,11 @@ export function BotPackInstallerModal({
           </ul>
         ) : null}
 
+        <p className="text-[11px] text-muted-foreground">
+          권한·루틴·스크립트·외부 연동이 모두 <strong>꺼진 채로</strong> 들어옵니다. 설치가 곧
+          실행이 되지 않습니다.
+        </p>
+
         <label className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs">
           <input
             type="checkbox"
@@ -242,7 +247,7 @@ export function BotPackInstallerModal({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-[11px] text-muted-foreground">
             {!ownerConfirmed && !hasBlockers
-              ? "위 확인 항목을 선택하면 추가할 수 있습니다."
+              ? "위 상자를 체크해야 추가할 수 있습니다."
               : hasBlockers
                 ? "차단 항목을 먼저 해결해야 합니다."
                 : ""}

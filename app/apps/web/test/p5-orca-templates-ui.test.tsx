@@ -345,10 +345,77 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     expect(screen.getByTestId("template-category-empty")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("template-category-all"));
-    expect(screen.getByTestId("template-list-item-tpl-1").textContent).toContain("Needs setup");
+    expect(screen.getByTestId("template-list-item-tpl-1").textContent).toContain("연결 필요");
 
     fireEvent.click(screen.getByTestId("templates-from-link-toggle"));
     expect(screen.getByTestId("from-a-link-panel")).toBeTruthy();
+  });
+
+  it("07:38 BotTemplatesModal shows my bots, live detail preview, duplicate detection, and clone/open actions", () => {
+    const data = makeTemplatesData();
+    const onSelectExistingBot = vi.fn();
+    const onDuplicateBot = vi.fn();
+    const myBot = makeBot({
+      botId: "bot-pr-existing",
+      name: "템플릿 1",
+      originTemplateId: "tpl-1",
+      status: "thinking",
+    });
+
+    render(
+      <BotTemplatesModal
+        open
+        data={data}
+        bots={[myBot]}
+        botRunsByBotId={{
+          "bot-pr-existing": [
+            {
+              runId: "run-live-1",
+              botId: "bot-pr-existing",
+              prompt: "열린 PR 3건 검토",
+              state: "RUNNING",
+              summary: null,
+              createdAt: 1_700_000_000_000,
+              updatedAt: 1_700_000_000_000,
+            },
+          ],
+        }}
+        botMessagesByBotId={{
+          "bot-pr-existing": [
+            {
+              messageId: "msg-1",
+              conversationId: "conv-1",
+              botId: "bot-pr-existing",
+              seq: 1,
+              role: "assistant",
+              content: "PR #4121 체크리스트를 작성했습니다.",
+              createdAt: 1_700_000_000_000,
+            },
+          ],
+        }}
+        onClose={() => {}}
+        onOpenBlankBot={() => {}}
+        onSelectExistingBot={onSelectExistingBot}
+        onDuplicateBot={onDuplicateBot}
+        onPreviewReady={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("template-already-have-tpl-1").textContent).toContain("이미 있음");
+    expect(screen.getByTestId("template-duplicate-banner").textContent).toContain("이미");
+    fireEvent.click(screen.getByTestId("template-open-existing-btn"));
+    expect(onSelectExistingBot).toHaveBeenCalledWith("bot-pr-existing");
+
+    fireEvent.click(screen.getByTestId("template-category-my_bots"));
+    const detail = screen.getByTestId("picker-my-bot-detail");
+    expect(detail.textContent).toContain("지금 하는 일");
+    expect(detail.textContent).toContain("열린 PR 3건 검토");
+    expect(detail.textContent).toContain("마지막 대화");
+    expect(detail.textContent).toContain("PR #4121 체크리스트를 작성했습니다.");
+    expect(detail.textContent).toContain("켜져 있는 것");
+
+    fireEvent.click(screen.getByTestId("picker-clone-my-bot-btn"));
+    expect(onDuplicateBot).toHaveBeenCalledWith(myBot);
   });
 
   it("N-TPL-3 & N-TPL-6: BotCreateModal renders declared non-external agents, Korean slug salt, and NL chips never auto-elevate permission", () => {
@@ -391,6 +458,11 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     const remoteOption = Array.from(hostSelect.options).find((o) => o.value === "remote-1");
     expect(remoteOption?.disabled).toBe(true);
     expect(remoteOption?.textContent).toContain("AgentFlow 서버 필요");
+
+    fireEvent.click(screen.getByTestId("blocked-host-resolve-remote-1"));
+    expect(screen.getByTestId("blocked-hosts-list").textContent).toContain(
+      "대상 컴퓨터에서 AgentFlow 서버를 시작한 뒤 다시 선택하세요.",
+    );
 
     fireEvent.click(screen.getByTestId("nl-chip-PR 체크리스트 정리"));
     expect(screen.getByTestId("bot-nl-hint")).toBeTruthy();
