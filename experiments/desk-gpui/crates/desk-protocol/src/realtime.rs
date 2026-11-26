@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -8,8 +8,10 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::DeskClient;
+use crate::digest::sha256_u64;
 use crate::error::DeskError;
 use crate::qa::{QaPlatform, QaVerdict};
+use crate::resilience::jittered_backoff_for_attempt;
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
 use crate::types::{HostMode, RawEventEnvelope, ResyncReason, WsClientMessage, WsServerMessage};
 
@@ -30,6 +32,13 @@ impl Default for RealtimeOptions {
             agent_events: None,
             heartbeat_interval: Duration::from_secs(5),
         }
+    }
+}
+
+impl RealtimeOptions {
+    /// Computes deterministic SplitMix64 jittered reconnect delay for the given attempt and seed.
+    pub fn reconnect_backoff(&self, attempt: u32, seed: u64) -> Duration {
+        jittered_backoff_for_attempt(attempt, self.initial_backoff, self.max_backoff, seed)
     }
 }
 
@@ -179,9 +188,11 @@ impl RealtimeClient {
 
         let _ = notice_tx.send(RealtimeNotice::SnapshotLoaded { seq: initial_seq });
 
+        let jitter_seed = initial_jitter_seed(self.client.config().base_url().as_str());
         let runner = RealtimeLoop {
             client: self.client.clone(),
             options: self.options,
+            jitter_seed,
             state_tx,
             notice_tx: notice_tx.clone(),
             shutdown_rx,
@@ -200,6 +211,7 @@ impl RealtimeClient {
 struct RealtimeLoop {
     client: DeskClient,
     options: RealtimeOptions,
+    jitter_seed: u64,
     state_tx: watch::Sender<DeskState>,
     notice_tx: broadcast::Sender<RealtimeNotice>,
     shutdown_rx: watch::Receiver<bool>,
@@ -207,7 +219,7 @@ struct RealtimeLoop {
 
 impl RealtimeLoop {
     async fn run(mut self) {
-        let mut backoff = self.options.initial_backoff;
+        let mut attempt: u32 = 0;
 
         loop {
             if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
@@ -221,10 +233,11 @@ impl RealtimeLoop {
             }
 
             if connected {
-                backoff = self.options.initial_backoff;
+                attempt = 0;
             }
             self.set_connection(ConnectionState::Disconnected);
 
+            let backoff = self.options.reconnect_backoff(attempt, self.jitter_seed);
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = self.shutdown_rx.changed() => {
@@ -233,7 +246,7 @@ impl RealtimeLoop {
                     }
                 }
             }
-            backoff = (backoff * 2).min(self.options.max_backoff);
+            attempt = attempt.saturating_add(1);
         }
 
         self.set_connection(ConnectionState::Disconnected);
@@ -716,5 +729,31 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
             Some(RealtimeNotice::HostModeChanged { mode, instance_id })
         }
         _ => None,
+    }
+}
+
+fn initial_jitter_seed(base_url: &str) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    sha256_u64(base_url.as_bytes()) ^ nanos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_uses_splitmix_jitter_within_bounds() {
+        let opts = RealtimeOptions::default();
+        let d0 = opts.reconnect_backoff(0, 77);
+        assert!(d0 >= Duration::from_millis(125) && d0 <= opts.initial_backoff);
+
+        let d4 = opts.reconnect_backoff(4, 77);
+        assert!(d4 >= Duration::from_secs(2) && d4 <= Duration::from_secs(4));
+
+        let d_cap = opts.reconnect_backoff(16, 77);
+        assert!(d_cap >= Duration::from_secs(5) && d_cap <= opts.max_backoff);
     }
 }

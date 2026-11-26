@@ -12,6 +12,8 @@
 
 pub mod af_ops;
 pub mod auth;
+mod digest;
+
 pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
@@ -22,12 +24,15 @@ pub mod discovery;
 pub mod error;
 pub mod genui;
 pub mod inbox;
+pub mod mcp;
 pub mod pty;
 pub mod qa;
 pub mod realtime;
+pub mod resilience;
 pub mod search;
 pub mod sessions;
 pub mod state;
+pub mod tool_search;
 pub mod transcript;
 pub mod types;
 
@@ -70,6 +75,12 @@ pub use inbox::{
     ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
     InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
 };
+pub use mcp::{
+    McpDegradedReport, McpDiscoveredTool, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
+    McpServerConfig, McpServerDiscoveryOutcome, McpToolDiscoveryReport, McpTransportConfig,
+    mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp, redact_mcp_url,
+    sanitize_mcp_error_message, scoped_mcp_config_hash,
+};
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
@@ -79,6 +90,11 @@ pub use qa::{
     QaRequestState, QaTestOutcome, QaVerdict,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
+pub use resilience::{
+    CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
+    RequestFingerprints, TimeoutConfig, jittered_backoff_for_attempt, parse_retry_after,
+    parse_retry_after_at, splitmix64,
+};
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
     TranscriptSearchRole,
@@ -88,6 +104,10 @@ pub use sessions::{
     WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
+pub use tool_search::{
+    MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
+    ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
+};
 pub use transcript::{
     ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,
     SendMessageResponse, SendMessageStatus, SessionSnapshot, TextItemFields, Thread,
