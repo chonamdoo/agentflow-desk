@@ -99,13 +99,30 @@ public actor ApprovalAlertService {
 }
 
 #if canImport(UserNotifications)
-/// Lets an approval alert show while the app is open.
+/// Lets alerts show while the app is open and routes tapped `qa.result` notifications.
 public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
+    private let onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)?
+
+    public init(onQaPush: (@Sendable (QaPushNotificationPayload) -> Void)? = nil) {
+        self.onQaPush = onQaPush
+        super.init()
+    }
+
     public func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let userInfo = response.notification.request.content.userInfo
+        if let payload = QaPushNotificationPayload.parse(userInfo: userInfo) {
+            onQaPush?(payload)
+        }
     }
 }
 #endif

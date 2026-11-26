@@ -10,6 +10,7 @@ import LocalAuthentication
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let connection: ConnectionStore
+    private let onOpenQa: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
     private let onOpenCapabilities: () -> Void
@@ -28,6 +29,7 @@ public struct SettingsView: View {
 
     public init(
         connection: ConnectionStore,
+        onOpenQa: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -36,6 +38,7 @@ public struct SettingsView: View {
         onPair: @escaping () -> Void
     ) {
         self.connection = connection
+        self.onOpenQa = onOpenQa
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -123,6 +126,9 @@ public struct SettingsView: View {
                 }
 
                 SectionHeading(text: "보기")
+                if let onOpenQa {
+                    navRow("모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과", action: onOpenQa, palette: palette)
+                }
                 navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)
                 navRow("장애 접수", subtitle: "초안 읽기", action: onOpenIncidents, palette: palette)
                 navRow("모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities, palette: palette)
@@ -154,7 +160,7 @@ public struct SettingsView: View {
                                 ("전송 경로", profile.transport.displayLabel)
                             ])
                         }
-                        navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·78 안내", action: onOpenResultCodes, palette: palette)
+                        navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내", action: onOpenResultCodes, palette: palette)
                         ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
                             navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
                         }

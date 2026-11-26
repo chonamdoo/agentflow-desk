@@ -57,7 +57,9 @@ public struct RootView: View {
                         board: stores.board,
                         projects: stores.projects,
                         connection: stores.connection,
+                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
                         onOpen: open,
+                        onOpenQa: { router.push(.qaList) },
                         onPair: { router.isPairingPresented = true }
                     )
                     .navigationDestination(for: AppRoute.self, destination: destination)
@@ -78,24 +80,31 @@ public struct RootView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if stores.connection.state.requiresRepair {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("세션 인증이 만료되었습니다")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                        Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
-                            .font(AgentFlowFont.xxxs)
-                            .opacity(0.85)
+            VStack(spacing: 0) {
+                if stores.connection.state.requiresRepair {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("세션 인증이 만료되었습니다")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                                .font(AgentFlowFont.xxxs)
+                                .opacity(0.85)
+                        }
+                        Spacer(minLength: 0)
+                        Button("다시 연결") {
+                            router.isPairingPresented = true
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
                     }
-                    Spacer(minLength: 0)
-                    Button("다시 연결") {
-                        router.isPairingPresented = true
-                    }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u2)
+                    .background(.ultraThinMaterial)
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.vertical, AgentFlowSpace.u2)
-                .background(.ultraThinMaterial)
+                HostModeBannerView(
+                    state: stores.hostMode.state,
+                    onResume: { stores.hostMode.send(.resume) },
+                    onOpenDetail: { router.push(.hostModeResume) }
+                )
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -129,7 +138,13 @@ public struct RootView: View {
             .presentationCornerRadius(AgentFlowRadius.xl2)
         }
         .task {
+            stores.onQaPushNavigation = { payload in
+                router.handleQaPushPayload(payload)
+            }
             stores.refreshAll()
+        }
+        .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
+            stores.syncSessionScope()
         }
         .task(id: scenePhase == .active && stores.shouldPoll) {
             guard scenePhase == .active, stores.shouldPoll else { return }
@@ -194,6 +209,47 @@ public struct RootView: View {
                     router.selectedTab = .confirmations
                 }
             )
+        case .qaList:
+            QaRequestListView(
+                qa: stores.qa,
+                connection: stores.connection,
+                onOpenRequest: { request in
+                    let platform = request.requiredPlatforms.first
+                    let attempt = platform.flatMap { request.latestAttempt(for: $0)?.attempt }
+                    router.push(.qaDetail(afRun: request.afRun, requestId: request.requestId, platform: platform, attempt: attempt))
+                },
+                onPair: { router.isPairingPresented = true }
+            )
+        case .qaDetail(let afRun, let requestId, let platform, let attempt):
+            QaResultDetailView(
+                afRun: afRun,
+                requestId: requestId,
+                initialPlatform: platform,
+                initialAttempt: attempt,
+                qa: stores.qa,
+                loadArtifact: { reqId, plat, att, art in
+                    try await stores.loadQaArtifact(requestId: reqId, platform: plat, attempt: att, artifact: art)
+                }
+            )
+        case .hostModeResume:
+            HostModeResumeDetailView(
+                hostMode: stores.hostMode,
+                hostLabel: stores.connection.state.activeProfile?.label ?? "원격 호스트",
+                onDismiss: {
+                    switch router.selectedTab {
+                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
+                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
+                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
+                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
+                    }
+                }
+            )
+        case .stopHandoff(let runId, let exitCode):
+            RemoteStopHandoffView(
+                runId: runId,
+                exitCode: exitCode,
+                onOpenGlobalHalt: { router.push(.halt) }
+            )
         case .notifications:
             NotificationsView(store: stores.notifications) { _ in
                 router.selectedTab = .confirmations
@@ -203,6 +259,7 @@ public struct RootView: View {
         case .settings:
             SettingsView(
                 connection: stores.connection,
+                onOpenQa: { router.push(.qaList) },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },

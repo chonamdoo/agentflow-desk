@@ -12,7 +12,9 @@ public struct EvidenceListView: View {
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
+    private let qaPendingCount: Int
     private let onOpen: (BoardCard) -> Void
+    private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
     @State private var selectedProjectId: String?
 
@@ -20,13 +22,17 @@ public struct EvidenceListView: View {
         board: BoardStore,
         projects: ProjectsStore? = nil,
         connection: ConnectionStore,
+        qaPendingCount: Int = 0,
         onOpen: @escaping (BoardCard) -> Void,
+        onOpenQa: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
         self.board = board
         self.projects = projects
         self.connection = connection
+        self.qaPendingCount = qaPendingCount
         self.onOpen = onOpen
+        self.onOpenQa = onOpenQa
         self.onPair = onPair
     }
 
@@ -74,6 +80,17 @@ public struct EvidenceListView: View {
                                 }
                             }
                         }
+                    }
+
+                    if let onOpenQa {
+                        Button(action: onOpenQa) {
+                            NavRowLabel(
+                                title: "모바일 QA",
+                                subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
+                            )
+                            .agentFlowCard()
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
                     }
 
                     SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)

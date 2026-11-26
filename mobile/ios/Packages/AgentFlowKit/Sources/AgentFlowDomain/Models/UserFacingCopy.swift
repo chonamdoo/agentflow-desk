@@ -111,6 +111,14 @@ public enum UserFacingCopy {
             return "확인 유효 시간이 지나 처리할 수 없습니다."
         case "busy":
             return "다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."
+        case "payload_mismatch":
+            return "확인한 요청 내용이 바뀌었습니다. 최신 QA 요청을 다시 확인해 주세요."
+        case "host_boot_hold":
+            return "호스트가 재개 대기 상태입니다. 먼저 호스트를 재개한 뒤 다시 시도해 주세요."
+        case "host_resume_forbidden":
+            return "격리 또는 복원 진행 중인 호스트는 모바일에서 재개할 수 없습니다."
+        case "remote_unreachable":
+            return "원격 호스트와 연결이 끊어져 접수 여부를 확인하지 못했습니다."
         default:
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "서버가 요청을 거절했습니다." : trimmed

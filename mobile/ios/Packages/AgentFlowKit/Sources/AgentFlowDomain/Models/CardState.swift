@@ -94,6 +94,7 @@ public enum AfExitCode: Int, CaseIterable, Codable, Sendable, Equatable {
     case refused = 2
     case busy = 3
     case cleanupPending = 4
+    case remoteUnreachable = 75
     case configError = 78
 
     public var isRefusal: Bool {
@@ -105,7 +106,7 @@ public enum AfExitCode: Int, CaseIterable, Codable, Sendable, Equatable {
         case .completed: return .done
         case .error, .configError: return .failed
         case .refused, .busy: return .refusal
-        case .cleanupPending: return .needs
+        case .cleanupPending, .remoteUnreachable: return .needs
         }
     }
 
@@ -116,6 +117,7 @@ public enum AfExitCode: Int, CaseIterable, Codable, Sendable, Equatable {
         case .refused: return "Refused — action not taken"
         case .busy: return "Busy — lock not acquired in time"
         case .cleanupPending: return "Accepted — cleanup pending"
+        case .remoteUnreachable: return "Remote unreachable — acceptance unknown"
         case .configError: return "Configuration error"
         }
     }

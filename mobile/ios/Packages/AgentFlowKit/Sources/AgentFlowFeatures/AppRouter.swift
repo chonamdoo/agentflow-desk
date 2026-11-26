@@ -9,6 +9,10 @@ public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
     case botThread(botId: String, botName: String, runId: String?)
+    case qaList
+    case qaDetail(afRun: String, requestId: String, platform: QaPlatform?, attempt: Int?)
+    case hostModeResume
+    case stopHandoff(runId: String, exitCode: Int?)
     case notifications
     case settings
     case usage
@@ -41,7 +45,28 @@ public final class AppRouter {
         }
     }
 
+    public func handleQaPushPayload(_ payload: QaPushNotificationPayload) {
+        openQaAnchor(payload.resumeAnchor)
+    }
+
+    public func openQaAnchor(_ anchor: QaResumeAnchor) {
+        selectedTab = .projects
+        let target = AppRoute.qaDetail(
+            afRun: anchor.afRun,
+            requestId: anchor.requestId,
+            platform: anchor.platform,
+            attempt: anchor.attempt
+        )
+        if projectsPath.last != target {
+            projectsPath.append(target)
+        }
+    }
+
     public func handleDeepLink(_ url: URL) {
+        if let anchor = QaPushNotificationPayload.parseDeepLink(url) {
+            openQaAnchor(anchor)
+            return
+        }
         let scheme = url.scheme?.lowercased()
         guard scheme == "agentflow" || scheme == "afdesk-pair" else { return }
         pendingDeepLinkURI = url.absoluteString

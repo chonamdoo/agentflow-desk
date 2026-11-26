@@ -47,7 +47,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(WaitingKind.providerBackoff.labelKo, "프로바이더 한도")
         XCTAssertEqual(WaitingKind.providerBackoff.filterLabelKo, "프로바이더")
         XCTAssertEqual(WaitingKind.controller.labelKo, "컨트롤러")
-        XCTAssertEqual(MobileScope.standard.designLabel, "mobile:rw")
+        XCTAssertEqual(MobileScope.standard.designLabel, "mobile:standard")
         XCTAssertEqual(MobileScope.standard.localizedLabelKo, "승인·검토")
         XCTAssertEqual(MobileScope.standard.rawValue, "mobile:standard")
     }
@@ -223,7 +223,7 @@ final class MobileDesignTests: XCTestCase {
     }
 
     func testResultCodeLegendCoversEveryAfExitCode() {
-        XCTAssertEqual(AfExitCode.allCases.map(\.rawValue), [0, 1, 2, 3, 4, 78])
+        XCTAssertEqual(AfExitCode.allCases.map(\.rawValue), [0, 1, 2, 3, 4, 75, 78])
         for code in AfExitCode.allCases {
             XCTAssertFalse(code.summaryKo.isEmpty)
         }
