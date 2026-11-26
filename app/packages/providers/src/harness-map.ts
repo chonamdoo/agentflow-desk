@@ -1,4 +1,4 @@
-export type HarnessKind = "provider" | "local_endpoint" | "external";
+export type HarnessKind = "provider" | "local_endpoint" | "http_endpoint" | "external";
 
 export type BotHarnessId =
   | "claude-code"
@@ -8,7 +8,9 @@ export type BotHarnessId =
   | "agy"
   | "acp"
   | "ollama"
-  | "lmstudio";
+  | "lmstudio"
+  | "openai-compat"
+  | "http-media";
 
 export type LegacyHarnessId = "claude_cli" | "codex_cli";
 
@@ -91,6 +93,18 @@ export const HARNESS_MAPPINGS: readonly HarnessMappingEntry[] = Object.freeze([
     kind: "local_endpoint",
     spawnable: false,
   }),
+  Object.freeze({
+    harness: "openai-compat",
+    aliases: Object.freeze(["openai_compat"]),
+    kind: "http_endpoint",
+    spawnable: false,
+  }),
+  Object.freeze({
+    harness: "http-media",
+    aliases: Object.freeze(["http_media"]),
+    kind: "http_endpoint",
+    spawnable: false,
+  }),
 ]);
 
 const BY_HARNESS = new Map<string, HarnessMappingEntry>();
@@ -134,4 +148,8 @@ export function isSpawnableHarness(harness: string): boolean {
 
 export function isLocalEndpointHarness(harness: string): boolean {
   return getHarnessEntry(harness)?.kind === "local_endpoint";
+}
+
+export function isHttpEndpointHarness(harness: string): boolean {
+  return getHarnessEntry(harness)?.kind === "http_endpoint";
 }

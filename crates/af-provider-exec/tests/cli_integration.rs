@@ -419,6 +419,74 @@ fn cli_resolve_harness_and_frame_rpc() {
     );
 }
 
+#[test]
+fn cli_http_endpoint_harnesses_resolve_and_refuse_scope() {
+    for (input, expected_harness, expected_aliases) in [
+        (
+            "openai-compat",
+            "openai-compat",
+            vec!["openai-compat", "openai_compat"],
+        ),
+        (
+            "openai_compat",
+            "openai-compat",
+            vec!["openai-compat", "openai_compat"],
+        ),
+        ("http-media", "http-media", vec!["http-media", "http_media"]),
+        ("http_media", "http-media", vec!["http-media", "http_media"]),
+    ] {
+        let out = Command::new(bin_path())
+            .args(["resolve-harness", "--harness", input])
+            .output()
+            .expect("run resolve-harness for http endpoint");
+        assert!(out.status.success(), "resolve-harness failed for {input}");
+        let parsed = json::parse(String::from_utf8_lossy(&out.stdout).trim()).expect("json");
+        let obj = parsed.as_object().expect("object");
+        assert_eq!(obj.get("ok"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            obj.get("harness").and_then(JsonValue::as_str),
+            Some(expected_harness)
+        );
+        assert_eq!(obj.get("provider_id"), Some(&JsonValue::Null));
+        assert_eq!(obj.get("tier"), Some(&JsonValue::Null));
+        assert_eq!(obj.get("spawnable"), Some(&JsonValue::Bool(false)));
+        assert_eq!(
+            obj.get("kind").and_then(JsonValue::as_str),
+            Some("http_endpoint")
+        );
+        let actual_aliases: Vec<&str> = as_array(&parsed, "aliases")
+            .iter()
+            .map(|v| v.as_str().expect("alias string"))
+            .collect();
+        assert_eq!(actual_aliases, expected_aliases);
+    }
+
+    for provider in ["openai-compat", "http-media"] {
+        for args in [
+            vec!["check-scope", "--provider", provider],
+            vec!["check-scope", "--provider", provider, "--scoped"],
+        ] {
+            let out = Command::new(bin_path())
+                .args(&args)
+                .output()
+                .expect("run check-scope for http endpoint");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "check-scope must refuse {args:?}"
+            );
+            let err_json =
+                json::parse(String::from_utf8_lossy(&out.stderr).trim()).expect("err json");
+            let err_obj = err_json.as_object().expect("error object");
+            assert_eq!(err_obj.get("ok"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                err_obj.get("code").and_then(JsonValue::as_str),
+                Some("unknown_provider")
+            );
+        }
+    }
+}
+
 fn as_array<'a>(val: &'a JsonValue, field: &str) -> &'a Vec<JsonValue> {
     match val.as_object().and_then(|m| m.get(field)) {
         Some(JsonValue::Array(arr)) => arr,
