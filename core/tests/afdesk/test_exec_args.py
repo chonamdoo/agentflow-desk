@@ -39,9 +39,32 @@ def _control_records(common: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _fixture_python() -> Path | None:
+    if sys.platform == "darwin":
+        clt = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+        if os.access(clt, os.X_OK):
+            return clt
+    return None
+
+
+def _fixture_install_args(fake_claude: Path, fake_codex: Path) -> tuple[str, ...]:
+    args = [
+        "--ci",
+        "--toolchain",
+        f"claude={fake_claude}",
+        "--toolchain",
+        f"codex={fake_codex}",
+    ]
+    py = _fixture_python()
+    if py is not None:
+        args.extend(["--toolchain", f"python={py}"])
+    return tuple(args)
+
+
 def _write_logging_provider(path: Path, *, name: str, log_path: Path) -> Path:
+    shebang_py = str(_fixture_python() or Path("/usr/bin/python3"))
     script = (
-        "#!/usr/bin/python3 -I\n"
+        f"#!{shebang_py} -I\n"
         "import json\n"
         "import os\n"
         "import sys\n"
@@ -169,13 +192,7 @@ def test_exec_args_recorded_and_used_by_work(tmp_path: Path):
         binary=seam_af,
         state_root=state,
         home=home,
-        install_args=(
-            "--ci",
-            "--toolchain",
-            f"claude={fake_claude}",
-            "--toolchain",
-            f"codex={fake_codex}",
-        ),
+        install_args=_fixture_install_args(fake_claude, fake_codex),
     )
     spec = _spec_file(tmp_path)
 
@@ -236,7 +253,11 @@ def test_exec_args_recorded_and_used_by_work(tmp_path: Path):
             state_root=state,
             home=home,
         )
-        assert ab_q.returncode == 0, ab_q.stdout + ab_q.stderr
+        if sys.platform == "darwin" and ab_q.returncode == 4:
+            ab_rep = harness.parse_report(ab_q)
+            assert ab_rep.get("accepted") is True and ab_rep.get("guarantee") == "best_effort", ab_rep
+        else:
+            assert ab_q.returncode == 0, ab_q.stdout + ab_q.stderr
 
         req_run = _req_id()
         exec_args = ["--model", "claude-opus-4-5", "--effort", "max", "--custom-flag", "alpha"]
@@ -413,13 +434,7 @@ def test_reattach_and_reviewer_use_same_args(tmp_path: Path):
         binary=af,
         state_root=state,
         home=home,
-        install_args=(
-            "--ci",
-            "--toolchain",
-            f"claude={fake_claude}",
-            "--toolchain",
-            f"codex={fake_codex}",
-        ),
+        install_args=_fixture_install_args(fake_claude, fake_codex),
     )
     spec = _spec_file(tmp_path)
 
@@ -508,8 +523,10 @@ def test_reattach_and_reviewer_use_same_args(tmp_path: Path):
         assert len(codex_reviews) == 1, review_calls
 
         c_argv = claude_reviews[0]["argv"][1:]
-        assert "--model" in c_argv and c_argv[c_argv.index("--model") + 1] == "claude-sonnet-4-5", c_argv
-        assert "--effort" in c_argv and c_argv[c_argv.index("--effort") + 1] == "medium", c_argv
+        assert c_argv.count("--model") == 1, c_argv
+        assert c_argv.count("--effort") == 1, c_argv
+        assert c_argv[c_argv.index("--model") + 1] == "claude-sonnet-4-5", c_argv
+        assert c_argv[c_argv.index("--effort") + 1] == "medium", c_argv
         pm_idx = c_argv.index("--permission-mode")
         assert c_argv[pm_idx + 1] == "plan", c_argv
         for blocked in (
@@ -529,6 +546,183 @@ def test_reattach_and_reviewer_use_same_args(tmp_path: Path):
         assert "claude-sonnet-4-5" not in x_argv, x_argv
         assert "--effort" not in x_argv, x_argv
         assert "--allowedTools" not in x_argv, x_argv
+
+
+def test_profile_reviewer_precedence_over_inherited_exec_args(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    log_path = tmp_path / "profile-precedence.jsonl"
+    bin_dir = tmp_path / "providers"
+    bin_dir.mkdir()
+    fake_claude = _write_logging_provider(bin_dir / "claude", name="claude", log_path=log_path)
+    fake_codex = _write_logging_provider(bin_dir / "codex", name="codex", log_path=log_path)
+
+    profile_explicit = (
+        harness.FIXTURE_PROFILE_YAML
+        + "execution:\n"
+        + "  reviewers:\n"
+        + "    - match:\n"
+        + "        phase: review\n"
+        + "        angle: correctness\n"
+        + "      candidates:\n"
+        + "        - provider: claude\n"
+        + "          model: claude-opus-5-5\n"
+        + "          effort: high\n"
+        + "        - provider: codex\n"
+        + "          model: gpt-5.3-codex\n"
+        + "          effort: xhigh\n"
+    )
+    profile_model_only = (
+        harness.FIXTURE_PROFILE_YAML.replace("id: fixture", "id: fixture-partial", 1)
+        + "execution:\n"
+        + "  reviewers:\n"
+        + "    - match:\n"
+        + "        phase: review\n"
+        + "        angle: correctness\n"
+        + "      candidates:\n"
+        + "        - provider: claude\n"
+        + "          model: claude-opus-5-5\n"
+        + "        - provider: codex\n"
+        + "          model: gpt-5.3-codex\n"
+    )
+
+    repo = harness.new_repo(
+        tmp_path / "repo",
+        files={
+            "gate.py": harness.PASS_GATE_SCRIPT,
+            ".agent-flow/profiles/fixture.yaml": profile_explicit,
+            ".agent-flow/profiles/fixture-partial.yaml": profile_model_only,
+        },
+        binary=af,
+        state_root=state,
+        home=home,
+        install_args=_fixture_install_args(fake_claude, fake_codex),
+    )
+    spec = _spec_file(tmp_path)
+
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
+        res_tools = harness.run_af_env(
+            ["tools", "resolve", "--af", str(af), "--claude", str(fake_claude), "--codex", str(fake_codex)],
+            cwd=repo.path,
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        assert res_tools.returncode == 0, res_tools.stdout + res_tools.stderr
+
+        worker_args = [
+            "--model",
+            "claude-sonnet-5-5",
+            "--effort",
+            "medium",
+            "--permission-mode",
+            "acceptEdits",
+            "--custom-flag",
+            "keep-for-worker",
+        ]
+        run_explicit = harness.start_run(
+            repo,
+            profile="fixture",
+            request_id=_req_id(),
+            origin="card:profile-explicit",
+            spec=spec,
+            extra_args=["--provider", "claude", *[x for a in worker_args for x in ("--exec-arg", a)]],
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        assert run_explicit.run_id and run_explicit.ws_path
+
+        w_res = harness.run_af_env(
+            ["work", "--run", run_explicit.run_id],
+            cwd=repo.path,
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        assert w_res.returncode == 0, w_res.stdout + w_res.stderr
+
+        session_driver.drive_session(
+            repo.path,
+            run_id=run_explicit.run_id,
+            af_bin=af,
+            mode="done",
+            state_root=state,
+            home=home,
+        )
+
+        review_dir = repo.common / "agent-flow" / "runs" / run_explicit.run_id / "review"
+        review_calls = [
+            json.loads(line[len("AF_EXEC_LOG:"):])
+            for txt in sorted(review_dir.glob("*.txt"))
+            for line in txt.read_text(encoding="utf-8").splitlines()
+            if line.startswith("AF_EXEC_LOG:")
+        ]
+        calls = _read_jsonl(log_path)
+        work_calls = [c for c in calls if str(c.get("leaf") or "").startswith("worker-")]
+        assert len(work_calls) == 1, calls
+        assert work_calls[0]["argv"][1:] == worker_args, work_calls[0]
+
+        claude_reviews = [c for c in review_calls if c["name"] == "claude"]
+        codex_reviews = [c for c in review_calls if c["name"] == "codex"]
+        assert len(claude_reviews) == 1, review_calls
+        assert len(codex_reviews) == 1, review_calls
+
+        c_argv = claude_reviews[0]["argv"][1:]
+        assert c_argv.count("--model") == 1 and "-m" not in c_argv, c_argv
+        assert c_argv[c_argv.index("--model") + 1] == "claude-opus-5-5", c_argv
+        assert c_argv.count("--effort") == 1, c_argv
+        assert c_argv[c_argv.index("--effort") + 1] == "high", c_argv
+        assert "claude-sonnet-5-5" not in c_argv, c_argv
+        assert "medium" not in c_argv, c_argv
+        assert "acceptEdits" not in c_argv, c_argv
+        assert "--custom-flag" not in c_argv, c_argv
+        assert c_argv[c_argv.index("--permission-mode") + 1] == "plan", c_argv
+
+        x_argv = codex_reviews[0]["argv"][1:]
+        assert x_argv.count("--model") == 1 and "-m" not in x_argv, x_argv
+        assert x_argv[x_argv.index("--model") + 1] == "gpt-5.3-codex", x_argv
+        assert 'model_reasoning_effort="xhigh"' in x_argv, x_argv
+        assert "claude-sonnet-5-5" not in x_argv, x_argv
+
+        run_partial = harness.start_run(
+            repo,
+            profile="fixture-partial",
+            request_id=_req_id(),
+            origin="card:profile-partial",
+            spec=spec,
+            extra_args=["--provider", "claude", *[x for a in worker_args for x in ("--exec-arg", a)]],
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        assert run_partial.run_id and run_partial.ws_path
+
+        session_driver.drive_session(
+            repo.path,
+            run_id=run_partial.run_id,
+            af_bin=af,
+            mode="done",
+            state_root=state,
+            home=home,
+        )
+
+        partial_dir = repo.common / "agent-flow" / "runs" / run_partial.run_id / "review"
+        partial_reviews = [
+            json.loads(line[len("AF_EXEC_LOG:"):])
+            for txt in sorted(partial_dir.glob("*.txt"))
+            for line in txt.read_text(encoding="utf-8").splitlines()
+            if line.startswith("AF_EXEC_LOG:")
+        ]
+        partial_claude = [c for c in partial_reviews if c["name"] == "claude"]
+        assert len(partial_claude) == 1, partial_reviews
+        pc_argv = partial_claude[0]["argv"][1:]
+        assert pc_argv.count("--model") == 1 and "-m" not in pc_argv, pc_argv
+        assert pc_argv[pc_argv.index("--model") + 1] == "claude-opus-5-5", pc_argv
+        assert pc_argv.count("--effort") == 1, pc_argv
+        assert pc_argv[pc_argv.index("--effort") + 1] == "medium", pc_argv
+        assert "claude-sonnet-5-5" not in pc_argv, pc_argv
 
 
 def test_exec_arg_secret_shaped_is_refused(tmp_path: Path):
