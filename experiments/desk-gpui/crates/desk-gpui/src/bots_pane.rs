@@ -391,7 +391,18 @@ fn set_composer_text(composer: &mut ComposerBuffer, value: &str) {
 }
 
 fn is_bot_paused(bot: &BotListItemView) -> bool {
-    bot.state.trim().eq_ignore_ascii_case("paused")
+    matches!(
+        bot.state.trim().to_ascii_lowercase().as_str(),
+        "paused" | "estopped" | "archived"
+    )
+}
+
+fn is_bot_estopped(bot: &BotListItemView) -> bool {
+    bot.state.trim().eq_ignore_ascii_case("estopped")
+}
+
+fn is_bot_archived(bot: &BotListItemView) -> bool {
+    bot.state.trim().eq_ignore_ascii_case("archived")
 }
 
 fn display_bot_title(bot: &BotListItemView) -> &str {
@@ -422,6 +433,16 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
             label: "일시정지",
             tone: StatusTone::Refusal,
         },
+        "estopped" => StatusBadgeSpec {
+            glyph: "⊘",
+            label: "E-STOP",
+            tone: StatusTone::Failed,
+        },
+        "archived" => StatusBadgeSpec {
+            glyph: "▣",
+            label: "보관됨",
+            tone: StatusTone::Refusal,
+        },
         "error" | "failed" => StatusBadgeSpec {
             glyph: "⊘",
             label: "오류",
@@ -442,17 +463,28 @@ fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
             label: "완료",
             tone: StatusTone::Done,
         },
-        "running" | "working" | "active" => StatusBadgeSpec {
+        "quiet_skip" => StatusBadgeSpec {
+            glyph: "○",
+            label: "변경 없음",
+            tone: StatusTone::Idle,
+        },
+        "running" | "working" | "active" | "precheck" | "verifying" => StatusBadgeSpec {
             glyph: "◐",
             label: "실행 중",
             tone: StatusTone::Running,
+        },
+        "estopped" => StatusBadgeSpec {
+            glyph: "⊘",
+            label: "E-STOP",
+            tone: StatusTone::Failed,
         },
         "failed" | "error" | "blocked" => StatusBadgeSpec {
             glyph: "⊘",
             label: "실패",
             tone: StatusTone::Failed,
         },
-        "waiting" | "queued" | "needs_you" | "pending" => StatusBadgeSpec {
+        "waiting" | "queued" | "needs_you" | "pending" | "waiting_approval"
+        | "waiting_human_wall" | "waiting_delegation" | "awaiting_signoff" => StatusBadgeSpec {
             glyph: "◉",
             label: "대기 중",
             tone: StatusTone::Needs,
@@ -1539,8 +1571,10 @@ impl BotsPane {
         let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
-        let placeholder: SharedString = if self.estop_active {
+        let placeholder: SharedString = if self.estop_active || is_bot_estopped(bot) {
             "E-STOP이 활성화되어 실행 요청이 잠겨 있습니다.".into()
+        } else if is_bot_archived(bot) {
+            "보관된 봇입니다. 상단에서 재개한 뒤 요청하세요.".into()
         } else if is_bot_paused(bot) {
             "일시정지된 봇입니다. 상단에서 재개한 뒤 요청하세요.".into()
         } else {
@@ -1588,9 +1622,11 @@ impl BotsPane {
                     }),
             );
 
-        if self.estop_active {
+        if self.estop_active || is_bot_estopped(bot) {
             status_row =
                 status_row.child(status_pill(palette, "⊘", "E-STOP 활성", StatusTone::Failed));
+        } else if is_bot_archived(bot) {
+            status_row = status_row.child(status_pill(palette, "▣", "보관됨", StatusTone::Refusal));
         } else if is_bot_paused(bot) {
             status_row = status_row.child(status_pill(
                 palette,
@@ -2728,5 +2764,99 @@ mod tests {
         assert!(!is_walkthrough_human_gate("entry"));
         assert!(!is_walkthrough_human_gate("module"));
         assert!(!is_walkthrough_human_gate("store"));
+    }
+
+    #[test]
+    fn maps_server_bot_states_and_run_fsm_states() {
+        let active_bot = sample_bot(
+            "b1",
+            "Bot",
+            "research_watch",
+            Some("research_watch"),
+            "active",
+        );
+        let paused_bot = sample_bot(
+            "b1",
+            "Bot",
+            "research_watch",
+            Some("research_watch"),
+            "paused",
+        );
+        let estopped_bot = sample_bot(
+            "b1",
+            "Bot",
+            "research_watch",
+            Some("research_watch"),
+            "estopped",
+        );
+        let archived_bot = sample_bot(
+            "b1",
+            "Bot",
+            "research_watch",
+            Some("research_watch"),
+            "archived",
+        );
+
+        assert!(!is_bot_paused(&active_bot));
+        assert!(is_bot_paused(&paused_bot));
+        assert!(is_bot_paused(&estopped_bot));
+        assert!(is_bot_paused(&archived_bot));
+
+        assert_eq!(badge_for_bot_state("active").tone, StatusTone::Done);
+        assert_eq!(badge_for_bot_state("paused").label, "일시정지");
+        assert_eq!(badge_for_bot_state("estopped").label, "E-STOP");
+        assert_eq!(badge_for_bot_state("estopped").tone, StatusTone::Failed);
+        assert_eq!(badge_for_bot_state("archived").label, "보관됨");
+        assert_eq!(badge_for_bot_state("archived").tone, StatusTone::Refusal);
+
+        let mut composer = ComposerBuffer::new();
+        let mut auto_fill = StarterAutoFillState::default();
+        auto_fill.sync(&mut composer, Some(&active_bot), 0, false);
+        assert!(!composer.text().is_empty());
+        auto_fill.sync(&mut composer, Some(&estopped_bot), 0, false);
+        assert_eq!(composer.text(), "");
+        auto_fill.sync(&mut composer, Some(&active_bot), 0, false);
+        assert!(!composer.text().is_empty());
+        auto_fill.sync(&mut composer, Some(&archived_bot), 0, false);
+        assert_eq!(composer.text(), "");
+
+        for waiting_state in [
+            "QUEUED",
+            "WAITING_APPROVAL",
+            "WAITING_HUMAN_WALL",
+            "WAITING_DELEGATION",
+            "AWAITING_SIGNOFF",
+            "NEEDS_YOU",
+        ] {
+            let spec = badge_for_run_state(waiting_state);
+            assert_eq!(spec.label, "대기 중", "state {waiting_state}");
+            assert_eq!(spec.tone, StatusTone::Needs, "state {waiting_state}");
+        }
+
+        for running_state in ["PRECHECK", "RUNNING", "VERIFYING"] {
+            let spec = badge_for_run_state(running_state);
+            assert_eq!(spec.label, "실행 중", "state {running_state}");
+            assert_eq!(spec.tone, StatusTone::Running, "state {running_state}");
+        }
+
+        let quiet = badge_for_run_state("QUIET_SKIP");
+        assert_eq!(quiet.label, "변경 없음");
+        assert_eq!(quiet.tone, StatusTone::Idle);
+
+        let estopped_run = badge_for_run_state("ESTOPPED");
+        assert_eq!(estopped_run.label, "E-STOP");
+        assert_eq!(estopped_run.tone, StatusTone::Failed);
+
+        let done_run = badge_for_run_state("DONE");
+        assert_eq!(done_run.label, "완료");
+        assert_eq!(done_run.tone, StatusTone::Done);
+
+        let failed_run = badge_for_run_state("FAILED");
+        assert_eq!(failed_run.label, "실패");
+        assert_eq!(failed_run.tone, StatusTone::Failed);
+
+        let cancelled_run = badge_for_run_state("CANCELLED");
+        assert_eq!(cancelled_run.label, "취소됨");
+        assert_eq!(cancelled_run.tone, StatusTone::Refusal);
     }
 }
