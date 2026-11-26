@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
-import { conflict } from "../services/errors";
+import { badRequest, conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
 import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
@@ -267,9 +267,16 @@ export async function startAfPmCard(opts: {
     spec?: string;
     profile?: string;
     model?: string;
+    effort?: string;
     request_id?: string;
   };
 }) {
+  if (opts.input.model !== undefined || opts.input.effort !== undefined) {
+    throw badRequest(
+      "Direct model and effort overrides are not supported on af-managed projects; configure a preset in presets.json and pass its name as provider instead.",
+      "af_preset_required",
+    );
+  }
   const origin = resolvePmOrigin(opts.input);
   if (isOriginCancelledInProjection(opts.projectionDb, opts.afProject.id, origin)) {
     return {
@@ -323,7 +330,6 @@ export async function startAfPmCard(opts: {
     ...(opts.input.reason ? { reason: opts.input.reason } : {}),
     ...(opts.input.spec ? { spec: opts.input.spec } : {}),
     ...(opts.input.profile ? { profile: opts.input.profile } : {}),
-    ...(opts.input.model ? { model: opts.input.model } : {}),
   };
   const call = await AF_PM_ROUTES.start.buildCall(AF_PM_ROUTES.start.schema.parse(startPayload), {
     cwd: opts.afProject.path,

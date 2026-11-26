@@ -58,7 +58,14 @@ export async function updateSession(
   req: UpdateSessionRequest,
 ): Promise<Session> {
   if (req.autonomy !== undefined) {
-    const current = repo.get(id);
+    const found = repo.find(id);
+    if (found?.startMeta?.lockedReadOnly === true && req.autonomy !== "read_only") {
+      throw conflict(
+        "Cannot raise autonomy on a permanently read-only session",
+        "read_only_locked",
+      );
+    }
+    const current = found?.session ?? repo.get(id);
     const problem = autoAutonomyUnsupported(current.provider, req.autonomy);
     if (problem) throw conflict(problem, "unsupported");
   }
@@ -119,9 +126,15 @@ export async function applyPendingConfig(
       return rest;
     });
   try {
+    const lockedReadOnly = meta?.lockedReadOnly === true;
     const effective =
       pending.autonomy !== undefined
-        ? { ...pending, autonomy: clampAutonomyForProvider(session.provider, pending.autonomy) }
+        ? {
+            ...pending,
+            autonomy: lockedReadOnly
+              ? "read_only"
+              : clampAutonomyForProvider(session.provider, pending.autonomy),
+          }
         : pending;
     await runner.request({ name: "session.configure", sessionId: session.id, ...effective });
     clear();

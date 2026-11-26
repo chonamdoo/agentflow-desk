@@ -102,6 +102,7 @@ export type StoredStartMeta = SessionStartMeta & {
    */
   handoffBrief?: UserInput | null;
   sideChatContext?: string | null;
+  lockedReadOnly?: boolean;
   /**
    * The session was started or resumed on a provider that keeps its conversations out of its own
    * apps' history (`capabilities.vendorHistory`). When a runner starts, its sweep archives such

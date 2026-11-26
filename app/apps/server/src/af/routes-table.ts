@@ -7,7 +7,7 @@ import {
   afActionKey,
 } from "@codeden/contracts";
 import type { z } from "zod";
-import { conflict, ServiceError } from "../services/errors";
+import { badRequest, conflict, ServiceError } from "../services/errors";
 import type { DiagnosticTargetRef } from "./diagnostics";
 import { resolveStartProvider } from "./presets";
 import {
@@ -152,8 +152,20 @@ function buildStartS2Args(input: StartInput | PmStartInput): string[] {
   if (input.spec !== undefined) args.push("--spec", input.spec);
   if (input.profile !== undefined) args.push("--profile", input.profile);
   if (input.model !== undefined) {
+    if (input.managed !== true) {
+      throw badRequest(
+        "Direct model is not supported for unmanaged af start; configure worker model and effort via a preset in presets.json",
+        "af_preset_required",
+      );
+    }
     const models = Array.isArray(input.model) ? input.model : [input.model];
     for (const model of models) {
+      if (!model.includes("=")) {
+        throw badRequest(
+          "Bare --model is not supported; use worker=<model> for managed runs or a preset in presets.json",
+          "af_preset_required",
+        );
+      }
       args.push("--model", model);
     }
   }

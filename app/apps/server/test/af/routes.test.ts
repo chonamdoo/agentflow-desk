@@ -2289,4 +2289,64 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
     expect(h.calls).toHaveLength(0);
   });
+
+  it("0-C: rejects direct model on unmanaged /api/af/start and bare --model on managed /api/af/start", async () => {
+    const h = createHarness();
+    h.setResponder((call) => {
+      const reqId = call.argv[call.argv.indexOf("--request-id") + 1] ?? "";
+      const origin = call.argv[call.argv.indexOf("--origin") + 1] ?? "";
+      call.onLine?.(JSON.stringify({ requested: reqId, origin, run: "run-ok" }));
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    });
+
+    const unmanagedBare = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-bad-1",
+      title: "Reject bare model",
+      provider: "claude",
+      composition: "core-stage1@1",
+      model: "claude-sonnet-4-6",
+      task: "Must fail closed",
+    });
+    expect(unmanagedBare.status).toBe(400);
+    expect(unmanagedBare.json).toMatchObject({ error: { code: "af_preset_required" } });
+
+    const unmanagedRole = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-bad-2",
+      title: "Reject unmanaged worker model",
+      provider: "claude",
+      composition: "core-stage1@1",
+      model: "worker=sonnet",
+      task: "Must use presets.json",
+    });
+    expect(unmanagedRole.status).toBe(400);
+    expect(unmanagedRole.json).toMatchObject({ error: { code: "af_preset_required" } });
+
+    const managedBare = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-bad-3",
+      title: "Reject managed bare model",
+      provider: "claude",
+      composition: "core-stage1@1",
+      managed: true,
+      model: "claude-sonnet-4-6",
+      task: "Managed bare model must fail",
+    });
+    expect(managedBare.status).toBe(400);
+    expect(managedBare.json).toMatchObject({ error: { code: "af_preset_required" } });
+    expect(h.calls).toHaveLength(0);
+
+    const okRes = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-ok",
+      title: "Unmanaged without model",
+      provider: "claude",
+      composition: "core-stage1@1",
+      task: "Run without --model",
+    });
+    expect(okRes.status).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]?.argv).not.toContain("--model");
+  });
 });

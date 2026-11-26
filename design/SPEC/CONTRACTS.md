@@ -764,7 +764,7 @@ card_state(req, run):
 
 카드의 호스트 = 그 origin의 가장 최근 `host.claimed.host`, 없으면 가장 최근 `start.requested.host`, 없으면 없음(아무 데스크톱도 붙이지 않는다. 사람이 `afx work`로 붙인다).
 
-워커의 실행 인자 = `<tools.lock.json의 그 프로바이더 경로> <start.requested.exec_args…>`. `af work`, 러너, 다시 붙이기, 리뷰어가 **같은 값**을 제어 원장에서 읽는다. 프리셋의 이름(모델 등급, 자율 수준)은 호스트의 화면 편의이고 원장에 들어가는 것은 푼 결과뿐이다.
+워커의 실행 인자 = `<tools.lock.json의 그 프로바이더 경로> <start.requested.exec_args…>`. `af work`, 러너, 다시 붙이기, 리뷰어가 **같은 값**을 제어 원장에서 읽는다. 프리셋의 이름(모델 등급, 자율 수준)은 호스트의 화면 편의이고 원장에 들어가는 것은 푼 결과뿐이다. 단, 프로젝트 프로필의 `execution.reviewers` 슬롯이 `model` 또는 `effort`를 명시한 경우, 리뷰어 실행 시에는 상속된 워커 `exec_args`의 `--model`/`-m`/`--effort`(또는 `-c model_reasoning_effort=...`)보다 프로필에 명시된 값이 우선한다.
 
 ### 15.3 파일
 
@@ -902,7 +902,7 @@ af merge --run <run> --observed
 - **조정과 보이기.** 감독자가 죽은 역할 범위와, 보류가 미치는 역할 범위는 조정이 끝낸다. **이것도 §6.6의 주체들이 한다**: 범위 밖의 sweep은 자기 저장소의 역할 범위를, `af reconcile --all`과 데스크톱의 주기 호출은 등록된 모든 프로젝트와 `global`의 역할 범위를 본다. 남은 것은 `af doctor --all`의 `pending_cleanup`에 `{"role":"pm","project":"…"}`로, `af-board/1`의 `roles[]`에 나온다.
 - **호출자 유도**(§5.3에 더한다). 자기 cgroup이 `role-pm-*` 아래면 부를 수 있는 동사는 `status`, `start`뿐이다. `role-orchestrator-*` 아래면 `status`뿐이다. 그 밖은 2(`forbidden_role`)다(pin 쓰기 동사 14종은 M0 `DC-1a`의 §5.3 게이트가 이미 `forbidden_role`로 거부한다). `role-pm-*` 아래의 `af start --origin X`는 X의 가장 최근 요청이 취소된 것이면(묘비, 또는 그 run이 `aborted`) 2(`needs_human`). 환경 변수로는 이 제한이 풀리지 않는다. 역할 범위 안의 af는 sweep을 하지 않는다(§5.3).
 - **이 제한의 범위.** af가 막는 것은 **역할 범위 안에서 직접 부른 af**다. PM이 도구(`start_session`)로 낸 시작은 서버(범위 밖)가 af를 부르므로 이 제한에 걸리지 않는다. 그 길의 "취소된 것을 되살리지 않는다"와 "사용자 턴에서만"은 호스트의 깨우기 출처 검사(§18.4)가 맡는다. 두 겹이 아니라 길마다 한 겹씩이다.
-- **비-Linux 등급 C·D 호스트의 역할 범위 (`C-3`, `ADR-0002`).** cgroups v2가 없는 비-Linux 등급 C·D 호스트(macOS 등)에서는 Orchestrator·PM 역할 세션이 호스트 출처·origin 격리(§18.4) 아래에서 실행한다. Linux cgroups v2 역할 범위와 `claude | codex` 코딩 워커 스코프(§3.4, §14, §21)는 변경하지 않는다.
+- **비-Linux 등급 C·D 호스트의 역할 범위 (`C-3`, `ADR-0002`).** cgroups v2가 없는 비-Linux 등급 C·D 호스트(macOS 등)에서는 Orchestrator·PM 역할 세션이 호스트 출처·origin 격리(§18.4) 아래에서 실행한다. Linux cgroups v2 역할 범위와 `claude | codex` 코딩 워커 스코프(§3.4, §14, §21)는 변경하지 않는다. macOS 등 cgroup 없는 호스트의 종료 보장은 같은 프로세스 그룹(pgroup)까지이며, 보안 경계는 정책(읽기 전용 + afScope)이다.
 
 ### 18.2 task 잎과 `af run-tasks`
 
@@ -921,9 +921,10 @@ af merge --run <run> --observed
 
 PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`apps/server/src/af/wake.ts`의 `wakeRole(role, project, event)`). 사건마다 출처를 붙인다.
 
-| `provenance` | 사건 | 그 턴에서 `start_session`이 되는가 |
+| `provenance` / 도구 | 사건 / 동작 | 그 턴에서 허용되는가 |
 |---|---|---|
-| `user` | 사용자가 그 역할에게 보낸 메시지 | 된다(사용자 메시지 하나에 턴 셋까지. 숫자는 B) |
+| `user` (`start_session`) | 사용자가 그 역할에게 보낸 메시지 | 된다(사용자 메시지 하나에 턴 셋까지. 숫자는 B) |
+| `propose_code` | PM이 리더 저장소 루트에서 영구 읽기 전용(`readOnly: true`, 런타임 자율 수준 상향 불가) `session_unscoped` 코드 제안 세션을 시작한다(원장·워크트리·카드 미생성, `af` 호출 0, `af` 워크트리 경로는 `af_worktree_forbidden`) | `user` 출처에서만 된다(사용자 메시지 하나에 턴 셋까지; `ledger` 등 비사용자 턴은 `needs_human`) |
 | `ledger` | 투영에서 본 카드 상태의 전이, 역할 앞으로 온 질문 | 안 된다(`needs_human`) |
 | `schedule`, `external` | (M7) 예약, 이슈·Slack | 안 된다 |
 
@@ -1174,6 +1175,14 @@ gates:
 ---
 
 ## 변경 기록
+
+### 2026-11-26, 설계 변경 (라우팅·PM `propose_code`·리뷰어 우선순위·macOS pgroup 경계 승인 개정)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§15.2`에 프로젝트 프로필 `execution.reviewers` 슬롯의 명시적 `model`/`effort`가 상속된 워커 `exec_args`의 `--model`/`-m`/`--effort`(또는 `-c model_reasoning_effort=...`)보다 우선함을 명시했다(`2-A`) | 동일 프로바이더 워커의 프리셋 `exec_args`가 리뷰어 슬롯에 명시된 모델·추론 강도를 덮어쓰는 충돌을 해소하기 위함 | Core `af-review`/`af-cli`, Desk `M2` K27 |
+| 2 | `§18.1`에 macOS 등 cgroup 없는 호스트의 종료 보장은 같은 프로세스 그룹(pgroup)까지이며 보안 경계는 정책(읽기 전용 + `afScope`)임을 명시했다 | 비-Linux 등급 C·D 호스트의 프로세스 종료 한계와 정책 기반 보안 경계를 계약 정본에 명확히 고정하기 위함 | Desk `launcher.ts`, `M4` |
+| 3 | `§18.4` 표에 PM 전용 영구 읽기 전용 도구 `propose_code`(`user` 출처 전용, 영구 `readOnly: true`, 원장·워크트리·카드 미생성, `af` 호출 0, `af` 워크트리 경로 거부)를 추가했다(`1-B`) | 스코프 없는 프로바이더(`agy` 등)를 포함한 읽기 전용 코드 제안 경로를 `start_session`과 분리해 `af` 실행 경계를 유지하기 위함 | Desk `mcp/tools/pm/propose.ts`, `launcher.ts`, `session-service.ts` |
 
 ### 2026-11-25, 설계 변경 Track 1.1 (P5 소유자 승인 계약 정합 `C-1`·`C-3`·`C-4`, `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`)
 
