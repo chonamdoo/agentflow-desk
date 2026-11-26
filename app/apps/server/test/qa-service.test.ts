@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { QaRequest } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectionDb } from "../src/af/projection-db";
+import type { AfCall } from "../src/af/routes-table";
 import { openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { setRequestMobileSession } from "../src/network/ingress";
@@ -14,16 +24,21 @@ import type { ApprovalPush } from "../src/push/push-message";
 import type { PushSender, PushSendOutcome } from "../src/push/push-sender";
 import { PushTokenStore } from "../src/push/push-store";
 import {
+  buildAppQaRunArgs,
+  createAppQaCliExecutor,
   formatAppQaRunId,
   PINNED_APP_QA_SHA,
+  parseAppQaRunSummary,
   QaArtifactStore,
   type QaP0ExecutionHandle,
   type QaP0Executor,
   QaP0LocalRunner,
   QaService,
   type QaSuiteCatalog,
+  verifyQaReportBinding,
 } from "../src/qa";
 import { createQaRoutes } from "../src/routes/qa";
+import { startServer } from "../src/server";
 
 const COMMIT_PR = "c".repeat(40);
 const COMMIT_OTHER = "d".repeat(40);
@@ -60,10 +75,9 @@ function makeCatalog(): QaSuiteCatalog {
   };
 }
 
-function seedProjectionDb(dir: string): ProjectionDb {
-  const pdb = new ProjectionDb(join(dir, "projection.db"));
-  pdb.applySnapshot({
-    schema: "af-board/1",
+function makeBoardSnapshot(dir: string) {
+  return {
+    schema: "af-board/1" as const,
     projects: [
       {
         id: PROJECT_ID,
@@ -72,7 +86,7 @@ function seedProjectionDb(dir: string): ProjectionDb {
           runs: [
             {
               run: AF_RUN,
-              desired: "live",
+              desired: "live" as const,
               intent_pending: false,
               origin: "card:qa-1",
               request_id: "af-req-1",
@@ -86,7 +100,7 @@ function seedProjectionDb(dir: string): ProjectionDb {
             },
             {
               run: AF_RUN_NO_PR,
-              desired: "live",
+              desired: "live" as const,
               intent_pending: false,
               origin: "card:qa-2",
               request_id: "af-req-2",
@@ -132,7 +146,12 @@ function seedProjectionDb(dir: string): ProjectionDb {
         },
       },
     ],
-  });
+  };
+}
+
+function seedProjectionDb(dir: string): ProjectionDb {
+  const pdb = new ProjectionDb(join(dir, "projection.db"));
+  pdb.applySnapshot(makeBoardSnapshot(dir));
   return pdb;
 }
 
@@ -649,18 +668,24 @@ describe("QA service, routes, P0-b local runner, and qa.result push (§8.1-§8.9
     expect(execCountRun2).toBe(0);
   });
 
-  it("completes a full cycle with fake runner, pins app-qa SHA, serves scoped artifacts, and makes 0 write calls to af-calls.jsonl", async () => {
-    const afCallsPath = join(mkdtempSync(join(tmpdir(), "qa-af-calls-")), "af-calls.jsonl");
-    tempDirs.push(join(afCallsPath, ".."));
+  it("completes a full cycle via startServer with fake runner, pins app-qa SHA, serves scoped artifacts, and records 0 write calls in <home>/af-calls.jsonl", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "qa-full-server-"));
+    tempDirs.push(homeDir);
+    const afCallsPath = join(homeDir, "af-calls.jsonl");
     writeFileSync(afCallsPath, "", "utf8");
-
+    const projectionDb = seedProjectionDb(homeDir);
     const seenConfigs: Array<{ appQaSha: string; appQaRunId: string; commitSha: string }> = [];
     const summaryBytes = Buffer.from(
       JSON.stringify({
-        status: "PASS",
+        $schema: "app-qa/summary/v2",
+        kind: "smoke",
+        runId: formatAppQaRunId("req-full-cycle", "android", 1),
+        devices: [{ platform: "android", id: "avd-pixel-8-qa", name: "Pixel 8 QA" }],
+        counts: { PASS: 2, FAIL: 0 },
+        qaCounts: { PASS: 2, FAIL: 0, BLOCKED: 0, INCONCLUSIVE: 0, NOT_RUN: 0, SKIPPED: 0 },
         tests: [
-          { id: "launch-app", status: "PASS" },
-          { id: "home-visible", status: "PASS" },
+          { id: "launch-app", qaStatus: "PASS", verdict: "PASS", durationMs: 900 },
+          { id: "home-visible", qaStatus: "PASS", verdict: "PASS", durationMs: 400 },
         ],
       }),
       "utf8",
@@ -675,8 +700,6 @@ describe("QA service, routes, P0-b local runner, and qa.result push (§8.1-§8.9
           commitSha: job.commitSha,
         });
         return {
-          pid: 61000,
-          pgid: 61000,
           cancel: () => {},
           result: Promise.resolve({
             status: "PASS",
@@ -704,68 +727,272 @@ describe("QA service, routes, P0-b local runner, and qa.result push (§8.1-§8.9
       },
     };
 
-    const reaped: number[] = [];
-    const { app, service, eventStore } = setupHarness({
-      executor: fakeExecutor,
-      reapProcessGroup: (pgid) => reaped.push(pgid),
+    const loggedCalls: AfCall[] = [];
+    const afInvoker = async (call: AfCall) => {
+      loggedCalls.push(call);
+      appendFileSync(
+        afCallsPath,
+        `${JSON.stringify({ kind: call.kind, argv: call.argv })}\n`,
+        "utf8",
+      );
+      if (call.argv[0] === "host") {
+        return { code: 0, stdout: "test-host-id\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "state-root") {
+        return { code: 0, stdout: `${homeDir}\n`, stderr: "", timedOut: false };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify(makeBoardSnapshot(homeDir)),
+        stderr: "",
+        timedOut: false,
+      };
+    };
+
+    const token = "qa-test-install-token";
+    const server = await startServer({
+      port: 0,
+      dataDir: homeDir,
+      token,
+      runner: false,
+      checkSetupOnStart: false,
+      secrets: "memory",
+      github: { sync: false },
+      projectionDb,
+      afInvoker,
+      qa: {
+        executor: fakeExecutor,
+        catalog: makeCatalog(),
+      },
     });
 
-    const createRes = await app.request("/api/qa/requests", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        requestId: "req-full-cycle",
-        projectId: PROJECT_ID,
-        afRun: AF_RUN,
-        suiteId: "p0-smoke",
-        requiredPlatforms: ["android"],
+    try {
+      await vi.waitFor(() => {
+        expect(projectionDb.getBoardMeta(PROJECT_ID)?.prs[0]?.sha).toBe(COMMIT_PR);
+      });
+      const callsBeforeQa = loggedCalls.length;
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+
+      const createRes = await fetch(`${server.url}/api/qa/requests`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          requestId: "req-full-cycle",
+          projectId: PROJECT_ID,
+          afRun: AF_RUN,
+          suiteId: "p0-smoke",
+          requiredPlatforms: ["android"],
+        }),
+      });
+      expect(createRes.status).toBe(200);
+      const created = (await createRes.json()) as QaRequest;
+      expect(created.commitSha).toBe(COMMIT_PR);
+
+      const approveRes = await fetch(`${server.url}/api/qa/requests/${created.requestId}/approve`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ expectedPayloadSha256: created.payloadSha256 }),
+      });
+      expect(approveRes.status).toBe(200);
+
+      await vi.waitFor(async () => {
+        const latestRes = await fetch(`${server.url}/api/qa/requests/${created.requestId}`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        const latestReq = (await latestRes.json()) as QaRequest;
+        const attempt = latestReq.attempts.find((a) => a.platform === "android" && a.attempt === 1);
+        expect(attempt?.state).toBe("reported");
+        expect(attempt?.result?.status).toBe("PASS");
+      });
+
+      expect(seenConfigs).toEqual([
+        {
+          appQaSha: PINNED_APP_QA_SHA,
+          appQaRunId: formatAppQaRunId(created.requestId, "android", 1),
+          commitSha: COMMIT_PR,
+        },
+      ]);
+
+      const artRes = await fetch(
+        `${server.url}/api/qa/requests/${created.requestId}/jobs/android/1/artifacts/report.html`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(artRes.status).toBe(200);
+      expect(artRes.headers.get("cache-control")).toBe("private, no-store");
+      expect(artRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(artRes.headers.get("x-content-sha256")).toBe(sha256(reportBytes));
+      expect(await artRes.text()).toBe("<html><body>QA Report</body></html>");
+
+      const wrongAttemptArt = await fetch(
+        `${server.url}/api/qa/requests/${created.requestId}/jobs/android/2/artifacts/report.html`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(wrongAttemptArt.status).toBe(404);
+
+      const qaEvents = server.store.listAfter(0).filter((e) => e.type === "qa.result");
+      expect(qaEvents).toHaveLength(0);
+
+      expect(existsSync(afCallsPath)).toBe(true);
+      const rawLog = readFileSync(afCallsPath, "utf8").trim();
+      const recordedEntries =
+        rawLog.length === 0
+          ? []
+          : rawLog.split("\n").map((line) => JSON.parse(line) as { kind: string; argv: string[] });
+      const writeCalls = recordedEntries.filter((entry) => entry.kind !== "read");
+      expect(recordedEntries.length).toBeGreaterThanOrEqual(callsBeforeQa);
+      expect(writeCalls).toEqual([]);
+      expect(loggedCalls.filter((call) => call.kind !== "read")).toEqual([]);
+    } finally {
+      await server.close();
+      projectionDb.close();
+    }
+  });
+
+  it("spawns app-qa CLI with QA-0 flags (--platform, --device, --run-id, --result-json) and parses app-qa/summary/v2 RunSummary", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qa-cli-exec-"));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, "fake-app-qa.mjs");
+    const argvOut = join(dir, "captured-argv.json");
+    const resultJsonPath = join(dir, "result.json");
+    const reportPath = join(dir, "report.html");
+    writeFileSync(reportPath, "<html><body>Smoke Report</body></html>", "utf8");
+
+    const script = `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(argvOut)}, JSON.stringify(args), "utf8");
+const resultIdx = args.indexOf("--result-json");
+const runIdIdx = args.indexOf("--run-id");
+const summary = {
+  $schema: "app-qa/summary/v2",
+  kind: "smoke",
+  runId: args[runIdIdx + 1],
+  startedAt: "2026-11-27T05:00:00.000Z",
+  finishedAt: "2026-11-27T05:00:02.000Z",
+  durationMs: 2000,
+  platform: "android",
+  devices: [{ platform: "android", id: "avd-agentflow-qa", name: "AgentFlow Android QA AVD" }],
+  counts: { PASS: 1, FAIL: 0, ERROR: 0, INCONCLUSIVE: 0, SKIP: 0 },
+  qaCounts: { PASS: 1, FAIL: 0, BLOCKED: 0, INCONCLUSIVE: 0, NOT_RUN: 0, SKIPPED: 0 },
+  tests: [
+    {
+      id: "agentflow-launch-smoke",
+      platform: "android",
+      deviceId: "avd-agentflow-qa",
+      deviceName: "AgentFlow Android QA AVD",
+      verdict: "PASS",
+      code: null,
+      qaStatus: "PASS",
+      reason: "",
+      durationMs: 850,
+      steps: [],
+    },
+  ],
+  reportPath: "report.html",
+  junitPath: null,
+};
+writeFileSync(args[resultIdx + 1], JSON.stringify(summary), "utf8");
+`;
+    writeFileSync(fakeBin, script, "utf8");
+    chmodSync(fakeBin, 0o755);
+
+    const job = {
+      requestId: "req-cli-1",
+      projectId: PROJECT_ID,
+      afRun: AF_RUN,
+      platform: "android" as const,
+      attempt: 1,
+      commitSha: COMMIT_PR,
+      suiteId: "p0-smoke",
+      suiteVersion: "p0-smoke-v1",
+      appQaRunId: formatAppQaRunId("req-cli-1", "android", 1),
+      appQaSha: PINNED_APP_QA_SHA,
+      appId: "com.agentflow.mobile",
+      deviceId: "avd-agentflow-qa",
+      deviceName: "AgentFlow Android QA AVD",
+      requiredTestIds: ["agentflow-launch-smoke"],
+      resultJsonPath,
+    };
+
+    const expectedArgs = buildAppQaRunArgs(job, "tests/smoke/agentflow-launch.e2e.yaml");
+    expect(expectedArgs).not.toContain("--app-id");
+    expect(expectedArgs).not.toContain("--device-id");
+    expect(expectedArgs).toEqual([
+      "run",
+      "tests/smoke/agentflow-launch.e2e.yaml",
+      "--platform",
+      "android",
+      "--run-id",
+      job.appQaRunId,
+      "--result-json",
+      resultJsonPath,
+      "--device",
+      "android:avd-agentflow-qa",
+    ]);
+
+    const executor = createAppQaCliExecutor({
+      appQaBin: fakeBin,
+      suiteFileFor: () => "tests/smoke/agentflow-launch.e2e.yaml",
+      buildMetadataFor: () => ({
+        builtCommitSha: COMMIT_PR,
+        artifactSha256: ARTIFACT_SHA,
+        installedSha256: ARTIFACT_SHA,
+        osVersion: "Android 15",
       }),
     });
-    expect(createRes.status).toBe(200);
-    const created = (await createRes.json()) as QaRequest;
-    expect(created.commitSha).toBe(COMMIT_PR);
 
-    const approveRes = await app.request(`/api/qa/requests/${created.requestId}/approve`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ expectedPayloadSha256: created.payloadSha256 }),
-    });
-    expect(approveRes.status).toBe(200);
+    const handle = executor.start(job);
+    const output = await handle.result;
 
-    await vi.waitFor(() => {
-      const latest = service.getAttempt(created.requestId, "android", 1);
-      expect(latest.state).toBe("reported");
-      expect(latest.result?.status).toBe("PASS");
-    });
-
-    expect(seenConfigs).toEqual([
-      {
-        appQaSha: PINNED_APP_QA_SHA,
-        appQaRunId: formatAppQaRunId(created.requestId, "android", 1),
-        commitSha: COMMIT_PR,
-      },
+    const capturedArgs = JSON.parse(readFileSync(argvOut, "utf8")) as string[];
+    expect(capturedArgs).toEqual(expectedArgs);
+    expect(output.status).toBe("PASS");
+    expect(output.appQaRunId).toBe(job.appQaRunId);
+    expect(output.deviceId).toBe("avd-agentflow-qa");
+    expect(output.tests).toEqual([
+      { id: "agentflow-launch-smoke", status: "PASS", message: "", durationMs: 850 },
     ]);
-    expect(reaped).toContain(61000);
+    expect(output.artifacts.map((a) => a.artifactId).sort()).toEqual([
+      "report.html",
+      "summary.json",
+    ]);
 
-    const artRes = await app.request(
-      `/api/qa/requests/${created.requestId}/jobs/android/1/artifacts/report.html`,
+    const verified = verifyQaReportBinding(
+      {
+        requestId: job.requestId,
+        platform: job.platform,
+        attempt: job.attempt,
+        expectedCommitSha: COMMIT_PR,
+        expectedSuiteVersion: "p0-smoke-v1",
+        expectedAppQaRunId: job.appQaRunId,
+        catalogRequiredTestIds: ["agentflow-launch-smoke"],
+        allowedDeviceIds: ["avd-agentflow-qa"],
+      },
+      output,
     );
-    expect(artRes.status).toBe(200);
-    expect(artRes.headers.get("cache-control")).toBe("private, no-store");
-    expect(artRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(artRes.headers.get("x-content-sha256")).toBe(sha256(reportBytes));
-    expect(await artRes.text()).toBe("<html><body>QA Report</body></html>");
+    expect(verified.verdict).toBe("PASS");
 
-    const wrongAttemptArt = await app.request(
-      `/api/qa/requests/${created.requestId}/jobs/android/2/artifacts/report.html`,
+    const inconclusiveParsed = parseAppQaRunSummary(
+      JSON.stringify({
+        $schema: "app-qa/summary/v2",
+        runId: job.appQaRunId,
+        qaCounts: { PASS: 0, FAIL: 0, INCONCLUSIVE: 1 },
+        tests: [
+          {
+            id: "agentflow-launch-smoke",
+            verdict: "INCONCLUSIVE",
+            qaStatus: "INCONCLUSIVE",
+            reason: "OCR unavailable",
+            durationMs: 300,
+          },
+        ],
+      }),
+      job,
     );
-    expect(wrongAttemptArt.status).toBe(404);
-
-    const qaEvents = eventStore.listAfter(0).filter((e) => e.type === "qa.result");
-    expect(qaEvents).toHaveLength(0);
-
-    expect(existsSync(afCallsPath)).toBe(true);
-    expect(readFileSync(afCallsPath, "utf8").trim()).toBe("");
+    expect(inconclusiveParsed.status).toBe("BLOCKED");
   });
 
   it("enforces first-recorded-result-wins, rejects missing evidence with 409, and emits qa.result + push on FAIL/BLOCKED/unknown only", async () => {

@@ -31,9 +31,12 @@ export {
   verifyQaReportBinding,
 } from "./binding";
 export {
+  type AppQaBuildBindingMetadata,
   type AppQaCliExecutorOptions,
+  buildAppQaRunArgs,
   createAppQaCliExecutor,
   PINNED_APP_QA_SHA,
+  parseAppQaRunSummary,
   type QaP0ExecutionHandle,
   type QaP0ExecutionOutput,
   type QaP0Executor,

@@ -2,6 +2,7 @@ import { computeQaOverallVerdict } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
   computeQaPayloadSha256,
+  DEFAULT_QA_SUITE_CATALOG,
   formatAppQaRunId,
   mapAppQaStatus,
   verifyQaReportBinding,
@@ -48,6 +49,14 @@ function basePassingReport() {
 }
 
 describe("QA binding & verdict verification (§8.4, §8.8)", () => {
+  it("aligns default p0-smoke catalog with mobile app IDs and QA-0 smoke suite test ID", () => {
+    const smoke = DEFAULT_QA_SUITE_CATALOG["p0-smoke"];
+    expect(smoke?.platforms.android?.appId).toBe("com.agentflow.mobile");
+    expect(smoke?.platforms.ios?.appId).toBe("app.agentflow.ios");
+    expect(smoke?.platforms.android?.requiredTestIds).toEqual(["agentflow-launch-smoke"]);
+    expect(smoke?.platforms.ios?.requiredTestIds).toEqual(["agentflow-launch-smoke"]);
+  });
+
   it("maps app-qa statuses closed-world: PASS->PASS, FAIL->FAIL, everything else->BLOCKED", () => {
     expect(mapAppQaStatus("PASS")).toBe("PASS");
     expect(mapAppQaStatus("FAIL")).toBe("FAIL");

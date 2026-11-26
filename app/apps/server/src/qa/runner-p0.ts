@@ -13,10 +13,10 @@ import {
   rmSync,
   writeSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { QaPlatform } from "@codeden/contracts";
 import type { QaArtifactStore } from "./artifact-store";
-import { formatAppQaRunId, type QaRawTestResult } from "./binding";
+import { formatAppQaRunId, mapAppQaStatus, type QaRawTestResult } from "./binding";
 import type { QaDispatchTarget, QaService } from "./service";
 
 /** Pinned `app-qa` commit SHA for P0-b local execution (§11). */
@@ -100,10 +100,18 @@ export interface QaP0LocalRunnerOptions {
   readonly log?: (message: string) => void;
 }
 
+export interface AppQaBuildBindingMetadata {
+  readonly builtCommitSha: string;
+  readonly artifactSha256: string | null;
+  readonly installedSha256: string | null;
+  readonly osVersion?: string | null;
+}
+
 export interface AppQaCliExecutorOptions {
   readonly appQaBin: string;
   readonly suiteFileFor?: (job: QaP0JobContext) => string;
   readonly cwd?: string;
+  readonly buildMetadataFor?: (job: QaP0JobContext) => AppQaBuildBindingMetadata;
 }
 
 function targetKey(target: QaDispatchTarget): string {
@@ -167,25 +175,205 @@ function defaultReapProcessGroup(pgid: number): void {
   }
 }
 
+interface RawAppQaStep {
+  readonly name?: string;
+  readonly action?: string;
+  readonly verdict?: string;
+  readonly status?: string;
+  readonly reason?: string;
+}
+
+interface RawAppQaTestResult {
+  readonly id?: string;
+  readonly platform?: string;
+  readonly deviceId?: string;
+  readonly deviceName?: string;
+  readonly verdict?: string;
+  readonly code?: string | null;
+  readonly qaStatus?: string;
+  readonly status?: string;
+  readonly reason?: string;
+  readonly message?: string;
+  readonly durationMs?: number;
+  readonly steps?: readonly RawAppQaStep[];
+}
+
+interface RawAppQaRunSummary {
+  readonly $schema?: string;
+  readonly runId?: string;
+  readonly status?: string;
+  readonly qaStatus?: string;
+  readonly code?: string | null;
+  readonly builtCommitSha?: string;
+  readonly artifactSha256?: string | null;
+  readonly installedSha256?: string | null;
+  readonly deviceId?: string | null;
+  readonly deviceName?: string | null;
+  readonly osVersion?: string | null;
+  readonly devices?: ReadonlyArray<{
+    readonly platform?: string;
+    readonly id?: string;
+    readonly name?: string;
+  }>;
+  readonly counts?: Readonly<Record<string, number>>;
+  readonly qaCounts?: Readonly<Record<string, number>>;
+  readonly tests?: readonly RawAppQaTestResult[];
+  readonly failedStep?: string | null;
+  readonly reportPath?: string | null;
+}
+
+/** Builds `app-qa run` argv flags strictly matching `app-qa@59af2f5` (`--platform`, `--device`, `--run-id`, `--result-json`). */
+export function buildAppQaRunArgs(job: QaP0JobContext, suiteArg: string): string[] {
+  const args = [
+    "run",
+    suiteArg,
+    "--platform",
+    job.platform,
+    "--run-id",
+    job.appQaRunId,
+    "--result-json",
+    job.resultJsonPath,
+  ];
+  const deviceId = job.deviceId.trim();
+  if (deviceId.length > 0) {
+    args.push("--device", `${job.platform}:${deviceId}`);
+  }
+  return args;
+}
+
+function deriveAggregateStatus(
+  parsed: RawAppQaRunSummary,
+  mappedTests: readonly QaRawTestResult[],
+): string {
+  if (typeof parsed.qaStatus === "string" && parsed.qaStatus.trim().length > 0) {
+    return parsed.qaStatus;
+  }
+  if (typeof parsed.status === "string" && parsed.status.trim().length > 0) {
+    return parsed.status;
+  }
+  if (mappedTests.length === 0) return "BLOCKED";
+
+  let hasFail = (parsed.qaCounts?.FAIL ?? 0) > 0 || (parsed.counts?.FAIL ?? 0) > 0;
+  let hasBlocked =
+    (parsed.qaCounts?.BLOCKED ?? 0) > 0 ||
+    (parsed.qaCounts?.INCONCLUSIVE ?? 0) > 0 ||
+    (parsed.qaCounts?.NOT_RUN ?? 0) > 0 ||
+    (parsed.qaCounts?.SKIPPED ?? 0) > 0 ||
+    (parsed.counts?.ERROR ?? 0) > 0 ||
+    (parsed.counts?.INCONCLUSIVE ?? 0) > 0 ||
+    (parsed.counts?.SKIP ?? 0) > 0;
+
+  for (const test of mappedTests) {
+    const verdict = mapAppQaStatus(test.status);
+    if (verdict === "FAIL") hasFail = true;
+    else if (verdict !== "PASS") hasBlocked = true;
+  }
+
+  if (hasFail) return "FAIL";
+  if (hasBlocked) return "BLOCKED";
+  return "PASS";
+}
+
+function findFirstFailedStep(
+  parsed: RawAppQaRunSummary,
+  rawTests: readonly RawAppQaTestResult[],
+): string | null {
+  if (typeof parsed.failedStep === "string" && parsed.failedStep.trim().length > 0) {
+    return parsed.failedStep;
+  }
+  for (const test of rawTests) {
+    const rawStatus = test.qaStatus ?? test.verdict ?? test.status ?? "BLOCKED";
+    if (mapAppQaStatus(rawStatus) === "PASS") continue;
+    const failedSubStep = test.steps?.find((step) => {
+      const stepStatus = step.verdict ?? step.status ?? "";
+      return stepStatus !== "" && mapAppQaStatus(stepStatus) !== "PASS";
+    });
+    if (failedSubStep) {
+      const label = failedSubStep.name ?? failedSubStep.action ?? failedSubStep.reason;
+      if (label) return test.id ? `${test.id}: ${label}` : label;
+    }
+    if (test.id) return test.id;
+  }
+  return null;
+}
+
+/** Parses an `app-qa/summary/v2` `RunSummary` JSON file into a Desk `QaP0ExecutionOutput`. */
+export function parseAppQaRunSummary(
+  rawText: string,
+  job: QaP0JobContext,
+  buildMeta?: AppQaBuildBindingMetadata,
+): QaP0ExecutionOutput {
+  const parsed = JSON.parse(rawText) as RawAppQaRunSummary;
+  const rawTests = Array.isArray(parsed.tests) ? parsed.tests : [];
+  const tests: QaRawTestResult[] = rawTests
+    .filter((t): t is RawAppQaTestResult & { readonly id: string } => typeof t.id === "string")
+    .map((t) => ({
+      id: t.id,
+      status: t.qaStatus ?? t.verdict ?? t.status ?? "BLOCKED",
+      ...(t.reason !== undefined
+        ? { message: t.reason }
+        : t.message !== undefined
+          ? { message: t.message }
+          : {}),
+      ...(typeof t.durationMs === "number"
+        ? { durationMs: Math.max(0, Math.round(t.durationMs)) }
+        : {}),
+    }));
+
+  const matchedDevice =
+    parsed.devices?.find((d) => d.platform === job.platform) ?? parsed.devices?.[0];
+  const firstTest = rawTests[0];
+  const deviceId = matchedDevice?.id ?? firstTest?.deviceId ?? parsed.deviceId ?? job.deviceId;
+  const deviceName =
+    matchedDevice?.name ?? firstTest?.deviceName ?? parsed.deviceName ?? job.deviceName;
+  const aggregateStatus = deriveAggregateStatus(parsed, tests);
+  const failedCode =
+    parsed.code ??
+    rawTests.find((t) => typeof t.code === "string" && t.code.length > 0)?.code ??
+    null;
+
+  const artifacts: QaP0ProducedArtifact[] = [
+    {
+      artifactId: "summary.json",
+      kind: "summary_json",
+      bytes: Buffer.from(rawText, "utf8"),
+    },
+  ];
+  if (typeof parsed.reportPath === "string" && parsed.reportPath.trim().length > 0) {
+    const candidateReport = resolve(dirname(job.resultJsonPath), parsed.reportPath);
+    if (existsSync(candidateReport)) {
+      artifacts.push({
+        artifactId: "report.html",
+        kind: "report",
+        bytes: readFileSync(candidateReport),
+      });
+    }
+  }
+
+  return {
+    status: aggregateStatus,
+    code: failedCode,
+    builtCommitSha: buildMeta?.builtCommitSha ?? parsed.builtCommitSha ?? job.commitSha,
+    artifactSha256: buildMeta?.artifactSha256 ?? parsed.artifactSha256 ?? null,
+    installedSha256: buildMeta?.installedSha256 ?? parsed.installedSha256 ?? null,
+    appQaRunId: parsed.runId ?? job.appQaRunId,
+    deviceId,
+    deviceName,
+    osVersion: buildMeta?.osVersion ?? parsed.osVersion ?? null,
+    requiredTestIds: job.requiredTestIds,
+    tests,
+    summaryJson: rawText,
+    failedStep: findFirstFailedStep(parsed, rawTests),
+    artifacts,
+  };
+}
+
 /** Spawns the pinned `app-qa` CLI in its own process group with `--run-id` and `--result-json`. */
 export function createAppQaCliExecutor(opts: AppQaCliExecutorOptions): QaP0Executor {
   return {
     start(job: QaP0JobContext): QaP0ExecutionHandle {
       const suiteArg = opts.suiteFileFor ? opts.suiteFileFor(job) : job.suiteId;
-      const args = [
-        "run",
-        suiteArg,
-        "--run-id",
-        job.appQaRunId,
-        "--result-json",
-        job.resultJsonPath,
-        "--platform",
-        job.platform,
-        "--app-id",
-        job.appId,
-        "--device-id",
-        job.deviceId,
-      ];
+      const args = buildAppQaRunArgs(job, suiteArg);
 
       const child = spawn(opts.appQaBin, args, {
         cwd: opts.cwd,
@@ -247,41 +435,8 @@ export function createAppQaCliExecutor(opts: AppQaCliExecutorOptions): QaP0Execu
           }
           try {
             const rawText = readFileSync(job.resultJsonPath, "utf8");
-            const parsed = JSON.parse(rawText) as {
-              status?: string;
-              qaStatus?: string;
-              code?: string | null;
-              builtCommitSha?: string;
-              artifactSha256?: string | null;
-              installedSha256?: string | null;
-              deviceName?: string | null;
-              osVersion?: string | null;
-              tests?: QaRawTestResult[];
-              failedStep?: string | null;
-            };
-            const summaryBytes = Buffer.from(rawText, "utf8");
-            resolveResult({
-              status: parsed.qaStatus ?? parsed.status ?? "BLOCKED",
-              code: parsed.code ?? null,
-              builtCommitSha: parsed.builtCommitSha ?? job.commitSha,
-              artifactSha256: parsed.artifactSha256 ?? null,
-              installedSha256: parsed.installedSha256 ?? null,
-              appQaRunId: job.appQaRunId,
-              deviceId: job.deviceId,
-              deviceName: parsed.deviceName ?? job.deviceName,
-              osVersion: parsed.osVersion ?? null,
-              requiredTestIds: job.requiredTestIds,
-              tests: Array.isArray(parsed.tests) ? parsed.tests : [],
-              summaryJson: rawText,
-              failedStep: parsed.failedStep ?? null,
-              artifacts: [
-                {
-                  artifactId: "summary.json",
-                  kind: "summary_json",
-                  bytes: summaryBytes,
-                },
-              ],
-            });
+            const buildMeta = opts.buildMetadataFor?.(job);
+            resolveResult(parseAppQaRunSummary(rawText, job, buildMeta));
           } catch (error) {
             resolveResult({
               status: "BLOCKED",
