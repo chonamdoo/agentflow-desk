@@ -8,6 +8,63 @@ use gpui::{
 pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
 pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
 
+#[cfg(target_os = "macos")]
+pub const MONO_FONT_FAMILY: &str = "Menlo";
+#[cfg(target_os = "windows")]
+pub const MONO_FONT_FAMILY: &str = "Cascadia Mono";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const MONO_FONT_FAMILY: &str = "monospace";
+
+#[cfg(target_os = "macos")]
+pub const PRIMARY_MOD_GLYPH: &str = "⌘";
+#[cfg(not(target_os = "macos"))]
+pub const PRIMARY_MOD_GLYPH: &str = "Ctrl+";
+
+#[cfg(target_os = "macos")]
+pub const TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+#[cfg(not(target_os = "macos"))]
+pub const TRAFFIC_LIGHT_INSET_PX: f32 = 0.0;
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_COPY_HINT: &str = "⌘C";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_COPY_HINT: &str = "Ctrl+C";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_FIND_HINT: &str = "⌘F";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_FIND_HINT: &str = "Ctrl+F";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_SEARCH_HINT: &str = "⌘K";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_SEARCH_HINT: &str = "Ctrl+K";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_SIDEBAR_HINT: &str = "⌘\\";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_SIDEBAR_HINT: &str = "Ctrl+\\";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_NEW_SESSION_HINT: &str = "⌘N";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_NEW_SESSION_HINT: &str = "Ctrl+N";
+
+pub fn primary_shortcut_hint(key: &str) -> String {
+    format!("{PRIMARY_MOD_GLYPH}{key}")
+}
+
+pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.control || mods.platform
+    }
+}
+
 pub mod space {
     pub const S1U: f32 = 4.0;
     pub const S2U: f32 = 8.0;
@@ -93,8 +150,13 @@ pub mod type_scale {
     pub const LH_XS2: f32 = 15.0;
     pub const XS3: f32 = 10.0;
     pub const LH_XS3: f32 = 13.0;
+    #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
-    pub const FONT_MONO: &str = "SF Mono";
+    #[cfg(target_os = "windows")]
+    pub const FONT_SANS: &str = "Segoe UI";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub const FONT_SANS: &str = "sans-serif";
+    pub const FONT_MONO: &str = super::MONO_FONT_FAMILY;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -846,7 +846,7 @@ fn render_authority_kv(
         )
         .child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))

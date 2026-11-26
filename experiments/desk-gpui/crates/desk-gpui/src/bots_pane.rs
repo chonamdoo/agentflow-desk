@@ -1460,7 +1460,7 @@ impl BotsPane {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         if self.search_open && self.search_focused {
@@ -2187,7 +2187,7 @@ impl Render for BotsPane {
                 popover = popover.child(context_menu_item(
                     "bots-ctx-copy-selection",
                     "선택 영역 복사",
-                    Some("⌘C"),
+                    Some(crate::theme::SHORTCUT_COPY_HINT),
                     palette,
                     move |_, cx| {
                         p.update(cx, |this, cx| {
@@ -2250,7 +2250,7 @@ impl Render for BotsPane {
                 popover = popover.child(context_menu_item(
                     "bots-ctx-find",
                     "대화에서 찾기",
-                    Some("⌘F"),
+                    Some(crate::theme::SHORTCUT_FIND_HINT),
                     palette,
                     move |window, cx| {
                         p.update(cx, |this, cx| {
@@ -2730,7 +2730,7 @@ impl BotsPane {
                     )
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg4))
                             .child(count_text),
@@ -3133,7 +3133,7 @@ impl BotsPane {
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .text_size(px(10.5))
                                     .text_color(rgb(palette.fg4))
                                     .whitespace_nowrap()
@@ -3689,7 +3689,7 @@ impl BotsPane {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.0))
                     .text_color(rgb(palette.fg3))
                     .child(format!("botId: {}", bot.bot_id))
@@ -3743,7 +3743,7 @@ impl BotsPane {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.0))
                             .text_color(rgb(palette.fg4))
                             .child(format!("{}/{total_count}", visible_nodes.len())),
@@ -3839,7 +3839,7 @@ impl BotsPane {
                                 } else {
                                     rgb(palette.s2)
                                 })
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if active {
@@ -4103,7 +4103,7 @@ fn render_selectable_markdown_blocks(
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg4))
                             .child(language),
@@ -4121,7 +4121,7 @@ fn render_selectable_markdown_blocks(
                         .min_w_0()
                         .px(px(10.0))
                         .py(px(8.0))
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_size(px(11.5))
                         .line_height(px(18.5))
                         .text_color(rgb(palette.fg2))
@@ -4187,7 +4187,7 @@ fn render_chat_message_bubble(
         if let Some(ts) = msg.created_label.clone() {
             footer = footer.child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.0))
                     .text_color(rgb(palette.fg4))
                     .child(ts),
@@ -4348,7 +4348,7 @@ fn render_chat_message_bubble(
     if let Some(ts) = msg.created_label.clone() {
         footer = footer.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.0))
                 .text_color(rgb(palette.fg4))
                 .child(ts),
@@ -4491,7 +4491,7 @@ fn render_run_card(
                 .child(status_badge(palette, spec))
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_size(px(10.5))
                         .text_color(rgb(palette.fg4))
                         .whitespace_nowrap()
@@ -4617,7 +4617,7 @@ fn render_run_card(
             ))
             .child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.0))
                     .text_color(rgb(palette.fg4))
                     .whitespace_nowrap()
@@ -4682,7 +4682,7 @@ fn render_inspector_summary_card(
         .child(render_inspector_kv_row(
             "대화 기록",
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(11.5))
                 .text_color(rgb(palette.fg2))
                 .child(format!("{}건", runs.len()))
@@ -4790,7 +4790,7 @@ fn render_walkthrough_node_detail(
                 .bg(rgb(palette.sunk))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg))
                 .child(path.clone()),
@@ -4833,7 +4833,7 @@ fn render_walkthrough_node_detail(
                                 .bg(rgb(palette.sunk))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(10.0))
                                 .text_color(rgb(palette.fg3))
                                 .child(walkthrough_kind_label(&node.kind)),

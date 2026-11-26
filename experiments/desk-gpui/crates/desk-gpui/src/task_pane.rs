@@ -271,7 +271,7 @@ impl TaskListPane {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         if self.filter_focused {
@@ -799,12 +799,17 @@ impl Render for TaskListPane {
         let filter_active = is_focused && self.filter_focused;
         let on_brand_home = self.callbacks.on_select_home.clone();
 
+        let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
+        } else {
+            14.0
+        };
         let brand_header = div()
             .id("sidebar-brand-header")
             .h(px(52.0))
             .w_full()
             .flex_shrink_0()
-            .pl(px(80.0))
+            .pl(px(brand_header_pad_left))
             .pr(px(14.0))
             .bg(rgb(palette.s1))
             .border_b_1()
@@ -920,7 +925,7 @@ impl Render for TaskListPane {
                                 Hsla::from(rgb(palette.fg3)),
                             ))
                     } else {
-                        kbd_chip(palette, "⌘K").id("tasks-filter-kbd")
+                        kbd_chip(palette, crate::theme::SHORTCUT_SEARCH_HINT).id("tasks-filter-kbd")
                     }),
             );
 
@@ -1312,7 +1317,7 @@ fn render_primary_sidebar_row(
         row = row.child(
             div()
                 .px(px(4.0))
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(11.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(count_color)
@@ -1762,7 +1767,7 @@ fn render_task_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_xs()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(rgb(palette.fg4))
                 .child(sub),
         );

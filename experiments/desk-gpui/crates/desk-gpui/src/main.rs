@@ -2188,7 +2188,7 @@ impl DeskApp {
                     .bg(rgb(palette.surface_elevated))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.5))
                     .text_color(rgb(palette.text_tertiary))
                     .child(branch),
@@ -2407,7 +2407,7 @@ impl DeskApp {
                                 .py(px(0.5))
                                 .rounded_full()
                                 .bg(palette.tint_bg(palette.running))
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.running))
@@ -2488,11 +2488,11 @@ impl DeskApp {
                     ))
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("⌘K"),
+                            .child(crate::theme::SHORTCUT_SEARCH_HINT),
                     ),
             )
             .child(
@@ -2537,7 +2537,12 @@ impl DeskApp {
                     }),
             );
 
-        let header_pad_left = if self.show_sidebar { 16.0 } else { 80.0 };
+        let header_pad_left =
+            if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
+                16.0
+            } else {
+                crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
+            };
         div()
             .h(px(TOP_HEADER_HEIGHT_PX))
             .w_full()
@@ -2650,7 +2655,7 @@ impl DeskApp {
                     .py(px(3.0))
                     .rounded(px(radius::SM))
                     .text_xs()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .cursor_pointer()
                     .bg(if is_active {
                         rgb(palette.surface_elevated)
@@ -2979,7 +2984,7 @@ impl DeskApp {
                                         .py(px(0.5))
                                         .rounded_full()
                                         .bg(rgb(palette.surface_sunk))
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
                                         .text_size(px(9.5))
                                         .text_color(rgb(palette.text_secondary))
                                         .child(task_count.to_string()),
@@ -3003,7 +3008,7 @@ impl DeskApp {
                                     .bg(rgb(palette.surface_sunk))
                                     .border_1()
                                     .border_color(rgba(palette.border_subtle))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .text_size(px(10.0))
                                     .text_color(rgb(palette.text_tertiary))
                                     .child(branch),
@@ -3149,7 +3154,7 @@ impl DeskApp {
                                                 .child(task.origin)
                                                 .when_some(task.branch_or_worktree, |d, br| {
                                                     d.child("·").child(
-                                                        div().font_family("Menlo").child(br),
+                                                        div().font_family(crate::theme::MONO_FONT_FAMILY).child(br),
                                                     )
                                                 }),
                                         ),
@@ -3542,7 +3547,7 @@ impl DeskApp {
                     .bg(rgb(palette.surface_sunk))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(11.0))
                     .text_color(rgb(palette.text_tertiary))
                     .flex()
@@ -3708,7 +3713,7 @@ impl DeskApp {
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if confirm_count > 0 {
@@ -3730,7 +3735,7 @@ impl DeskApp {
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if working_count > 0 {
@@ -4002,6 +4007,85 @@ impl Render for DeskApp {
     }
 }
 
+fn primary_key(suffix: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("cmd-{suffix}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("ctrl-{suffix}")
+    }
+}
+
+fn build_app_keybindings() -> Vec<KeyBinding> {
+    let mut bindings = vec![
+        KeyBinding::new(&primary_key("1"), FocusTasks, None),
+        KeyBinding::new(&primary_key("2"), FocusThread, None),
+        KeyBinding::new(&primary_key("3"), FocusTerminal, None),
+        KeyBinding::new(&primary_key("4"), FocusDiff, None),
+        KeyBinding::new(&primary_key("5"), FocusInbox, None),
+        KeyBinding::new(&primary_key("6"), FocusBots, None),
+        KeyBinding::new(&primary_key("k"), FocusSearch, None),
+        KeyBinding::new(&primary_key("\\"), ToggleSidebar, None),
+        KeyBinding::new(&primary_key("shift-t"), ToggleTheme, None),
+        KeyBinding::new(&primary_key("shift-w"), OpenWebUi, None),
+        KeyBinding::new(&primary_key("n"), OpenNewSession, None),
+        KeyBinding::new(&primary_key("w"), CloseWindow, None),
+        KeyBinding::new(&primary_key("q"), QuitApp, None),
+        KeyBinding::new(&primary_key("v"), ComposerPaste, Some("ThreadPane")),
+        KeyBinding::new(&primary_key("c"), ThreadCopySelection, Some("ThreadPane")),
+        KeyBinding::new(&primary_key("a"), ThreadSelectAll, Some("ThreadPane")),
+        KeyBinding::new(&primary_key("f"), ThreadFindInChat, Some("ThreadPane")),
+        KeyBinding::new(&primary_key("v"), BotsComposerPaste, Some("BotsPane")),
+        KeyBinding::new(&primary_key("c"), BotsCopySelection, Some("BotsPane")),
+        KeyBinding::new(&primary_key("a"), BotsSelectAll, Some("BotsPane")),
+        KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
+        KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
+        KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
+    ];
+
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bindings.push(KeyBinding::new("alt-f4", QuitApp, None));
+        bindings.push(KeyBinding::new(
+            "ctrl-shift-v",
+            PasteClipboard,
+            Some("TerminalPane"),
+        ));
+        bindings.push(KeyBinding::new(
+            "ctrl-v",
+            PasteClipboard,
+            Some("TerminalPane"),
+        ));
+    }
+
+    bindings
+}
+
+fn platform_titlebar_options() -> TitlebarOptions {
+    #[cfg(target_os = "macos")]
+    {
+        TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px(20.0))),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TitlebarOptions {
+            title: Some("AgentFlow Desk".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let app_started_at = Instant::now();
     let args = Args::parse();
@@ -4049,32 +4133,7 @@ fn main() -> Result<()> {
     Application::new()
         .with_assets(DeskAssets)
         .run(move |cx: &mut App| {
-            cx.bind_keys([
-                KeyBinding::new("cmd-1", FocusTasks, None),
-                KeyBinding::new("cmd-2", FocusThread, None),
-                KeyBinding::new("cmd-3", FocusTerminal, None),
-                KeyBinding::new("cmd-4", FocusDiff, None),
-                KeyBinding::new("cmd-5", FocusInbox, None),
-                KeyBinding::new("cmd-6", FocusBots, None),
-                KeyBinding::new("cmd-k", FocusSearch, None),
-                KeyBinding::new("cmd-\\", ToggleSidebar, None),
-                KeyBinding::new("cmd-shift-t", ToggleTheme, None),
-                KeyBinding::new("cmd-shift-w", OpenWebUi, None),
-                KeyBinding::new("cmd-n", OpenNewSession, None),
-                KeyBinding::new("cmd-w", CloseWindow, None),
-                KeyBinding::new("cmd-q", QuitApp, None),
-                KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
-                KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
-                KeyBinding::new("cmd-c", ThreadCopySelection, Some("ThreadPane")),
-                KeyBinding::new("cmd-a", ThreadSelectAll, Some("ThreadPane")),
-                KeyBinding::new("cmd-f", ThreadFindInChat, Some("ThreadPane")),
-                KeyBinding::new("cmd-v", BotsComposerPaste, Some("BotsPane")),
-                KeyBinding::new("cmd-c", BotsCopySelection, Some("BotsPane")),
-                KeyBinding::new("cmd-a", BotsSelectAll, Some("BotsPane")),
-                KeyBinding::new("cmd-f", BotsFindInChat, Some("BotsPane")),
-                KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
-                KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
-            ]);
+            cx.bind_keys(build_app_keybindings());
 
             let backend_quit = backend_for_quit.clone();
             let bench_quit = bench_for_quit.clone();
@@ -4104,11 +4163,7 @@ fn main() -> Result<()> {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: None,
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.0), px(20.0))),
-                    }),
+                    titlebar: Some(platform_titlebar_options()),
                     ..Default::default()
                 },
                 move |window, cx| {

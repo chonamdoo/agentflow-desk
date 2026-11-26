@@ -138,7 +138,7 @@ pub fn build_inline_markdown_runs(
     let plain_font = gpui::font(".SystemUIFont");
     let mut bold_font = gpui::font(".SystemUIFont");
     bold_font.weight = FontWeight::BOLD;
-    let mut code_font = gpui::font("Menlo");
+    let mut code_font = gpui::font(crate::theme::MONO_FONT_FAMILY);
     code_font.weight = FontWeight::MEDIUM;
 
     for span in spans {
@@ -566,7 +566,7 @@ impl ThreadPane {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         if self.search_open && self.search_focused {
@@ -1315,7 +1315,7 @@ impl Render for ThreadPane {
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .text_size(px(10.5))
                                     .text_color(rgb(palette.fg4))
                                     .whitespace_nowrap()
@@ -1546,7 +1546,7 @@ impl Render for ThreadPane {
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .text_color(rgb(palette.fg2))
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .line_height(px(18.0))
                                 .max_h(px(180.0))
                                 .overflow_hidden()
@@ -1705,7 +1705,7 @@ impl Render for ThreadPane {
                 popover = popover.child(context_menu_item(
                     "thread-ctx-copy-selection",
                     "선택 영역 복사",
-                    Some("⌘C"),
+                    Some(crate::theme::SHORTCUT_COPY_HINT),
                     palette,
                     move |_, cx| {
                         p.update(cx, |this, cx| {
@@ -1768,7 +1768,7 @@ impl Render for ThreadPane {
                 popover = popover.child(context_menu_item(
                     "thread-ctx-find",
                     "대화에서 찾기",
-                    Some("⌘F"),
+                    Some(crate::theme::SHORTCUT_FIND_HINT),
                     palette,
                     move |window, cx| {
                         p.update(cx, |this, cx| {
@@ -1921,7 +1921,7 @@ fn render_turn_divider(
             .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
             .child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg4))
                     .whitespace_nowrap()
@@ -2017,7 +2017,7 @@ fn render_user_message(
     {
         footer = footer.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
@@ -2119,7 +2119,7 @@ fn render_assistant_message(
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg4))
                             .child(language),
@@ -2136,7 +2136,7 @@ fn render_assistant_message(
                     .min_w_0()
                     .px_3p5()
                     .py_3()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(12.0))
                     .line_height(px(19.5))
                     .text_color(rgb(palette.fg2))
@@ -2178,7 +2178,7 @@ fn render_assistant_message(
     {
         footer = footer.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
@@ -2268,7 +2268,7 @@ fn render_hook_summary(
     {
         row = row.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
@@ -2360,7 +2360,7 @@ fn render_tool_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(rgb(palette.fg3))
                 .child(SelectableText::new(
                     make_block_id(ix, 3, 0),
@@ -2376,7 +2376,7 @@ fn render_tool_row(
     {
         strip = strip.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
@@ -2412,7 +2412,7 @@ fn render_error_row(
     {
         header = header.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),

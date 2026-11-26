@@ -439,6 +439,8 @@ fn resolve_server_entry_with(
         for rel in [
             "../Resources/desk-server/cli.js",
             "../Resources/desk-server/dist/cli.js",
+            "desk-server/cli.js",
+            "desk-server/dist/cli.js",
         ] {
             let candidate = exe_dir.join(rel);
             if candidate.is_file() {
@@ -509,6 +511,7 @@ fn build_server_path(
         }
     }
 
+    #[cfg(unix)]
     for fallback in [
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -526,19 +529,38 @@ fn build_server_path(
 
 fn bundled_af_bin_dir(current_exe: Option<&Path>) -> Option<PathBuf> {
     let exe_dir = current_exe?.parent()?;
-    let candidate = exe_dir.join("../Resources/bin");
-    if candidate.is_dir() {
-        Some(fs::canonicalize(&candidate).unwrap_or(candidate))
-    } else {
-        None
+    for rel in ["../Resources/bin", "bin"] {
+        let candidate = exe_dir.join(rel);
+        if candidate.is_dir() {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
     }
+    if exe_dir.join("af.exe").is_file() {
+        return Some(fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf()));
+    }
+    None
 }
 
 fn default_system_node_candidates() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/opt/homebrew/bin/node"),
-        PathBuf::from("/usr/local/bin/node"),
-    ]
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        candidates.push(exe_dir.join(NODE_EXE_NAME));
+        candidates.push(exe_dir.join("bin").join(NODE_EXE_NAME));
+    }
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
+        candidates.push(PathBuf::from("/usr/local/bin/node"));
+    }
+    candidates
 }
 
 fn resolve_user_home() -> Option<PathBuf> {
@@ -872,6 +894,31 @@ mod tests {
             resolve_server_entry_with(None, None, Some(&app_exe), Some(&dev_cwd))
                 .expect("dist bundle"),
             fs::canonicalize(&dist_bundle_entry).expect("canonical dist bundle")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_server_entry_and_af_bin_support_windows_portable_bundle_layout() {
+        let root = temp_dir("windows-portable");
+        let portable_dir = root.join("AgentFlow-Desk-GPUI-windows-x64");
+        let app_exe = portable_dir.join("desk-gpui.exe");
+        let server_entry = portable_dir.join("desk-server/dist/cli.js");
+        let af_exe = portable_dir.join("af.exe");
+
+        fs::create_dir_all(server_entry.parent().expect("server dist dir")).expect("mkdir dist");
+        fs::write(&app_exe, "").expect("write exe");
+        fs::write(&server_entry, "console.log('win');\n").expect("write cli.js");
+        fs::write(&af_exe, "").expect("write af.exe");
+
+        assert_eq!(
+            resolve_server_entry_with(None, None, Some(&app_exe), None).expect("portable cli.js"),
+            fs::canonicalize(&server_entry).expect("canonical portable cli.js")
+        );
+        assert_eq!(
+            bundled_af_bin_dir(Some(&app_exe)).expect("portable af dir"),
+            fs::canonicalize(&portable_dir).expect("canonical portable dir")
         );
 
         let _ = fs::remove_dir_all(&root);

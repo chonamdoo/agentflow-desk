@@ -464,7 +464,7 @@ pub fn context_menu_item(
     if let Some(kbd) = shortcut {
         row = row.child(
             div()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()

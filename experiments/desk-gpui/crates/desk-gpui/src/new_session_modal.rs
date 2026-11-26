@@ -185,7 +185,7 @@ impl NewSessionModal {
         // Printable text (ASCII, Space, Korean IME) must flow solely through
         // `EntityInputHandler`; forwarding `key_char` here breaks Hangul composition.
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         match ks.key.as_str() {
@@ -602,7 +602,7 @@ impl Render for NewSessionModal {
                                 palette,
                                 StatusBadgeSpec {
                                     glyph: "+",
-                                    label: "Cmd+N",
+                                    label: crate::theme::SHORTCUT_NEW_SESSION_HINT,
                                     tone: StatusTone::Idle,
                                 },
                             )),

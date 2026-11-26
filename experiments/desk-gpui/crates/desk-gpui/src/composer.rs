@@ -243,8 +243,12 @@ impl ComposerBuffer {
     }
 
     fn splice_text(&mut self, range: Range<usize>, replacement: &str) {
-        let start = range.start.min(self.text.len());
-        let end = range.end.min(self.text.len()).max(start);
+        let start = self
+            .text
+            .floor_char_boundary(range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(range.end.min(self.text.len()).max(start));
         self.text.replace_range(start..end, replacement);
     }
 }
@@ -335,5 +339,26 @@ mod tests {
         assert_eq!(buf.selected_text(), None);
         buf.select_all();
         assert_eq!(buf.selected_text().as_deref(), Some("안녕하세요 AgentFlow"));
+    }
+
+    #[test]
+    fn windows_tsf_explicit_utf16_ranges_compose_and_commit_korean_safely() {
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, "안녕 😀 ");
+        let base_utf16 = utf16_len(buf.text());
+        assert_eq!(base_utf16, 6);
+
+        buf.replace_and_mark_text_in_range(Some(base_utf16..base_utf16), "ㅎ", Some(1..1));
+        assert_eq!(buf.text(), "안녕 😀 ㅎ");
+        assert_eq!(buf.marked_text_range_utf16(), Some(6..7));
+
+        buf.replace_and_mark_text_in_range(Some(6..7), "한", Some(1..1));
+        assert_eq!(buf.text(), "안녕 😀 한");
+        assert_eq!(buf.marked_text_range_utf16(), Some(6..7));
+
+        buf.replace_text_in_range(Some(6..7), "한글");
+        assert_eq!(buf.text(), "안녕 😀 한글");
+        assert!(!buf.is_composing());
+        assert_eq!(buf.selected_text_range_utf16(), 8..8);
     }
 }
