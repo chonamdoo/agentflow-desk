@@ -36,12 +36,12 @@ public extension MobileScope {
 public extension AfExitCode {
     var summaryKo: String {
         switch self {
-        case .completed: return "요청한 일을 했습니다. 이미 그 상태일 때도 0입니다."
-        case .error: return "오류: 입출력 또는 손상입니다."
-        case .refused: return "거부: 요청한 일은 하지 않았습니다."
-        case .busy: return "바쁨: 기한 안에 lock을 잡지 못했습니다."
-        case .cleanupPending: return "접수했습니다. 정리나 원장 기록이 남았습니다."
-        case .configError: return "설정 오류: scope.json 없음, 등급 미달, kit가 옛 버전입니다."
+        case .completed: return "요청한 작업을 완료했습니다. 이미 해당 상태일 때도 정상 종료됩니다."
+        case .error: return "오류: 입출력 또는 데이터 손상이 발생했습니다."
+        case .refused: return "거부: 요청한 작업은 실행되지 않았습니다."
+        case .busy: return "바쁨: 다른 작업이 진행 중이라 잠시 후 다시 시도해 주세요."
+        case .cleanupPending: return "접수했습니다. 남은 정리와 기록을 이어서 처리합니다."
+        case .configError: return "설정 오류: 프로젝트 설정이나 호스트 버전을 확인해 주세요."
         }
     }
 }

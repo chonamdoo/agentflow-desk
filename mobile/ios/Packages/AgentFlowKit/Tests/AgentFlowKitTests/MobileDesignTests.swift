@@ -35,19 +35,20 @@ final class MobileDesignTests: XCTestCase {
         for tab in AppTab.allCases {
             XCTAssertFalse(tab.glyph.layers.isEmpty, "\(tab)")
         }
-        XCTAssertEqual(AppTab.allCases.map(\.title), ["보드", "브리핑", "스레드", "증거"])
+        XCTAssertEqual(AppTab.allCases.map(\.title), ["홈", "확인", "프로젝트", "봇"])
     }
 
     // MARK: - Labels follow the copy ADR
 
     func testCardStateAndWaitingLabelsFollowCopyGuide() {
-        XCTAssertEqual(CardState.needsYou.localizedLabelKo, "사람 승인")
+        XCTAssertEqual(CardState.needsYou.localizedLabelKo, "확인 필요")
         XCTAssertEqual(CardState.readyToMerge.localizedLabelKo, "머지 준비")
         XCTAssertEqual(CardState.aborting.localizedLabelKo, "중단 처리 중")
         XCTAssertEqual(WaitingKind.providerBackoff.labelKo, "프로바이더 한도")
         XCTAssertEqual(WaitingKind.providerBackoff.filterLabelKo, "프로바이더")
         XCTAssertEqual(WaitingKind.controller.labelKo, "컨트롤러")
         XCTAssertEqual(MobileScope.standard.designLabel, "mobile:rw")
+        XCTAssertEqual(MobileScope.standard.localizedLabelKo, "승인·검토")
         XCTAssertEqual(MobileScope.standard.rawValue, "mobile:standard")
     }
 
@@ -119,7 +120,7 @@ final class MobileDesignTests: XCTestCase {
             expiresAt: now.addingTimeInterval(5 * 60),
             requiresBiometric: true
         )
-        XCTAssertEqual(approval.metaLine(now: now), "TTL 5분 · 생체 필수 · 11분 대기")
+        XCTAssertEqual(approval.metaLine(now: now), "5분 남음 · Face ID 필요 · 11분 대기")
 
         let utc = TimeZone(identifier: "UTC")!
         let retry = card("bo", state: .working, kind: .providerBackoff, retryAt: Date(timeIntervalSince1970: 52_320))
@@ -133,7 +134,7 @@ final class MobileDesignTests: XCTestCase {
             retryAt: retry.retryAt,
             retries: 2
         )
-        XCTAssertEqual(withRetries.metaLine(now: now, timeZone: utc), "retry_at 14:32 · retries 2")
+        XCTAssertEqual(withRetries.metaLine(now: now, timeZone: utc), "14:32 재시도 · 2회")
         XCTAssertEqual(approval.botCharacterState, .needsYou)
     }
 

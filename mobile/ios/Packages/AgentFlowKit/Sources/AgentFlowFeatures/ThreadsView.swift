@@ -4,7 +4,6 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// 스레드: bot conversations and rooms from the bot ledger.
 public struct ThreadsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let bots: BotsStore
@@ -27,18 +26,18 @@ public struct ThreadsView: View {
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(
                         title: "연결된 Desk가 없습니다",
-                        detail: "기기를 연결하면 봇 스레드와 룸이 여기에 나옵니다.",
+                        detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
                         actionTitle: "기기 연결",
                         action: onPair
                     )
                 } else if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "스레드를 불러오지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "봇 목록을 불러오지 못했습니다", detail: error)
                 }
                 if let detail = state.detailError {
                     RefusalNoticeBanner(title: "일부를 불러오지 못했습니다", detail: detail)
                 }
                 if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
-                    EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 나옵니다.")
+                    EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
                 }
 
                 ForEach(state.bots) { bot in
@@ -51,17 +50,17 @@ public struct ThreadsView: View {
                                 Text(bot.displayName)
                                     .font(AgentFlowFont.ui.weight(.semibold))
                                     .foregroundStyle(palette.fg)
-                                Text("\(bot.role) · epoch \(bot.policyEpoch)")
-                                    .font(AgentFlowFont.monoSmall)
+                                Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
+                                    .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
                             }
                             Spacer(minLength: 0)
                             VStack(alignment: .trailing, spacing: 4) {
                                 CardStateBadge(state: bot.cardState)
                                 if bot.pendingApprovals > 0 {
-                                    Text("승인 \(bot.pendingApprovals)")
+                                    Text("확인 \(bot.pendingApprovals)")
                                         .font(AgentFlowFont.xxxs)
-                                        .foregroundStyle(palette.needs)
+                                        .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
                                 }
                             }
                         }
@@ -73,14 +72,14 @@ public struct ThreadsView: View {
                 }
 
                 if !state.rooms.isEmpty {
-                    SectionHeading(text: "룸")
+                    SectionHeading(text: "그룹 대화")
                     ForEach(state.rooms) { room in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(room.name)
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
-                            Text("\(room.mode) · 멤버 \(room.memberCount) · 최대 hop \(room.maxHops) · \(room.state)")
-                                .font(AgentFlowFont.monoSmall)
+                            Text(room.metaLine)
+                                .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
                         }
                         .padding(AgentFlowSpace.u3)
@@ -93,16 +92,17 @@ public struct ThreadsView: View {
         }
         .refreshable { bots.send(.load) }
         .screenBackground(palette)
-        .navigationTitle("스레드")
+        .navigationTitle(UserFacingCopy.botsTitle)
     }
 }
 
-/// One bot's live AG-UI run plus a prompt composer. Prompts go to the existing bot run verb.
 public struct BotLiveRunView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let botId: String
     private let botName: String
     private let runId: String?
+    private let botSummary: BotSummary?
+    private let deliverables: [DeliverableReceipt]
     private let hasPendingApproval: Bool
     private let promptError: String?
     private let acceptedSubmissions: [String: String]
@@ -114,12 +114,15 @@ public struct BotLiveRunView: View {
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var diagnosticsExpanded = false
     @FocusState private var composerFocused: Bool
 
     public init(
         botId: String,
         botName: String,
         runId: String?,
+        botSummary: BotSummary? = nil,
+        deliverables: [DeliverableReceipt] = [],
         hasPendingApproval: Bool,
         promptError: String? = nil,
         acceptedSubmissions: [String: String] = [:],
@@ -133,6 +136,8 @@ public struct BotLiveRunView: View {
         self.botId = botId
         self.botName = botName
         self.runId = runId
+        self.botSummary = botSummary
+        self.deliverables = deliverables
         self.hasPendingApproval = hasPendingApproval
         self.promptError = promptError
         self.acceptedSubmissions = acceptedSubmissions
@@ -159,27 +164,34 @@ public struct BotLiveRunView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
                         Text(connectionLabel(state.connectionStatus))
-                            .font(AgentFlowFont.monoSmall)
+                            .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
                     Spacer(minLength: 0)
                     CardStateBadge(state: state.activeInterrupt != nil ? .needsYou : (state.isRunning ? .working : .idle))
                 }
 
+                if let botSummary {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        KindTag(UserFacingCopy.botRoleLabelKo(botSummary.role))
+                        KindTag("승인 방식 · \(botSummary.approvalMode.labelKo)")
+                    }
+                }
+
                 if let interrupt = state.activeInterrupt {
-                    RefusalNoticeBanner(title: "사람 승인 대기", detail: "\(interrupt.reason) (id: \(interrupt.id))")
+                    RefusalNoticeBanner(title: UserFacingCopy.needsConfirmationLabel, detail: interrupt.reason)
                 }
                 if let promptError {
                     RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: promptError)
                 }
                 if let runError = state.lastRunError {
-                    RefusalNoticeBanner(title: "run 오류", detail: runError)
+                    RefusalNoticeBanner(title: "작업 오류", detail: runError)
                 }
 
                 ForEach(state.activeSteps, id: \.self) { step in
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(step).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg)
+                        Text(step).font(AgentFlowFont.xxs).foregroundStyle(palette.fg)
                     }
                 }
 
@@ -189,7 +201,6 @@ public struct BotLiveRunView: View {
 
                 ForEach(state.activities) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
-                        // 접수 only once the server returned the approval it created for this block.
                         let approvalId = acceptedSubmissions[block.id]
                         GenUiFrameView(
                             block: block,
@@ -201,8 +212,8 @@ public struct BotLiveRunView: View {
                         if pendingSubmissions.contains(block.id) {
                             InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
                         } else if let approvalId {
-                            InlineNotice(tone: .done, icon: "checkmark", title: "승인 카드가 만들어졌습니다", detail: "승인 \(approvalId) · 사람이 결정하기 전에는 아무것도 실행되지 않습니다.")
-                            Button("승인 보기") { onOpenApproval(approvalId) }
+                            InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
+                            Button("확인하러 가기") { onOpenApproval(approvalId) }
                                 .buttonStyle(SurfaceSecondaryButtonStyle())
                                 .accessibilityIdentifier("genui-open-approval")
                         } else if block.isSubmitted {
@@ -217,24 +228,73 @@ public struct BotLiveRunView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Image(systemName: "wrench.and.screwdriver").foregroundStyle(palette.running)
-                            Text(tool.name).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg)
+                            Text(tool.name).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
                             Spacer(minLength: 0)
                             Text(tool.isFinished ? "완료" : "실행 중")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(tool.isFinished ? palette.done : palette.running)
                         }
                         if let result = tool.resultContent {
-                            Text(result).font(AgentFlowFont.mono).foregroundStyle(palette.fg2)
+                            Text(result).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
                         }
                     }
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
                 }
 
+                if !deliverables.isEmpty {
+                    SectionHeading(text: "최근 결과")
+                    ForEach(deliverables) { receipt in
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(receipt.primaryActionLabelKo)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                if let sealedAt = receipt.sealedAt {
+                                    Text(RelativeAge.label(from: sealedAt, now: Date()))
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            KindTag(receipt.primaryActionLabelKo)
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                }
+
                 if hasPendingApproval {
-                    Button("대기 중인 승인 보기", action: onOpenApprovals)
+                    Button("대기 중인 확인 보기", action: onOpenApprovals)
                         .buttonStyle(SurfaceSecondaryButtonStyle())
                 }
+
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("봇 ID: \(botId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        if let runId {
+                            Text("작업 ID: \(runId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        }
+                        if let botSummary {
+                            Text("정책 세대: \(botSummary.policyEpoch)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        }
+                        ForEach(deliverables) { receipt in
+                            Text("산출물 \(receipt.id) · sha \(String(receipt.artifactSha256.prefix(12)))")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                } label: {
+                    Text(UserFacingCopy.diagnosticsSectionTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                }
+                .tint(palette.fg3)
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
             }
             .padding(AgentFlowSpace.u4)
         }
@@ -246,7 +306,7 @@ public struct BotLiveRunView: View {
         #endif
         .safeAreaInset(edge: .bottom) {
             HStack(spacing: AgentFlowSpace.u2) {
-                TextField("\(botName)에게 지시", text: $draft)
+                TextField("\(botName)에게 말하기", text: $draft)
                     .focused($composerFocused)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
@@ -280,7 +340,6 @@ public struct BotLiveRunView: View {
             }
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
-            // 읽어 주기: the turn just ended, so read the bot's last message once.
             guard wasRunning, !isRunning, DevicePreferences.readAloud(),
                   let last = viewModel.sessionState.messages.last?.text else { return }
             SpeechReader.shared.speak(last)
@@ -294,11 +353,11 @@ public struct BotLiveRunView: View {
 
     private func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
         switch status {
-        case .disconnected: return "AG-UI 연결 끊김"
-        case .connecting: return "AG-UI 연결 중"
-        case .connected: return "AG-UI 실시간"
-        case .reconnecting(let attempt): return "AG-UI 재연결 중 (#\(attempt))"
-        case .failed(let message): return "AG-UI 실패 · \(message)"
+        case .disconnected: return "연결 끊김"
+        case .connecting: return "연결 중"
+        case .connected: return "실시간 연결됨"
+        case .reconnecting(let attempt): return "다시 연결 중 (\(attempt)회)"
+        case .failed(let message): return "연결 실패 · \(message)"
         }
     }
 }

@@ -332,14 +332,19 @@ public struct ResultButton: View {
     }
 }
 
-/// Bottom bar with the four redrawn tab icons over a translucent material.
 public struct AgentFlowTabBar: View {
     @Environment(\.colorScheme) private var colorScheme
     private let selection: AppTab
+    private let confirmationsBadgeCount: Int
     private let onSelect: (AppTab) -> Void
 
-    public init(selection: AppTab, onSelect: @escaping (AppTab) -> Void) {
+    public init(
+        selection: AppTab,
+        confirmationsBadgeCount: Int = 0,
+        onSelect: @escaping (AppTab) -> Void
+    ) {
         self.selection = selection
+        self.confirmationsBadgeCount = confirmationsBadgeCount
         self.onSelect = onSelect
     }
 
@@ -348,11 +353,23 @@ public struct AgentFlowTabBar: View {
         HStack(spacing: 0) {
             ForEach(AppTab.allCases, id: \.self) { tab in
                 let selected = tab == selection
+                let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
                     onSelect(tab)
                 } label: {
                     VStack(spacing: 4) {
-                        DsGlyphView(tab.glyph, size: 23, color: selected ? palette.fg : palette.fg4)
+                        ZStack(alignment: .topTrailing) {
+                            DsGlyphView(tab.glyph, size: 23, color: selected ? palette.fg : palette.fg4)
+                            if badgeCount > 0 {
+                                Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(palette.emberInk)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule(style: .continuous).fill(palette.needs))
+                                    .offset(x: 11, y: -5)
+                            }
+                        }
                         Text(tab.title)
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(selected ? palette.fg : palette.fg4)
@@ -361,7 +378,7 @@ public struct AgentFlowTabBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(tab.title)
+                .accessibilityLabel(badgeCount > 0 ? "\(tab.title), \(badgeCount)건" : tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }

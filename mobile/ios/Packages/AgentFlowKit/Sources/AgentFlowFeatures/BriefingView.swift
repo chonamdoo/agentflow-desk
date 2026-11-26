@@ -2,19 +2,45 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// 브리핑: facts counted from the board, plus a quick instruction to the orchestrator.
-/// Approvals are never voice-driven.
 public struct BriefingView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
     private let connection: ConnectionStore
+    private let unreadCount: Int
+    private let estopActive: Bool
+    private let onOpenCard: (BoardCard) -> Void
+    private let onOpenConfirmations: () -> Void
+    private let onOpenNotifications: () -> Void
+    private let onOpenHalt: () -> Void
+    private let onOpenSettings: () -> Void
+    private let onPair: () -> Void
     @FocusState private var focused: Bool
 
-    public init(board: BoardStore, orchestrator: OrchestratorStore, connection: ConnectionStore) {
+    public init(
+        board: BoardStore,
+        orchestrator: OrchestratorStore,
+        connection: ConnectionStore,
+        unreadCount: Int = 0,
+        estopActive: Bool = false,
+        onOpenCard: @escaping (BoardCard) -> Void = { _ in },
+        onOpenConfirmations: @escaping () -> Void = {},
+        onOpenNotifications: @escaping () -> Void = {},
+        onOpenHalt: @escaping () -> Void = {},
+        onOpenSettings: @escaping () -> Void = {},
+        onPair: @escaping () -> Void = {}
+    ) {
         self.board = board
         self.orchestrator = orchestrator
         self.connection = connection
+        self.unreadCount = unreadCount
+        self.estopActive = estopActive
+        self.onOpenCard = onOpenCard
+        self.onOpenConfirmations = onOpenConfirmations
+        self.onOpenNotifications = onOpenNotifications
+        self.onOpenHalt = onOpenHalt
+        self.onOpenSettings = onOpenSettings
+        self.onPair = onPair
     }
 
     public var body: some View {
@@ -23,28 +49,88 @@ public struct BriefingView: View {
         let state = orchestrator.state
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                header(palette: palette)
+                Text(UserFacingCopy.homeTitle)
+                    .font(AgentFlowFont.display)
+                    .foregroundStyle(palette.fg)
+                    .accessibilityAddTraits(.isHeader)
+
                 if connection.state.activeProfile == nil {
-                    EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결하면 오늘의 요약이 여기에 나옵니다.")
+                    EmptyStateCard(
+                        title: "연결된 Desk가 없습니다",
+                        detail: "기기를 연결하면 오늘의 요약과 최근 작업이 여기에 표시됩니다.",
+                        actionTitle: "기기 연결",
+                        action: onPair
+                    )
                 } else {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        Text("오늘")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg4)
+                        HStack {
+                            Text("오늘 요약")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg4)
+                            Spacer(minLength: 0)
+                            if boardState.titleCount > 0 {
+                                Button(action: onOpenConfirmations) {
+                                    Text("확인 \(boardState.titleCount)건 보기")
+                                        .font(AgentFlowFont.xxs.weight(.semibold))
+                                        .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         Text(summary(boardState))
                             .font(AgentFlowFont.body)
                             .foregroundStyle(palette.fg)
-                        Text("에이전트 보고(미검증) — 상태가 아니라 요약입니다.")
-                            .font(AgentFlowFont.monoXxs)
+                        Text("참고 요약 — 실제 상태는 각 작업 카드에서 확인하세요.")
+                            .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg4)
                     }
                     .padding(AgentFlowSpace.u4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .agentFlowCard()
+
+                    let recentCards = Array(boardState.attentionCards.prefix(3))
+                    if !recentCards.isEmpty {
+                        SectionHeading(text: "진행 · 확인 카드")
+                        ForEach(recentCards) { card in
+                            Button {
+                                onOpenCard(card)
+                            } label: {
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    BotCharacterView(
+                                        seed: card.characterSeed,
+                                        state: estopActive ? .estopped : card.botCharacterState,
+                                        size: 30,
+                                        groundColor: palette.s1
+                                    )
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(card.title)
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                            .lineLimit(1)
+                                        let meta = card.metaLine(now: Date())
+                                        if !meta.isEmpty {
+                                            Text(meta)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    CardStateBadge(state: card.cardState, rawLabel: card.rawState)
+                                }
+                                .padding(AgentFlowSpace.u3)
+                                .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                                .agentFlowCard()
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
 
                 ForEach(state.messages) { message in
                     if message.role == .orchestrator {
-                        BotProseCard(agentName: "오케스트레이터", text: message.text)
+                        BotProseCard(agentName: UserFacingCopy.homeAssistantName, text: message.text)
                     } else {
                         Text(message.text)
                             .font(AgentFlowFont.body)
@@ -93,20 +179,71 @@ public struct BriefingView: View {
                     detail: "음성 입력은 지시만 받습니다. 승인·거절·정지 해제는 화면에서 직접 눌러야 합니다."
                 )
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowSpace.u4)
         }
+        .refreshable { board.send(.load) }
         .screenBackground(palette)
-        .navigationTitle("브리핑")
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
+    }
+
+    private func header(palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            BrandLogoView(size: 22, showTile: false)
+            Spacer(minLength: 0)
+            Button(action: onOpenSettings) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(palette.fg2)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("설정")
+            Button(action: onOpenNotifications) {
+                HStack(spacing: 5) {
+                    Image(systemName: "bell")
+                    if unreadCount > 0 {
+                        Text("\(unreadCount)").font(AgentFlowFont.xxs.weight(.bold))
+                    }
+                }
+                .foregroundStyle(palette.fg)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Capsule(style: .continuous).fill(palette.s2))
+                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+                .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함")
+
+            Button(action: onOpenHalt) {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill").font(.system(size: 11))
+                    Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
+                }
+                .foregroundStyle(estopActive ? Color.white : palette.failed)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.failed.opacity(0.14)))
+                .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
+        }
+        .padding(.top, AgentFlowSpace.u2)
     }
 
     private func summary(_ state: BoardState) -> String {
-        guard state.hasLoaded else { return "보드를 불러오는 중입니다." }
-        var parts = ["사람 승인 \(state.titleCount)건이 대기 중입니다."]
+        guard state.hasLoaded else { return "현재 상태를 불러오는 중입니다." }
+        var parts = ["확인 필요 항목 \(state.titleCount)건이 대기 중입니다."]
         if let oldest = state.attentionCards.compactMap({ $0.waitingSince }).min() {
-            parts.append("가장 오래 기다린 것은 \(RelativeAge.label(from: oldest, now: Date()))입니다.")
+            parts.append("가장 오래 기다린 항목은 \(RelativeAge.label(from: oldest, now: Date()))입니다.")
         }
         let blocked = state.cards.filter { $0.cardState == .blocked }.count
-        if blocked > 0 { parts.append("막힌 run이 \(blocked)건 있습니다.") }
+        if blocked > 0 { parts.append("막힌 작업이 \(blocked)건 있습니다.") }
         return parts.joined(separator: " ")
     }
 }

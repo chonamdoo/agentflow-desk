@@ -24,6 +24,7 @@ public struct SettingsView: View {
     @AppStorage(DevicePreferences.quietStartKey) private var quietStart = QuietHours.defaultStartMinute
     @AppStorage(DevicePreferences.quietEndKey) private var quietEnd = QuietHours.defaultEndMinute
     @State private var editingQuietHours = false
+    @State private var diagnosticsExpanded = false
 
     public init(
         connection: ConnectionStore,
@@ -55,10 +56,10 @@ public struct SettingsView: View {
 
     private static let desktopOnly: [(name: String, icon: String)] = [
         ("프로바이더와 모델", "bubble.left.and.bubble.right"),
-        ("자율성 기본값", "shield"),
+        ("승인 방식 기본값", "shield"),
         ("이미지 생성", "paintbrush"),
         ("네트워크 접근", "qrcode"),
-        ("에이전트 구성", "gearshape"),
+        ("개발 설정", "gearshape"),
         ("단축키", "keyboard")
     ]
 
@@ -78,7 +79,7 @@ public struct SettingsView: View {
                                 Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                             }
                         }
-                        .tint(palette.ember)
+                        .tint(palette.action)
                         .frame(minHeight: 52)
                         .accessibilityIdentifier("read-aloud-toggle")
                     ),
@@ -100,7 +101,7 @@ public struct SettingsView: View {
                             Spacer(minLength: 0)
                             Toggle("조용한 시간", isOn: $quietEnabled)
                                 .labelsHidden()
-                                .tint(palette.ember)
+                                .tint(palette.action)
                         }
                         .frame(minHeight: 52)
                     )
@@ -110,7 +111,7 @@ public struct SettingsView: View {
                 if let profile = state.activeProfile {
                     group([
                         AnyView(valueRow("호스트", detail: profile.label, value: connectionStatus(state), palette: palette)),
-                        AnyView(valueRow("권한 범위", detail: nil, value: profile.scope.designLabel, palette: palette))
+                        AnyView(valueRow("권한 범위", detail: nil, value: profile.scope.localizedLabelKo, palette: palette))
                     ], palette: palette)
                     DeviceListSection(connection: connection)
                     Button("연결 해제") { confirmingDisconnect = true }
@@ -145,12 +146,29 @@ public struct SettingsView: View {
                 Text("기기를 바꾸는 설정이라 모바일에서는 잠가 둡니다.")
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
 
-                SectionHeading(text: "정보")
-                navRow("결과 코드", subtitle: "af 종료 코드 0·1·2·3·4·78", action: onOpenResultCodes, palette: palette)
-                SectionHeading(text: "디자인 기준")
-                ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
-                    navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        if let profile = state.activeProfile {
+                            KeyValueCard(rows: [
+                                ("권한 원문", profile.scope.rawValue),
+                                ("전송 경로", profile.transport.displayLabel)
+                            ])
+                        }
+                        navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·78 안내", action: onOpenResultCodes, palette: palette)
+                        ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
+                            navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
+                        }
+                    }
+                    .padding(.top, AgentFlowSpace.u2)
+                } label: {
+                    Text(UserFacingCopy.diagnosticsSectionTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
                 }
+                .tint(palette.fg3)
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+
                 Text("AgentFlow Mobile \(Self.versionString)")
                     .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
             }
@@ -269,11 +287,11 @@ public struct CapabilitiesView: View {
                     ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 정지 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
                 ], palette: palette)
                 section("Face ID 없이도 됨", allowed: true, [
-                    ("외부 전송 · 범위 밖에 쓰기", "승인"), ("산출물 검수 서명", "승인"), ("af 읽기 · af act", "허용")
+                    ("외부 전송 · 범위 밖에 쓰기", "승인"), ("산출물 검수 서명", "승인"), ("작업 조회 · 머지/승인 실행", "허용")
                 ], palette: palette)
                 section("영구 금지", allowed: false, [
-                    ("인계 받기", "데스크톱 전용"), ("시크릿 원문 보기", "차단"), ("원시 백업 API", "403"),
-                    ("자율 등급 · guard 편집", "금지"), ("음성 승인", "금지")
+                    ("인계 받기", "데스크톱 전용"), ("비밀 키 원문 보기", "차단"), ("원시 백업 내보내기", "차단"),
+                    ("승인 방식 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
                 ], palette: palette)
             }
             .padding(AgentFlowSpace.u4)

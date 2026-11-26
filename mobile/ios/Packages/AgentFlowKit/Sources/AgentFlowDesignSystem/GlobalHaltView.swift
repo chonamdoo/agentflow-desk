@@ -1,7 +1,6 @@
 import AgentFlowDomain
 import SwiftUI
 
-/// 전체 정지: pressed-and-locked while active, released in two steps (intent, then Face ID).
 public struct GlobalHaltView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let state: GlobalHaltState
@@ -9,6 +8,7 @@ public struct GlobalHaltView: View {
 
     @State private var engageReason: String = ""
     @State private var confirmingIntent = false
+    @State private var diagnosticsExpanded = false
 
     public init(state: GlobalHaltState, onIntent: @escaping (GlobalHaltIntent) -> Void) {
         self.state = state
@@ -49,8 +49,30 @@ public struct GlobalHaltView: View {
                     tone: .failed,
                     icon: "info.circle",
                     title: "안전 경계",
-                    detail: "전체 정지는 실행 중인 작업을 직접 멈추지 않습니다. 코딩 중단은 af abort로만 합니다."
+                    detail: "전체 정지는 진행 중인 코딩 작업을 직접 중단하지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 중단해 주세요."
                 )
+
+                if state.statusKnown {
+                    DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("정지 상태: \(state.estop.active ? "활성" : "비활성")")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg2)
+                            Text("정책 세대: \(state.estop.estopEpoch)")
+                                .font(AgentFlowFont.monoSmall)
+                                .foregroundStyle(palette.fg2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                    } label: {
+                        Text(UserFacingCopy.diagnosticsSectionTitle)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .tint(palette.fg3)
+                    .padding(AgentFlowSpace.u3)
+                    .agentFlowCard()
+                }
             }
             .padding(AgentFlowSpace.u4)
         }
@@ -66,11 +88,10 @@ public struct GlobalHaltView: View {
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("해제하면 봇 턴과 루틴 디스패치가 다시 시작됩니다.")
+            Text("해제하면 봇 대화와 예약 실행이 다시 시작됩니다.")
         }
     }
 
-    /// Before the first server answer the state is unknown; never offer a normal engage UI then.
     private func unknownSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text("전체 정지 상태를 아직 모릅니다")
@@ -101,12 +122,12 @@ public struct GlobalHaltView: View {
             Text("전체 정지 중")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
-            Text("전 봇 턴과 브로커 토큰, 루틴 디스패치가 중단됐습니다. 대기 중이던 승인과 티켓은 모두 폐기됐습니다.")
+            Text("모든 봇 대화와 예약 실행, 외부 연결이 중단됐습니다. 대기 중이던 확인 요청은 모두 취소됐습니다.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             if let reason = state.estop.reason, !reason.isEmpty {
-                Text("epoch \(state.estop.estopEpoch) · \(reason)")
-                    .font(AgentFlowFont.monoSmall)
+                Text("사유: \(reason)")
+                    .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
         }
@@ -118,10 +139,10 @@ public struct GlobalHaltView: View {
 
     private func engageSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("전체 정지는 모든 봇 턴과 브로커 토큰, 루틴 디스패치를 즉시 멈춥니다. 해제는 2단계 생체 인증을 거칩니다.")
+            Text("전체 정지는 모든 봇의 응답·예약 실행·외부 연결을 즉시 멈춥니다. 해제는 2단계 Face ID 확인을 거칩니다.")
                 .font(AgentFlowFont.body)
                 .foregroundStyle(palette.fg2)
-            Text("사유 (원장에 기록)")
+            Text("사유 (기록용)")
                 .font(AgentFlowFont.ui)
                 .foregroundStyle(palette.fg2)
             TextField("사유 (선택)", text: $engageReason)
@@ -181,7 +202,7 @@ public struct GlobalHaltView: View {
             .buttonStyle(DangerButtonStyle())
             .disabled(state.releaseStep != .step2Biometric || state.isSubmitting)
 
-            Text("모바일에서는 생체 인증으로만 해제됩니다.")
+            Text("모바일에서는 Face ID 확인으로만 해제됩니다.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
         }

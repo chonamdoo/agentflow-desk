@@ -54,24 +54,22 @@ public extension DsGlyph {
         .stroke("M12 2.6v2.4M12 19v2.4M2.6 12h2.4M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7")
     ])
 
-    static let tabBoard = DsGlyph([
-        .stroke("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h13.2a1.8 1.8 0 0 1 1.8 1.8v13.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
-        .stroke("M9.9 3.4v17.2"),
-        .stroke("M14.1 3.4v17.2")
+    static let tabHome = DsGlyph([
+        .stroke("M3.6 10.6L12 3.8l8.4 6.8"),
+        .stroke("M5.8 9.6v9.2a1.6 1.6 0 0 0 1.6 1.6h9.2a1.6 1.6 0 0 0 1.6-1.6V9.6"),
+        .stroke("M9.8 20.4v-5.6a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2v5.6")
     ])
-    static let tabBriefing = DsGlyph([
-        .stroke("M3.6 6.4a2.4 2.4 0 0 1 2.4-2.4h12a2.4 2.4 0 0 1 2.4 2.4v7.6a2.4 2.4 0 0 1-2.4 2.4h-7.3L6.6 20.4V16.4H6a2.4 2.4 0 0 1-2.4-2.4z"),
-        .stroke("M7.6 8.6h8.8"),
-        .stroke("M7.6 12.1h5.6")
+    static let tabConfirmations = DsGlyph([
+        .stroke("M4.2 5.2a2 2 0 0 1 2-2h11.6a2 2 0 0 1 2 2v13.6a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2z"),
+        .stroke("M8.2 12.2l2.6 2.6 5.2-5.4")
     ])
-    static let tabThreads = DsGlyph([
+    static let tabProjects = DsGlyph([
+        .stroke("M3.6 6.4a2 2 0 0 1 2-2h4.2l2 2.2h6.6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2z"),
+        .stroke("M8 12.8h8")
+    ])
+    static let tabBots = DsGlyph([
         .stroke("M2.8 9.4a2.3 2.3 0 0 1 2.3-2.3h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-2.3 2.3H8.9L5.5 20v-3.1h-.4a2.3 2.3 0 0 1-2.3-2.3z"),
         .stroke("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2")
-    ])
-    static let tabEvidence = DsGlyph([
-        .stroke("M5.4 4.6a2 2 0 0 1 2-2h5.9l5.3 5.3v11.5a2 2 0 0 1-2 2H7.4a2 2 0 0 1-2-2z"),
-        .stroke("M13.1 2.8v5.2h5.2"),
-        .stroke("M8.9 14.6l2.4 2.4 4.1-4.6")
     ])
 }
 
@@ -108,10 +106,10 @@ public extension WaitingKind {
 public extension AppTab {
     var glyph: DsGlyph {
         switch self {
-        case .board: return .tabBoard
-        case .briefing: return .tabBriefing
-        case .threads: return .tabThreads
-        case .evidence: return .tabEvidence
+        case .home: return .tabHome
+        case .confirmations: return .tabConfirmations
+        case .projects: return .tabProjects
+        case .bots: return .tabBots
         }
     }
 }

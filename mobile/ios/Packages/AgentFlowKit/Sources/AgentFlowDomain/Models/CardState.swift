@@ -33,7 +33,7 @@ public enum CardState: String, CaseIterable, Codable, Sendable, Equatable, Hasha
         switch self {
         case .queued: return "대기 중"
         case .working: return "실행 중"
-        case .needsYou: return "사람 승인"
+        case .needsYou: return "확인 필요"
         case .blocked: return "막힘"
         case .paused: return "일시정지"
         case .readyToMerge: return "머지 준비"
@@ -142,6 +142,20 @@ public enum BotCharacterState: String, CaseIterable, Codable, Sendable, Equatabl
         case .readyToMerge: return .done
         }
     }
+
+    public var localizedLabelKo: String {
+        switch self {
+        case .working: return "실행 중"
+        case .needsYou: return "확인 필요"
+        case .blocked: return "막힘"
+        case .humanControl: return "직접 조작 중"
+        case .paused: return "일시정지"
+        case .readyToMerge: return "머지 준비"
+        case .cancelled: return "취소됨"
+        case .estopped: return "전체 정지"
+        case .idle: return "쉬는 중"
+        }
+    }
 }
 
 public enum BotSilhouette: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
@@ -207,6 +221,23 @@ public enum ActionClass: String, CaseIterable, Codable, Sendable, Equatable, Has
         case .browse: return 9
         case .readExternal: return 10
         case .readLocal: return 11
+        }
+    }
+
+    public var localizedLabelKo: String {
+        switch self {
+        case .readLocal: return "로컬 읽기"
+        case .writeLocal: return "파일 수정"
+        case .readExternal: return "외부 읽기"
+        case .writeExternal: return "외부 쓰기"
+        case .send: return "외부 전송"
+        case .browse: return "웹 조회"
+        case .shell: return "명령 실행"
+        case .financial: return "결제"
+        case .destructive: return "영구 삭제"
+        case .publish: return "게시"
+        case .credential: return "인증 정보"
+        case .afDelegate: return "코딩 위임"
         }
     }
 }

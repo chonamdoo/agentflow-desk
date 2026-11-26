@@ -228,13 +228,25 @@ public struct IncidentsView: View {
     }
 
     private func draftRow(_ draft: IncidentDraftRow, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        IncidentDraftCardView(draft: draft, palette: palette)
+    }
+}
+
+private struct IncidentDraftCardView: View {
+    let draft: IncidentDraftRow
+    let palette: AgentFlowPalette
+    @State private var diagnosticsExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(draft.id).font(AgentFlowFont.monoSmall.weight(.semibold)).foregroundStyle(palette.fg)
+                Text(draft.ownerRepo)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
                 if draft.isPrivate {
                     Text("전송 차단")
-                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.failed)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(Capsule(style: .continuous).fill(palette.failed.opacity(0.14)))
@@ -243,8 +255,26 @@ public struct IncidentsView: View {
                     KindTag(draft.statusLabelKo)
                 }
             }
-            Text("\(draft.contractId) · \(draft.reasonCode)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
-            Text("\(draft.ownerRepo) · 발생 \(draft.occurrenceCount)건").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            Text("발생 \(draft.occurrenceCount)건")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+            DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("초안 ID: \(draft.id)")
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg2)
+                    Text("\(draft.contractId) · \(draft.reasonCode)")
+                        .font(AgentFlowFont.monoSmall)
+                        .foregroundStyle(palette.fg3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            } label: {
+                Text(UserFacingCopy.diagnosticsSectionTitle)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+            }
+            .tint(palette.fg3)
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)

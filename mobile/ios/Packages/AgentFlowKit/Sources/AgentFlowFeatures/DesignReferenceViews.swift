@@ -46,12 +46,12 @@ public struct StatusBadgesReferenceView: View {
 
     public var body: some View {
         ReferenceScroll(title: DesignReference.statusBadges.title) {
-            SectionHeading(text: "card_state \(CardState.allCases.count)")
+            SectionHeading(text: "작업 상태 \(CardState.allCases.count)종")
             FlowRow { ForEach(CardState.allCases, id: \.self) { CardStateBadge(state: $0) } }
             SectionHeading(text: "색을 지워도 구분됩니다")
             FlowRow { ForEach(CardState.allCases, id: \.self) { CardStateBadge(state: $0) } }
                 .saturation(0)
-            SectionHeading(text: "waiting.kind \(WaitingKind.allCases.count)")
+            SectionHeading(text: "대기 사유 \(WaitingKind.allCases.count)종")
             FlowRow { ForEach(WaitingKind.allCases, id: \.self) { WaitingKindChip(kind: $0) } }
         }
     }
@@ -70,7 +70,7 @@ public struct BotCharactersReferenceView: View {
                 ForEach(BotCharacterState.allCases, id: \.self) { state in
                     VStack(spacing: 6) {
                         BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 56, groundColor: palette.bg)
-                        Text(state.rawValue).font(AgentFlowFont.monoSmall).foregroundStyle(.secondary)
+                        Text(state.localizedLabelKo).font(AgentFlowFont.xxs).foregroundStyle(.secondary)
                             .lineLimit(1).minimumScaleFactor(0.7)
                     }
                     .frame(maxWidth: .infinity)

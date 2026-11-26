@@ -1,19 +1,17 @@
 import Foundation
 
-/// The four bottom tabs of the mobile IA. Settings, the notification inbox, usage and incident
-/// intake are reached from the board header and settings, never from a tab.
 public enum AppTab: String, CaseIterable, Hashable, Sendable {
-    case board
-    case briefing
-    case threads
-    case evidence
+    case home
+    case confirmations
+    case projects
+    case bots
 
     public var title: String {
         switch self {
-        case .board: return "보드"
-        case .briefing: return "브리핑"
-        case .threads: return "스레드"
-        case .evidence: return "증거"
+        case .home: return "홈"
+        case .confirmations: return "확인"
+        case .projects: return "프로젝트"
+        case .bots: return "봇"
         }
     }
 }

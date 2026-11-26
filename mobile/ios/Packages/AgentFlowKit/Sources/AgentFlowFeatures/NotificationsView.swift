@@ -32,7 +32,7 @@ public struct NotificationsView: View {
                 if let error = state.errorMessage {
                     RefusalNoticeBanner(title: "알림을 불러오지 못했습니다", detail: error)
                 } else if state.visibleItems.isEmpty && !state.isLoading {
-                    EmptyStateCard(title: "알림이 없습니다", detail: "사람 승인이 필요하거나 run이 막히면 여기에 쌓입니다.")
+                    EmptyStateCard(title: "알림이 없습니다", detail: "확인이 필요하거나 작업이 막히면 여기에 쌓입니다.")
                 }
                 ForEach(state.visibleItems) { item in
                     let unread = !state.readIds.contains(item.id)
@@ -60,8 +60,8 @@ public struct NotificationsView: View {
                                         .multilineTextAlignment(.leading)
                                 }
                                 HStack(spacing: 6) {
-                                    if let rawKind = item.rawKind {
-                                        KindTag(rawKind)
+                                    if let label = UserFacingCopy.boardKindLabelKo(item.rawKind) {
+                                        KindTag(label)
                                     } else {
                                         CardStateBadge(state: item.kind.cardState)
                                     }

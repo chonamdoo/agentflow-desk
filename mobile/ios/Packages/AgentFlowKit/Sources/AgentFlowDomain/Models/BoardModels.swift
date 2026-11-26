@@ -115,7 +115,25 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
         return nil
     }
 
-    /// Mono meta line under the title: TTL, biometric requirement, wait time or retry time.
+    public var projectId: String? {
+        if case .afRun(let project, _) = origin { return project }
+        return nil
+    }
+
+    public var localizedKindLabelKo: String? {
+        UserFacingCopy.boardKindLabelKo(kindTag)
+    }
+
+    public var primaryCategoryLabelKo: String {
+        if let actionClass = summary?.actionClass {
+            return actionClass.localizedLabelKo
+        }
+        if case .approval = origin {
+            return "확인 요청"
+        }
+        return "코딩 작업"
+    }
+
     public func metaLine(now: Date, timeZone: TimeZone = .current) -> String {
         var parts: [String] = []
         if let projectName, !projectName.isEmpty {
@@ -123,14 +141,14 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
         }
         if let expiresAt {
             let minutes = max(0, Int((expiresAt.timeIntervalSince(now) / 60).rounded(.up)))
-            parts.append("TTL \(minutes)분")
+            parts.append("\(minutes)분 남음")
         }
         if requiresBiometric {
-            parts.append("생체 필수")
+            parts.append("Face ID 필요")
         }
         if waitingKind == .providerBackoff, let retryAt {
-            var retry = "retry_at \(Self.clock(retryAt, timeZone: timeZone))"
-            if let retries { retry += " · retries \(retries)" }
+            var retry = "\(Self.clock(retryAt, timeZone: timeZone)) 재시도"
+            if let retries { retry += " · \(retries)회" }
             parts.append(retry)
         } else if let waitingSince {
             let minutes = max(0, Int(now.timeIntervalSince(waitingSince) / 60))

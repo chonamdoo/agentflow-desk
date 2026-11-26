@@ -7,16 +7,24 @@ import UIKit
 import AppKit
 #endif
 
-/// 증거 tab root: every `af` run on the board, newest evidence one tap away.
 public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let board: BoardStore
+    private let projects: ProjectsStore?
     private let connection: ConnectionStore
     private let onOpen: (BoardCard) -> Void
     private let onPair: () -> Void
+    @State private var selectedProjectId: String?
 
-    public init(board: BoardStore, connection: ConnectionStore, onOpen: @escaping (BoardCard) -> Void, onPair: @escaping () -> Void) {
+    public init(
+        board: BoardStore,
+        projects: ProjectsStore? = nil,
+        connection: ConnectionStore,
+        onOpen: @escaping (BoardCard) -> Void,
+        onPair: @escaping () -> Void
+    ) {
         self.board = board
+        self.projects = projects
         self.connection = connection
         self.onOpen = onOpen
         self.onPair = onPair
@@ -24,41 +32,123 @@ public struct EvidenceListView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let runs = board.state.cards.filter { if case .afRun = $0.origin { return true } else { return false } }
+        let projectItems = projects?.state.projects ?? []
+        let allRuns = board.state.cards.filter {
+            if case .afRun = $0.origin { return true } else { return false }
+        }
+        let visibleRuns = selectedProjectId.map { selected in
+            allRuns.filter { $0.projectId == selected }
+        } ?? allRuns
+        let issues = projects?.state.issues ?? []
+
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if connection.state.activeProfile == nil {
-                    EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결하면 run별 Diff와 증거를 볼 수 있습니다.", actionTitle: "기기 연결", action: onPair)
-                } else if runs.isEmpty {
-                    EmptyStateCard(title: "증거가 있는 run이 없습니다", detail: "af run이 진행되면 Diff와 시각 증거가 여기에 올라옵니다.")
-                }
-                ForEach(runs) { card in
-                    Button {
-                        onOpen(card)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(card.title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                            if let run = card.runId {
-                                Text(run).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                    EmptyStateCard(
+                        title: "연결된 Desk가 없습니다",
+                        detail: "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
+                        actionTitle: "기기 연결",
+                        action: onPair
+                    )
+                } else {
+                    if !projectItems.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                FilterChip(
+                                    title: "전체",
+                                    count: allRuns.count,
+                                    isSelected: selectedProjectId == nil
+                                ) {
+                                    selectedProjectId = nil
+                                }
+                                ForEach(projectItems) { project in
+                                    let runCount = allRuns.filter { $0.projectId == project.id }.count
+                                    FilterChip(
+                                        title: project.name,
+                                        count: runCount > 0 ? runCount : nil,
+                                        isSelected: selectedProjectId == project.id
+                                    ) {
+                                        selectedProjectId = project.id
+                                        projects?.send(.selectProject(project.id))
+                                    }
+                                }
                             }
-                            CardStateBadge(state: card.cardState)
                         }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                        .agentFlowCard()
                     }
-                    .buttonStyle(.plain)
+
+                    SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
+                    if visibleRuns.isEmpty {
+                        EmptyStateCard(
+                            title: "진행 중인 작업이 없습니다",
+                            detail: "프로젝트 작업이 시작되면 변경 내용과 검증 결과가 여기에 표시됩니다."
+                        )
+                    }
+                    ForEach(visibleRuns) { card in
+                        Button {
+                            onOpen(card)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(card.title)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .multilineTextAlignment(.leading)
+                                let meta = card.metaLine(now: Date())
+                                if !meta.isEmpty {
+                                    Text(meta)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                HStack(spacing: 6) {
+                                    CardStateBadge(state: card.cardState, rawLabel: card.rawState)
+                                    if let label = card.localizedKindLabelKo {
+                                        KindTag(label)
+                                    }
+                                }
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .agentFlowCard()
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !issues.isEmpty {
+                        SectionHeading(text: "열린 이슈")
+                        ForEach(issues.prefix(10)) { issue in
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("#\(issue.number) \(issue.title)")
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                        .multilineTextAlignment(.leading)
+                                    if let assignee = issue.assignee, !assignee.isEmpty {
+                                        Text(assignee)
+                                            .font(AgentFlowFont.xxs)
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                CardStateBadge(state: issue.cardState)
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agentFlowCard()
+                        }
+                    }
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowSpace.u4)
         }
-        .refreshable { board.send(.load) }
+        .refreshable {
+            board.send(.load)
+            projects?.send(.load)
+        }
         .screenBackground(palette)
-        .navigationTitle("증거")
+        .navigationTitle(UserFacingCopy.projectsTitle)
     }
 }
 
-/// Diff and evidence for one run. Verified status comes from the ledger's card_state only.
 public struct EvidenceDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let evidence: EvidenceStore
@@ -67,6 +157,7 @@ public struct EvidenceDetailView: View {
     private let loadImage: (VisualEvidenceItem) async throws -> Data
     @State private var unlocked = false
     @State private var lockMessage: String?
+    @State private var actionDiagnosticsExpanded = false
 
     public init(
         evidence: EvidenceStore,
@@ -80,7 +171,6 @@ public struct EvidenceDetailView: View {
         self.loadImage = loadImage
     }
 
-    /// Evidence is fetched only after Face ID succeeds for this run.
     private func unlock() async {
         guard !unlocked else { return }
         if await authenticate() {
@@ -101,10 +191,15 @@ public struct EvidenceDetailView: View {
                     ProgressView().frame(maxWidth: .infinity)
                 }
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "증거를 불러오지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "변경 내용을 불러오지 못했습니다", detail: error)
                 }
                 if !unlocked {
-                    InlineNotice(tone: .needs, icon: "faceid", title: "Face ID로 열 수 있습니다", detail: lockMessage ?? "Diff와 증거는 Face ID로 확인한 뒤에만 보여 줍니다.")
+                    InlineNotice(
+                        tone: .needs,
+                        icon: "faceid",
+                        title: "Face ID로 열 수 있습니다",
+                        detail: lockMessage ?? "Diff와 검증 결과는 Face ID로 확인한 뒤에만 보여 줍니다."
+                    )
                     Button { Task { await unlock() } } label: {
                         Label("Face ID로 열기", systemImage: "faceid")
                     }
@@ -148,7 +243,7 @@ public struct EvidenceDetailView: View {
             }
         }
         if item.diffFiles.isEmpty {
-            EmptyStateCard(title: "Diff가 없습니다", detail: "이 run에 연결된 세션이 없거나 변경된 파일이 없습니다.")
+            EmptyStateCard(title: "Diff가 없습니다", detail: "변경된 파일이 아직 없습니다.")
         }
         ForEach(item.diffFiles) { file in
             let diffShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -270,8 +365,9 @@ public struct EvidenceDetailView: View {
                 ForEach(item.visualItems) { visual in
                     VStack(alignment: .leading, spacing: 4) {
                         EvidenceImageView(item: visual, load: loadImage)
-                        Text(visual.kind).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
-                        Text("sha256 \(visual.shaPrefix)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.sealed)
+                        Text("무결성 검증됨")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.badgeTextColor(for: .sealed, isDark: colorScheme == .dark))
                     }
                     .padding(AgentFlowSpace.u3)
                     .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
@@ -281,26 +377,38 @@ public struct EvidenceDetailView: View {
         }
     }
 
-    private func factsRows(_ item: RunEvidence) -> [(String, String)] {
-        var rows: [(String, String)] = [("afRunId", item.runId)]
-        if let pr = item.pullRequest { rows.append(("headCommitSha", String(pr.sha.prefix(12)))) }
-        rows.append(("상태", item.isRunDoneVerified ? "VERIFIED" : "검증 전"))
-        return rows
-    }
-
     private func factsSection(_ item: RunEvidence, palette: AgentFlowPalette) -> some View {
-        let facts = factsRows(item).map { AuthorityFact(label: $0.0, value: $0.1) }
+        var primaryFacts: [AuthorityFact] = [
+            AuthorityFact(label: "검증 상태", value: item.verificationStatusLabelKo),
+            AuthorityFact(label: "변경 규모", value: "+\(item.totalAdditions) −\(item.totalDeletions)")
+        ]
+        if let pr = item.pullRequest {
+            primaryFacts.append(AuthorityFact(label: "PR 상태", value: pr.merged ? "머지됨" : "PR 열림"))
+        }
+
+        var diagnostics: [AuthorityFact] = [
+            AuthorityFact(label: "작업 ID", value: item.runId),
+            AuthorityFact(label: "검증 원문", value: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done UNVERIFIED")
+        ]
+        if let pr = item.pullRequest {
+            diagnostics.append(AuthorityFact(label: "커밋 SHA", value: String(pr.sha.prefix(12))))
+        }
+        for visual in item.visualItems {
+            diagnostics.append(AuthorityFact(id: "vis-\(visual.id)", label: "증거 해시", value: visual.shaPrefix))
+        }
+
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             AuthoritySummaryCard(
                 summary: AuthoritySummary(
-                    title: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done UNVERIFIED",
+                    title: item.verificationStatusLabelKo,
                     runId: item.runId,
                     sha256: "",
-                    facts: facts
+                    facts: primaryFacts,
+                    diagnosticFacts: diagnostics
                 )
             )
             if !item.isRunDoneVerified {
-                Text("서버가 run.done을 확인하기 전에는 완료로 표시하지 않습니다.")
+                Text("서버 검증이 끝나기 전에는 완료로 표시하지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
@@ -310,31 +418,48 @@ public struct EvidenceDetailView: View {
     @ViewBuilder
     private func actionsSection(_ item: RunEvidence, state: EvidenceState, palette: AgentFlowPalette) -> some View {
         if let result = state.lastResult {
-            HStack(spacing: 8) {
-                if let code = result.afExit { ExitCodeBadge(exitCode: code) } else { Text("exit \(result.exitCode)").font(AgentFlowFont.monoSmall) }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if let code = result.afExit {
+                    ExitCodeBadge(exitCode: code)
+                } else {
+                    Text("실행이 종료되었습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                }
+                if !result.stderr.isEmpty {
+                    DisclosureGroup(isExpanded: $actionDiagnosticsExpanded) {
+                        Text(result.stderr)
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.fg3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    } label: {
+                        Text(UserFacingCopy.diagnosticsSectionTitle)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .tint(palette.fg3)
+                }
             }
-            if !result.stderr.isEmpty {
-                Text(result.stderr).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-            }
+            .padding(AgentFlowSpace.u3)
+            .agentFlowCard()
         }
         ForEach(item.actions) { action in
             ResultButton(
-                title: "af act · \(action.label)",
+                title: action.label,
                 phase: state.pendingActionIndex == action.index ? .working("요청 중") : .idle
             ) {
                 evidence.send(.perform(action))
             }
         }
         if !item.actions.isEmpty {
-            Text("서버가 actions[].argv를 그대로 실행합니다. 결과는 종료 코드로만 표시합니다.")
+            Text("서버에 등록된 작업 명령을 실행하고 결과를 확인합니다.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
         }
     }
 }
 
-/// One visual evidence image, loaded on demand through the authenticated route. The loader has
-/// already checked the bytes against the recorded SHA-256; a failure is shown, not hidden.
 private struct EvidenceImageView: View {
     @Environment(\.colorScheme) private var colorScheme
     let item: VisualEvidenceItem
@@ -358,7 +483,7 @@ private struct EvidenceImageView: View {
                     .resizable()
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
-                    .accessibilityLabel("\(item.kind) 시각 증거")
+                    .accessibilityLabel("시각 증거")
             case .failed(let message):
                 VStack(alignment: .leading, spacing: 4) {
                     Image(systemName: "photo.badge.exclamationmark").foregroundStyle(palette.failed)
