@@ -233,8 +233,16 @@ export type SignInError = z.infer<typeof SignInError>;
 
 export const MOBILE_SESSION_DAYS = 30;
 
-export const MobileScope = z.enum(["mobile:standard", "mobile:readonly"]);
+export const MobileScope = z.enum([
+  "mobile:standard",
+  "mobile:readonly",
+  "qa:node",
+  "desktop:attach",
+]);
 export type MobileScope = z.infer<typeof MobileScope>;
+
+export const IngressKind = z.enum(["local", "tailscale-remote", "ssh-attach"]);
+export type IngressKind = z.infer<typeof IngressKind>;
 
 export const TailscaleEnvironmentInfo = z.object({
   schema: z.literal(1),

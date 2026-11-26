@@ -5,6 +5,7 @@ import { InboxItem } from "./entities/inbox";
 import { Project } from "./entities/project";
 import { ItemRecord, Session, Thread, Turn } from "./entities/session";
 import { BotRealtimeEvent, RawEventEnvelope } from "./events";
+import { HostMode } from "./host-mode";
 import { RoleSessionsRef } from "./orchestration";
 import { ProviderInfo } from "./provider";
 import { RunnerRecord } from "./runners";
@@ -162,12 +163,24 @@ export const AfUnregisteredScopeSchema = z.object({
 });
 export type AfUnregisteredScope = z.infer<typeof AfUnregisteredScopeSchema>;
 
+export const AfStartRequestSchema = z.object({
+  request_id: z.string(),
+  origin: z.string().optional(),
+  run: z.string().nullable().optional(),
+  title: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  state: z.string(),
+  refused: z.string().nullable().optional(),
+});
+export type AfStartRequest = z.infer<typeof AfStartRequestSchema>;
+
 export const AfProjectStateSchema = z.object({
   id: z.string(),
   path: z.string(),
   kit: AfBoardKitSchema.nullable().optional(),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),
+  requests: z.array(AfStartRequestSchema).optional(),
   prs: z.array(AfPrSchema).optional(),
   capacity: AfCapacitySchema.nullable().optional(),
   hold: AfHoldStateSchema.nullable().optional(),
@@ -244,6 +257,7 @@ export const Snapshot = z.object({
   /** Every runner the server drives, the home runner first, with its live state. */
   runners: z.array(RunnerRecord).default([]),
   af: AfStateSchema.optional(),
+  hostMode: HostMode.optional(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -344,5 +358,7 @@ export const HealthResponse = z.object({
   name: z.enum(["agentflow", "codeden"]),
   version: z.string(),
   uptimeSec: z.number().nonnegative(),
+  instanceId: z.string().min(1).optional(),
+  hostMode: HostMode.optional(),
 });
 export type HealthResponse = z.infer<typeof HealthResponse>;

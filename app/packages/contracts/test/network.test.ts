@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   AuthStatus,
+  IngressKind,
+  MobileScope,
   NetworkStatus,
   PASSWORD_MIN_LENGTH,
   passwordProblem,
   RemoteAccessFile,
+  RemoteSessionRecord,
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
   SetNetworkPasswordResponse,
   SignInError,
   SignInRequest,
+  TailscalePairRequest,
 } from "../src";
 
 const roundTrip = <T>(schema: { parse: (v: unknown) => T }, value: T) =>
@@ -165,5 +169,40 @@ describe("passwordProblem", () => {
     ]) {
       expect(passwordProblem(pw), pw).not.toBeNull();
     }
+  });
+});
+
+describe("mobile scopes and ingress kinds", () => {
+  it("accepts existing and additive MobileScope values and rejects unknown values", () => {
+    for (const scope of ["mobile:standard", "mobile:readonly", "qa:node", "desktop:attach"]) {
+      expect(MobileScope.parse(scope)).toBe(scope);
+    }
+    expect(MobileScope.safeParse("mobile:admin").success).toBe(false);
+    expect(MobileScope.safeParse("").success).toBe(false);
+  });
+
+  it("allows pairing requests and session records with additive scopes", () => {
+    expect(TailscalePairRequest.parse({})).toEqual({ scope: "mobile:standard" });
+    roundTrip(TailscalePairRequest, { label: "Mac QA Node", scope: "qa:node" });
+    roundTrip(TailscalePairRequest, { label: "Mac Desktop", scope: "desktop:attach" });
+    roundTrip(RemoteSessionRecord, {
+      id: "sess-attach-1",
+      tokenHash: "b".repeat(64),
+      label: "Desktop Attach",
+      address: "127.0.0.1",
+      createdAt: "2026-11-26T10:00:00.000Z",
+      lastSeenAt: "2026-11-26T10:00:00.000Z",
+      expiresAt: "2026-11-26T22:00:00.000Z",
+      scope: "desktop:attach",
+      boundHost: "http://127.0.0.1:54321",
+    });
+  });
+
+  it("accepts all IngressKind values and rejects unknown ingresses", () => {
+    for (const ingress of ["local", "tailscale-remote", "ssh-attach"]) {
+      expect(IngressKind.parse(ingress)).toBe(ingress);
+    }
+    expect(IngressKind.safeParse("lan").success).toBe(false);
+    expect(IngressKind.safeParse("public").success).toBe(false);
   });
 });
