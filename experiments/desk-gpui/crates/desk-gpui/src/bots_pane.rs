@@ -4,21 +4,21 @@ use std::sync::Arc;
 
 use desk_protocol::GenUiBlock;
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, prelude::*, px,
-    rgb, rgba, size,
+    Animation, AnimationExt, App, Bounds, Context, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
+    SharedString, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::ComposerBuffer;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
-use crate::icons::{IconName, icon_svg};
+use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    status_badge, status_pill, top_highlight_hairline,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
+    motion, primary_action_style, radius, status_badge, status_pill, top_highlight_hairline,
 };
 use crate::thread_pane::{THREAD_READING_MAX_WIDTH_PX, render_inline_markdown};
 
@@ -160,6 +160,7 @@ pub struct BotsPaneCallbacks {
     pub on_toggle_estop: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
     pub on_open_web_bots: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_confirm: Arc<dyn Fn() + Send + Sync>,
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
 }
 
@@ -721,6 +722,7 @@ pub struct BotsPane {
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
+    dismissed_confirm_run_ids: Vec<String>,
     inspector_open: bool,
     diagnostics_open: bool,
     estop_active: bool,
@@ -748,6 +750,7 @@ impl BotsPane {
             genui_blocks_by_bot: HashMap::new(),
             selected_run_id: None,
             selected_node_id: None,
+            dismissed_confirm_run_ids: Vec::new(),
             inspector_open: false,
             diagnostics_open: false,
             estop_active: false,
@@ -1699,7 +1702,7 @@ impl BotsPane {
             .child(self.render_bot_hero_header(bot, runs, palette, cx));
 
         if shows_safety_banner(bot) {
-            col = col.child(render_safety_banner(palette));
+            col = col.child(self.render_safety_banner(palette, cx));
         }
 
         col.child(self.render_runs_section(bot, runs, messages, genui_blocks, palette, cx))
@@ -2023,10 +2026,23 @@ impl BotsPane {
             }
         }
 
+        let pending_confirm_runs: Vec<&BotRunItemView> = runs
+            .iter()
+            .filter(|run| {
+                badge_for_run_state(&run.state).tone == StatusTone::Needs
+                    && !self
+                        .dismissed_confirm_run_ids
+                        .iter()
+                        .any(|id| id == &run.run_id)
+            })
+            .collect();
+
         if total_entries == 0 && visible_genui.is_empty() {
             let state_tone = roster_status_badge(bot, runs).tone;
             feed_inner = feed_inner.child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .mt(px(12.0))
                     .flex()
                     .flex_col()
@@ -2035,13 +2051,14 @@ impl BotsPane {
                     .gap(px(10.0))
                     .px(px(24.0))
                     .py(px(28.0))
-                    .rounded(px(16.0))
+                    .rounded(px(radius::XL))
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .shadow(palette.lift_1())
                     .text_center()
-                    .child(render_bot_avatar(bot, state_tone, 40.0, palette.s1, palette))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(render_bot_avatar(bot, state_tone, 44.0, palette.s1, palette))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -2077,6 +2094,101 @@ impl BotsPane {
                     cx,
                 ));
             }
+        }
+
+        for (ix, pending_run) in pending_confirm_runs.iter().take(2).enumerate() {
+            let on_open_confirm = self.callbacks.on_open_confirm.clone();
+            let dismiss_run_id = pending_run.run_id.clone();
+            let (action_bg, action_fg) = primary_action_style(palette, true);
+            let question = pending_run
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pending_run.prompt.as_str())
+                .to_string();
+            feed_inner = feed_inner.child(
+                amber_rimmed_card(palette)
+                    .id(("bots-inline-confirm", ix))
+                    .w_full()
+                    .max_w(px(540.0))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(palette.needs))
+                                    .flex_shrink_0()
+                                    .child("◉"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(question),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-open", ix))
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .hover(|s| s.shadow(palette.lift_2()))
+                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .shadow(palette.lift_1())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_open_confirm())
+                                    .child("확인하러 가기"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-defer", ix))
+                                    .relative()
+                                    .overflow_hidden()
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .shadow(palette.lift_1())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismissed_confirm_run_ids
+                                            .push(dismiss_run_id.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(top_highlight_hairline(palette, false))
+                                    .child("나중에"),
+                            ),
+                    ),
+            );
         }
 
         let feed = div()
@@ -2198,30 +2310,41 @@ impl BotsPane {
             .flex()
             .items_center()
             .gap(px(6.0))
+            .child(icon_svg(
+                IconName::Folder,
+                14.0,
+                Hsla::from(rgb(palette.fg4)),
+            ))
             .child(
                 div()
-                    .px(px(7.0))
-                    .py(px(2.5))
-                    .rounded(px(6.0))
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
+                    .child(top_highlight_hairline(palette, false))
                     .child("@ 멘션"),
             )
             .child(
                 div()
-                    .px(px(7.0))
-                    .py(px(2.5))
-                    .rounded(px(6.0))
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
+                    .child(top_highlight_hairline(palette, false))
                     .child("/ 스킬"),
             );
 
@@ -2230,8 +2353,8 @@ impl BotsPane {
                 div()
                     .id("bots-clear-prompt-btn")
                     .px(px(7.0))
-                    .py(px(2.5))
-                    .rounded(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
@@ -2271,7 +2394,7 @@ impl BotsPane {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(18.0))
+            .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if is_focused && !disabled {
@@ -2299,32 +2422,35 @@ impl BotsPane {
                     .justify_between()
                     .gap(px(10.0))
                     .px(px(14.0))
-                    .pt(px(8.0))
-                    .pb(px(10.0))
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
+                    .pt(px(6.0))
+                    .pb(px(12.0))
                     .child(left_hints)
                     .child(
                         div()
                             .id("bots-run-submit-btn")
+                            .size(px(32.0))
+                            .rounded(px(radius::MD))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(10.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .justify_center()
                             .bg(submit_bg)
-                            .text_color(submit_fg)
-                            .whitespace_nowrap()
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .shadow(palette.lift_1())
                             .flex_shrink_0()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_submit(cx);
                             }))
-                            .child(icon_svg(IconName::ArrowUp, 13.0, Hsla::from(submit_fg)))
-                            .child(if self.busy { "전송 중…" } else { "전송" }),
+                            .child(icon_svg(
+                                if self.busy {
+                                    IconName::ArrowUp
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                15.0,
+                                Hsla::from(submit_fg),
+                            )),
                     ),
             );
 
@@ -2345,7 +2471,7 @@ impl BotsPane {
         walkthrough: Option<&BotWalkthroughView>,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> impl IntoElement {
         let pack_copy = resolve_builtin_pack_copy(bot);
 
         let top_bar = div()
@@ -2401,7 +2527,6 @@ impl BotsPane {
             .child(self.render_diagnostics_card(bot, runs, palette, cx));
 
         div()
-            .w(px(INSPECTOR_WIDTH_PX))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2409,8 +2534,17 @@ impl BotsPane {
             .bg(rgb(palette.s1))
             .border_l_1()
             .border_color(rgba(palette.line))
+            .overflow_hidden()
             .child(top_bar)
             .child(scroll_body)
+            .with_animation(
+                "bots-inspector-slide",
+                Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+                |this, delta| {
+                    this.w(px(INSPECTOR_WIDTH_PX * (0.72 + 0.28 * delta)))
+                        .opacity(0.35 + 0.65 * delta)
+                },
+            )
     }
 
     fn render_approval_mode_card(
@@ -2837,6 +2971,73 @@ impl BotsPane {
 
         card
     }
+
+    fn render_safety_banner(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(9.0))
+            .bg(rgb(palette.s1))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.needs))
+                            .flex_shrink_0()
+                            .child("◉"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg2))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child("이 봇은 외부에 남기는 동작마다 실행 전에 확인을 요청합니다."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-safety-change-perm-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_open = true;
+                        cx.notify();
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child("권한 바꾸기"),
+            )
+    }
 }
 
 fn visible_genui_blocks(blocks: &[GenUiBlock]) -> Vec<&GenUiBlock> {
@@ -2866,87 +3067,10 @@ fn render_bot_avatar(
     ground_hex: u32,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let hue_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
+    let idx = bot_avatar_palette_index(bot, palette.agents.len());
+    let hue = palette.agent_color(idx);
     let pip_hex = palette.tone_hex(state_tone);
-    let eye_w = (size_px * 0.14).max(3.0);
-    let eye_h = (size_px * 0.21).max(4.5);
-    let eye_gap = (size_px * 0.16).max(3.5);
-    let pip_size = (size_px * 0.32).clamp(8.0, 12.0);
-
-    div()
-        .relative()
-        .size(px(size_px))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(rgb(hue_hex))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(eye_gap))
-        .child(
-            div()
-                .w(px(eye_w))
-                .h(px(eye_h))
-                .rounded_full()
-                .bg(rgb(ground_hex)),
-        )
-        .child(
-            div()
-                .w(px(eye_w))
-                .h(px(eye_h))
-                .rounded_full()
-                .bg(rgb(ground_hex)),
-        )
-        .child(
-            div()
-                .absolute()
-                .right(px(-1.0))
-                .bottom(px(-1.0))
-                .size(px(pip_size))
-                .rounded_full()
-                .bg(rgb(pip_hex))
-                .border_1()
-                .border_color(rgb(ground_hex)),
-        )
-}
-
-fn render_safety_banner(palette: &'static ThemePalette) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(20.0))
-        .py(px(9.0))
-        .bg(palette.tint_bg(palette.needs))
-        .border_b_1()
-        .border_color(palette.tint_border(palette.needs))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(rgb(palette.needs))
-                .flex_shrink_0()
-                .child("◉"),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child("매번 묻기 모드"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(palette.fg2))
-                        .child("일반 대화와 조회는 바로 답하고, 외부 전송·쓰기는 행동마다 확인을 요청합니다."),
-                ),
-        )
+    bot_character_avatar(idx, hue, Some(pip_hex), size_px, ground_hex)
 }
 
 fn render_chat_message_bubble(
@@ -2957,7 +3081,8 @@ fn render_chat_message_bubble(
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
-    let bot_hue = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
+    let bot_idx = bot_avatar_palette_index(bot, palette.agents.len());
+    let bot_hue = palette.agent_color(bot_idx);
 
     if is_user {
         return div()
@@ -2967,16 +3092,21 @@ fn render_chat_message_bubble(
             .justify_end()
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .max_w(px(580.0))
                     .px(px(14.0))
                     .py(px(10.0))
-                    .rounded(px(13.0))
+                    .rounded(px(radius::XL))
+                    .rounded_br(px(5.0))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
                     .text_size(px(13.0))
                     .line_height(px(21.0))
                     .text_color(rgb(palette.fg))
+                    .child(top_highlight_hairline(palette, false))
                     .child(render_inline_markdown(
                         &msg.content,
                         palette,
@@ -2996,13 +3126,27 @@ fn render_chat_message_bubble(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg3))
-                        .child(bot_title.to_string()),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(bot_character_avatar(
+                            bot_idx,
+                            bot_hue,
+                            None,
+                            20.0,
+                            palette.s1,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(bot_title.to_string()),
+                        ),
                 )
                 .when_some(msg.created_label.clone(), |d, ts| {
                     d.child(
@@ -3016,7 +3160,7 @@ fn render_chat_message_bubble(
         )
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .line_height(px(22.0))
                 .text_color(rgb(palette.fg))
                 .child(render_inline_markdown(
@@ -3030,42 +3174,37 @@ fn render_chat_message_bubble(
     for title in &msg.work_titles {
         body = body.child(
             div()
+                .relative()
+                .overflow_hidden()
                 .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
-                .bg(rgb(palette.sunk))
+                .py(px(6.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
                 .border_1()
-                .border_color(rgba(palette.line2))
+                .border_color(rgba(palette.line))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
+                .child(top_highlight_hairline(palette, false))
                 .child(format!("연결 작업 · {title}")),
         );
     }
 
     div()
         .id(("bots-chat-msg", ix))
+        .relative()
+        .overflow_hidden()
         .w_full()
-        .px(px(15.0))
-        .py(px(12.0))
-        .rounded(px(13.0))
+        .px(px(16.0))
+        .py(px(13.0))
+        .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
         .border_1()
         .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
         .flex()
-        .items_start()
-        .gap(px(10.0))
-        .child(
-            div()
-                .size(px(22.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(rgb(bot_hue))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(6.0)).rounded_full().bg(rgb(palette.s1))),
-        )
+        .flex_col()
+        .child(top_highlight_hairline(palette, false))
         .child(body)
 }
 
@@ -3092,22 +3231,28 @@ fn render_run_card(
     } else {
         rgba(palette.line)
     };
-    let bot_hue = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
+    let bot_idx = bot_avatar_palette_index(bot, palette.agents.len());
+    let bot_hue = palette.agent_color(bot_idx);
 
     let mut card = div()
         .id(("bots-run-card", ix))
+        .relative()
+        .overflow_hidden()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .px(px(15.0))
         .py(px(13.0))
-        .rounded(px(13.0))
+        .rounded(px(radius::LG))
         .bg(rgb(card_bg))
-        .hover(|s| s.bg(rgb(palette.s2)))
+        .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
+        .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
         .border_1()
         .border_color(border)
+        .shadow(palette.lift_1())
         .cursor_pointer()
+        .child(top_highlight_hairline(palette, is_selected))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.selected_run_id =
                 if this.selected_run_id.as_deref() == Some(run_id_for_click.as_str()) {
@@ -3177,17 +3322,13 @@ fn render_run_card(
                 .flex()
                 .items_start()
                 .gap(px(9.0))
-                .child(
-                    div()
-                        .size(px(20.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgb(bot_hue))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(card_bg))),
-                )
+                .child(bot_character_avatar(
+                    bot_idx,
+                    bot_hue,
+                    None,
+                    20.0,
+                    card_bg,
+                ))
                 .child(
                     div()
                         .flex_1()

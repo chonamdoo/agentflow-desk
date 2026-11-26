@@ -30,6 +30,52 @@ pub mod radius {
     pub const PILL: f32 = 999.0;
 }
 
+pub mod motion {
+    use std::time::Duration;
+
+    pub const DUR_1: Duration = Duration::from_millis(120);
+    pub const DUR_2: Duration = Duration::from_millis(180);
+    pub const DUR_3: Duration = Duration::from_millis(260);
+    pub const DUR_4: Duration = Duration::from_millis(420);
+
+    fn cubic_bezier_sample(a: f32, b: f32, t: f32) -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    }
+
+    fn cubic_bezier_solve(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if cubic_bezier_sample(x1, x2, mid) < x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        cubic_bezier_sample(y1, y2, t)
+    }
+
+    /// `--e-spring: cubic-bezier(.22, 1, .36, 1)`
+    pub fn spring_ease_out(delta: f32) -> f32 {
+        cubic_bezier_solve(0.22, 1.0, 0.36, 1.0, delta)
+    }
+
+    /// `--e-out: cubic-bezier(.2, 0, 0, 1)`
+    pub fn ease_out(delta: f32) -> f32 {
+        cubic_bezier_solve(0.2, 0.0, 0.0, 1.0, delta)
+    }
+}
+
 pub mod type_scale {
     pub const HERO: f32 = 40.0;
     pub const LH_HERO: f32 = 44.0;
@@ -156,15 +202,15 @@ pub struct ThemePalette {
 
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Dark,
-    bg: 0x090c12,
-    sunk: 0x0d1017,
-    s1: 0x131720,
-    s2: 0x191e2a,
-    s3: 0x222836,
-    surface_sunk: 0x0d1017,
-    surface_card: 0x131720,
-    surface_elevated: 0x191e2a,
-    surface_popover: 0x222836,
+    bg: 0x07090f,
+    sunk: 0x040509,
+    s1: 0x0e1117,
+    s2: 0x151920,
+    s3: 0x1e2129,
+    surface_sunk: 0x040509,
+    surface_card: 0x0e1117,
+    surface_elevated: 0x151920,
+    surface_popover: 0x1e2129,
     fg: 0xf1f2f5,
     fg2: 0xbabec5,
     fg3: 0x8d919a,
@@ -173,31 +219,31 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     text_secondary: 0xbabec5,
     text_tertiary: 0x8d919a,
     text_disabled: 0x656971,
-    hl: 0xffffff14,
-    hl2: 0xffffff1f,
-    line: 0xffffff10,
+    hl: 0xffffff12,
+    hl2: 0xffffff1a,
+    line: 0xffffff0f,
     line2: 0xffffff1c,
-    border_subtle: 0xffffff10,
+    border_subtle: 0xffffff0f,
     border_strong: 0xffffff1c,
-    card_border: 0xffffff10,
-    pill_bg: 0x191e2a,
-    pill_border: 0xffffff16,
-    shadow_lift1: 0x0000005c,
-    shadow_lift2: 0x0000008a,
-    shadow_lift3: 0x000000b3,
+    card_border: 0xffffff0f,
+    pill_bg: 0x151920,
+    pill_border: 0xffffff14,
+    shadow_lift1: 0x00000057,
+    shadow_lift2: 0x00000085,
+    shadow_lift3: 0x000000ad,
     scrim: 0x000000aa,
     ember: 0xffaa3d,
     ember_ink: 0x261102,
     brand_amber: BRAND_AMBER_HEX,
     brand_tile_bg: BRAND_TILE_BG_HEX,
     action_bg: 0xf1f2f5,
-    action_fg: 0x090c12,
+    action_fg: 0x07090f,
     ring: 0xd8deec,
     running: 0x3cb2f9,
-    needs: 0xfbad36,
+    needs: 0xfbad35,
     done: 0x43cc87,
     failed: 0xfd595f,
-    idle: 0x70747d,
+    idle: 0x71747d,
     refusal: 0x89a3bf,
     sealed: 0x8e96ff,
     human: 0x00c0de,
@@ -337,6 +383,35 @@ impl ThemePalette {
         }
     }
 
+    pub fn needs_rim_border(&self) -> Rgba {
+        let alpha = match self.mode {
+            ThemeMode::Dark => 0x59,
+            ThemeMode::Light => 0x4d,
+        };
+        rgba((self.needs << 8) | alpha)
+    }
+
+    pub fn authority_border(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => rgba(0xf1f2f533),
+            ThemeMode::Light => rgba(0x12151b2e),
+        }
+    }
+
+    pub fn bot_prose_bg(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => rgba(0xf1f2f50a),
+            ThemeMode::Light => rgba(0x12151b08),
+        }
+    }
+
+    pub fn bot_prose_border(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => rgba(0xf1f2f52e),
+            ThemeMode::Light => rgba(0x12151b26),
+        }
+    }
+
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
@@ -393,6 +468,20 @@ impl ThemePalette {
         rgb(self.agents[index % self.agents.len()])
     }
 
+    pub fn sidebar_active_bg(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => rgb(self.s2),
+            ThemeMode::Light => rgb(self.s1),
+        }
+    }
+
+    pub fn sidebar_hover_bg(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => rgb(self.s1),
+            ThemeMode::Light => rgb(self.s2),
+        }
+    }
+
     pub fn lift_1(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: rgba(self.shadow_lift1).into(),
@@ -437,7 +526,11 @@ pub fn top_highlight_hairline(palette: &ThemePalette, strong: bool) -> Div {
 }
 
 pub fn card_surface(palette: &ThemePalette) -> Div {
-    card_surface_flat(palette).shadow(palette.lift_1())
+    card_surface_flat(palette)
+        .relative()
+        .overflow_hidden()
+        .shadow(palette.lift_1())
+        .child(top_highlight_hairline(palette, false))
 }
 
 pub fn card_surface_flat(palette: &ThemePalette) -> Div {
@@ -446,6 +539,18 @@ pub fn card_surface_flat(palette: &ThemePalette) -> Div {
         .border_1()
         .border_color(rgba(palette.card_border))
         .rounded(px(radius::XL))
+}
+
+pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
+    div()
+        .relative()
+        .overflow_hidden()
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(palette.needs_rim_border())
+        .rounded(px(radius::LG))
+        .shadow(palette.lift_1())
+        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn well_surface(palette: &ThemePalette) -> Div {
@@ -458,20 +563,26 @@ pub fn well_surface(palette: &ThemePalette) -> Div {
 
 pub fn elevated_surface(palette: &ThemePalette) -> Div {
     div()
+        .relative()
+        .overflow_hidden()
         .bg(rgb(palette.surface_elevated))
         .border_1()
         .border_color(rgba(palette.border_strong))
         .rounded(px(radius::LG))
         .shadow(palette.lift_2())
+        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn popover_surface(palette: &ThemePalette) -> Div {
     div()
+        .relative()
+        .overflow_hidden()
         .bg(rgb(palette.surface_popover))
         .border_1()
         .border_color(rgba(palette.border_strong))
         .rounded(px(radius::LG))
         .shadow(palette.lift_3())
+        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> Div {
@@ -715,18 +826,20 @@ mod tests {
     #[test]
     fn dark_and_light_tokens_match_v2_verification_report() {
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, 0x090c12);
-        assert_eq!(dark.sunk, 0x0d1017);
-        assert_eq!(dark.s1, 0x131720);
-        assert_eq!(dark.s2, 0x191e2a);
+        assert_eq!(dark.bg, 0x07090f);
+        assert_eq!(dark.sunk, 0x040509);
+        assert_eq!(dark.s1, 0x0e1117);
+        assert_eq!(dark.s2, 0x151920);
+        assert_eq!(dark.s3, 0x1e2129);
         assert_eq!(dark.fg, 0xf1f2f5);
         assert_eq!(dark.action_bg, 0xf1f2f5);
-        assert_eq!(dark.action_fg, 0x090c12);
+        assert_eq!(dark.action_fg, 0x07090f);
         assert_eq!(dark.ember, 0xffaa3d);
-        assert_eq!(dark.needs, 0xfbad36);
+        assert_eq!(dark.needs, 0xfbad35);
         assert_eq!(dark.running, 0x3cb2f9);
         assert_eq!(dark.done, 0x43cc87);
         assert_eq!(dark.failed, 0xfd595f);
+        assert_eq!(dark.idle, 0x71747d);
 
         let light = ThemePalette::for_mode(ThemeMode::Light);
         assert_eq!(light.bg, 0xfafbfc);
@@ -767,6 +880,11 @@ mod tests {
         assert_eq!(radius::XL, 16.0);
         assert_eq!(type_scale::UI, 12.5);
         assert_eq!(type_scale::BODY, 14.0);
+        assert_eq!(motion::spring_ease_out(0.0), 0.0);
+        assert_eq!(motion::spring_ease_out(1.0), 1.0);
+        assert!(motion::spring_ease_out(0.25) > 0.5);
+        assert_eq!(motion::ease_out(0.0), 0.0);
+        assert_eq!(motion::ease_out(1.0), 1.0);
     }
 
     #[test]
