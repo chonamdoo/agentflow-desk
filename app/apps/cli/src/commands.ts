@@ -18,11 +18,13 @@ import {
 import { DEFAULT_PORT, HELP, type ParsedCli } from "./args";
 import { botsCommand } from "./bots-commands";
 import { doctor } from "./doctor";
+import { hostCommand } from "./host-command";
 import type { LaunchInfo } from "./launcher";
 import { networkCommand, passwordCommand } from "./network-command";
 import { openBrowser } from "./open-browser";
 import { handOver } from "./restart";
 import { findRunningServer } from "./running";
+import { sessionCommand } from "./session-command";
 import { stop } from "./stop";
 import { updateCommand } from "./update-command";
 
@@ -50,7 +52,7 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   const command = positionals[0];
   // Started from a desktop launcher, this process has the system's minimal PATH: the checks,
   // the server and the runner it starts look for tools on the user's login-shell PATH.
-  if (command === undefined || command === "doctor") {
+  if (command === undefined || command === "doctor" || command === "host") {
     await applyLoginShellPath();
     markLoginShellPathApplied();
     setDefaultAfHome(home);
@@ -60,6 +62,24 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   if (command === "update") return updateCommand(home, { rollback: values.rollback, launch });
   if (command === "password") return passwordCommand(home, { generate: values.generate });
   if (command === "network") return networkCommand(home, positionals[1]);
+  if (command === "host") {
+    return hostCommand(home, positionals.slice(1), {
+      json: values.json,
+      commit: values.commit,
+      originalRetired: values["original-retired"],
+      modeFile: values["mode-file"],
+      hostctlBin: values.hostctl,
+      url: values.url,
+    });
+  }
+  if (command === "session") {
+    return sessionCommand(home, positionals.slice(1), {
+      scope: values.scope,
+      json: values.json,
+      port: values.port,
+      url: values.url,
+    });
+  }
   if (command === "bots") {
     return botsCommand(home, positionals.slice(1), {
       json: values.json,
