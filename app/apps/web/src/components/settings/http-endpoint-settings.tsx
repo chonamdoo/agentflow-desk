@@ -1,12 +1,12 @@
 import { HttpEndpointHostSchema, ProviderSecretKey } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useClient } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { SecretField, secretsKey, useSecrets } from "./secret-field";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
@@ -114,6 +114,18 @@ export function HttpEndpointHostsSettings() {
   );
 }
 
+function resolveSecretSaveError(err: unknown, t: (key: MessageKey) => string): string {
+  if (err instanceof ApiRequestError) {
+    if (err.code === "keychain_unavailable") {
+      return t("settings.providerKeys.keychainUnavailable");
+    }
+    if (err.code === "network") {
+      return t("settings.providerKeys.networkError");
+    }
+  }
+  return t("settings.providerKeys.saveError");
+}
+
 export function ProviderSecretKeysSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -122,47 +134,48 @@ export function ProviderSecretKeysSettings() {
   const providerKeys = secrets.data?.providerKeys ?? [];
   const [slug, setSlug] = useState("");
   const [secretValue, setSecretValue] = useState("");
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastSavedKey, setLastSavedKey] = useState<ProviderSecretKey | null>(null);
 
-  const saveNewKey = useMutation({
-    mutationFn: async (input: { key: ProviderSecretKey; value: string }) => {
-      await client.secrets.set(input.key, input.value);
-      return input.key;
-    },
-    onSuccess: (savedKey) => {
-      setSlug("");
-      setSecretValue("");
-      setError(null);
-      void queryClient.cancelQueries({ queryKey: secretsKey }).then(() => {
-        void queryClient.invalidateQueries({ queryKey: secretsKey });
-      });
-      toast.success(t("settings.providerKeys.savedToast", { key: savedKey }), {
-        description:
-          secrets.data?.backend === "memory"
-            ? t("settings.secrets.savedMemoryDesc")
-            : t("settings.secrets.savedKeychainDesc"),
-      });
-    },
-    onError: (err) => {
-      toast.error(t("settings.providerKeys.saveError"), { description: err.message });
-    },
-  });
-
-  const handleAddKey = (event: FormEvent) => {
+  const handleAddKey = async (event: FormEvent) => {
     event.preventDefault();
+    if (saving) return;
     const candidateKey = `provider.${slug.trim()}.apiKey`;
     const parsedKey = ProviderSecretKey.safeParse(candidateKey);
     if (!parsedKey.success) {
       setError(t("settings.providerKeys.invalidSlug"));
       return;
     }
-    const trimmedValue = secretValue.trim();
-    if (!trimmedValue) {
+    const rawValue = secretValue.trim();
+    if (!rawValue) {
       setError(t("settings.providerKeys.emptyValue"));
       return;
     }
     setError(null);
-    saveNewKey.mutate({ key: parsedKey.data, value: trimmedValue });
+    setLastSavedKey(null);
+    setSecretValue("");
+    setSaving(true);
+    try {
+      await client.secrets.set(parsedKey.data, rawValue);
+      setSlug("");
+      setLastSavedKey(parsedKey.data);
+      await queryClient.cancelQueries({ queryKey: secretsKey });
+      await queryClient.invalidateQueries({ queryKey: secretsKey });
+      toast.success(t("settings.providerKeys.savedToast", { key: parsedKey.data }), {
+        description:
+          secrets.data?.backend === "memory"
+            ? t("settings.secrets.savedMemoryDesc")
+            : t("settings.secrets.savedKeychainDesc"),
+      });
+    } catch (err) {
+      const description = resolveSecretSaveError(err, t);
+      setError(description);
+      toast.error(t("settings.providerKeys.saveError"), { description });
+    } finally {
+      setSecretValue("");
+      setSaving(false);
+    }
   };
 
   return (
@@ -210,6 +223,7 @@ export function ProviderSecretKeysSettings() {
               onChange={(event) => {
                 setSlug(event.target.value);
                 setError(null);
+                setLastSavedKey(null);
               }}
               placeholder={t("settings.providerKeys.slugPlaceholder")}
               aria-label={t("settings.providerKeys.slugAria")}
@@ -224,6 +238,7 @@ export function ProviderSecretKeysSettings() {
               onChange={(event) => {
                 setSecretValue(event.target.value);
                 setError(null);
+                setLastSavedKey(null);
               }}
               placeholder={t("settings.providerKeys.keyPlaceholder")}
               aria-label={t("settings.providerKeys.keyAria")}
@@ -234,7 +249,7 @@ export function ProviderSecretKeysSettings() {
               type="submit"
               size="sm"
               variant="outline"
-              disabled={saveNewKey.isPending}
+              disabled={saving}
               data-testid="provider-secret-save-btn"
               className="h-8 gap-1 text-xs"
             >
@@ -242,6 +257,15 @@ export function ProviderSecretKeysSettings() {
               {t("settings.providerKeys.save")}
             </Button>
           </form>
+          {lastSavedKey && !error && (
+            <p
+              role="status"
+              data-testid="provider-secret-saved-status"
+              className="text-2xs text-status-done"
+            >
+              {t("settings.providerKeys.savedToast", { key: lastSavedKey })}
+            </p>
+          )}
           {error && (
             <p
               role="alert"

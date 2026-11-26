@@ -2303,7 +2303,11 @@ export function BotWorkspace({
                   </div>
                 </details>
 
-                <BotRoutingPanel botId={activeBot.botId} estopActive={estopActive} />
+                <BotRoutingPanel
+                  key={activeBot.botId}
+                  botId={activeBot.botId}
+                  estopActive={estopActive}
+                />
 
                 <DiagnosticsDrawer bot={activeBot} />
 

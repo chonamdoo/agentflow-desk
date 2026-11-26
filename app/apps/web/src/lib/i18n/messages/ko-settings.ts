@@ -394,4 +394,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.providerKeys.emptyValue": "저장할 API 키 값을 입력하세요.",
   "settings.providerKeys.savedToast": "{key} 저장됨",
   "settings.providerKeys.saveError": "프로바이더 API 키를 저장하지 못했습니다",
+  "settings.providerKeys.keychainUnavailable": "이 컴퓨터에서 OS 키체인을 사용할 수 없습니다.",
+  "settings.providerKeys.networkError": "AgentFlow 서버에 연결할 수 없습니다.",
 };

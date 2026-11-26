@@ -1,13 +1,30 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotRoutingPanel } from "@/components/bots/bot-routing-panel";
 import { SecretField } from "@/components/settings/secret-field";
 import { ProviderSettings } from "@/components/settings/sections-core";
+import { ApiRequestError, type BotRouteStepRecord } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+function BotRoutingSwitcher() {
+  const [currentBotId, setCurrentBotId] = useState("bot-a");
+  return (
+    <>
+      <button type="button" onClick={() => setCurrentBotId("bot-b")}>
+        switch-bot-b
+      </button>
+      <button type="button" onClick={() => setCurrentBotId("bot-c")}>
+        switch-bot-c
+      </button>
+      <BotRoutingPanel botId={currentBotId} />
+    </>
+  );
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -82,7 +99,7 @@ describe("Dynamic Provider API Keys settings & SecretField", () => {
     const removeSpy = vi.spyOn(client.secrets, "remove");
     const secretVal = "sk-venice-never-render-this-secret-987654";
 
-    renderWithClient(<ProviderSettings />, client, { withRouter: true });
+    const { queryClient } = renderWithClient(<ProviderSettings />, client, { withRouter: true });
 
     const section = await screen.findByTestId("provider-secret-keys-section");
     const slugInput = within(section).getByTestId("provider-secret-slug-input");
@@ -105,6 +122,14 @@ describe("Dynamic Provider API Keys settings & SecretField", () => {
     expect(within(row).getByText("Stored")).toBeTruthy();
     expect(document.body.textContent).not.toContain(secretVal);
     expect(document.body.innerHTML).not.toContain(secretVal);
+
+    const mutationSnapshot = JSON.stringify(
+      queryClient
+        .getMutationCache()
+        .getAll()
+        .map((mutation) => mutation.state),
+    );
+    expect(mutationSnapshot).not.toContain(secretVal);
 
     const removeBtn = within(row).getByRole("button", { name: "Remove provider.venice.apiKey" });
     fireEvent.click(removeBtn);
@@ -250,6 +275,292 @@ describe("Bot Inspector Provider Bindings & Multi-Step Route panel", () => {
       }),
     );
   });
+
+  it("locks Save when switching botId until the new bot's route query succeeds and keeps Save disabled on fetch error", async () => {
+    const client = createMockClient();
+    const setStepsSpy = vi.spyOn(client, "setBotRouteSteps");
+    let resolveBotB: ((steps: BotRouteStepRecord[]) => void) | null = null;
+    let rejectBotC: ((err: Error) => void) | null = null;
+
+    vi.spyOn(client, "listBotRouteSteps").mockImplementation((targetBotId) => {
+      if (targetBotId === "bot-a") {
+        return Promise.resolve([
+          {
+            botId: "bot-a",
+            routineKey: "",
+            seq: 1,
+            stepKey: "draft-a",
+            slot: "bot_draft",
+            bindingId: "default-claude",
+            requiredCaps: [],
+            paramsJson: "{}",
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]);
+      }
+      if (targetBotId === "bot-b") {
+        return new Promise<BotRouteStepRecord[]>((resolve) => {
+          resolveBotB = resolve;
+        });
+      }
+      return new Promise<BotRouteStepRecord[]>((_resolve, reject) => {
+        rejectBotC = reject;
+      });
+    });
+
+    renderWithClient(<BotRoutingSwitcher />, client);
+    const panel = screen.getByTestId("bot-routing-panel");
+    const saveBtn = () => within(panel).getByTestId("route-steps-save-btn") as HTMLButtonElement;
+
+    expect(saveBtn().disabled).toBe(true);
+    fireEvent.click(within(panel).getByText("Provider bindings & route steps"));
+
+    await waitFor(() => expect(saveBtn().disabled).toBe(false));
+    expect((within(panel).getByTestId("route-step-key-0") as HTMLInputElement).value).toBe(
+      "draft-a",
+    );
+
+    fireEvent.click(screen.getByText("switch-bot-b"));
+    expect(saveBtn().disabled).toBe(true);
+    expect(within(panel).queryByTestId("route-step-0")).toBeNull();
+    fireEvent.click(saveBtn());
+    expect(setStepsSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      resolveBotB?.([
+        {
+          botId: "bot-b",
+          routineKey: "",
+          seq: 1,
+          stepKey: "draft-b",
+          slot: "bot_draft",
+          bindingId: "default-claude",
+          requiredCaps: [],
+          paramsJson: "{}",
+          createdAt: 2,
+          updatedAt: 2,
+        },
+      ]);
+    });
+
+    await waitFor(() => expect(saveBtn().disabled).toBe(false));
+    expect((within(panel).getByTestId("route-step-key-0") as HTMLInputElement).value).toBe(
+      "draft-b",
+    );
+
+    fireEvent.click(screen.getByText("switch-bot-c"));
+    expect(saveBtn().disabled).toBe(true);
+
+    act(() => {
+      rejectBotC?.(new ApiRequestError(503, "db_unavailable", "Bot DB unavailable"));
+    });
+
+    await within(panel).findByText("Bot storage is temporarily unavailable.");
+    expect(saveBtn().disabled).toBe(true);
+    fireEvent.click(saveBtn());
+    expect(setStepsSpy).not.toHaveBeenCalled();
+  });
+
+  it("preserves requiredCaps and unedited paramsJson fields when saving route steps", async () => {
+    const client = createMockClient();
+    await client.updateSettings({ providers: { httpEndpointHosts: ["api.venice.ai"] } });
+    await client.upsertProviderBinding("venice-video", {
+      harness: "http-media",
+      model: "wan-2.6-image-to-video",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: "https://api.venice.ai/api/v1",
+      adapter: "venice",
+    });
+
+    const refSha = "a".repeat(64);
+    const nonMediaParams = JSON.stringify({ temperature: 0.25, styleHint: "concise" });
+    const mediaParams = JSON.stringify({
+      kind: "video",
+      duration: "5s",
+      resolution: "720p",
+      aspectRatio: "16:9",
+      audio: true,
+      referenceImageSha256: refSha,
+      budgetCeilingMicros: 500_000,
+      estimatedCostMicros: 120_000,
+    });
+
+    await client.setBotRouteSteps("bot-preserve", {
+      steps: [
+        {
+          seq: 1,
+          stepKey: "draft",
+          slot: "bot_draft",
+          bindingId: "default-claude",
+          requiredCaps: ["mcp", "read_local"],
+          paramsJson: nonMediaParams,
+        },
+        {
+          seq: 2,
+          stepKey: "render",
+          slot: "bot_media",
+          bindingId: "venice-video",
+          requiredCaps: ["media_render"],
+          paramsJson: mediaParams,
+        },
+      ],
+    });
+
+    const setStepsSpy = vi.spyOn(client, "setBotRouteSteps");
+
+    renderWithClient(<BotRoutingPanel botId="bot-preserve" />, client);
+    const panel = screen.getByTestId("bot-routing-panel");
+    fireEvent.click(within(panel).getByText("Provider bindings & route steps"));
+
+    await within(panel).findByTestId("route-step-1");
+    fireEvent.change(within(panel).getByTestId("route-step-duration-1"), {
+      target: { value: "10s" },
+    });
+    fireEvent.click(within(panel).getByTestId("route-steps-save-btn"));
+
+    await waitFor(() =>
+      expect(setStepsSpy).toHaveBeenCalledWith("bot-preserve", {
+        steps: [
+          {
+            seq: 1,
+            stepKey: "draft",
+            slot: "bot_draft",
+            bindingId: "default-claude",
+            requiredCaps: ["mcp", "read_local"],
+            paramsJson: nonMediaParams,
+          },
+          {
+            seq: 2,
+            stepKey: "render",
+            slot: "bot_media",
+            bindingId: "venice-video",
+            requiredCaps: ["media_render"],
+            paramsJson: JSON.stringify({
+              kind: "video",
+              duration: "10s",
+              resolution: "720p",
+              aspectRatio: "16:9",
+              audio: true,
+              referenceImageSha256: refSha,
+              budgetCeilingMicros: 500_000,
+              estimatedCostMicros: 120_000,
+            }),
+          },
+        ],
+      }),
+    );
+  });
+
+  it("preserves endpoint when editing an ollama provider binding", async () => {
+    const client = createMockClient();
+    await client.upsertProviderBinding("local-ollama", {
+      harness: "ollama",
+      model: "llama3.3",
+      authMode: "none",
+      vaultRef: null,
+      endpoint: "http://127.0.0.1:11434",
+    });
+    const upsertSpy = vi.spyOn(client, "upsertProviderBinding");
+
+    renderWithClient(<BotRoutingPanel botId="bot-ollama" />, client);
+    const panel = screen.getByTestId("bot-routing-panel");
+    fireEvent.click(within(panel).getByText("Provider bindings & route steps"));
+
+    const bindingBtn = await within(panel).findByText("local-ollama");
+    fireEvent.click(bindingBtn);
+
+    const endpointInput = within(panel).getByTestId("binding-endpoint-input") as HTMLInputElement;
+    expect(endpointInput.value).toBe("http://127.0.0.1:11434");
+
+    fireEvent.change(within(panel).getByTestId("binding-model-input"), {
+      target: { value: "qwen2.5:14b" },
+    });
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+
+    await waitFor(() =>
+      expect(upsertSpy).toHaveBeenCalledWith("local-ollama", {
+        harness: "ollama",
+        model: "qwen2.5:14b",
+        authMode: "none",
+        vaultRef: null,
+        endpoint: "http://127.0.0.1:11434",
+      }),
+    );
+  });
+
+  it("renders Korean client validation and server API errors without raw English messages", async () => {
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    const client = createMockClient();
+
+    renderWithClient(<BotRoutingPanel botId="bot-ko-errors" />, client);
+    const panel = screen.getByTestId("bot-routing-panel");
+    fireEvent.click(within(panel).getByText("프로바이더 바인딩과 라우트 단계"));
+    await within(panel).findByTestId("bot-bindings-list");
+
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+    expect(within(panel).getByTestId("binding-form-error").textContent).toBe(
+      "바인딩 ID를 입력하세요.",
+    );
+
+    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
+      target: { value: "venice-media" },
+    });
+    fireEvent.change(within(panel).getByTestId("binding-harness-select"), {
+      target: { value: "http-media" },
+    });
+    fireEvent.change(within(panel).getByTestId("binding-model-input"), {
+      target: { value: "wan-2.6" },
+    });
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+    expect(within(panel).getByTestId("binding-form-error").textContent).toBe(
+      "http-media 하네스에는 어댑터를 입력해야 합니다.",
+    );
+
+    vi.spyOn(client, "upsertProviderBinding").mockRejectedValueOnce(
+      new ApiRequestError(400, "endpoint_not_allowed", "endpoint host not allowed"),
+    );
+    fireEvent.change(within(panel).getByTestId("binding-adapter-input"), {
+      target: { value: "venice" },
+    });
+    fireEvent.change(within(panel).getByTestId("binding-endpoint-input"), {
+      target: { value: "https://api.venice.ai/api/v1" },
+    });
+    fireEvent.change(within(panel).getByTestId("binding-vault-ref-input"), {
+      target: { value: "vault:provider.venice.apiKey" },
+    });
+    fireEvent.click(within(panel).getByTestId("binding-save-btn"));
+
+    await waitFor(() =>
+      expect(within(panel).getByTestId("binding-form-error").textContent).toBe(
+        "허용되지 않은 엔드포인트 호스트입니다. 설정의 HTTP 엔드포인트 허용 호스트에 추가하거나 루프백 주소를 사용하세요.",
+      ),
+    );
+
+    fireEvent.click(within(panel).getByTestId("route-step-add-btn"));
+    fireEvent.change(within(panel).getByTestId("route-step-key-0"), {
+      target: { value: "   " },
+    });
+    fireEvent.click(within(panel).getByTestId("route-steps-save-btn"));
+    expect(within(panel).getByTestId("route-steps-error").textContent).toBe(
+      "모든 단계에 단계 키를 입력하세요.",
+    );
+
+    vi.spyOn(client, "setBotRouteSteps").mockRejectedValueOnce(
+      new ApiRequestError(400, "queued_video_must_be_tail", "video must be tail"),
+    );
+    fireEvent.change(within(panel).getByTestId("route-step-key-0"), {
+      target: { value: "draft" },
+    });
+    fireEvent.click(within(panel).getByTestId("route-steps-save-btn"));
+
+    await waitFor(() =>
+      expect(within(panel).getByTestId("route-steps-error").textContent).toBe(
+        "비동기 비디오 단계는 라우트의 마지막 단계여야 합니다.",
+      ),
+    );
+  });
 });
 
 describe("EN/KO i18n and ADR-0003 terminology", () => {
@@ -283,7 +594,8 @@ describe("EN/KO i18n and ADR-0003 terminology", () => {
 
     expect(await screen.findByText("HTTP 엔드포인트 허용 호스트")).toBeTruthy();
     expect(screen.getByText("프로바이더 API 키")).toBeTruthy();
-    expect(screen.getByText("프로바이더 바인딩 · 라우트 단계")).toBeTruthy();
+    expect(screen.getByText("프로바이더 바인딩과 라우트 단계")).toBeTruthy();
+    expect(MESSAGES.ko["bots.routing.title"]).not.toContain(" · ");
 
     const forbiddenKoTerms = [
       "공급자",
