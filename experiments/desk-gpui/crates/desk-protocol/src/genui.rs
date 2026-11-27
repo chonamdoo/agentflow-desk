@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
+use crate::a2ui::{A2UiActionPayload, validate_and_classify_a2ui_surface};
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
@@ -710,6 +711,72 @@ impl From<GenUiBlockWire> for GenUiBlock {
                 .unwrap_or(Value::Null),
         };
 
+        let a2ui_candidate = content_ref
+            .and_then(|c| c.get("a2ui"))
+            .or_else(|| {
+                content_ref.filter(|c| {
+                    c.get("components").is_some_and(Value::is_array)
+                        || c.get("messages").is_some_and(Value::is_array)
+                })
+            })
+            .or_else(|| {
+                Some(&payload).filter(|p| {
+                    p.get("components").is_some_and(Value::is_array)
+                        || p.get("messages").is_some_and(Value::is_array)
+                })
+            });
+
+        if let Some(a2ui_raw) = a2ui_candidate {
+            match validate_and_classify_a2ui_surface(a2ui_raw) {
+                Err(err) => {
+                    return Self {
+                        block_id,
+                        bot_id: wire.bot_id,
+                        run_id: wire.run_id,
+                        message_id: wire.message_id,
+                        activity_type: wire.activity_type,
+                        kind: GenUiKind::Unsupported(err.code.as_str().to_string()),
+                        title,
+                        subtitle,
+                        submit_label,
+                        status,
+                        fallback: fallback.or(Some(err.fallback_text)),
+                        payload,
+                        content: wire.content,
+                        created_at: wire.created_at,
+                        updated_at: wire.updated_at,
+                        approval_id: wire.approval_id,
+                    };
+                }
+                Ok((_, validated)) if raw_kind.trim().is_empty() => {
+                    let compiled_payload = validated.to_payload_value();
+                    return Self {
+                        block_id,
+                        bot_id: wire.bot_id,
+                        run_id: wire.run_id,
+                        message_id: wire.message_id,
+                        activity_type: wire.activity_type,
+                        kind: validated.kind,
+                        title: if title.trim().is_empty() {
+                            validated.title
+                        } else {
+                            title
+                        },
+                        subtitle: subtitle.or(validated.subtitle),
+                        submit_label: submit_label.or(validated.submit_label),
+                        status,
+                        fallback: fallback.or(Some(validated.fallback)),
+                        payload: compiled_payload,
+                        content: wire.content,
+                        created_at: wire.created_at,
+                        updated_at: wire.updated_at,
+                        approval_id: wire.approval_id,
+                    };
+                }
+                Ok(_) => {}
+            }
+        }
+
         Self {
             block_id,
             bot_id: wire.bot_id,
@@ -1012,6 +1079,13 @@ struct GenUiSubmitBody {
     values: Value,
 }
 
+#[derive(Serialize)]
+struct GenUiActionSubmitBody {
+    action: A2UiActionPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    values: Option<Value>,
+}
+
 impl DeskClient {
     /// Calls `GET /api/bots/:botId/genui` to list open GenUI blocks for a bot.
     pub async fn list_bot_genui(&self, bot_id: &str) -> Result<Vec<GenUiBlock>, DeskError> {
@@ -1047,6 +1121,40 @@ impl DeskClient {
             "api/bots/{encoded_bot}/genui/{encoded_block}/submit"
         ))?;
         let body = GenUiSubmitBody { values };
+        self.genui_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Calls `POST /api/bots/:botId/genui/:blockId/submit` using the finalized A2UI v1.0 `action` envelope.
+    pub async fn submit_bot_genui_action(
+        &self,
+        bot_id: &str,
+        block_id: &str,
+        action: A2UiActionPayload,
+        values: Option<Value>,
+    ) -> Result<GenUiSubmitResponse, DeskError> {
+        let Some(action_name) = action.resolved_name() else {
+            return Err(DeskError::InvalidConfig(
+                "A2UI action requires name or event.name".to_string(),
+            ));
+        };
+        if is_forbidden_submit_label(action_name) {
+            return Err(DeskError::InvalidConfig(
+                "A2UI action name must not mimic an approval decision".to_string(),
+            ));
+        }
+        if let Some(ref vals) = values
+            && !vals.is_object()
+        {
+            return Err(DeskError::InvalidConfig(
+                "GenUI submit values must be a JSON object".to_string(),
+            ));
+        }
+        let encoded_bot = encode_validated_segment(bot_id, "bot_id")?;
+        let encoded_block = encode_validated_segment(block_id, "block_id")?;
+        let url = self.genui_url(&format!(
+            "api/bots/{encoded_bot}/genui/{encoded_block}/submit"
+        ))?;
+        let body = GenUiActionSubmitBody { action, values };
         self.genui_send_json(Method::POST, url, Some(&body)).await
     }
 

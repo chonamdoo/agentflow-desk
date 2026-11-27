@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use desk_protocol::{
-    DeskClient, DeskConfig, DeskError, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS, GenUiBlock,
-    GenUiKind, RealtimeClient, RealtimeNotice, is_forbidden_genui_kind, is_forbidden_submit_label,
-    is_forbidden_title, is_secret_field_hint, parse_bot_genui_ws_event, safe_submit_label,
+    A2UI_ALLOWED_COMPONENTS, A2UI_REJECTED_CATALOG_COMPONENTS, A2UI_SPEC_VERSION,
+    A2UiActionPayload, DeskClient, DeskConfig, DeskError, GENUI_ALLOWED_KINDS,
+    GENUI_FORBIDDEN_KINDS, GenUiBlock, GenUiKind, RealtimeClient, RealtimeNotice,
+    is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
+    parse_bot_genui_ws_event, safe_submit_label,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -699,4 +701,51 @@ async fn realtime_client_emits_bot_genui_block_notice_on_ws_bot_event() {
     assert_eq!(received.0, "bot-research");
     assert_eq!(received.1, "gen_live_77");
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2ui_v1_surface_deserialization_and_action_submit_round_trip() {
+    assert_eq!(A2UI_SPEC_VERSION, "1.0");
+    assert!(A2UI_ALLOWED_COMPONENTS.contains(&"ProgressBar"));
+    assert_eq!(A2UI_REJECTED_CATALOG_COMPONENTS, ["Tabs", "Modal"]);
+
+    let state = Arc::new(Mutex::new(MockGenUiServerState::default()));
+    let base_url = spawn_mock_genui_http_server(state.clone()).await;
+    let client = DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).unwrap()).unwrap();
+
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("name".to_string(), json!("써니 베이커리"));
+    let action = A2UiActionPayload::new(
+        "genui.submit",
+        "gen_0123456789abcdef0123",
+        "submit_btn",
+        ctx,
+    );
+    let submit = client
+        .submit_bot_genui_action(
+            "bot-research",
+            "gen_0123456789abcdef0123",
+            action,
+            Some(json!({ "name": "써니 베이커리" })),
+        )
+        .await
+        .unwrap();
+    assert!(submit.ok);
+    assert_eq!(submit.approval_id, "apr-genui-99");
+
+    let reqs = state.lock().await.requests.clone();
+    let body = reqs.last().and_then(|r| r.body.as_ref()).unwrap();
+    assert_eq!(body["action"]["name"], "genui.submit");
+    assert_eq!(body["action"]["event"]["name"], "genui.submit");
+
+    let spoof = A2UiActionPayload::new(
+        "approve",
+        "gen_0123456789abcdef0123",
+        "submit_btn",
+        serde_json::Map::new(),
+    );
+    let err = client
+        .submit_bot_genui_action("bot-research", "gen_0123456789abcdef0123", spoof, None)
+        .await;
+    assert!(matches!(err, Err(DeskError::InvalidConfig(_))));
 }

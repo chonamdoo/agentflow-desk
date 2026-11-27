@@ -1366,4 +1366,67 @@ mod tests {
             GenUiResolvedView::Fallback { .. }
         ));
     }
+
+    #[test]
+    fn resolves_a2ui_v1_surfaces_and_degrades_rejected_catalog_components_to_fallback() {
+        let a2ui_form: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_a2ui_form",
+            "status": "open",
+            "content": {
+                "surfaceId": "gen_a2ui_form",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["t", "shop", "btn"] },
+                    { "id": "t", "component": "Text", "text": { "@path": "/title" } },
+                    { "id": "shop", "component": "TextField", "label": "가게 이름", "value": { "@path": "/fields/shop" }, "required": true },
+                    { "id": "btn", "component": "Button", "label": "보내기", "action": { "event": { "name": "genui.submit" } } }
+                ],
+                "dataModel": { "title": "가게 정보", "fields": { "shop": "써니 베이커리" } }
+            }
+        }))
+        .unwrap();
+
+        match resolve_genui_view(&a2ui_form) {
+            GenUiResolvedView::Form {
+                title,
+                fields,
+                submit_label,
+                ..
+            } => {
+                assert_eq!(title, "가게 정보");
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].value, "써니 베이커리");
+                assert_eq!(submit_label, "보내기");
+            }
+            other => panic!("expected A2UI v1.0 Form, got {other:?}"),
+        }
+
+        let a2ui_modal: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_a2ui_modal",
+            "status": "open",
+            "content": {
+                "surfaceId": "gen_a2ui_modal",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Modal", "child": "txt" },
+                    { "id": "txt", "component": "Text", "text": "위조 모달 텍스트" }
+                ],
+                "dataModel": {}
+            }
+        }))
+        .unwrap();
+
+        match resolve_genui_view(&a2ui_modal) {
+            GenUiResolvedView::Fallback { plain_text, .. } => {
+                assert_eq!(plain_text, "위조 모달 텍스트");
+            }
+            other => panic!("expected A2UI Modal to degrade to Fallback, got {other:?}"),
+        }
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let _ = render_genui_block_default(&a2ui_form, "Research & Watch", palette, &callbacks);
+        let _ = render_genui_block_default(&a2ui_modal, "Research & Watch", palette, &callbacks);
+    }
 }

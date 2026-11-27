@@ -1,3 +1,10 @@
+import {
+  type A2UiActionPayload,
+  type A2UiCompiledBlock,
+  buildA2UiActionEvent,
+  setJsonPointer,
+  validateAndClassifyA2UiSurface,
+} from "@codeden/contracts";
 import { cn } from "cn";
 import * as React from "react";
 import { BotProse } from "@/components/ui/authority";
@@ -34,6 +41,7 @@ export interface GenUiFormField {
   defaultValue?: string;
   placeholder?: string;
   required?: boolean;
+  bindingPath?: string;
 }
 
 export interface GenUiFormBlock {
@@ -44,7 +52,9 @@ export interface GenUiFormBlock {
   subtitle?: string;
   fields: readonly GenUiFormField[];
   submitLabel?: string;
+  actionName?: string;
   reviewNote?: string;
+  a2uiDataModel?: Readonly<Record<string, unknown>>;
 }
 
 export interface GenUiChoiceItem {
@@ -54,6 +64,7 @@ export interface GenUiChoiceItem {
   detail?: string;
   subtitle?: string;
   selected?: boolean;
+  bindingPath?: string;
 }
 
 export interface GenUiChoiceListBlock {
@@ -63,6 +74,7 @@ export interface GenUiChoiceListBlock {
   title?: string;
   items?: readonly GenUiChoiceItem[];
   options?: readonly GenUiChoiceItem[];
+  a2uiDataModel?: Readonly<Record<string, unknown>>;
 }
 
 export interface GenUiProgressItem {
@@ -73,6 +85,8 @@ export interface GenUiProgressItem {
   fraction?: number;
   statusLabel?: string;
   done?: boolean;
+  bindingPath?: string;
+  textFallback?: boolean;
 }
 
 export interface GenUiProgressGroupBlock {
@@ -83,6 +97,7 @@ export interface GenUiProgressGroupBlock {
   timestamp?: string;
   items?: readonly GenUiProgressItem[];
   progress?: readonly GenUiProgressItem[];
+  a2uiDataModel?: Readonly<Record<string, unknown>>;
 }
 
 export interface GenUiTableBlock {
@@ -118,6 +133,7 @@ export interface GenUiToggleItem {
   detail?: string;
   schedule?: string;
   enabled: boolean;
+  bindingPath?: string;
 }
 
 export interface GenUiToggleGroupBlock {
@@ -127,6 +143,7 @@ export interface GenUiToggleGroupBlock {
   title?: string;
   items?: readonly GenUiToggleItem[];
   toggles?: readonly GenUiToggleItem[];
+  a2uiDataModel?: Readonly<Record<string, unknown>>;
 }
 
 export interface GenUiUnknownBlock {
@@ -185,32 +202,171 @@ function resolveProgressPercent(item: GenUiProgressItem): number {
   return 0;
 }
 
+function compiledA2UiToBlock(
+  compiled: A2UiCompiledBlock,
+  id: string | undefined,
+  dataModel: Readonly<Record<string, unknown>>,
+): GenUiBlock {
+  switch (compiled.kind) {
+    case "form":
+      return {
+        kind: "form",
+        id,
+        title: compiled.title,
+        subtitle: compiled.subtitle,
+        submitLabel: compiled.submitLabel,
+        actionName: compiled.actionName,
+        fields: compiled.fields.map((f) => ({
+          id: f.id,
+          label: f.label,
+          value: f.value,
+          placeholder: f.placeholder,
+          required: f.required,
+          bindingPath: f.bindingPath,
+        })),
+        a2uiDataModel: dataModel,
+      };
+    case "choice_list":
+      return {
+        kind: "choice_list",
+        id,
+        title: compiled.title,
+        items: compiled.options.map((o) => ({
+          id: o.id,
+          label: o.title,
+          detail: o.subtitle || undefined,
+          selected: o.selected,
+          bindingPath: o.bindingPath,
+        })),
+        a2uiDataModel: dataModel,
+      };
+    case "progress_group":
+      return {
+        kind: "progress_group",
+        id,
+        title: compiled.title,
+        items: compiled.progress.map((p) => ({
+          id: p.id,
+          label: p.label,
+          detail: p.detail || undefined,
+          fraction: p.fraction,
+          percent: Math.max(0, Math.min(100, Math.round(p.fraction * 100))),
+          bindingPath: p.bindingPath,
+          textFallback: p.textFallback,
+        })),
+        a2uiDataModel: dataModel,
+      };
+    case "table":
+      return {
+        kind: "table",
+        id,
+        title: compiled.title,
+        columns: [...compiled.columns],
+        rows: compiled.rows.map((r) => [...r]),
+      };
+    case "preview_card":
+      return {
+        kind: "preview_card",
+        id,
+        title: compiled.preview?.title ?? compiled.title,
+        description: compiled.preview?.subtitle ?? compiled.subtitle,
+        url: compiled.preview?.url,
+        live: compiled.preview?.live ?? false,
+      };
+    case "toggle_group":
+      return {
+        kind: "toggle_group",
+        id,
+        title: compiled.title,
+        items: compiled.toggles.map((t) => ({
+          id: t.id,
+          label: t.label,
+          schedule: t.schedule || undefined,
+          enabled: t.enabled,
+          bindingPath: t.bindingPath,
+        })),
+        a2uiDataModel: dataModel,
+      };
+  }
+}
+
 export function normalizeServerGenUiBlock(
-  raw: Record<string, unknown>,
+  raw: Record<string, unknown> | readonly unknown[],
   fallbackBlockId?: string,
 ): GenUiBlock {
-  const kind =
-    typeof raw.kind === "string"
-      ? raw.kind
-      : typeof raw.componentType === "string"
-        ? raw.componentType
-        : "unknown";
+  if (Array.isArray(raw)) {
+    const validated = validateAndClassifyA2UiSurface(raw);
+    if (!validated.ok) {
+      return {
+        kind: validated.code,
+        id: fallbackBlockId,
+        fallbackText: validated.fallbackText,
+      };
+    }
+    return compiledA2UiToBlock(
+      validated.block,
+      validated.surface.surfaceId || fallbackBlockId,
+      validated.surface.dataModel,
+    );
+  }
+
+  const record = raw as Record<string, unknown>;
   const id =
-    typeof raw.blockId === "string"
-      ? raw.blockId
-      : typeof raw.id === "string"
-        ? raw.id
-        : fallbackBlockId;
-  const title = typeof raw.title === "string" ? raw.title : undefined;
-  const subtitle = typeof raw.subtitle === "string" ? raw.subtitle : undefined;
+    typeof record.blockId === "string"
+      ? record.blockId
+      : typeof record.id === "string"
+        ? record.id
+        : typeof record.surfaceId === "string"
+          ? record.surfaceId
+          : fallbackBlockId;
+
+  const hasDirectA2Ui = Array.isArray(record.components) || Array.isArray(record.messages);
+  if (hasDirectA2Ui) {
+    const validated = validateAndClassifyA2UiSurface(record);
+    if (!validated.ok) {
+      return {
+        kind: validated.code,
+        id,
+        title: typeof record.title === "string" ? record.title : undefined,
+        fallbackText: validated.fallbackText,
+      };
+    }
+    return compiledA2UiToBlock(validated.block, id, validated.surface.dataModel);
+  }
+
+  if (record.a2ui !== undefined) {
+    const validated = validateAndClassifyA2UiSurface(record.a2ui);
+    if (!validated.ok) {
+      return {
+        kind: validated.code,
+        id,
+        title: typeof record.title === "string" ? record.title : undefined,
+        fallbackText:
+          (typeof record.fallback === "string" ? record.fallback : undefined) ??
+          validated.fallbackText,
+      };
+    }
+    if (typeof record.kind !== "string" && typeof record.componentType !== "string") {
+      return compiledA2UiToBlock(validated.block, id, validated.surface.dataModel);
+    }
+  }
+
+  const kind =
+    typeof record.kind === "string"
+      ? record.kind
+      : typeof record.componentType === "string"
+        ? record.componentType
+        : "unknown";
+  const title = typeof record.title === "string" ? record.title : undefined;
+  const subtitle = typeof record.subtitle === "string" ? record.subtitle : undefined;
   const payload =
-    raw.payload && typeof raw.payload === "object"
-      ? (raw.payload as Record<string, unknown>)
+    record.payload && typeof record.payload === "object"
+      ? (record.payload as Record<string, unknown>)
       : null;
 
   if (kind === "form") {
-    const rawFields = Array.isArray(raw.fields)
-      ? raw.fields
+    const rawFields = Array.isArray(record.fields)
+      ? record.fields
       : Array.isArray(payload?.fields)
         ? payload.fields
         : [];
@@ -219,15 +375,15 @@ export function normalizeServerGenUiBlock(
       id,
       title,
       subtitle,
-      submitLabel: typeof raw.submitLabel === "string" ? raw.submitLabel : undefined,
+      submitLabel: typeof record.submitLabel === "string" ? record.submitLabel : undefined,
       fields: rawFields as GenUiFormField[],
     };
   }
   if (kind === "choice_list") {
-    const rawItems = Array.isArray(raw.items)
-      ? raw.items
-      : Array.isArray(raw.options)
-        ? raw.options
+    const rawItems = Array.isArray(record.items)
+      ? record.items
+      : Array.isArray(record.options)
+        ? record.options
         : Array.isArray(payload?.options)
           ? payload.options
           : [];
@@ -253,10 +409,10 @@ export function normalizeServerGenUiBlock(
     };
   }
   if (kind === "progress_group") {
-    const rawItems = Array.isArray(raw.items)
-      ? raw.items
-      : Array.isArray(raw.progress)
-        ? raw.progress
+    const rawItems = Array.isArray(record.items)
+      ? record.items
+      : Array.isArray(record.progress)
+        ? record.progress
         : Array.isArray(payload?.progressItems)
           ? payload.progressItems
           : [];
@@ -280,13 +436,13 @@ export function normalizeServerGenUiBlock(
     };
   }
   if (kind === "table") {
-    const columns = Array.isArray(raw.columns)
-      ? (raw.columns as string[])
+    const columns = Array.isArray(record.columns)
+      ? (record.columns as string[])
       : Array.isArray(payload?.tableHeaders)
         ? (payload.tableHeaders as string[])
         : [];
-    const rows = Array.isArray(raw.rows)
-      ? (raw.rows as string[][])
+    const rows = Array.isArray(record.rows)
+      ? (record.rows as string[][])
       : Array.isArray(payload?.tableRows)
         ? (payload.tableRows as string[][])
         : [];
@@ -294,8 +450,8 @@ export function normalizeServerGenUiBlock(
   }
   if (kind === "preview_card") {
     const preview =
-      raw.preview && typeof raw.preview === "object"
-        ? (raw.preview as Record<string, unknown>)
+      record.preview && typeof record.preview === "object"
+        ? (record.preview as Record<string, unknown>)
         : null;
     return {
       kind: "preview_card",
@@ -306,17 +462,17 @@ export function normalizeServerGenUiBlock(
         title ??
         "",
       description:
-        (typeof raw.description === "string" ? raw.description : undefined) ??
+        (typeof record.description === "string" ? record.description : undefined) ??
         (typeof preview?.subtitle === "string" ? preview.subtitle : undefined) ??
         (typeof payload?.previewSubtitle === "string" ? payload.previewSubtitle : undefined) ??
         subtitle,
       url:
-        (typeof raw.url === "string" ? raw.url : undefined) ??
+        (typeof record.url === "string" ? record.url : undefined) ??
         (typeof preview?.url === "string" ? preview.url : undefined) ??
         (typeof payload?.previewUrl === "string" ? payload.previewUrl : undefined),
       live:
-        typeof raw.live === "boolean"
-          ? raw.live
+        typeof record.live === "boolean"
+          ? record.live
           : typeof preview?.live === "boolean"
             ? preview.live
             : typeof payload?.previewLive === "boolean"
@@ -325,10 +481,10 @@ export function normalizeServerGenUiBlock(
     };
   }
   if (kind === "toggle_group") {
-    const rawItems = Array.isArray(raw.items)
-      ? raw.items
-      : Array.isArray(raw.toggles)
-        ? raw.toggles
+    const rawItems = Array.isArray(record.items)
+      ? record.items
+      : Array.isArray(record.toggles)
+        ? record.toggles
         : Array.isArray(payload?.toggles)
           ? payload.toggles
           : [];
@@ -344,8 +500,8 @@ export function normalizeServerGenUiBlock(
     id,
     title,
     fallbackText:
-      (typeof raw.fallbackText === "string" ? raw.fallbackText : undefined) ??
-      (typeof raw.fallback === "string" ? raw.fallback : undefined) ??
+      (typeof record.fallbackText === "string" ? record.fallbackText : undefined) ??
+      (typeof record.fallback === "string" ? record.fallback : undefined) ??
       (typeof payload?.fallbackText === "string" ? payload.fallbackText : undefined),
   };
 }
@@ -467,10 +623,12 @@ function GenUiFormRenderer({
   block,
   locale,
   onSubmitReview,
+  onA2UiAction,
 }: {
   block: GenUiFormBlock;
   locale: "ko" | "en";
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
+  onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const resolvedBlockId = block.id ?? block.blockId;
   const [values, setValues] = React.useState<Record<string, string>>(() =>
@@ -481,10 +639,24 @@ function GenUiFormRenderer({
       ]),
     ),
   );
+  const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
+    ...(block.a2uiDataModel ?? {}),
+  }));
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    onSubmitReview?.({ blockId: resolvedBlockId, values: { ...values } });
+    const snapshotValues = { ...values };
+    onSubmitReview?.({ blockId: resolvedBlockId, values: snapshotValues });
+    if (onA2UiAction) {
+      onA2UiAction(
+        buildA2UiActionEvent({
+          name: block.actionName ?? "genui.submit",
+          surfaceId: resolvedBlockId ?? "default",
+          sourceComponentId: "submit_btn",
+          context: { values: snapshotValues, dataModel },
+        }),
+      );
+    }
   };
 
   return (
@@ -502,7 +674,15 @@ function GenUiFormRenderer({
               required={field.required}
               placeholder={field.placeholder}
               value={values[key] ?? ""}
-              onChange={(event) => setValues((prev) => ({ ...prev, [key]: event.target.value }))}
+              onChange={(event) => {
+                const nextValue = event.target.value;
+                setValues((prev) => ({ ...prev, [key]: nextValue }));
+                if (field.bindingPath) {
+                  setDataModel((prev) =>
+                    setJsonPointer(prev, field.bindingPath as string, nextValue),
+                  );
+                }
+              }}
               className="in"
             />
           </label>
@@ -526,15 +706,20 @@ function GenUiFormRenderer({
 function GenUiChoiceListRenderer({
   block,
   onSelectChoice,
+  onA2UiAction,
 }: {
   block: GenUiChoiceListBlock;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
+  onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const items = resolveChoiceItems(block);
   const resolvedBlockId = block.id ?? block.blockId;
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
     () => items.find((item) => item.selected)?.id,
   );
+  const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
+    ...(block.a2uiDataModel ?? {}),
+  }));
 
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
@@ -550,7 +735,21 @@ function GenUiChoiceListRenderer({
             aria-pressed={active}
             onClick={() => {
               setSelectedId(item.id);
+              const nextModel = item.bindingPath
+                ? setJsonPointer(dataModel, item.bindingPath, item.id)
+                : dataModel;
+              setDataModel(nextModel);
               onSelectChoice?.(item.id, resolvedBlockId);
+              if (onA2UiAction) {
+                onA2UiAction(
+                  buildA2UiActionEvent({
+                    name: "genui.select_choice",
+                    surfaceId: resolvedBlockId ?? "default",
+                    sourceComponentId: item.id,
+                    context: { choiceId: item.id, dataModel: nextModel },
+                  }),
+                );
+              }
             }}
             className={cn(
               "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
@@ -710,16 +909,21 @@ function GenUiToggleGroupRenderer({
   block,
   locale,
   onToggle,
+  onA2UiAction,
 }: {
   block: GenUiToggleGroupBlock;
   locale: "ko" | "en";
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
+  onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const items = resolveToggleItems(block);
   const resolvedBlockId = block.id ?? block.blockId;
   const [states, setStates] = React.useState<Record<string, boolean>>(() =>
     Object.fromEntries(items.map((item) => [item.id, item.enabled])),
   );
+  const [dataModel, setDataModel] = React.useState<Record<string, unknown>>(() => ({
+    ...(block.a2uiDataModel ?? {}),
+  }));
   const enabledCount = items.filter((item) => states[item.id] ?? item.enabled).length;
 
   return (
@@ -750,7 +954,21 @@ function GenUiToggleGroupRenderer({
               onClick={() => {
                 const next = !checked;
                 setStates((prev) => ({ ...prev, [item.id]: next }));
+                const nextModel = item.bindingPath
+                  ? setJsonPointer(dataModel, item.bindingPath, next)
+                  : dataModel;
+                setDataModel(nextModel);
                 onToggle?.(item.id, next, resolvedBlockId);
+                if (onA2UiAction) {
+                  onA2UiAction(
+                    buildA2UiActionEvent({
+                      name: "genui.toggle",
+                      surfaceId: resolvedBlockId ?? "default",
+                      sourceComponentId: item.id,
+                      context: { toggleId: item.id, enabled: next, dataModel: nextModel },
+                    }),
+                  );
+                }
               }}
             />
           </div>
@@ -769,6 +987,7 @@ export interface GenUiSurfaceProps
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
+  onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }
 
 export function GenUiSurface({
@@ -779,6 +998,7 @@ export function GenUiSurface({
   onSubmitReview,
   onSelectChoice,
   onToggle,
+  onA2UiAction,
   ...props
 }: GenUiSurfaceProps) {
   if (!isAllowedBlock(block)) {
@@ -813,10 +1033,19 @@ export function GenUiSurface({
       {...props}
     >
       {block.kind === "form" && (
-        <GenUiFormRenderer block={block} locale={locale} onSubmitReview={onSubmitReview} />
+        <GenUiFormRenderer
+          block={block}
+          locale={locale}
+          onSubmitReview={onSubmitReview}
+          onA2UiAction={onA2UiAction}
+        />
       )}
       {block.kind === "choice_list" && (
-        <GenUiChoiceListRenderer block={block} onSelectChoice={onSelectChoice} />
+        <GenUiChoiceListRenderer
+          block={block}
+          onSelectChoice={onSelectChoice}
+          onA2UiAction={onA2UiAction}
+        />
       )}
       {block.kind === "progress_group" && (
         <GenUiProgressGroupRenderer block={block} agentName={agentName} locale={locale} />
@@ -824,7 +1053,12 @@ export function GenUiSurface({
       {block.kind === "table" && <GenUiTableRenderer block={block} />}
       {block.kind === "preview_card" && <GenUiPreviewCardRenderer block={block} />}
       {block.kind === "toggle_group" && (
-        <GenUiToggleGroupRenderer block={block} locale={locale} onToggle={onToggle} />
+        <GenUiToggleGroupRenderer
+          block={block}
+          locale={locale}
+          onToggle={onToggle}
+          onA2UiAction={onA2UiAction}
+        />
       )}
     </GenUiFrame>
   );

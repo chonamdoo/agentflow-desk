@@ -13,11 +13,41 @@ public enum GenUiActivityMapper {
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
         guard item.activityType.lowercased() == activityType else { return nil }
         let c = item.content
-        let kind = string(c["kind"]) ?? ""
-        guard !kind.isEmpty else { return nil }
-        let title = string(c["title"]) ?? ""
         let prefix = "\(activityType):"
         let blockId = string(c["blockId"]) ?? (item.id.hasPrefix(prefix) ? String(item.id.dropFirst(prefix.count)) : item.id)
+        let isSubmitted = string(c["status"]) == "submitted"
+        let kind = string(c["kind"]) ?? ""
+
+        let a2uiSource: [String: JsonValue]?
+        if case .object(let embedded)? = c["a2ui"] {
+            a2uiSource = embedded
+        } else if c["components"] != nil {
+            a2uiSource = c
+        } else {
+            a2uiSource = nil
+        }
+
+        if let a2uiObj = a2uiSource {
+            let surface = parseA2UiSurface(a2uiObj, fallbackSurfaceId: blockId)
+            switch A2UiSurfaceValidator.validate(surface, agentName: agentName, isSubmitted: isSubmitted) {
+            case .rejected(let code, _, let fallbackText):
+                return GenUiBlock(
+                    id: blockId,
+                    rawKind: "a2ui_rejected:\(code)",
+                    agentName: agentName,
+                    title: string(c["title"]) ?? "",
+                    plainTextFallback: string(c["fallback"]) ?? fallbackText,
+                    isSubmitted: isSubmitted
+                )
+            case .valid(let validatedBlock):
+                if kind.isEmpty {
+                    return validatedBlock
+                }
+            }
+        }
+
+        guard !kind.isEmpty else { return nil }
+        let title = string(c["title"]) ?? ""
         return GenUiBlock(
             id: blockId,
             rawKind: kind,
@@ -40,8 +70,61 @@ public enum GenUiActivityMapper {
             columns: strings(c["columns"]),
             rows: array(c["rows"]).map { strings($0) },
             plainTextFallback: string(c["fallback"]) ?? title,
-            isSubmitted: string(c["status"]) == "submitted"
+            isSubmitted: isSubmitted
         )
+    }
+
+    private static func parseA2UiSurface(_ obj: [String: JsonValue], fallbackSurfaceId: String) -> A2UiSurface {
+        let surfaceId = string(obj["surfaceId"]) ?? fallbackSurfaceId
+        let root = string(obj["root"]) ?? string(obj["rootId"]) ?? "root"
+        let kindHint = string(obj["kindHint"]) ?? string(obj["kind"])
+        let nodes = objects(obj["components"]).compactMap { parseNode($0) }
+        let dataModel: [String: A2UiValue]
+        if case .object(let dm)? = obj["dataModel"] {
+            dataModel = dm.mapValues(toA2UiValue)
+        } else {
+            dataModel = [:]
+        }
+        return A2UiSurface(
+            surfaceId: surfaceId,
+            root: root,
+            kindHint: kindHint,
+            components: nodes,
+            dataModel: dataModel
+        )
+    }
+
+    private static func parseNode(_ obj: [String: JsonValue]) -> A2UiComponentNode? {
+        guard let id = string(obj["id"]), !id.isEmpty,
+              let comp = string(obj["component"]) ?? string(obj["type"]), !comp.isEmpty else {
+            return nil
+        }
+        let propsSource: [String: JsonValue]
+        if case .object(let nested)? = obj["props"] {
+            propsSource = nested
+        } else {
+            propsSource = obj
+        }
+        let child = string(obj["child"]) ?? string(propsSource["child"])
+        let children = strings(obj["children"] ?? propsSource["children"])
+        let excluded: Set<String> = ["id", "component", "type", "child", "children", "props"]
+        var props: [String: A2UiValue] = [:]
+        for (k, v) in propsSource where !excluded.contains(k) {
+            props[k] = toA2UiValue(v)
+        }
+        return A2UiComponentNode(id: id, component: comp, child: child, children: children, props: props)
+    }
+
+    private static func toA2UiValue(_ value: JsonValue) -> A2UiValue {
+        switch value {
+        case .string(let s): return .string(s)
+        case .double(let d): return .number(d)
+        case .int(let i): return .number(Double(i))
+        case .bool(let b): return .bool(b)
+        case .array(let arr): return .array(arr.map(toA2UiValue))
+        case .object(let dict): return .object(dict.mapValues(toA2UiValue))
+        case .null: return .null
+        }
     }
 
     private static func string(_ v: JsonValue?) -> String? {

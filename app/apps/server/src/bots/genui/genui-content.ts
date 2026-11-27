@@ -1,4 +1,8 @@
-import { redactSecrets } from "@codeden/contracts";
+import {
+  compileGenUiBlockToA2UiSurface,
+  redactSecrets,
+  validateAndClassifyA2UiSurface,
+} from "@codeden/contracts";
 import { z } from "zod";
 
 /** AG-UI `ACTIVITY_SNAPSHOT.activityType` for bot-drawn UI blocks (mobile `GenUiActivityMapper`). */
@@ -194,17 +198,82 @@ function cleanBlock(block: GenUiBlockInput): GenUiBlockInput {
   };
 }
 
-/** Validates and sanitises a bot-authored block; throws a ZodError when it is not allowed. */
+function isA2UiSurfaceInput(raw: unknown): boolean {
+  if (Array.isArray(raw)) return true;
+  if (!raw || typeof raw !== "object") return false;
+  const record = raw as Record<string, unknown>;
+  return (
+    Array.isArray(record.components) ||
+    Array.isArray(record.messages) ||
+    (record.a2ui !== undefined && typeof record.kind !== "string")
+  );
+}
+
+/** Validates and sanitises a bot-authored block (legacy or A2UI v1.0 surface); throws a ZodError when not allowed. */
 export function parseGenUiBlock(raw: unknown): GenUiBlockInput {
+  if (isA2UiSurfaceInput(raw)) {
+    const candidate =
+      !Array.isArray(raw) && raw && typeof raw === "object" && "a2ui" in raw
+        ? (raw as Record<string, unknown>).a2ui
+        : raw;
+    const validated = validateAndClassifyA2UiSurface(candidate);
+    if (!validated.ok) {
+      throw new z.ZodError([
+        {
+          code: "custom",
+          path: ["a2ui"],
+          message: validated.message,
+        },
+      ]);
+    }
+    const compiled = validated.block;
+    return cleanBlock(
+      GenUiBlockInputSchema.parse({
+        kind: compiled.kind,
+        title: compiled.title,
+        ...(compiled.subtitle !== undefined ? { subtitle: compiled.subtitle } : {}),
+        ...(compiled.submitLabel !== undefined ? { submitLabel: compiled.submitLabel } : {}),
+        fields: compiled.fields.map(({ id: fid, label, value, placeholder, required }) => ({
+          id: fid,
+          label,
+          value,
+          placeholder,
+          required,
+        })),
+        options: compiled.options.map(({ id: oid, title, subtitle, selected }) => ({
+          id: oid,
+          title,
+          subtitle,
+          selected,
+        })),
+        progress: compiled.progress.map(({ id: pid, label, detail, fraction }) => ({
+          id: pid,
+          label,
+          detail,
+          fraction,
+        })),
+        toggles: compiled.toggles.map(({ id: tid, label, schedule, enabled }) => ({
+          id: tid,
+          label,
+          schedule,
+          enabled,
+        })),
+        columns: [...compiled.columns],
+        rows: compiled.rows.map((row) => [...row]),
+        ...(compiled.preview !== undefined ? { preview: compiled.preview } : {}),
+        fallback: compiled.fallback,
+      }),
+    );
+  }
   return cleanBlock(GenUiBlockInputSchema.parse(raw));
 }
 
 /**
- * Builds the AG-UI activity content both mobile mappers read:
+ * Builds the AG-UI activity content both mobile mappers read, plus the canonical A2UI v1.0 surface:
  * - iOS `GenUiActivityMapper` reads `kind`, `title`, `subtitle`, `submitLabel`, `fields`,
  *   `options`, `progress`, `columns`, `rows`, `fallback` at the top level;
- * - Android `GenUiActivityMapper` reads `componentType`, `title` and a `payload` object.
- * The same validated block feeds both so they cannot drift apart.
+ * - Android `GenUiActivityMapper` reads `componentType`, `title` and a `payload` object;
+ * - A2UI v1.0 consumers read `a2ui` (`createSurface` / `updateComponents` / `updateDataModel`).
  */
 export function buildGenUiActivityContent(
   blockId: string,
@@ -216,6 +285,7 @@ export function buildGenUiActivityContent(
     [block.title, ...block.fields.map((f) => `${f.label}: ${f.value || f.placeholder}`)]
       .filter((part) => part.length > 0)
       .join("\n");
+  const a2ui = compileGenUiBlockToA2UiSurface(blockId, block);
   return {
     blockId,
     status,
@@ -230,6 +300,7 @@ export function buildGenUiActivityContent(
     columns: block.columns,
     rows: block.rows,
     fallback,
+    a2ui,
     payload: {
       fields: block.fields,
       options: block.options.map(({ id: optionId, title, subtitle }) => ({

@@ -387,7 +387,7 @@ export function consumeGenUiSubmission(
   return { delivered: true, runId: row.run_id };
 }
 
-const FENCE_RE = /```genui[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
+const FENCE_RE = /```(?:genui|a2ui)[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
 const MAX_FENCED_BLOCKS = 4;
 const MAX_FENCED_BYTES = 16_384;
 

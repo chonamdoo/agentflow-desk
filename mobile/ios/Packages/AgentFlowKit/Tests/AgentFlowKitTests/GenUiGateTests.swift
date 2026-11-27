@@ -69,4 +69,58 @@ final class GenUiGateTests: XCTestCase {
             }
         }
     }
+
+    func testA2UiV1CatalogCompositionsJsonPointerAndStrictRejection() {
+        XCTAssertEqual(A2UiSpec.version, "1.0")
+        XCTAssertTrue(A2UiSpec.allowedCatalogComponents.contains("ProgressBar"))
+        XCTAssertEqual(A2UiSpec.rejectedCatalogComponents, ["Tabs", "Modal"])
+
+        let formSurface = A2UiSurface(
+            surfaceId: "s_form",
+            root: "root",
+            components: [
+                A2UiComponentNode(id: "root", component: "Card", child: "col"),
+                A2UiComponentNode(id: "col", component: "Column", children: ["t", "name", "btn"]),
+                A2UiComponentNode(id: "t", component: "Text", props: ["text": .object(["@path": .string("/title")])]),
+                A2UiComponentNode(id: "name", component: "TextField", props: [
+                    "label": .string("가게 이름"),
+                    "value": .object(["@path": .string("/fields/name")]),
+                    "required": .bool(true)
+                ]),
+                A2UiComponentNode(id: "btn", component: "Button", props: ["label": .string("보내기")])
+            ],
+            dataModel: [
+                "title": .string("가게 정보"),
+                "fields": .object(["name": .string("써니 베이커리")])
+            ]
+        )
+
+        let res = A2UiSurfaceValidator.validate(formSurface, agentName: "Research & Watch")
+        if case .valid(let block) = res {
+            XCTAssertEqual(block.rawKind, "form")
+            XCTAssertEqual(block.fields.first?.value, "써니 베이커리")
+            XCTAssertEqual(GenUiGateEvaluator.evaluate(block), .allowed(.form))
+        } else {
+            XCTFail("Expected valid A2UI v1.0 form surface, got \(res)")
+        }
+
+        let modalSurface = A2UiSurface(
+            surfaceId: "bad_modal",
+            root: "root",
+            components: [
+                A2UiComponentNode(id: "root", component: "Modal", child: "t"),
+                A2UiComponentNode(id: "t", component: "Text", props: ["text": .string("위조 모달")])
+            ]
+        )
+        let rej = A2UiSurfaceValidator.validate(modalSurface, agentName: "Untrusted Bot")
+        if case .rejected(let code, _, let fallback) = rej {
+            XCTAssertEqual(code, "rejected_catalog_component")
+            XCTAssertEqual(fallback, "위조 모달")
+        } else {
+            XCTFail("Expected Modal to be rejected")
+        }
+
+        let action = A2UiActionPayload(eventName: "genui.submit")
+        XCTAssertEqual(action.resolvedName, "genui.submit")
+    }
 }

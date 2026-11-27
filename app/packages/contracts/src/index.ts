@@ -2,6 +2,7 @@
  * @codeden/contracts: the shared, zod-typed language of CodeDen.
  * Everything that crosses a process or network boundary is defined here first.
  */
+export * from "./a2ui";
 export * from "./af-diagnostics";
 export * from "./af-incidents";
 export * from "./ag-ui";

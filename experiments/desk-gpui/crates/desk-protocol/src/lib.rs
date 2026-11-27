@@ -10,6 +10,7 @@
 //! - [`PtyBindingStore`] manages optional non-secret client-side slot-to-`ptyId` bindings.
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
+pub mod a2ui;
 pub mod af_ops;
 pub mod approval_outcomes;
 pub mod auth;
@@ -44,6 +45,13 @@ pub mod transcript_repair;
 pub mod types;
 pub mod workflows;
 
+pub use a2ui::{
+    A2UI_ALLOWED_COMPONENTS, A2UI_CLIENT_EVENT_TYPES, A2UI_REJECTED_CATALOG_COMPONENTS,
+    A2UI_SERVER_MESSAGE_TYPES, A2UI_SPEC_VERSION, A2UiActionEvent, A2UiActionPayload,
+    A2UiComponentNode, A2UiRejectionCode, A2UiSurface, A2UiValidatedBlock, A2UiValidationError,
+    build_a2ui_messages_json, extract_a2ui_surface, is_a2ui_path_binding, reduce_a2ui_messages,
+    resolve_bound_value, resolve_json_pointer, set_json_pointer, validate_and_classify_a2ui_surface,
+};
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfKitSummary, AfOperationResult, AfProjectRef,
     AfProjectRegistration, CloneProjectResponse, ProjectAddFailure, V1RegistrationDiagnostic,

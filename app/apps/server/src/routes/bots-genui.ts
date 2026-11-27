@@ -1,4 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import {
+  A2UiActionPayloadSchema,
+  resolveA2UiActionContext,
+  resolveA2UiActionName,
+} from "@codeden/contracts";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { BotStoreError } from "../bots/core/bot-validation";
@@ -32,11 +37,75 @@ const CreateBodySchema = z
   })
   .strict();
 
-const SubmitBodySchema = z
-  .object({
-    values: z.record(z.string().min(1).max(64), z.string().max(500)),
-  })
-  .strict();
+const SubmitValuesRecordSchema = z.record(z.string().min(1).max(64), z.string().max(500));
+
+const SubmitBodySchema = z.union([
+  z
+    .object({
+      values: SubmitValuesRecordSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: A2UiActionPayloadSchema,
+      values: SubmitValuesRecordSchema.optional(),
+      dataModel: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      userAction: A2UiActionPayloadSchema,
+      values: SubmitValuesRecordSchema.optional(),
+      dataModel: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+]);
+
+const FORBIDDEN_ACTION_NAME_RE =
+  /(?:^|[._\s-])(?:approve|allow|confirm|승인|허용|확인)(?:$|[._\s-])/i;
+
+function extractSubmitValues(
+  parsed: z.output<typeof SubmitBodySchema>,
+):
+  | { readonly ok: true; readonly values: Record<string, string>; readonly actionName?: string }
+  | { readonly ok: false; readonly message: string } {
+  if (!("action" in parsed) && !("userAction" in parsed)) {
+    return { ok: true, values: parsed.values };
+  }
+  const action = "action" in parsed ? parsed.action : parsed.userAction;
+  const actionName = resolveA2UiActionName(action);
+  if (FORBIDDEN_ACTION_NAME_RE.test(actionName)) {
+    return { ok: false, message: "A2UI action name must not mimic an approval decision" };
+  }
+  if (parsed.values) {
+    return { ok: true, values: parsed.values, actionName };
+  }
+  const context = resolveA2UiActionContext(action);
+  const fieldsCandidate =
+    (context.values && typeof context.values === "object" && !Array.isArray(context.values)
+      ? (context.values as Record<string, unknown>)
+      : undefined) ??
+    (parsed.dataModel?.fields &&
+    typeof parsed.dataModel.fields === "object" &&
+    !Array.isArray(parsed.dataModel.fields)
+      ? (parsed.dataModel.fields as Record<string, unknown>)
+      : undefined) ??
+    context;
+
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(fieldsCandidate)) {
+    if (typeof val === "string") {
+      out[key] = val;
+    } else if (typeof val === "number" || typeof val === "boolean") {
+      out[key] = String(val);
+    }
+  }
+  const checked = SubmitValuesRecordSchema.safeParse(out);
+  if (!checked.success) {
+    return { ok: false, message: "Invalid A2UI action submission values" };
+  }
+  return { ok: true, values: checked.data, actionName };
+}
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
@@ -165,12 +234,16 @@ export function createBotsGenUiRoutes(deps: BotsGenUiRoutesDeps) {
           400,
         );
       }
+      const extracted = extractSubmitValues(body.data);
+      if (!extracted.ok) {
+        return c.json({ error: { code: "invalid_genui_submit", message: extracted.message } }, 400);
+      }
       const botId = c.req.param("botId");
       const blockId = c.req.param("blockId");
       const nowMs = Date.now();
       let result: GenUiSubmitResult;
       try {
-        result = submitGenUiForm(deps.db, { botId, blockId, values: body.data.values }, nowMs);
+        result = submitGenUiForm(deps.db, { botId, blockId, values: extracted.values }, nowMs);
       } catch (error) {
         if (error instanceof BotStoreError) {
           const status = error.code === "bot_not_found" ? 404 : 409;
@@ -203,6 +276,7 @@ export function createBotsGenUiRoutes(deps: BotsGenUiRoutesDeps) {
           payloadSha256: result.payloadSha256,
           policyEpoch: result.policyEpoch,
           expiresAt: iso(result.expiresAt),
+          ...(extracted.actionName !== undefined ? { actionName: extracted.actionName } : {}),
         },
         201,
       );
