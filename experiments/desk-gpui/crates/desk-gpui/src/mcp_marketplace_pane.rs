@@ -16,7 +16,7 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill, top_highlight_hairline,
+    status_pill,
 };
 
 actions!(desk_mcp_marketplace, [McpMarketplaceSearchPaste]);
@@ -594,7 +594,6 @@ impl McpMarketplacePane {
             .flex_col()
             .justify_between()
             .gap(px(10.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()
@@ -1264,7 +1263,6 @@ impl Render for McpMarketplacePane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(top_highlight_hairline(palette, false))
             .child(MarketplaceWidthProbe { pane: cx.entity() })
             .child(
                 div()

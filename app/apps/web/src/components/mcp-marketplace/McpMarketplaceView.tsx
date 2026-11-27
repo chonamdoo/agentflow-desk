@@ -549,6 +549,7 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
           open
           initialKind={wizardKind}
           gateBlocked={connectorGateBlocked}
+          oauthConfiguredProviders={connectorsQuery.data?.oauthConfiguredProviders}
           onClose={() => setWizardKind(null)}
           onConnected={async () => {
             const connectedEntry = BUILTIN_CONNECTOR_ENTRIES.find(

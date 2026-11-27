@@ -15,10 +15,7 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
-};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_connect_wizard, [WizardPaste]);
 
@@ -484,6 +481,7 @@ pub struct ConnectWizardModal {
     pub is_remote: bool,
     pub gate_blocked: bool,
     pub state: ConnectWizardState,
+    server_oauth_providers_synced: bool,
     cursor_blink: CursorBlink,
     field_bounds: [Option<Bounds<Pixels>>; 6],
     field_caret_x: [Option<Pixels>; 6],
@@ -520,11 +518,22 @@ impl ConnectWizardModal {
             is_remote: false,
             gate_blocked: false,
             state: ConnectWizardState::default(),
+            server_oauth_providers_synced: false,
             cursor_blink: CursorBlink::default(),
             field_bounds: [None; 6],
             field_caret_x: [None; 6],
             callbacks,
         }
+    }
+
+    pub fn set_oauth_configured_providers(
+        &mut self,
+        providers: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_oauth_providers_synced = true;
+        self.state.oauth_configured_providers = providers;
+        cx.notify();
     }
 
     pub fn open_for_kind(
@@ -536,7 +545,7 @@ impl ConnectWizardModal {
     ) {
         self.is_remote = is_remote;
         self.gate_blocked = gate_blocked;
-        if self.state.oauth_configured_providers.is_empty() {
+        if !self.server_oauth_providers_synced && self.state.oauth_configured_providers.is_empty() {
             self.state.oauth_configured_providers = detect_env_oauth_providers();
         }
         self.state.reset_for_kind(kind, is_remote);
@@ -831,7 +840,6 @@ impl ConnectWizardModal {
 
         let mut hero = div()
             .relative()
-            .overflow_hidden()
             .p(px(14.0))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
@@ -840,7 +848,6 @@ impl ConnectWizardModal {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()
@@ -1632,7 +1639,6 @@ impl Render for ConnectWizardModal {
 
         let mut body = div()
             .relative()
-            .overflow_hidden()
             .w(px(560.0))
             .max_w(px(600.0))
             .max_h(px(680.0))
@@ -1645,7 +1651,6 @@ impl Render for ConnectWizardModal {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()
@@ -1847,7 +1852,6 @@ impl Render for ConnectWizardModal {
                         .child(
                             div()
                                 .relative()
-                                .overflow_hidden()
                                 .p(px(14.0))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
@@ -1856,7 +1860,6 @@ impl Render for ConnectWizardModal {
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
-                                .child(top_highlight_hairline(palette, false))
                                 .child(
                                     div()
                                         .text_size(px(12.0))

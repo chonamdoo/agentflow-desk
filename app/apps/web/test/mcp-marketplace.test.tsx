@@ -323,6 +323,7 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
         estop: false,
       },
       mcpConnectors: [],
+      oauthConfiguredProviders: ["gmail"],
     });
 
     const { client } = setupMockClient();
@@ -335,9 +336,14 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
 
     fireEvent.click(screen.getByTestId("mcp-connector-open-gmail"));
     const gmailModal = screen.getByTestId("connect-wizard-modal");
-    expect(within(gmailModal).getByTestId("wizard-gmail-mode-loopback")).toBeTruthy();
+    expect(gmailModal.textContent).toContain("Gmail 연결");
+    expect(within(gmailModal).getByTestId("wizard-oauth-connect-btn").textContent).toBe(
+      "Google로 연결",
+    );
+    expect(within(gmailModal).queryByTestId("wizard-advanced-panel")).toBeNull();
+    fireEvent.click(within(gmailModal).getByTestId("wizard-advanced-toggle"));
+    expect(within(gmailModal).getByTestId("wizard-oauth-mode-auto")).toBeTruthy();
     expect(within(gmailModal).getByTestId("wizard-oauth-client-id")).toBeTruthy();
-    expect(within(gmailModal).queryByTestId("wizard-social-token")).toBeNull();
     expect(
       (within(gmailModal).getByTestId("wizard-label-input") as HTMLInputElement).placeholder,
     ).toBe("Gmail 연결");
@@ -349,11 +355,15 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
 
     fireEvent.click(screen.getByTestId("mcp-connector-open-threads"));
     const threadsModal = screen.getByTestId("connect-wizard-modal");
+    expect(threadsModal.textContent).toContain("Threads 연결");
+    expect(within(threadsModal).getByTestId("wizard-load-credentials-btn")).toBeTruthy();
+    expect(within(threadsModal).getByTestId("wizard-oauth-connect-btn").textContent).toBe(
+      "브라우저로 인증하기",
+    );
+    fireEvent.click(within(threadsModal).getByTestId("wizard-advanced-toggle"));
     expect(within(threadsModal).getByTestId("wizard-social-token")).toBeTruthy();
-    expect(within(threadsModal).queryByTestId("wizard-gmail-mode-loopback")).toBeNull();
     expect(
       (within(threadsModal).getByTestId("wizard-label-input") as HTMLInputElement).placeholder,
     ).toBe("Threads 연결");
-    expect(threadsModal.textContent).toContain("Meta Threads 액세스 토큰으로 연결합니다.");
   });
 });

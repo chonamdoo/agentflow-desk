@@ -12,10 +12,7 @@ use gpui::{
 use crate::backend::AddProjectSource;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
-};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_add_project, [AddProjectPaste]);
 
@@ -872,7 +869,6 @@ impl Render for AddProjectModal {
         let card = div()
             .id("add-project-modal")
             .relative()
-            .overflow_hidden()
             .key_context("AddProjectModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
@@ -889,7 +885,6 @@ impl Render for AddProjectModal {
             .flex()
             .flex_col()
             .gap_3p5()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex_shrink_0()

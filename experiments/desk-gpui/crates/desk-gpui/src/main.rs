@@ -1919,8 +1919,12 @@ impl DeskApp {
             }
             BackendMsg::ConnectorsLoaded(res) => match res {
                 Ok(resp) => {
+                    let configured_oauth_providers = resp.oauth_configured_providers.clone();
                     self.latest_connectors = resp.connectors.clone();
                     self.latest_gate = resp.gate.clone();
+                    self.connect_wizard_modal.update(cx, |modal, cx| {
+                        modal.set_oauth_configured_providers(configured_oauth_providers, cx);
+                    });
                     self.bots_pane.update(cx, |pane, cx| {
                         pane.set_available_connectors(resp.connectors.clone(), cx);
                     });
