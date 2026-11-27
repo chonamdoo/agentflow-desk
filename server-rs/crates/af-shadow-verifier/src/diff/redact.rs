@@ -645,13 +645,17 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
         return bytes.len();
     }
     let mut i = val_start;
+    let mut trimmed_end = val_start;
     while let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
-        if matches!(ch, ',' | '}' | ']') || is_json_like_ws(ch) {
+        if matches!(ch, ',' | '}' | ']' | '"') {
             break;
         }
         i += ch.len_utf8();
+        if !is_json_like_ws(ch) {
+            trimmed_end = i;
+        }
     }
-    i
+    trimmed_end
 }
 
 fn maybe_redact_decoded_string(decoded: &str, depth: usize) -> Option<String> {
@@ -1615,6 +1619,20 @@ mod tests {
                 "missing redaction in {out}"
             );
         }
+
+        let prim_unicode = format_bytes_preview("{\"id\":grant\u{00a0}secret}".as_bytes());
+        assert!(!prim_unicode.contains("grant"), "leaked in {prim_unicode}");
+        assert!(!prim_unicode.contains("secret"), "leaked in {prim_unicode}");
+        assert!(prim_unicode.contains("[REDACTED sha256:"));
+
+        let prim_space = redact_sensitive_text(r#"{"id":grant secret, "ok":1}"#);
+        assert!(!prim_space.contains("grant"));
+        assert!(!prim_space.contains("secret"));
+        assert!(prim_space.ends_with(r#", "ok":1}"#));
+
+        let prim_trailing_ws = redact_sensitive_text(r#"{"id": true  , "ok": 1}"#);
+        assert!(prim_trailing_ws.ends_with(r#"  , "ok": 1}"#));
+        assert!(!prim_trailing_ws.contains("true"));
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));

@@ -278,6 +278,19 @@ pub(crate) fn compare_response_headers(
     }
 }
 
+fn is_json_media_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_lowercase();
+    essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+}
+
 pub fn compare_http_responses_with_options(
     case_id: &str,
     legacy: &HttpResponseSnapshot,
@@ -342,8 +355,17 @@ pub fn compare_http_responses_with_options(
         return ctx.mismatches;
     }
 
-    let legacy_json = parse_json_doc(&legacy.body);
-    let candidate_json = parse_json_doc(&candidate.body);
+    let legacy_ct = legacy.headers.get("content-type").map(String::as_str);
+    let candidate_ct = candidate.headers.get("content-type").map(String::as_str);
+    let (legacy_json, candidate_json) =
+        if is_json_media_type(legacy_ct) && is_json_media_type(candidate_ct) {
+            (
+                parse_json_doc(&legacy.body),
+                parse_json_doc(&candidate.body),
+            )
+        } else {
+            (None, None)
+        };
     match (legacy_json, candidate_json) {
         (Some(lv), Some(cv)) => {
             diff_json_doc_recursive(&mut ctx, "$", "$", None, &lv, &cv);
@@ -1256,5 +1278,68 @@ mod tests {
             );
             assert!(m[0].legacy.contains("[REDACTED sha256:"));
         }
+
+        let oct_a = HttpResponseSnapshot {
+            status: 200,
+            headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            )]),
+            body: b"1".to_vec(),
+        };
+        let oct_b = HttpResponseSnapshot {
+            status: 200,
+            headers: oct_a.headers.clone(),
+            body: b"1.0".to_vec(),
+        };
+        let oct_m = compare_http_responses("http-octet-exact", &oct_a, &oct_b, &BTreeMap::new());
+        assert_eq!(oct_m.len(), 1);
+        assert_eq!(oct_m[0].kind, "body");
+        assert_eq!(oct_m[0].path, "$");
+
+        let txt_a = HttpResponseSnapshot {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_string(), "text/plain".to_string())]),
+            body: br#"{"a":1,"b":2}"#.to_vec(),
+        };
+        let txt_b = HttpResponseSnapshot {
+            status: 200,
+            headers: txt_a.headers.clone(),
+            body: br#"{"b":2,"a":1}"#.to_vec(),
+        };
+        let txt_m = compare_http_responses("http-text-exact", &txt_a, &txt_b, &BTreeMap::new());
+        assert_eq!(txt_m.len(), 1);
+        assert_eq!(txt_m[0].kind, "body");
+        assert_eq!(txt_m[0].path, "$");
+
+        let prob_a = HttpResponseSnapshot {
+            status: 200,
+            headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "application/problem+json; charset=utf-8".to_string(),
+            )]),
+            body: br#"{"a":1,"b":2}"#.to_vec(),
+        };
+        let prob_b = HttpResponseSnapshot {
+            status: 200,
+            headers: prob_a.headers.clone(),
+            body: br#"{"b":2,"a":1}"#.to_vec(),
+        };
+        assert!(
+            compare_http_responses("http-problem-json", &prob_a, &prob_b, &BTreeMap::new())
+                .is_empty()
+        );
+
+        let json_num_a = json_snapshot(200, "1");
+        let json_num_b = json_snapshot(200, "1.0");
+        assert!(
+            compare_http_responses(
+                "http-json-num-eq",
+                &json_num_a,
+                &json_num_b,
+                &BTreeMap::new()
+            )
+            .is_empty()
+        );
     }
 }
