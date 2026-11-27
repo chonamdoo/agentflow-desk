@@ -107,6 +107,7 @@ impl ServerState {
 
 pub struct RunningServer {
     pub local_addr: SocketAddr,
+    state: Arc<ServerState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
 }
@@ -114,6 +115,10 @@ pub struct RunningServer {
 impl RunningServer {
     pub fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    pub fn current_host_mode(&self) -> HostMode {
+        self.state.host_state.current_mode()
     }
 
     pub fn url(&self) -> String {
@@ -150,15 +155,17 @@ pub async fn spawn_server(
     let local_addr = listener.local_addr()?;
     let state =
         Arc::new(ServerState::from_config(config, local_addr.port(), resume_handler).await?);
+    let server_state = Arc::clone(&state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        serve_with_shutdown(listener, state, async {
+        serve_with_shutdown(listener, server_state, async {
             let _ = shutdown_rx.await;
         })
         .await
     });
     Ok(RunningServer {
         local_addr,
+        state,
         shutdown_tx: Some(shutdown_tx),
         task,
     })
@@ -471,7 +478,17 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
             };
         if resume_succeeded {
-            state.host_state.mark_resumed(HostMode::Normal);
+            if state.upstream.is_some() {
+                state.host_state.mark_resumed(HostMode::Normal);
+            }
+            let _ = state.resume_deadline_tx.send_if_modified(|current| {
+                if current.is_some() {
+                    false
+                } else {
+                    *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
+                    true
+                }
+            });
         }
         let conn_keep_alive = head.keep_alive && !resume_succeeded;
 
@@ -504,14 +521,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 let _ = stream.flush().await;
                 let _ = stream.shutdown().await;
             }
-            let _ = state.resume_deadline_tx.send_if_modified(|current| {
-                if current.is_some() {
-                    false
-                } else {
-                    *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
-                    true
-                }
-            });
             break;
         }
         let Ok(keep_alive) = write_outcome else {

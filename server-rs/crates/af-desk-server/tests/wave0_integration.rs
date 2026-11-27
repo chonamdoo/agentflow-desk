@@ -2594,11 +2594,6 @@ async fn strangler_config_rejects_resume_cmd_with_legacy_upstream() {
 
 #[tokio::test]
 async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
-    let runtime_state = af_desk_server::routes_wave0::HostRuntimeState::new(HostMode::BootHold);
-    assert_eq!(runtime_state.current_mode(), HostMode::BootHold);
-    runtime_state.mark_resumed(HostMode::Normal);
-    assert_eq!(runtime_state.current_mode(), HostMode::Normal);
-
     let resume_calls = Arc::new(AtomicU64::new(0));
     let resume_calls_srv = Arc::clone(&resume_calls);
 
@@ -2663,6 +2658,7 @@ async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
     cfg.resume_cmd = None;
     let server = spawn_server(cfg, None).await.expect("spawn strangler server");
     let port = server.port();
+    assert_eq!(server.current_host_mode(), HostMode::BootHold);
 
     let blocked_start = send_http(
         port,
@@ -2692,6 +2688,7 @@ async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
             }
         })
     );
+    assert_eq!(server.current_host_mode(), HostMode::BootHold);
     let status_after_409 = send_http(
         port,
         Method::GET,
@@ -2724,6 +2721,7 @@ async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
     )
     .await;
     assert_eq!(second_resume.status, 502);
+    assert_eq!(server.current_host_mode(), HostMode::BootHold);
     let status_after_502 = send_http(
         port,
         Method::GET,
@@ -2755,6 +2753,7 @@ async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
             "restarting": true
         })
     );
+    assert_eq!(server.current_host_mode(), HostMode::Normal);
 
     tokio::time::timeout(Duration::from_secs(2), server.wait())
         .await
@@ -2762,6 +2761,80 @@ async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
         .expect("strangler server exit clean");
 
     assert_eq!(resume_calls.load(Ordering::SeqCst), 3);
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn strangler_streamed_resume_200_still_arms_shutdown_and_flips_mode() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stalled streamed resume upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = upstream_listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let Ok(n) = stream.read(&mut tmp).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_and_chunk = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na\r\ndata: ok\n\n\r\n";
+        let _ = stream.write_all(head_and_chunk).await;
+        let _ = stream.flush().await;
+        let _ = (&mut up_rx).await;
+    });
+
+    let mut cfg = test_config(0, HostMode::BootHold);
+    cfg.headless_host = true;
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    cfg.resume_cmd = None;
+    let server = spawn_server(cfg, None).await.expect("spawn strangler server");
+    let port = server.port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect resume client");
+    let req = format!(
+        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await.expect("write resume req");
+    client.flush().await.expect("flush resume req");
+
+    let mut resp_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut chunk))
+            .await
+            .expect("initial streamed resume chunk timeout")
+            .expect("read streamed resume chunk");
+        assert!(n > 0);
+        resp_buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&resp_buf);
+        if text.starts_with("HTTP/1.1 200 OK") && text.contains("data: ok\n\n") {
+            break;
+        }
+    }
+    assert_eq!(server.current_host_mode(), HostMode::Normal);
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(4), server.wait())
+        .await
+        .expect("stalled streamed resume did not shut down within 4s");
+    assert!(matches!(wait_res, Ok(())), "unexpected server exit: {wait_res:?}");
+
+    drop(client);
     let _ = up_tx.send(());
     let _ = upstream_task.await;
 }
@@ -2784,41 +2857,36 @@ async fn duplicate_and_empty_upgrade_header_csp_parity() {
         String::from_utf8_lossy(&buf).into_owned()
     };
 
+    let assert_bad_request_json = |raw: &str, expect_csp: bool| {
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("split 400 HTTP response headers and body");
+        assert!(head.starts_with("HTTP/1.1 400 "), "unexpected status: {head}");
+        let has_csp = head
+            .to_ascii_lowercase()
+            .contains("content-security-policy:");
+        assert_eq!(has_csp, expect_csp, "unexpected CSP presence in: {head}");
+        let parsed: Value = serde_json::from_str(body).expect("parse 400 error json");
+        assert_eq!(parsed["error"]["code"], json!("bad_request"));
+    };
+
     let single_empty_bad = send_raw(format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
     ))
     .await;
-    assert!(single_empty_bad.starts_with("HTTP/1.1 400 "));
-    assert!(
-        single_empty_bad
-            .to_ascii_lowercase()
-            .contains("content-security-policy:"),
-        "expected default CSP on single empty Upgrade + 400: {single_empty_bad}"
-    );
+    assert_bad_request_json(&single_empty_bad, true);
 
     let single_ws_bad = send_raw(format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:   \r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
     ))
     .await;
-    assert!(single_ws_bad.starts_with("HTTP/1.1 400 "));
-    assert!(
-        single_ws_bad
-            .to_ascii_lowercase()
-            .contains("content-security-policy:"),
-        "expected default CSP on whitespace Upgrade + 400: {single_ws_bad}"
-    );
+    assert_bad_request_json(&single_ws_bad, true);
 
     let dup_empty_bad = send_raw(format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nUpgrade:\r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
     ))
     .await;
-    assert!(dup_empty_bad.starts_with("HTTP/1.1 400 "));
-    assert!(
-        !dup_empty_bad
-            .to_ascii_lowercase()
-            .contains("content-security-policy:"),
-        "unexpected CSP on duplicate empty Upgrade + 400: {dup_empty_bad}"
-    );
+    assert_bad_request_json(&dup_empty_bad, false);
 
     let dup_empty_ok = send_raw(format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nUpgrade:\r\nConnection: close\r\n\r\n"
