@@ -57,6 +57,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiRole
+import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BandedFrame
@@ -79,6 +81,20 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
+import com.agentflow.mobile.core.designsystem.components.WorkingBotSubject
+import com.agentflow.mobile.core.designsystem.components.WorkingCard
+import com.agentflow.mobile.core.designsystem.components.WorkingCardModel
+import com.agentflow.mobile.core.designsystem.components.WorkingCopy
+import com.agentflow.mobile.core.designsystem.components.WorkingDetails
+import com.agentflow.mobile.core.designsystem.components.WorkingNote
+import com.agentflow.mobile.core.designsystem.components.WorkingNoteKind
+import com.agentflow.mobile.core.designsystem.components.WorkingRoomStack
+import com.agentflow.mobile.core.designsystem.components.WorkingStage
+import com.agentflow.mobile.core.designsystem.components.WorkingStatus
+import com.agentflow.mobile.core.designsystem.components.WorkingStep
+import com.agentflow.mobile.core.designsystem.components.WorkingStepKind
+import com.agentflow.mobile.core.designsystem.components.WorkingStepState
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -93,6 +109,7 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormPlacement
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -119,6 +136,7 @@ import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -249,15 +267,23 @@ fun ThreadsScreen(
         items(
             items = rooms,
             key = { "room-" + it.roomId },
-            contentType = { "room-row" },
+            contentType = { room -> if (room.chainStatus == "running") "room-working" else "room-row" },
         ) { room ->
-            DsCard {
-                Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                Text(
-                    room.detailLine,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
+            val roomWorkingItems = remember(room, bots) { buildRoomWorkingItems(room, bots) }
+            if (room.chainStatus == "running" && roomWorkingItems.isNotEmpty()) {
+                WorkingRoomStack(
+                    roomName = room.name,
+                    items = roomWorkingItems,
                 )
+            } else {
+                DsCard {
+                    Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(
+                        room.detailLine,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
             }
         }
     }
@@ -344,17 +370,49 @@ fun BotThreadScreen(
     LaunchedEffect(sheetFormId, formStates[sheetFormId]) {
         if (sheetFormId != null && formStates[sheetFormId] is FormSubmitState.Accepted) sheetFormId = null
     }
-    val timelineRows = remember(live.chatMessages, stream.messages, stream.toolCalls) {
+    val isTurnActive = stream.isRunning || bot?.cardState == CardState.WORKING
+    var liveNowMs by remember(bot?.botId, stream.activeRunId, bot?.activeRunId) {
+        mutableStateOf(maxOf(nowMs, System.currentTimeMillis()))
+    }
+    val runStartedAtMs = remember(bot?.botId, stream.activeRunId, bot?.activeRunId) {
+        stream.messages.firstOrNull()?.updatedAt?.takeIf { it > 0L }
+            ?: stream.toolCalls.firstOrNull()?.updatedAt?.takeIf { it > 0L }
+            ?: stream.lastEventTimestamp.takeIf { it > 0L }
+            ?: maxOf(nowMs, System.currentTimeMillis())
+    }
+    LaunchedEffect(isTurnActive, bot?.botId, stream.activeRunId) {
+        if (!isTurnActive) {
+            liveNowMs = maxOf(nowMs, System.currentTimeMillis())
+            return@LaunchedEffect
+        }
+        while (true) {
+            liveNowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val workingCard = remember(bot, stream, liveNowMs, runStartedAtMs) {
+        bot?.let { buildBotWorkingCardModel(it, stream, liveNowMs, runStartedAtMs) }
+    }
+    val canTogglePause = bot != null && BotControlPolicy.canToggleBotState(
+        scope = scope,
+        estopActive = estopActive,
+        hostMode = hostMode,
+        currentlyPaused = bot.isPaused,
+    )
+    val timelineRows = remember(live.chatMessages, stream.messages, stream.toolCalls, workingCard != null) {
         buildList<BotThreadTimelineRow> {
             val chatMessageIds = live.chatMessages.mapTo(mutableSetOf()) { it.messageId }
             live.chatMessages.forEach { add(BotThreadTimelineRow.Chat(it)) }
             stream.messages.forEach { msg ->
-                if (msg.messageId !in chatMessageIds) {
+                val shownInWorkingCard = workingCard != null && !msg.completed && msg.role == AgUiRole.ASSISTANT
+                if (msg.messageId !in chatMessageIds && !shownInWorkingCard) {
                     add(BotThreadTimelineRow.StreamMessage(msg.messageId, msg.content))
                 }
             }
-            stream.toolCalls.forEach { call ->
-                add(BotThreadTimelineRow.ToolCall(call.toolCallId, call.toolCallName, call.completed))
+            if (workingCard == null) {
+                stream.toolCalls.forEach { call ->
+                    add(BotThreadTimelineRow.ToolCall(call.toolCallId, call.toolCallName, call.completed))
+                }
             }
         }.toImmutableList()
     }
@@ -370,7 +428,17 @@ fun BotThreadScreen(
         BotThreadMessageList(
             bot = bot,
             connectionStatus = stream.connectionStatus,
-            streamError = stream.lastError,
+            workingCard = workingCard,
+            onStopWorking = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
+                { onToggleBotPaused(true) }
+            } else {
+                null
+            },
+            onRetryWorking = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == true) {
+                { onToggleBotPaused(false) }
+            } else {
+                null
+            },
             historyError = live.historyError,
             isLoadingHistory = live.isLoadingHistory,
             timelineRows = timelineRows,
@@ -483,7 +551,9 @@ fun BotThreadScreen(
 private fun BotThreadMessageList(
     bot: BotSummary?,
     connectionStatus: AgUiConnectionStatus,
-    streamError: String?,
+    workingCard: WorkingCardModel?,
+    onStopWorking: (() -> Unit)?,
+    onRetryWorking: (() -> Unit)?,
     historyError: String?,
     isLoadingHistory: Boolean,
     timelineRows: ImmutableList<BotThreadTimelineRow>,
@@ -529,8 +599,8 @@ private fun BotThreadMessageList(
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(
-        modifier = modifier,
-        bottomPadding = 24.dp,
+        modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
+        bottomPadding = if (bot == null) 48.dp else 24.dp,
         applyImePadding = false,
     ) {
         item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
@@ -572,12 +642,17 @@ private fun BotThreadMessageList(
                 )
             }
         }
-        if (streamError != null || historyError != null || bot.activeRunSummary.isNotBlank()) {
-            item(key = "streaming-status", contentType = "streaming-status") {
-                BotStreamingStatusRow(
-                    activeRunSummary = bot.activeRunSummary,
-                    streamError = streamError,
-                    historyError = historyError,
+        if (historyError != null) {
+            item(key = "history-error", contentType = "notice") {
+                NoticeBox("대화 기록 알림", historyError, tone = NoticeTone.WARN, emphasized = false)
+            }
+        }
+        if (workingCard != null) {
+            item(key = "bot-working-card", contentType = "working-card") {
+                WorkingCard(
+                    model = workingCard,
+                    onStop = onStopWorking,
+                    onRetry = onRetryWorking,
                 )
             }
         }
@@ -989,24 +1064,222 @@ private fun WorkflowRunCard(
     }
 }
 
-@Composable
-private fun BotStreamingStatusRow(
-    activeRunSummary: String,
-    streamError: String?,
-    historyError: String?,
-) {
-    val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        streamError?.let { NoticeBox("스트림 알림", it, tone = NoticeTone.WARN, emphasized = false) }
-        historyError?.let { NoticeBox("대화 기록 알림", it, tone = NoticeTone.WARN, emphasized = false) }
-        if (activeRunSummary.isNotBlank()) {
-            Text(
-                activeRunSummary,
-                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                color = tokens.fg2,
+internal fun buildBotWorkingCardModel(
+    bot: BotSummary,
+    stream: AgUiStreamState,
+    nowMs: Long,
+    runStartedAtMs: Long,
+): WorkingCardModel? {
+    val hasRunActivity = stream.isRunning ||
+        stream.lastOutcome != null ||
+        stream.lastError != null ||
+        stream.activeSteps.isNotEmpty() ||
+        stream.completedSteps.isNotEmpty() ||
+        stream.toolCalls.isNotEmpty() ||
+        bot.cardState == CardState.WORKING ||
+        bot.activeRunSummary.isNotBlank()
+    if (!hasRunActivity) return null
+
+    val streamingMsg = stream.messages.lastOrNull { !it.completed && it.role == AgUiRole.ASSISTANT }
+    val streamingText = streamingMsg?.content?.takeIf { it.isNotBlank() }
+    val isFailed = stream.lastError != null || bot.cardState == CardState.BLOCKED
+    val isDone = !isFailed && !stream.isRunning && stream.lastOutcome != null && bot.cardState != CardState.WORKING
+    val isStopped = !isFailed && !isDone && bot.isPaused
+    val silentMs = if (stream.lastEventTimestamp > 0L) (nowMs - stream.lastEventTimestamp).coerceAtLeast(0L) else 0L
+    val isLate = !isFailed && !isDone && !isStopped && silentMs >= WORKING_LATE_THRESHOLD_MS
+
+    val status = when {
+        isFailed -> WorkingStatus.FAILED
+        isStopped -> WorkingStatus.STOPPED
+        isDone -> WorkingStatus.DONE
+        isLate -> WorkingStatus.LATE
+        else -> WorkingStatus.RUNNING
+    }
+
+    val steps = buildList {
+        stream.completedSteps.forEachIndexed { idx, name ->
+            add(
+                WorkingStep(
+                    id = "done-step-$idx-$name",
+                    kind = inferWorkingStepKind(name),
+                    label = WorkingCopy.sanitizeStepLabel(name),
+                    state = WorkingStepState.DONE,
+                ),
+            )
+        }
+        stream.toolCalls.forEach { call ->
+            val kind = inferWorkingStepKind(call.toolCallName)
+            val stepState = when {
+                call.completed -> WorkingStepState.DONE
+                status == WorkingStatus.STOPPED -> WorkingStepState.SKIPPED
+                status == WorkingStatus.FAILED -> WorkingStepState.FAILED
+                else -> WorkingStepState.RUNNING
+            }
+            val label = formatToolCallStepLabel(call.toolCallName, stepState)
+            val detail = call.argsBuffer.trim().ifBlank { call.resultContent?.trim().orEmpty() }
+            add(
+                WorkingStep(
+                    id = "tool-${call.toolCallId}",
+                    kind = kind,
+                    label = label,
+                    detail = detail,
+                    state = stepState,
+                ),
+            )
+        }
+        stream.activeSteps.forEachIndexed { idx, name ->
+            add(
+                WorkingStep(
+                    id = "active-step-$idx-$name",
+                    kind = inferWorkingStepKind(name),
+                    label = WorkingCopy.sanitizeStepLabel(name),
+                    state = if (status == WorkingStatus.STOPPED) WorkingStepState.SKIPPED else WorkingStepState.RUNNING,
+                ),
+            )
+        }
+        if (isEmpty() && bot.activeRunSummary.isNotBlank()) {
+            add(
+                WorkingStep(
+                    id = "summary-step",
+                    kind = inferWorkingStepKind(bot.activeRunSummary),
+                    label = WorkingCopy.sanitizeStepLabel(bot.activeRunSummary),
+                    state = when (status) {
+                        WorkingStatus.DONE -> WorkingStepState.DONE
+                        WorkingStatus.STOPPED -> WorkingStepState.SKIPPED
+                        WorkingStatus.FAILED -> WorkingStepState.FAILED
+                        WorkingStatus.RUNNING, WorkingStatus.LATE -> WorkingStepState.RUNNING
+                    },
+                ),
+            )
+        }
+        if (isEmpty() && status != WorkingStatus.DONE) {
+            add(
+                WorkingStep(
+                    id = "thinking-default",
+                    kind = WorkingStepKind.THINKING,
+                    label = WorkingCopy.STEP_DEFAULT_THINKING,
+                    state = if (status == WorkingStatus.STOPPED) WorkingStepState.SKIPPED else WorkingStepState.RUNNING,
+                ),
             )
         }
     }
+
+    val stage = when {
+        status == WorkingStatus.DONE -> WorkingStage.DONE
+        !streamingText.isNullOrBlank() -> WorkingStage.WRITING
+        stream.toolCalls.isNotEmpty() || stream.activeSteps.isNotEmpty() || bot.activeRunSummary.isNotBlank() ->
+            WorkingStage.USING_TOOL
+        else -> WorkingStage.THINKING
+    }
+
+    val commandCount = steps.count { it.kind == WorkingStepKind.COMMAND }
+    val fileCount = steps.count { it.kind == WorkingStepKind.FILE_READ }
+    val fullCommand = stream.toolCalls
+        .lastOrNull { it.argsBuffer.isNotBlank() }
+        ?.argsBuffer
+        ?.trim()
+    val note = when (status) {
+        WorkingStatus.LATE -> WorkingCopy.lateNote((silentMs / 1000L).coerceAtLeast(WORKING_LATE_THRESHOLD_MS / 1000L))
+        WorkingStatus.FAILED -> WorkingNote(
+            kind = WorkingNoteKind.BAD,
+            leadBold = "실행이 멈췄습니다.",
+            body = stream.lastError?.takeIf { it.isNotBlank() } ?: "명령 또는 도구 실행을 완료하지 못했습니다.",
+        )
+        WorkingStatus.STOPPED -> WorkingNote(
+            kind = WorkingNoteKind.INFO,
+            leadBold = "",
+            body = "진행을 멈췄습니다. 여기까지 한 내용은 그대로 남습니다.",
+        )
+        else -> null
+    }
+
+    val elapsedMs = (nowMs - runStartedAtMs).coerceAtLeast(0L)
+    return WorkingCardModel(
+        id = "working-${bot.botId}-${stream.activeRunId ?: bot.activeRunId ?: "turn"}",
+        bot = WorkingBotSubject.fromSeed(bot.displayName, bot.identitySeed),
+        plain = false,
+        stage = stage,
+        status = status,
+        elapsedMs = elapsedMs,
+        steps = steps,
+        streamingText = streamingText,
+        note = note,
+        doneSummary = if (status == WorkingStatus.DONE) WorkingCopy.doneSummary(commandCount, fileCount) else null,
+        details = if (fullCommand != null) WorkingDetails(fullCommand = fullCommand) else null,
+    )
+}
+
+internal fun buildRoomWorkingItems(
+    room: RoomSummary,
+    bots: List<ThreadBot>,
+): List<WorkingCardModel> {
+    if (room.chainStatus != "running") return emptyList()
+    val targetCount = room.memberCount.coerceAtLeast(1)
+    val participating = bots.take(targetCount)
+    return participating.mapIndexed { index, bot ->
+        val isActive = bot.cardState == CardState.WORKING
+        val isDone = bot.cardState == CardState.READY_TO_MERGE || bot.cardState == CardState.MERGED
+        val isFailed = bot.cardState == CardState.BLOCKED
+        val isWaiting = !isActive && !isDone && !isFailed
+        val status = when {
+            isFailed -> WorkingStatus.FAILED
+            isDone -> WorkingStatus.DONE
+            else -> WorkingStatus.RUNNING
+        }
+        val stage = when {
+            isDone -> WorkingStage.DONE
+            isWaiting -> WorkingStage.WAITING
+            else -> WorkingStage.USING_TOOL
+        }
+        val stepLabel = WorkingCopy.sanitizeStepLabel(
+            bot.subtitle,
+            fallback = if (isWaiting) "차례를 기다리는 중" else "${room.turnSeq}/${room.maxHops}단계 실행 중",
+        )
+        WorkingCardModel(
+            id = "room-${room.roomId}-${bot.botId}",
+            bot = WorkingBotSubject.fromSeed(bot.displayName, bot.botId),
+            plain = false,
+            stage = stage,
+            status = status,
+            elapsedMs = ((index + 1) * 1_000L),
+            steps = if (isDone || isWaiting) {
+                emptyList()
+            } else {
+                listOf(
+                    WorkingStep(
+                        id = "room-step-${bot.botId}",
+                        kind = WorkingStepKind.GENERIC,
+                        label = stepLabel,
+                        state = if (isFailed) WorkingStepState.FAILED else WorkingStepState.RUNNING,
+                    ),
+                )
+            },
+            doneSummary = if (isDone) WorkingCopy.STATUS_DONE else null,
+            isWaiting = isWaiting,
+        )
+    }
+}
+
+private fun inferWorkingStepKind(name: String): WorkingStepKind {
+    val lower = name.lowercase()
+    return when {
+        listOf("read", "file", "grep", "search", "파일", "읽").any { lower.contains(it) } -> WorkingStepKind.FILE_READ
+        listOf("bash", "shell", "exec", "cmd", "run", "command", "명령", "실행").any { lower.contains(it) } ->
+            WorkingStepKind.COMMAND
+        listOf("think", "plan", "reason", "생각", "고르").any { lower.contains(it) } -> WorkingStepKind.THINKING
+        else -> WorkingStepKind.GENERIC
+    }
+}
+
+private fun formatToolCallStepLabel(toolCallName: String, state: WorkingStepState): String {
+    val cleanName = WorkingCopy.sanitizeStepLabel(toolCallName, fallback = "도구 실행")
+    val suffix = when (state) {
+        WorkingStepState.RUNNING -> "실행 중"
+        WorkingStepState.DONE -> "완료"
+        WorkingStepState.SKIPPED -> "건너뜀"
+        WorkingStepState.FAILED -> "실패"
+    }
+    return "$cleanName · $suffix"
 }
 
 @Composable

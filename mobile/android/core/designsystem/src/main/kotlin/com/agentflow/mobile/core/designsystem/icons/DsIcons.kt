@@ -87,8 +87,28 @@ object DsIcons {
     val Back = build("back", line("M20 12H4.6"), line("M10.8 5.2 4 12l6.8 6.8"))
     val Chevron = build("chevron", line("M9 4.8 16.2 12 9 19.2"))
     val ChevronDown = build("chevron-down", line("M4.8 9 12 16.2 19.2 9"))
+    val ChevronUp = build("chevron-up", line("M4.8 15 12 7.8 19.2 15"))
     val Close = build("close", line("M5.6 5.6 18.4 18.4M18.4 5.6 5.6 18.4"))
     val Check = build("check", line("M4.8 12.6 10 17.8 19.2 6.8"))
+    val Retry = build(
+        "retry",
+        line("M20.4 12a8.4 8.4 0 1 1-2.6-6.1"),
+        line("M20.8 4.2v5.4h-5.4"),
+    )
+    val Folder = build(
+        "folder",
+        line("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h3.9l2.1 3h7.2a1.8 1.8 0 0 1 1.8 1.8v10.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
+    )
+    val Terminal = build(
+        "terminal",
+        line("M2.8 5.4a2 2 0 0 1 2-2h14.4a2 2 0 0 1 2 2v13.2a2 2 0 0 1-2 2H4.8a2 2 0 0 1-2-2z"),
+        line("M6.8 9.4 9.6 12l-2.8 2.6M12.6 15.2h4.6"),
+    )
+    val Copy = build(
+        "copy",
+        line("M8.6 8.6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2z"),
+        line("M15.4 6.6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.4a2 2 0 0 0 2 2h1.6"),
+    )
     val Warning = build(
         "warning",
         line("M12 3.2 21.4 19.8H2.6z"),
