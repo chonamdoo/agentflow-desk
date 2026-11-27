@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
 use crate::diff::redact::{format_bytes_preview, format_json_preview, redact_header_preview};
 use crate::diff::{
-    HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
+    DiffContext, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
     diff_json_recursive, make_mismatch,
 };
 
@@ -78,31 +78,29 @@ fn compare_header_value(
     }
 }
 
-fn compare_http_headers(
+pub(crate) fn compare_response_headers(
     case_id: &str,
-    legacy: &HttpResponseSnapshot,
-    candidate: &HttpResponseSnapshot,
+    legacy_headers: &BTreeMap<String, String>,
+    candidate_headers: &BTreeMap<String, String>,
     options: &HeaderCompareOptions,
     mismatches: &mut Vec<Mismatch>,
 ) {
-    let legacy_ct = legacy
-        .headers
+    let legacy_ct = legacy_headers
         .get("content-type")
         .map(|s| s.trim().to_string());
-    let candidate_ct = candidate
-        .headers
+    let candidate_ct = candidate_headers
         .get("content-type")
         .map(|s| s.trim().to_string());
     compare_header_value(case_id, "content-type", legacy_ct, candidate_ct, mismatches);
 
-    let legacy_csp = legacy.headers.get("content-security-policy").map(|s| {
+    let legacy_csp = legacy_headers.get("content-security-policy").map(|s| {
         normalize_csp_for_host(
             s,
             options.legacy_host.as_deref(),
             options.normalize_host_port,
         )
     });
-    let candidate_csp = candidate.headers.get("content-security-policy").map(|s| {
+    let candidate_csp = candidate_headers.get("content-security-policy").map(|s| {
         normalize_csp_for_host(
             s,
             options.candidate_host.as_deref(),
@@ -117,18 +115,16 @@ fn compare_http_headers(
         mismatches,
     );
 
-    let legacy_loc = legacy.headers.get("location").map(|s| s.trim().to_string());
-    let candidate_loc = candidate
-        .headers
+    let legacy_loc = legacy_headers.get("location").map(|s| s.trim().to_string());
+    let candidate_loc = candidate_headers
         .get("location")
         .map(|s| s.trim().to_string());
     compare_header_value(case_id, "location", legacy_loc, candidate_loc, mismatches);
 
-    let legacy_cookie = legacy
-        .headers
+    let legacy_cookie = legacy_headers
         .get("set-cookie")
         .map(|s| normalize_set_cookie_for_port(s, options.legacy_port, options.normalize_host_port));
-    let candidate_cookie = candidate.headers.get("set-cookie").map(|s| {
+    let candidate_cookie = candidate_headers.get("set-cookie").map(|s| {
         normalize_set_cookie_for_port(s, options.candidate_port, options.normalize_host_port)
     });
     compare_header_value(
@@ -144,12 +140,10 @@ fn compare_http_headers(
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"))
     {
-        let legacy_cl = legacy
-            .headers
+        let legacy_cl = legacy_headers
             .get("content-length")
             .map(|s| s.trim().to_string());
-        let candidate_cl = candidate
-            .headers
+        let candidate_cl = candidate_headers
             .get("content-length")
             .map(|s| s.trim().to_string());
         compare_header_value(
@@ -169,14 +163,18 @@ pub fn compare_http_responses_with_options(
     volatile: &BTreeMap<String, VolatileFieldRule>,
     options: &HeaderCompareOptions,
 ) -> Vec<Mismatch> {
-    let mut mismatches = Vec::new();
-    let mut visited_volatile = BTreeSet::new();
-    let mut reported_paths = BTreeSet::new();
+    let mut ctx = DiffContext {
+        case_id,
+        volatile,
+        visited_volatile: BTreeSet::new(),
+        reported_paths: BTreeSet::new(),
+        mismatches: Vec::new(),
+    };
 
     if legacy.status != candidate.status {
         let legacy_str = legacy.status.to_string();
         let candidate_str = candidate.status.to_string();
-        mismatches.push(make_mismatch(
+        ctx.mismatches.push(make_mismatch(
             case_id,
             "status",
             "$status",
@@ -187,7 +185,13 @@ pub fn compare_http_responses_with_options(
         ));
     }
 
-    compare_http_headers(case_id, legacy, candidate, options, &mut mismatches);
+    compare_response_headers(
+        case_id,
+        &legacy.headers,
+        &candidate.headers,
+        options,
+        &mut ctx.mismatches,
+    );
 
     let is_head = options
         .method
@@ -198,7 +202,7 @@ pub fn compare_http_responses_with_options(
         if is_head {
             for vol_path in volatile.keys() {
                 if is_forbidden_volatile_path(vol_path) {
-                    mismatches.push(make_mismatch(
+                    ctx.mismatches.push(make_mismatch(
                         case_id,
                         "forbidden_volatile_rule",
                         vol_path,
@@ -210,42 +214,20 @@ pub fn compare_http_responses_with_options(
                 }
             }
         } else {
-            check_volatile_invariants(
-                case_id,
-                volatile,
-                &visited_volatile,
-                &reported_paths,
-                &mut mismatches,
-            );
+            check_volatile_invariants(&mut ctx);
         }
-        return mismatches;
+        return ctx.mismatches;
     }
 
     let legacy_json = serde_json::from_slice::<Value>(&legacy.body);
     let candidate_json = serde_json::from_slice::<Value>(&candidate.body);
     match (legacy_json, candidate_json) {
         (Ok(lv), Ok(cv)) => {
-            diff_json_recursive(
-                case_id,
-                "$",
-                None,
-                &lv,
-                &cv,
-                volatile,
-                &mut visited_volatile,
-                &mut reported_paths,
-                &mut mismatches,
-            );
-            check_volatile_invariants(
-                case_id,
-                volatile,
-                &visited_volatile,
-                &reported_paths,
-                &mut mismatches,
-            );
+            diff_json_recursive(&mut ctx, "$", None, &lv, &cv);
+            check_volatile_invariants(&mut ctx);
         }
         (Ok(lv), Err(_)) => {
-            mismatches.push(make_mismatch(
+            ctx.mismatches.push(make_mismatch(
                 case_id,
                 "body",
                 "$",
@@ -256,7 +238,7 @@ pub fn compare_http_responses_with_options(
             ));
         }
         (Err(_), Ok(cv)) => {
-            mismatches.push(make_mismatch(
+            ctx.mismatches.push(make_mismatch(
                 case_id,
                 "body",
                 "$",
@@ -268,7 +250,7 @@ pub fn compare_http_responses_with_options(
         }
         (Err(_), Err(_)) => {
             if legacy.body != candidate.body {
-                mismatches.push(make_mismatch(
+                ctx.mismatches.push(make_mismatch(
                     case_id,
                     "body",
                     "$",
@@ -278,17 +260,11 @@ pub fn compare_http_responses_with_options(
                     "bytes",
                 ));
             }
-            check_volatile_invariants(
-                case_id,
-                volatile,
-                &visited_volatile,
-                &reported_paths,
-                &mut mismatches,
-            );
+            check_volatile_invariants(&mut ctx);
         }
     }
 
-    mismatches
+    ctx.mismatches
 }
 
 pub fn compare_http_responses(
@@ -392,7 +368,10 @@ mod tests {
             method: Some("HEAD".to_string()),
             ..Default::default()
         };
-        assert!(compare_http_responses_with_options("head-ok", &legacy, &same, &volatile, &opts).is_empty());
+        assert!(
+            compare_http_responses_with_options("head-ok", &legacy, &same, &volatile, &opts)
+                .is_empty()
+        );
 
         let mut diff_cl = legacy.clone();
         diff_cl

@@ -2,11 +2,16 @@
 
 use std::env;
 use std::fs;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use af_shadow_verifier::cassette::load_cassette;
 use af_shadow_verifier::replay::replay_cases;
+
+const MIN_TOKEN_CHARS: usize = 32;
 
 struct CliArgs {
     legacy: String,
@@ -75,25 +80,62 @@ where
     })
 }
 
-fn read_token_file(path: &Path) -> Result<String, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read --token-file {}: {err}", path.display()))?;
-    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+fn validate_token_length(source: &str, token: &str) -> Result<String, String> {
+    let trimmed = token.trim_end_matches(&['\r', '\n'][..]);
     if trimmed.is_empty() {
-        return Err(format!("token file {} is empty", path.display()));
+        return Err(format!("{source} is empty"));
     }
-    Ok(trimmed)
+    if trimmed.chars().count() < MIN_TOKEN_CHARS {
+        return Err(format!(
+            "{source} must be at least {MIN_TOKEN_CHARS} characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_token_file(path: &Path) -> Result<String, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = options
+        .open(path)
+        .map_err(|err| format!("failed to open --token-file {}: {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat --token-file {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "--token-file {} must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "--token-file {} permissions must be 0600, got {:04o}",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|err| format!("failed to read --token-file {}: {err}", path.display()))?;
+    validate_token_length(&format!("--token-file {}", path.display()), &raw)
 }
 
 fn resolve_token(cli: &CliArgs) -> Result<Option<String>, String> {
     if let Some(path) = &cli.token_file {
         return Ok(Some(read_token_file(path)?));
     }
-    if let Ok(env_tok) = env::var("AFDESK_TOKEN") {
-        let trimmed = env_tok.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed));
-        }
+    if let Ok(env_tok) = env::var("AFDESK_TOKEN")
+        && !env_tok.trim_end_matches(&['\r', '\n'][..]).is_empty()
+    {
+        return Ok(Some(validate_token_length("AFDESK_TOKEN", &env_tok)?));
     }
     Ok(None)
 }
@@ -154,6 +196,9 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     use super::*;
 
     #[test]
@@ -222,18 +267,46 @@ mod tests {
     }
 
     #[test]
-    fn resolves_token_from_file() {
+    fn resolves_hardened_token_file_and_rejects_weak_files() {
         let dir = env::temp_dir();
-        let path = dir.join(format!("af-sv-token-test-{}.txt", std::process::id()));
-        fs::write(&path, "file-secret-tok\n").expect("write");
+        let pid = std::process::id();
+        let valid_path = dir.join(format!("af-sv-token-ok-{pid}.txt"));
+        let valid_token = "0123456789abcdef0123456789abcdef";
+        fs::write(&valid_path, format!("{valid_token}\n")).expect("write");
+        #[cfg(unix)]
+        fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+
         let cli = CliArgs {
             legacy: "http://127.0.0.1:1".to_string(),
             candidate: "http://127.0.0.1:2".to_string(),
             cassette: PathBuf::from("c.jsonl"),
-            token_file: Some(path.clone()),
+            token_file: Some(valid_path.clone()),
         };
-        let resolved = resolve_token(&cli).expect("resolve");
-        let _ = fs::remove_file(&path);
-        assert_eq!(resolved.as_deref(), Some("file-secret-tok"));
+        assert_eq!(
+            resolve_token(&cli).expect("resolve").as_deref(),
+            Some(valid_token)
+        );
+
+        let short_path = dir.join(format!("af-sv-token-short-{pid}.txt"));
+        fs::write(&short_path, "too-short\n").expect("write");
+        #[cfg(unix)]
+        fs::set_permissions(&short_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(read_token_file(&short_path).is_err());
+        let _ = fs::remove_file(&short_path);
+
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+            assert!(read_token_file(&valid_path).is_err());
+            fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+            let link_path = dir.join(format!("af-sv-token-link-{pid}.txt"));
+            let _ = fs::remove_file(&link_path);
+            symlink(&valid_path, &link_path).expect("symlink");
+            assert!(read_token_file(&link_path).is_err());
+            let _ = fs::remove_file(&link_path);
+        }
+
+        let _ = fs::remove_file(&valid_path);
     }
 }

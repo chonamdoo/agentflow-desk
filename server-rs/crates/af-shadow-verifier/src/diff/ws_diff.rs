@@ -3,20 +3,38 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::cassette::VolatileFieldRule;
+use crate::diff::http_diff::compare_response_headers;
 use crate::diff::redact::{format_json_preview, redact_sensitive_text};
 use crate::diff::{
-    Mismatch, WsFrameSnapshot, check_volatile_invariants, diff_json_recursive, make_mismatch,
+    DiffContext, HeaderCompareOptions, Mismatch, WsFrameSnapshot, check_volatile_invariants,
+    diff_json_recursive, make_mismatch,
 };
 
-pub fn compare_ws_transcripts(
+pub fn compare_ws_transcripts_with_options(
     case_id: &str,
+    legacy_headers: &BTreeMap<String, String>,
     legacy: &[WsFrameSnapshot],
+    candidate_headers: &BTreeMap<String, String>,
     candidate: &[WsFrameSnapshot],
     volatile: &BTreeMap<String, VolatileFieldRule>,
+    options: &HeaderCompareOptions,
 ) -> Vec<Mismatch> {
-    let mut mismatches = Vec::new();
-    let mut visited_volatile = BTreeSet::new();
-    let mut reported_paths = BTreeSet::new();
+    let mut ctx = DiffContext {
+        case_id,
+        volatile,
+        visited_volatile: BTreeSet::new(),
+        reported_paths: BTreeSet::new(),
+        mismatches: Vec::new(),
+    };
+
+    compare_response_headers(
+        case_id,
+        legacy_headers,
+        candidate_headers,
+        options,
+        &mut ctx.mismatches,
+    );
+
     let shared = legacy.len().min(candidate.len());
 
     for idx in 0..shared {
@@ -25,7 +43,7 @@ pub fn compare_ws_transcripts(
         let frame_path = format!("$[{idx}]");
 
         if lf.kind != cf.kind {
-            mismatches.push(make_mismatch(
+            ctx.mismatches.push(make_mismatch(
                 case_id,
                 "ws_frame_kind",
                 &format!("{frame_path}.kind"),
@@ -41,20 +59,10 @@ pub fn compare_ws_transcripts(
         let candidate_json = serde_json::from_str::<Value>(&cf.text);
         match (legacy_json, candidate_json) {
             (Ok(lv), Ok(cv)) => {
-                diff_json_recursive(
-                    case_id,
-                    &frame_path,
-                    Some("$"),
-                    &lv,
-                    &cv,
-                    volatile,
-                    &mut visited_volatile,
-                    &mut reported_paths,
-                    &mut mismatches,
-                );
+                diff_json_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
             }
             (Ok(lv), Err(_)) => {
-                mismatches.push(make_mismatch(
+                ctx.mismatches.push(make_mismatch(
                     case_id,
                     "ws_frame_text",
                     &frame_path,
@@ -65,7 +73,7 @@ pub fn compare_ws_transcripts(
                 ));
             }
             (Err(_), Ok(cv)) => {
-                mismatches.push(make_mismatch(
+                ctx.mismatches.push(make_mismatch(
                     case_id,
                     "ws_frame_text",
                     &frame_path,
@@ -77,7 +85,7 @@ pub fn compare_ws_transcripts(
             }
             (Err(_), Err(_)) => {
                 if lf.text != cf.text {
-                    mismatches.push(make_mismatch(
+                    ctx.mismatches.push(make_mismatch(
                         case_id,
                         "ws_frame_text",
                         &frame_path,
@@ -92,7 +100,7 @@ pub fn compare_ws_transcripts(
     }
 
     if legacy.len() != candidate.len() {
-        mismatches.push(make_mismatch(
+        ctx.mismatches.push(make_mismatch(
             case_id,
             "ws_frame_count",
             "$",
@@ -103,15 +111,26 @@ pub fn compare_ws_transcripts(
         ));
     }
 
-    check_volatile_invariants(
-        case_id,
-        volatile,
-        &visited_volatile,
-        &reported_paths,
-        &mut mismatches,
-    );
+    check_volatile_invariants(&mut ctx);
 
-    mismatches
+    ctx.mismatches
+}
+
+pub fn compare_ws_transcripts(
+    case_id: &str,
+    legacy: &[WsFrameSnapshot],
+    candidate: &[WsFrameSnapshot],
+    volatile: &BTreeMap<String, VolatileFieldRule>,
+) -> Vec<Mismatch> {
+    compare_ws_transcripts_with_options(
+        case_id,
+        &BTreeMap::new(),
+        legacy,
+        &BTreeMap::new(),
+        candidate,
+        volatile,
+        &HeaderCompareOptions::default(),
+    )
 }
 
 #[cfg(test)]
@@ -162,5 +181,38 @@ mod tests {
         }];
         let forbidden = compare_ws_transcripts("ws-err", &err_frame, &err_frame, &forbidden_vol);
         assert!(forbidden.iter().any(|m| m.kind == "forbidden_volatile_rule"));
+    }
+
+    #[test]
+    fn catches_101_csp_leak_and_set_cookie_mismatch() {
+        let frames = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"ok":true}"#.to_string(),
+        }];
+        let legacy_headers = BTreeMap::new();
+        let mut candidate_headers = BTreeMap::new();
+        candidate_headers.insert(
+            "content-security-policy".to_string(),
+            "default-src 'self'".to_string(),
+        );
+        let opts = HeaderCompareOptions {
+            legacy_host: Some("127.0.0.1:4100".to_string()),
+            candidate_host: Some("127.0.0.1:4200".to_string()),
+            legacy_port: Some(4100),
+            candidate_port: Some(4200),
+            normalize_host_port: true,
+            ..Default::default()
+        };
+        let mismatches = compare_ws_transcripts_with_options(
+            "ws-101-csp",
+            &legacy_headers,
+            &frames,
+            &candidate_headers,
+            &frames,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].path, "$content-security-policy");
     }
 }

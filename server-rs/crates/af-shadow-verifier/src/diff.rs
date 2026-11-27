@@ -15,7 +15,7 @@ use crate::diff::redact::format_json_preview;
 use crate::diff::timestamp::is_iso_timestamp;
 
 pub use crate::diff::http_diff::{compare_http_responses, compare_http_responses_with_options};
-pub use crate::diff::ws_diff::compare_ws_transcripts;
+pub use crate::diff::ws_diff::{compare_ws_transcripts, compare_ws_transcripts_with_options};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponseSnapshot {
@@ -84,6 +84,14 @@ impl DiffReport {
             fingerprints,
         }
     }
+}
+
+pub(crate) struct DiffContext<'a> {
+    pub case_id: &'a str,
+    pub volatile: &'a BTreeMap<String, VolatileFieldRule>,
+    pub visited_volatile: BTreeSet<String>,
+    pub reported_paths: BTreeSet<String>,
+    pub mismatches: Vec<Mismatch>,
 }
 
 pub fn compute_fingerprint(
@@ -218,23 +226,18 @@ fn lookup_volatile_rule(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn diff_json_recursive(
-    case_id: &str,
+    ctx: &mut DiffContext<'_>,
     path: &str,
     ws_rel_path: Option<&str>,
     legacy: &Value,
     candidate: &Value,
-    volatile: &BTreeMap<String, VolatileFieldRule>,
-    visited_volatile: &mut BTreeSet<String>,
-    reported_paths: &mut BTreeSet<String>,
-    mismatches: &mut Vec<Mismatch>,
 ) {
-    if let Some((matched_key, rule)) = lookup_volatile_rule(volatile, path, ws_rel_path) {
-        visited_volatile.insert(matched_key.clone());
+    if let Some((matched_key, rule)) = lookup_volatile_rule(ctx.volatile, path, ws_rel_path) {
+        ctx.visited_volatile.insert(matched_key.clone());
         if is_forbidden_volatile_path(path) || is_forbidden_volatile_path(&matched_key) {
-            mismatches.push(make_mismatch(
-                case_id,
+            ctx.mismatches.push(make_mismatch(
+                ctx.case_id,
                 "forbidden_volatile_rule",
                 path,
                 "<forbidden>".to_string(),
@@ -257,8 +260,8 @@ pub(crate) fn diff_json_recursive(
             } else {
                 format!("invalid:{}", json_shape(candidate))
             };
-            mismatches.push(make_mismatch(
-                case_id,
+            ctx.mismatches.push(make_mismatch(
+                ctx.case_id,
                 "volatile_rule",
                 path,
                 format_json_preview(path, legacy),
@@ -274,8 +277,8 @@ pub(crate) fn diff_json_recursive(
         (Value::Null, Value::Null) => {}
         (Value::Bool(a), Value::Bool(b)) => {
             if a != b {
-                mismatches.push(make_mismatch(
-                    case_id,
+                ctx.mismatches.push(make_mismatch(
+                    ctx.case_id,
                     "json_diff",
                     path,
                     a.to_string(),
@@ -287,8 +290,8 @@ pub(crate) fn diff_json_recursive(
         }
         (Value::Number(a), Value::Number(b)) => {
             if !numbers_equal(a, b) {
-                mismatches.push(make_mismatch(
-                    case_id,
+                ctx.mismatches.push(make_mismatch(
+                    ctx.case_id,
                     "json_diff",
                     path,
                     a.to_string(),
@@ -300,8 +303,8 @@ pub(crate) fn diff_json_recursive(
         }
         (Value::String(a), Value::String(b)) => {
             if a != b {
-                mismatches.push(make_mismatch(
-                    case_id,
+                ctx.mismatches.push(make_mismatch(
+                    ctx.case_id,
                     "json_diff",
                     path,
                     format_json_preview(path, legacy),
@@ -317,20 +320,16 @@ pub(crate) fn diff_json_recursive(
                 let child_path = format!("{path}[{idx}]");
                 let child_rel = ws_rel_path.map(|r| format!("{r}[{idx}]"));
                 diff_json_recursive(
-                    case_id,
+                    ctx,
                     &child_path,
                     child_rel.as_deref(),
                     &a[idx],
                     &b[idx],
-                    volatile,
-                    visited_volatile,
-                    reported_paths,
-                    mismatches,
                 );
             }
             if a.len() != b.len() {
-                mismatches.push(make_mismatch(
-                    case_id,
+                ctx.mismatches.push(make_mismatch(
+                    ctx.case_id,
                     "array_length",
                     path,
                     a.len().to_string(),
@@ -352,24 +351,16 @@ pub(crate) fn diff_json_recursive(
                 let child_path = format_child_path(path, key);
                 let child_rel = ws_rel_path.map(|r| format_child_path(r, key));
                 match (a.get(key), b.get(key)) {
-                    (Some(va), Some(vb)) => diff_json_recursive(
-                        case_id,
-                        &child_path,
-                        child_rel.as_deref(),
-                        va,
-                        vb,
-                        volatile,
-                        visited_volatile,
-                        reported_paths,
-                        mismatches,
-                    ),
+                    (Some(va), Some(vb)) => {
+                        diff_json_recursive(ctx, &child_path, child_rel.as_deref(), va, vb)
+                    }
                     (Some(va), None) => {
-                        reported_paths.insert(child_path.clone());
+                        ctx.reported_paths.insert(child_path.clone());
                         if let Some(rel) = &child_rel {
-                            reported_paths.insert(rel.clone());
+                            ctx.reported_paths.insert(rel.clone());
                         }
-                        mismatches.push(make_mismatch(
-                            case_id,
+                        ctx.mismatches.push(make_mismatch(
+                            ctx.case_id,
                             "missing_field",
                             &child_path,
                             format_json_preview(&child_path, va),
@@ -379,12 +370,12 @@ pub(crate) fn diff_json_recursive(
                         ));
                     }
                     (None, Some(vb)) => {
-                        reported_paths.insert(child_path.clone());
+                        ctx.reported_paths.insert(child_path.clone());
                         if let Some(rel) = &child_rel {
-                            reported_paths.insert(rel.clone());
+                            ctx.reported_paths.insert(rel.clone());
                         }
-                        mismatches.push(make_mismatch(
-                            case_id,
+                        ctx.mismatches.push(make_mismatch(
+                            ctx.case_id,
                             "extra_field",
                             &child_path,
                             "<missing>".to_string(),
@@ -398,8 +389,8 @@ pub(crate) fn diff_json_recursive(
             }
         }
         (a, b) => {
-            mismatches.push(make_mismatch(
-                case_id,
+            ctx.mismatches.push(make_mismatch(
+                ctx.case_id,
                 "type_mismatch",
                 path,
                 format_json_preview(path, a),
@@ -411,17 +402,11 @@ pub(crate) fn diff_json_recursive(
     }
 }
 
-pub(crate) fn check_volatile_invariants(
-    case_id: &str,
-    volatile: &BTreeMap<String, VolatileFieldRule>,
-    visited_volatile: &BTreeSet<String>,
-    reported_paths: &BTreeSet<String>,
-    mismatches: &mut Vec<Mismatch>,
-) {
-    for vol_path in volatile.keys() {
+pub(crate) fn check_volatile_invariants(ctx: &mut DiffContext<'_>) {
+    for vol_path in ctx.volatile.keys() {
         if is_forbidden_volatile_path(vol_path) {
-            mismatches.push(make_mismatch(
-                case_id,
+            ctx.mismatches.push(make_mismatch(
+                ctx.case_id,
                 "forbidden_volatile_rule",
                 vol_path,
                 "<forbidden>".to_string(),
@@ -431,9 +416,9 @@ pub(crate) fn check_volatile_invariants(
             ));
             continue;
         }
-        if !visited_volatile.contains(vol_path) && !reported_paths.contains(vol_path) {
-            mismatches.push(make_mismatch(
-                case_id,
+        if !ctx.visited_volatile.contains(vol_path) && !ctx.reported_paths.contains(vol_path) {
+            ctx.mismatches.push(make_mismatch(
+                ctx.case_id,
                 "volatile_missing",
                 vol_path,
                 "<missing>".to_string(),

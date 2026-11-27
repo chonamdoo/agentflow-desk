@@ -49,7 +49,16 @@ fn is_sensitive_query_param(decoded_key: &str) -> bool {
     let lower = decoded_key.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "token" | "ticket" | "code" | "password" | "secret" | "key"
+        "hub.verify_token"
+            | "token"
+            | "ticket"
+            | "key"
+            | "secret"
+            | "password"
+            | "authorization"
+            | "api_key"
+            | "access_token"
+            | "code"
     ) || lower.contains("token")
         || lower.contains("secret")
         || lower.contains("password")
@@ -113,26 +122,80 @@ pub fn redact_query_string(query: &str) -> String {
         .join("&")
 }
 
-pub fn redact_location_preview(raw: &str) -> String {
-    let (before_frag, frag) = match raw.split_once('#') {
-        Some((b, f)) => (b, Some(f)),
-        None => (raw, None),
-    };
-    let redacted_base = match before_frag.split_once('?') {
-        Some((path, query)) => format!("{path}?{}", redact_query_string(query)),
-        None => before_frag.to_string(),
-    };
-    let full = match frag {
-        Some(f) => {
-            if f.contains('=') {
-                format!("{redacted_base}#{}", redact_query_string(f))
+fn is_query_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+}
+
+fn redact_embedded_queries(input: &str) -> String {
+    if !input.contains('=') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(q_idx) = rest.find(['?', '#']) {
+            let (before, after_marker) = rest.split_at(q_idx + 1);
+            out.push_str(&redact_bare_query_tokens(before));
+            let end = after_marker
+                .find(is_query_boundary)
+                .unwrap_or(after_marker.len());
+            let (query_part, tail) = after_marker.split_at(end);
+            if query_part.contains('=') {
+                out.push_str(&redact_query_string(query_part));
             } else {
-                format!("{redacted_base}#{f}")
+                out.push_str(query_part);
             }
+            rest = tail;
+        } else {
+            out.push_str(&redact_bare_query_tokens(rest));
+            break;
         }
-        None => redacted_base,
-    };
-    truncate_preview(&full, 200)
+    }
+    out
+}
+
+fn redact_bare_query_tokens(segment: &str) -> String {
+    if !segment.contains('=') {
+        return segment.to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut i = 0;
+    let bytes = segment.as_bytes();
+    while i < bytes.len() {
+        let ch = segment[i..].chars().next().unwrap_or('\0');
+        if is_query_boundary(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let token_start = i;
+        while i < bytes.len() {
+            let c = segment[i..].chars().next().unwrap_or('\0');
+            if is_query_boundary(c) {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let token = &segment[token_start..i];
+        if token.contains('=') {
+            out.push_str(&redact_query_string(token));
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn redact_text_secrets_untruncated(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("bearer ") || lower.contains("codeden_token_") {
+        return redacted_marker(text);
+    }
+    redact_embedded_queries(text)
+}
+
+pub fn redact_location_preview(raw: &str) -> String {
+    truncate_preview(&redact_text_secrets_untruncated(raw), 200)
 }
 
 pub fn redact_json_value(value: &Value) -> Value {
@@ -150,6 +213,7 @@ pub fn redact_json_value(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::String(s) => Value::String(redact_text_secrets_untruncated(s)),
         other => other.clone(),
     }
 }
@@ -166,17 +230,7 @@ pub fn format_json_preview(path: &str, value: &Value) -> String {
 }
 
 pub fn redact_sensitive_text(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || lower.contains("token=")
-        || lower.contains("ticket=")
-        || lower.contains("password=")
-        || lower.contains("secret=")
-        || lower.contains("codeden_token_")
-    {
-        return redacted_marker(text);
-    }
-    truncate_preview(text, 200)
+    truncate_preview(&redact_text_secrets_untruncated(text), 200)
 }
 
 pub fn format_bytes_preview(bytes: &[u8]) -> String {
@@ -196,7 +250,7 @@ pub fn redact_header_preview(name: &str, value: &str) -> String {
     if name == "location" {
         return redact_location_preview(value);
     }
-    truncate_preview(value, 200)
+    redact_sensitive_text(value)
 }
 
 #[cfg(test)]
@@ -217,19 +271,32 @@ mod tests {
     }
 
     #[test]
-    fn redacts_sensitive_json_fields_including_value_and_key() {
+    fn redacts_percent_encoded_secret_queries_in_plain_text_and_json_strings() {
+        let plain = "redirect to https://cb.example/hook?ok=1&%68ub.verify_token=WA_VERIFY&%61ccess_token=ACC_TOK&api_key=AK_1&authorization=AUTH_1";
+        let redacted_plain = redact_sensitive_text(plain);
+        for secret in ["WA_VERIFY", "ACC_TOK", "AK_1", "AUTH_1"] {
+            assert!(
+                !redacted_plain.contains(secret),
+                "leaked {secret} in {redacted_plain}"
+            );
+        }
+        assert!(redacted_plain.contains("ok=1"));
+
         let obj = json!({
+            "a_safe": "visible",
+            "message": "check /ws?%74icket=TKT_VAL&%70assword=PW_VAL",
             "apiKey": "ak_1",
             "token": "tok_1",
             "secret": "sec_1",
             "password": "pw_1",
             "ticket": "tkt_1",
             "value": "val_1",
-            "key": "k_1",
-            "safe": "visible"
+            "key": "k_1"
         });
         let preview = format_json_preview("$", &obj);
-        for secret in ["ak_1", "tok_1", "sec_1", "pw_1", "tkt_1", "val_1", "k_1"] {
+        for secret in [
+            "TKT_VAL", "PW_VAL", "ak_1", "tok_1", "sec_1", "pw_1", "tkt_1", "val_1", "k_1",
+        ] {
             assert!(!preview.contains(secret), "leaked {secret} in {preview}");
         }
         assert!(preview.contains("visible"));
