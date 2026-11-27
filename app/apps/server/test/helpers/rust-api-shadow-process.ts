@@ -25,7 +25,7 @@ export const VERIFIER_BIN = join(
   process.platform === "win32" ? "af-shadow-verifier.exe" : "af-shadow-verifier",
 );
 
-const STARTUP_TIMEOUT_MS = 20_000;
+const STARTUP_TIMEOUT_MS = 10_000;
 const STOP_TIMEOUT_MS = 3_000;
 const EXIT_WAIT_TIMEOUT_MS = 5_000;
 
@@ -149,6 +149,14 @@ async function spawnReadyProcess(opts: {
     });
   };
 
+  const handle: ServerProcessHandle = {
+    url: "",
+    port: 0,
+    stop,
+    waitForExit,
+  };
+  opts.handles.push(handle);
+
   const ready = await new Promise<ReadyLine>((resolveReady, rejectReady) => {
     let stdoutBuf = "";
     let stderrBuf = "";
@@ -210,13 +218,8 @@ async function spawnReadyProcess(opts: {
     child.once("exit", onExit);
   });
 
-  const handle: ServerProcessHandle = {
-    url: ready.url,
-    port: ready.port,
-    stop,
-    waitForExit,
-  };
-  opts.handles.push(handle);
+  handle.url = ready.url;
+  handle.port = ready.port;
   return handle;
 }
 
