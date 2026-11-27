@@ -16,6 +16,10 @@ const REDACTED_HEADERS: &[&str] = &[
     "set-cookie",
     "x-api-key",
     "proxy-authorization",
+    "x-channel-token",
+    "x-telegram-bot-api-secret-token",
+    "x-hub-signature-256",
+    "x-slack-signature",
 ];
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &["token", "ticket", "code", "password", "secret", "key"];
@@ -43,18 +47,27 @@ impl ShadowLogger {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
+        if let Ok(meta) = tokio::fs::symlink_metadata(path).await
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to open symlinked shadow log path",
+            ));
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         {
             options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(path).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o600);
-            tokio::fs::set_permissions(path, perms).await?;
+            file.set_permissions(perms).await?;
         }
         Ok(Self {
             file: Mutex::new(file),
@@ -91,7 +104,14 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
         } else {
             value.to_str().unwrap_or("").to_string()
         };
-        map.insert(lower, val);
+        map.entry(lower)
+            .and_modify(|existing: &mut String| {
+                if existing != "[REDACTED]" {
+                    existing.push_str(", ");
+                    existing.push_str(&val);
+                }
+            })
+            .or_insert(val);
     }
     map
 }

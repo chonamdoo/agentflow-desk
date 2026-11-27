@@ -69,7 +69,9 @@ async fn main() -> ExitCode {
         let _ = stdout.flush();
     }
 
-    if let Err(err) = serve_until_ctrl_c(listener, state).await {
+    let serve_result = serve_until_ctrl_c(listener, Arc::clone(&state)).await;
+    drop(state);
+    if let Err(err) = serve_result {
         eprintln!("af-desk-server: server error: {err}");
         return ExitCode::from(1);
     }

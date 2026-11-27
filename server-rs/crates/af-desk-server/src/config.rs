@@ -11,6 +11,9 @@ use thiserror::Error;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_VERSION: &str = "0.7.10";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
+pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
+pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
+pub const MIN_TOKEN_LEN: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,6 +64,7 @@ pub struct Config {
     pub shadow_log: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub resume_cmd: Option<String>,
+    pub lock_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -79,6 +83,15 @@ pub enum ConfigError {
     RefusedHostMode(String),
     #[error("boot-hold mode requires --headless-host")]
     BootHoldRequiresHeadless,
+    #[error("explicit --host-mode '{explicit}' conflicts with host mode file '{file_mode}'")]
+    HostModeConflict {
+        explicit: String,
+        file_mode: String,
+    },
+    #[error("token file '{0}' must not be a symlink")]
+    TokenFileSymlink(String),
+    #[error("token file '{0}' permissions must not grant group/other access (expected 0600)")]
+    TokenFilePermissions(String),
     #[error("failed to read token file '{path}': {source}")]
     TokenFileRead {
         path: String,
@@ -89,8 +102,8 @@ pub enum ConfigError {
         path: String,
         source: std::io::Error,
     },
-    #[error("token must not be empty")]
-    EmptyToken,
+    #[error("token must be at least {MIN_TOKEN_LEN} characters")]
+    TokenTooShort,
 }
 
 impl Config {
@@ -103,7 +116,6 @@ impl Config {
 
         let mut host = DEFAULT_HOST.to_string();
         let mut port: Option<u16> = None;
-        let mut token: Option<String> = None;
         let mut token_file: Option<PathBuf> = None;
         let mut version = DEFAULT_VERSION.to_string();
         let mut explicit_host_mode: Option<HostMode> = None;
@@ -114,6 +126,7 @@ impl Config {
         let mut shadow_log: Option<PathBuf> = None;
         let mut allowed_origins = Vec::new();
         let mut resume_cmd: Option<String> = None;
+        let mut lock_home: Option<PathBuf> = None;
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -125,7 +138,6 @@ impl Config {
                         .map_err(|_| ConfigError::InvalidPort(raw))?;
                     port = Some(parsed);
                 }
-                "--token" => token = Some(next_value(&mut iter, &arg)?),
                 "--token-file" => token_file = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--version" => version = next_value(&mut iter, &arg)?,
                 "--host-mode" => {
@@ -141,12 +153,13 @@ impl Config {
                 "--shadow-log" => shadow_log = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--allowed-origin" => allowed_origins.push(next_value(&mut iter, &arg)?),
                 "--resume-cmd" => resume_cmd = Some(next_value(&mut iter, &arg)?),
+                "--lock-home" => lock_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 other => return Err(ConfigError::UnknownArgument(other.to_string())),
             }
         }
 
         let port = port.ok_or(ConfigError::MissingRequired("--port"))?;
-        let token = resolve_token(token, token_file.as_deref())?;
+        let token = resolve_token(token_file.as_deref())?;
         let host_mode = resolve_startup_host_mode(
             headless_host,
             explicit_host_mode,
@@ -165,32 +178,63 @@ impl Config {
             shadow_log,
             allowed_origins,
             resume_cmd,
+            lock_home,
         })
     }
 }
 
-fn resolve_token(
-    cli_token: Option<String>,
-    token_file: Option<&Path>,
-) -> Result<String, ConfigError> {
-    let raw = if let Some(tok) = cli_token {
-        tok
-    } else if let Some(path) = token_file {
-        let contents = fs::read_to_string(path).map_err(|source| ConfigError::TokenFileRead {
-            path: path.display().to_string(),
-            source,
-        })?;
-        contents.trim().to_string()
+fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
+    let raw = if let Some(path) = token_file {
+        read_secure_token_file(path)?
     } else if let Ok(env_tok) = std::env::var(TOKEN_ENV_VAR) {
         env_tok.trim().to_string()
     } else {
-        return Err(ConfigError::MissingRequired("--token or --token-file"));
+        return Err(ConfigError::MissingRequired("--token-file or AFDESK_TOKEN"));
     };
 
-    if raw.is_empty() {
-        return Err(ConfigError::EmptyToken);
+    if raw.len() < MIN_TOKEN_LEN {
+        return Err(ConfigError::TokenTooShort);
     }
     Ok(raw)
+}
+
+fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|source| ConfigError::TokenFileRead {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(ConfigError::TokenFileSymlink(path.display().to_string()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (sym_meta.permissions().mode() & 0o077) != 0 {
+            return Err(ConfigError::TokenFilePermissions(
+                path.display().to_string(),
+            ));
+        }
+    }
+    let contents = fs::read_to_string(path).map_err(|source| ConfigError::TokenFileRead {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(contents.trim().to_string())
+}
+
+pub fn resolve_host_mode_file_path(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return path.to_path_buf();
+    }
+    if let Ok(env_val) = std::env::var(HOST_MODE_FILE_ENV_VAR) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from(DEFAULT_HOST_MODE_FILE)
 }
 
 pub fn resolve_startup_host_mode(
@@ -198,28 +242,44 @@ pub fn resolve_startup_host_mode(
     explicit_mode: Option<HostMode>,
     mode_file: Option<&Path>,
 ) -> Result<HostMode, ConfigError> {
-    let resolved = match (explicit_mode, mode_file, headless_host) {
-        (Some(mode), _, _) => mode,
-        (None, Some(path), true) => {
-            let contents = fs::read_to_string(path).map_err(|source| ConfigError::ModeFileRead {
-                path: path.display().to_string(),
-                source,
-            })?;
-            HostMode::from_str(contents.trim())?
+    if !headless_host {
+        if let Some(mode) = explicit_mode
+            && mode != HostMode::Normal
+        {
+            return Err(match mode {
+                HostMode::BootHold => ConfigError::BootHoldRequiresHeadless,
+                HostMode::Quarantine | HostMode::Adopting => {
+                    ConfigError::RefusedHostMode(mode.as_str().to_string())
+                }
+                HostMode::Normal => unreachable!(),
+            });
         }
-        (None, _, _) => HostMode::Normal,
-    };
+        return Ok(HostMode::Normal);
+    }
 
-    match resolved {
-        HostMode::Normal => Ok(HostMode::Normal),
-        HostMode::BootHold => {
-            if !headless_host {
-                return Err(ConfigError::BootHoldRequiresHeadless);
-            }
-            Ok(HostMode::BootHold)
+    let resolved_path = resolve_host_mode_file_path(mode_file);
+    let contents = fs::read_to_string(&resolved_path).map_err(|source| ConfigError::ModeFileRead {
+        path: resolved_path.display().to_string(),
+        source,
+    })?;
+    let file_mode = HostMode::from_str(contents.trim())?;
+
+    if let Some(explicit) = explicit_mode {
+        if matches!(explicit, HostMode::Quarantine | HostMode::Adopting) {
+            return Err(ConfigError::RefusedHostMode(explicit.as_str().to_string()));
         }
+        if explicit != file_mode {
+            return Err(ConfigError::HostModeConflict {
+                explicit: explicit.as_str().to_string(),
+                file_mode: file_mode.as_str().to_string(),
+            });
+        }
+    }
+
+    match file_mode {
+        HostMode::Normal | HostMode::BootHold => Ok(file_mode),
         HostMode::Quarantine | HostMode::Adopting => {
-            Err(ConfigError::RefusedHostMode(resolved.as_str().to_string()))
+            Err(ConfigError::RefusedHostMode(file_mode.as_str().to_string()))
         }
     }
 }

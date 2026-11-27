@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, TRANSFER_ENCODING};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -12,8 +14,12 @@ use crate::proxy::parse_connection_headers;
 use crate::routes_wave0::json_error;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 2000;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyFraming {
     Empty,
     ContentLength(usize),
@@ -29,9 +35,11 @@ pub struct ParsedHttp1Head {
 pub async fn read_http1_head(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    is_keepalive_reuse: bool,
 ) -> Result<Option<ParsedHttp1Head>, Response<Full<Bytes>>> {
+    let deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
     let (head_len, method_str, uri_str, minor_version, header_pairs) = loop {
-        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut headers = vec![httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(buf) {
             Ok(httparse::Status::Complete(len)) => {
@@ -67,15 +75,45 @@ pub async fn read_http1_head(
                         None,
                     ));
                 }
-                let mut chunk = [0u8; 4096];
-                let n = stream.read(&mut chunk).await.map_err(|_| {
-                    json_error(
-                        StatusCode::BAD_REQUEST,
-                        "bad_request",
-                        "Socket read failed",
+                let wait_duration = if is_keepalive_reuse && buf.is_empty() {
+                    KEEP_ALIVE_IDLE_TIMEOUT
+                } else {
+                    deadline.saturating_duration_since(tokio::time::Instant::now())
+                };
+                if wait_duration.is_zero() {
+                    if is_keepalive_reuse && buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(json_error(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "request_timeout",
+                        "Timed out waiting for HTTP headers",
                         None,
-                    )
-                })?;
+                    ));
+                }
+                let mut chunk = [0u8; 4096];
+                let n = match tokio::time::timeout(wait_duration, stream.read(&mut chunk)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => {
+                        return Err(json_error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "Socket read failed",
+                            None,
+                        ));
+                    }
+                    Err(_) => {
+                        if is_keepalive_reuse && buf.is_empty() {
+                            return Ok(None);
+                        }
+                        return Err(json_error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "request_timeout",
+                            "Timed out waiting for HTTP headers",
+                            None,
+                        ));
+                    }
+                };
                 if n == 0 {
                     if buf.is_empty() {
                         return Ok(None);
@@ -171,6 +209,7 @@ pub async fn read_http1_head(
 }
 
 fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Response<Full<Bytes>>>> {
+    let has_te = headers.get_all(TRANSFER_ENCODING).iter().next().is_some();
     let mut te_tokens: Vec<String> = Vec::new();
     for val in headers.get_all(TRANSFER_ENCODING) {
         let raw = val.to_str().map_err(|_| {
@@ -199,7 +238,16 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 None,
             ))
         })?;
-        let parsed = raw.trim().parse::<usize>().map_err(|_| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid Content-Length",
+                None,
+            )));
+        }
+        let parsed = trimmed.parse::<usize>().map_err(|_| {
             Box::new(json_error(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
@@ -220,12 +268,12 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
         content_length = Some(parsed);
     }
 
-    if !te_tokens.is_empty() {
-        if content_length.is_some() {
+    if has_te {
+        if te_tokens.is_empty() || content_length.is_some() {
             return Err(Box::new(json_error(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
-                "Conflicting Transfer-Encoding and Content-Length headers",
+                "Invalid or conflicting Transfer-Encoding header",
                 None,
             )));
         }
@@ -270,7 +318,54 @@ fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
     }
 }
 
+fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(EXPECT)
+        .iter()
+        .any(|val| val.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue")))
+}
+
 pub async fn read_http1_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    parts: &Parts,
+    framing: BodyFraming,
+    max_body_bytes: usize,
+    csp_host: Option<&str>,
+) -> Result<Bytes, Response<Full<Bytes>>> {
+    if let BodyFraming::ContentLength(len) = framing
+        && len > max_body_bytes
+    {
+        return Err(payload_too_large(max_body_bytes, csp_host));
+    }
+
+    if framing != BodyFraming::Empty
+        && parts.version == Version::HTTP_11
+        && has_expect_100_continue(&parts.headers)
+        && buf.is_empty()
+    {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+        let _ = stream.flush().await;
+    }
+
+    let deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
+    match tokio::time::timeout_at(
+        deadline,
+        read_body_inner(stream, buf, framing, max_body_bytes, csp_host),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(json_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+            "Timed out reading request body",
+            csp_host,
+        )),
+    }
+}
+
+async fn read_body_inner(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     framing: BodyFraming,
@@ -280,9 +375,6 @@ pub async fn read_http1_body(
     match framing {
         BodyFraming::Empty => Ok(Bytes::new()),
         BodyFraming::ContentLength(len) => {
-            if len > max_body_bytes {
-                return Err(payload_too_large(max_body_bytes, csp_host));
-            }
             while buf.len() < len {
                 let mut chunk = [0u8; 4096];
                 let n = stream.read(&mut chunk).await.map_err(|_| {
@@ -464,7 +556,7 @@ fn payload_too_large(max_size: usize, csp_host: Option<&str>) -> Response<Full<B
 pub async fn finish_early_response(stream: &mut TcpStream) {
     let _ = stream.shutdown().await;
     let mut drain = [0u8; 4096];
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
         let mut total = 0usize;
         while total < 2 * 1024 * 1024 {
             match stream.read(&mut drain).await {
@@ -476,39 +568,46 @@ pub async fn finish_early_response(stream: &mut TcpStream) {
     .await;
 }
 
+fn is_bodyless_response(status: StatusCode, is_head: bool) -> bool {
+    is_head
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+}
+
 pub async fn write_buffered_response(
     stream: &mut TcpStream,
     response: Response<Full<Bytes>>,
     is_head: bool,
     keep_alive: bool,
+    _req_version: Version,
 ) -> std::io::Result<()> {
     let (parts, body) = response.into_parts();
     let body_bytes = body.into_inner().unwrap_or_default();
+    let bodyless = is_bodyless_response(parts.status, is_head);
     let reason = parts.status.canonical_reason().unwrap_or("");
-    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16());
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16()).into_bytes();
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
             continue;
         }
-        if let Ok(val_str) = value.to_str() {
-            head.push_str(name.as_str());
-            head.push_str(": ");
-            head.push_str(val_str);
-            head.push_str("\r\n");
-        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
     }
-    if !is_head {
-        head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
+    if !bodyless {
+        head.extend_from_slice(format!("content-length: {}\r\n", body_bytes.len()).as_bytes());
     }
-    head.push_str(if keep_alive {
-        "connection: keep-alive\r\n\r\n"
+    head.extend_from_slice(if keep_alive {
+        b"connection: keep-alive\r\n\r\n"
     } else {
-        "connection: close\r\n\r\n"
+        b"connection: close\r\n\r\n"
     });
 
-    stream.write_all(head.as_bytes()).await?;
-    if !is_head && !body_bytes.is_empty() {
+    stream.write_all(&head).await?;
+    if !bodyless && !body_bytes.is_empty() {
         stream.write_all(&body_bytes).await?;
     }
     stream.flush().await
@@ -519,6 +618,7 @@ pub async fn write_streamed_response(
     response: Response<Incoming>,
     is_head: bool,
     keep_alive: bool,
+    req_version: Version,
 ) -> std::io::Result<bool> {
     let (parts, mut body) = response.into_parts();
     let hop_headers = parse_connection_headers(&parts.headers);
@@ -528,9 +628,13 @@ pub async fn write_streamed_response(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let use_chunked = !is_head && upstream_cl.is_none();
+    let bodyless = is_bodyless_response(parts.status, is_head);
+    let use_chunked = !bodyless && upstream_cl.is_none() && req_version == Version::HTTP_11;
+    let raw_unframed = !bodyless && upstream_cl.is_none() && req_version == Version::HTTP_10;
+    let out_keep_alive = keep_alive && !raw_unframed;
+
     let reason = parts.status.canonical_reason().unwrap_or("");
-    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16());
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16()).into_bytes();
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "content-length"
@@ -539,36 +643,39 @@ pub async fn write_streamed_response(
             || hop_headers.contains(&lower)
             || matches!(
                 lower.as_str(),
-                "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "upgrade"
+                "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
             )
         {
             continue;
         }
-        if let Ok(val_str) = value.to_str() {
-            head.push_str(name.as_str());
-            head.push_str(": ");
-            head.push_str(val_str);
-            head.push_str("\r\n");
-        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
     }
 
     if let Some(cl) = upstream_cl {
-        head.push_str(&format!("content-length: {cl}\r\n"));
+        head.extend_from_slice(format!("content-length: {cl}\r\n").as_bytes());
     } else if use_chunked {
-        head.push_str("transfer-encoding: chunked\r\n");
+        head.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
 
-    head.push_str(if keep_alive {
-        "connection: keep-alive\r\n\r\n"
+    head.extend_from_slice(if out_keep_alive {
+        b"connection: keep-alive\r\n\r\n"
     } else {
-        "connection: close\r\n\r\n"
+        b"connection: close\r\n\r\n"
     });
 
-    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&head).await?;
     stream.flush().await?;
 
-    if is_head {
-        return Ok(keep_alive);
+    if bodyless {
+        return Ok(out_keep_alive);
     }
 
     while let Some(frame_res) = body.frame().await {
@@ -595,5 +702,5 @@ pub async fn write_streamed_response(
         stream.flush().await?;
     }
 
-    Ok(keep_alive)
+    Ok(out_keep_alive)
 }

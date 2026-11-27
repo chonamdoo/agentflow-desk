@@ -1,9 +1,10 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -14,6 +15,8 @@ use serde::Serialize;
 
 use crate::auth::with_csp_header;
 use crate::config::HostMode;
+
+const RESUME_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,20 +74,49 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
     Arc::new(move || {
         let cmd = cmd.clone();
         Box::pin(async move {
-            let output = tokio::process::Command::new("/bin/sh")
+            let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &cmd])
-                .output()
-                .await
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
                 .map_err(|err| ResumeError {
                     status: StatusCode::BAD_GATEWAY,
                     code: "host_resume_failed".to_string(),
                     message: format!("Failed to invoke host resume helper: {err}"),
                 })?;
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let mut stderr_pipe = child.stderr.take();
+            let status = match tokio::time::timeout(RESUME_HELPER_TIMEOUT, child.wait()).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(err)) => {
+                    return Err(ResumeError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "host_resume_failed".to_string(),
+                        message: format!("Failed to invoke host resume helper: {err}"),
+                    });
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(ResumeError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "host_resume_failed".to_string(),
+                        message: "Failed to invoke host resume helper: timed out after 15000ms"
+                            .to_string(),
+                    });
+                }
+            };
+
+            if !status.success() {
+                let mut err_bytes = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    use tokio::io::AsyncReadExt;
+                    let _ = pipe.read_to_end(&mut err_bytes).await;
+                }
+                let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
                 let detail = if stderr.is_empty() {
-                    format!("exit status {}", output.status)
+                    format!("exit status {status}")
                 } else {
                     stderr
                 };
@@ -121,7 +153,7 @@ impl HostRuntimeState {
         self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
     }
 
-    pub fn try_begin_resume(&self) -> Result<(), HostMode> {
+    pub fn try_begin_resume(&self) -> Result<ResumeGuard<'_>, HostMode> {
         let mode = self.current_mode();
         if mode != HostMode::BootHold {
             return Err(mode);
@@ -138,18 +170,33 @@ impl HostRuntimeState {
             self.resuming.store(false, Ordering::SeqCst);
             return Err(recheck);
         }
-        Ok(())
+        Ok(ResumeGuard {
+            state: self,
+            settled: false,
+        })
     }
+}
 
-    pub fn complete_resume(&self, new_mode: HostMode) {
-        if let Ok(mut guard) = self.mode.write() {
+pub struct ResumeGuard<'a> {
+    state: &'a HostRuntimeState,
+    settled: bool,
+}
+
+impl ResumeGuard<'_> {
+    pub fn complete(mut self, new_mode: HostMode) {
+        if let Ok(mut guard) = self.state.mode.write() {
             *guard = new_mode;
         }
-        self.resuming.store(false, Ordering::SeqCst);
+        self.state.resuming.store(false, Ordering::SeqCst);
+        self.settled = true;
     }
+}
 
-    pub fn abort_resume(&self) {
-        self.resuming.store(false, Ordering::SeqCst);
+impl Drop for ResumeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.state.resuming.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -161,6 +208,7 @@ pub struct Wave0Context<'a> {
     pub headless_host: bool,
     pub resume_handler: Option<&'a ResumeHandler>,
     pub csp_host: Option<&'a str>,
+    pub proxy_only: bool,
 }
 
 pub async fn try_handle_wave0(
@@ -168,6 +216,10 @@ pub async fn try_handle_wave0(
     path: &str,
     ctx: &Wave0Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    if ctx.proxy_only {
+        return None;
+    }
+
     if (*method == Method::GET || *method == Method::HEAD) && path == "/api/health" {
         let body = HealthResponse {
             ok: true,
@@ -191,19 +243,21 @@ pub async fn try_handle_wave0(
         return Some(json_response(StatusCode::OK, &body, ctx.csp_host));
     }
 
-    if method == Method::POST && path == "/api/host/resume" {
-        if let Err(mode) = ctx.host_state.try_begin_resume() {
-            let message = format!("Host cannot resume from mode \"{}\"", mode.as_str());
-            return Some(json_error(
-                StatusCode::CONFLICT,
-                "host_resume_forbidden",
-                &message,
-                ctx.csp_host,
-            ));
-        }
+    if *method == Method::POST && path == "/api/host/resume" {
+        let guard = match ctx.host_state.try_begin_resume() {
+            Ok(guard) => guard,
+            Err(mode) => {
+                let message = format!("Host cannot resume from mode \"{}\"", mode.as_str());
+                return Some(json_error(
+                    StatusCode::CONFLICT,
+                    "host_resume_forbidden",
+                    &message,
+                    ctx.csp_host,
+                ));
+            }
+        };
 
         let Some(handler) = ctx.resume_handler else {
-            ctx.host_state.abort_resume();
             return Some(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "host_resume_unavailable",
@@ -214,13 +268,10 @@ pub async fn try_handle_wave0(
 
         return match handler().await {
             Ok(resumed) => {
-                ctx.host_state.complete_resume(resumed.mode);
+                guard.complete(resumed.mode);
                 Some(json_response(StatusCode::OK, &resumed, ctx.csp_host))
             }
-            Err(err) => {
-                ctx.host_state.abort_resume();
-                Some(json_error(err.status, &err.code, &err.message, ctx.csp_host))
-            }
+            Err(err) => Some(json_error(err.status, &err.code, &err.message, ctx.csp_host)),
         };
     }
 
