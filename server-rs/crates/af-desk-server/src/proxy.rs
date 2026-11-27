@@ -311,11 +311,14 @@ pub async fn forward_request_with_cancel<F: Future<Output = ()>>(
             outbound = outbound.header(ORIGIN, rewritten);
             continue;
         }
-        if lower == "cookie"
-            && let Ok(cookie_str) = value.to_str()
-        {
-            let translated = translate_cookie_header(cookie_str, opts.rust_port, upstream.port);
-            outbound = outbound.header(COOKIE, translated);
+        if lower == "cookie" {
+            let translated =
+                translate_cookie_header_bytes(value.as_bytes(), opts.rust_port, upstream.port);
+            if !translated.is_empty()
+                && let Ok(hdr_val) = HeaderValue::from_bytes(&translated)
+            {
+                outbound = outbound.header(COOKIE, hdr_val);
+            }
             continue;
         }
         outbound = outbound.header(name, value);
@@ -488,42 +491,50 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
         };
 
     let rewritten_ws_host = rewrite_host_for_upstream(ws_host, opts.rust_port, upstream.port);
-    let mut req_head = format!(
+    let mut outbound_buf = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
         target_uri,
         rewritten_ws_host
-    );
+    )
+    .into_bytes();
     let mut omit_port_80 = false;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host" || lower == "content-length" || lower == "transfer-encoding" {
             continue;
         }
-        let Ok(val_str) = value.to_str() else {
+        if lower == "cookie" {
+            let translated =
+                translate_cookie_header_bytes(value.as_bytes(), opts.rust_port, upstream.port);
+            if !translated.is_empty() {
+                outbound_buf.extend_from_slice(name.as_str().as_bytes());
+                outbound_buf.extend_from_slice(b": ");
+                outbound_buf.extend_from_slice(&translated);
+                outbound_buf.extend_from_slice(b"\r\n");
+            }
             continue;
-        };
-        let mapped = if lower == "origin" {
+        }
+        let mapped = if lower == "origin"
+            && let Ok(val_str) = value.to_str()
+        {
             if opts.rust_port == 80 && is_bare_http_loopback_origin(val_str) {
                 omit_port_80 = true;
             }
-            rewrite_origin_for_upstream(val_str, opts.rust_port, upstream.port)
-        } else if lower == "cookie" {
-            translate_cookie_header(val_str, opts.rust_port, upstream.port)
+            rewrite_origin_for_upstream(val_str, opts.rust_port, upstream.port).into_bytes()
         } else {
-            val_str.to_string()
+            value.as_bytes().to_vec()
         };
-        req_head.push_str(name.as_str());
-        req_head.push_str(": ");
-        req_head.push_str(&mapped);
-        req_head.push_str("\r\n");
+        outbound_buf.extend_from_slice(name.as_str().as_bytes());
+        outbound_buf.extend_from_slice(b": ");
+        outbound_buf.extend_from_slice(&mapped);
+        outbound_buf.extend_from_slice(b"\r\n");
     }
     if !body_bytes.is_empty() {
-        req_head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
+        outbound_buf
+            .extend_from_slice(format!("content-length: {}\r\n", body_bytes.len()).as_bytes());
     }
-    req_head.push_str("\r\n");
-
-    let mut outbound_buf = req_head.into_bytes();
+    outbound_buf.extend_from_slice(b"\r\n");
     if !body_bytes.is_empty() {
         outbound_buf.extend_from_slice(body_bytes);
     }
@@ -865,28 +876,62 @@ pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -
 
 const PORT_SCOPED_COOKIE_PREFIXES: &[&str] = &["codeden_token_", "codeden_session_"];
 
-pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> String {
-    raw.split(';')
-        .filter_map(|part| {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some((name, val)) = trimmed.split_once('=') {
-                let key = name.trim();
-                for prefix in PORT_SCOPED_COOKIE_PREFIXES {
-                    if from_port != to_port && key == format!("{prefix}{to_port}") {
-                        return None;
-                    }
-                    if key == format!("{prefix}{from_port}") {
-                        return Some(format!("{prefix}{to_port}={}", val.trim()));
-                    }
+fn trim_ascii_cookie_ws(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+pub fn translate_cookie_header_bytes(raw: &[u8], from_port: u16, to_port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut first = true;
+    for part in raw.split(|&b| b == b';') {
+        let trimmed = trim_ascii_cookie_ws(part);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut translated: Option<Vec<u8>> = None;
+        if let Some(eq_idx) = trimmed.iter().position(|&b| b == b'=') {
+            let key = trim_ascii_cookie_ws(&trimmed[..eq_idx]);
+            let val = trim_ascii_cookie_ws(&trimmed[eq_idx + 1..]);
+            let mut drop_entry = false;
+            for prefix in PORT_SCOPED_COOKIE_PREFIXES {
+                if from_port != to_port && key == format!("{prefix}{to_port}").as_bytes() {
+                    drop_entry = true;
+                    break;
+                }
+                if key == format!("{prefix}{from_port}").as_bytes() {
+                    let mut entry = format!("{prefix}{to_port}=").into_bytes();
+                    entry.extend_from_slice(val);
+                    translated = Some(entry);
+                    break;
                 }
             }
-            Some(trimmed.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+            if drop_entry {
+                continue;
+            }
+        }
+        if !first {
+            out.extend_from_slice(b"; ");
+        }
+        first = false;
+        match translated {
+            Some(entry) => out.extend_from_slice(&entry),
+            None => out.extend_from_slice(trimmed),
+        }
+    }
+    out
+}
+
+pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> String {
+    let bytes = translate_cookie_header_bytes(raw.as_bytes(), from_port, to_port);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn is_exact_auth_set_cookie(raw: &[u8], rust_port: u16, upstream_port: u16) -> bool {

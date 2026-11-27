@@ -37,7 +37,7 @@ use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_res
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
 use af_desk_server::proxy::{
     UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
-    rewrite_host_for_upstream, translate_cookie_header,
+    rewrite_host_for_upstream, translate_cookie_header, translate_cookie_header_bytes,
 };
 #[cfg(unix)]
 use af_desk_server::routes_wave0::command_resume_handler_with_budgets;
@@ -382,6 +382,46 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         .parse()
         .expect("parse base remote image");
     assert_eq!(redact_uri_path(&grant_base), "/api/remote-image");
+
+    let mut hdr_grant = HeaderMap::new();
+    hdr_grant.insert(
+        REFERER,
+        HeaderValue::from_static("http://127.0.0.1:4317/api/remote-image/grant-hdr-777?a=1"),
+    );
+    hdr_grant.insert(
+        LOCATION,
+        HeaderValue::from_static("/api/remote-image/grant-hdr-777"),
+    );
+    let redacted_grant_hdrs = redact_headers(&hdr_grant);
+    let ref_val = redacted_grant_hdrs.get("referer").expect("referer");
+    assert!(
+        !ref_val.contains("grant-hdr-777"),
+        "leaked in referer: {ref_val}"
+    );
+    assert!(
+        ref_val.starts_with("http://127.0.0.1:4317/api/remote-image/[REDACTED sha256:")
+            && ref_val.ends_with("?a=1"),
+        "unexpected referer redaction: {ref_val}"
+    );
+    let loc_val = redacted_grant_hdrs.get("location").expect("location");
+    assert!(
+        !loc_val.contains("grant-hdr-777"),
+        "leaked in location: {loc_val}"
+    );
+    assert!(
+        loc_val.starts_with("/api/remote-image/[REDACTED sha256:"),
+        "unexpected location redaction: {loc_val}"
+    );
+
+    let mut hdr_tab_bearer = HeaderMap::new();
+    hdr_tab_bearer.insert(
+        REFERER,
+        HeaderValue::from_static("http://127.0.0.1:4317/cb?x=Bearer%09TAB_TOK"),
+    );
+    let redacted_tab_hdrs = redact_headers(&hdr_tab_bearer);
+    let tab_ref = redacted_tab_hdrs.get("referer").expect("tab referer");
+    assert!(!tab_ref.contains("TAB_TOK"), "leaked TAB_TOK in {tab_ref}");
+    assert_eq!(tab_ref, "[REDACTED]");
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -1119,9 +1159,19 @@ fn config_startup_guards_and_token_file() {
         translate_cookie_header("codeden_token_4317=SAME; theme=light", 4317, 4317),
         "codeden_token_4317=SAME; theme=light"
     );
+    assert_eq!(
+        translate_cookie_header_bytes(
+            b"note=\xff; codeden_token_4317=STALE; codeden_token_4200=VALID",
+            4200,
+            4317
+        ),
+        b"note=\xff; codeden_token_4317=VALID"
+    );
 
     assert_eq!(parse_env_bool_flag("1"), Some(true));
     assert_eq!(parse_env_bool_flag(" TRUE "), Some(true));
+    assert_eq!(parse_env_bool_flag("\u{feff}1"), Some(true));
+    assert_eq!(parse_env_bool_flag("\u{feff}false\u{feff}"), Some(false));
     assert_eq!(parse_env_bool_flag("0"), Some(false));
     assert_eq!(parse_env_bool_flag(" false "), Some(false));
     assert_eq!(parse_env_bool_flag("yes"), None);

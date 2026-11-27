@@ -829,7 +829,7 @@ fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
 }
 
 pub fn parse_env_bool_flag(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
         Some(true)
     } else if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {

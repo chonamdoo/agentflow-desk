@@ -111,15 +111,27 @@ impl ShadowLogger {
     }
 }
 
+fn contains_bearer_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for idx in 0..bytes.len() {
+        if bytes.len() - idx > 6
+            && bytes[idx..idx + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[idx + 6], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_bearer_or_cookie_token(raw: &str) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(raw);
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         let lower = cur.to_ascii_lowercase();
-        let plus_lower = cur.replace('+', " ").to_ascii_lowercase();
-        if lower.contains("bearer ")
-            || plus_lower.contains("bearer ")
+        let plus_space = cur.replace('+', " ");
+        if contains_bearer_scheme(&cur)
+            || contains_bearer_scheme(&plus_space)
             || lower.contains("codeden_token_")
-            || plus_lower.contains("codeden_token_")
         {
             return true;
         }
@@ -145,6 +157,30 @@ fn redact_url_query_or_frag(segment: &str) -> String {
     redact_query_string_with_depth(segment, 0)
 }
 
+fn redact_url_path_portion(base: &str) -> String {
+    if let Some(after) = base.strip_prefix("//") {
+        if let Some(slash_idx) = after.find('/') {
+            let prefix = &base[..2 + slash_idx];
+            let path_part = &after[slash_idx..];
+            return format!("{prefix}{}", redact_path_segments(path_part));
+        }
+        return base.to_string();
+    }
+    if !base.starts_with('/')
+        && let Some(scheme_idx) = base.find("://")
+        && !base[..scheme_idx].contains(['/', '?', '#'])
+    {
+        let after_scheme = &base[scheme_idx + 3..];
+        if let Some(slash_idx) = after_scheme.find('/') {
+            let prefix = &base[..scheme_idx + 3 + slash_idx];
+            let path_part = &after_scheme[slash_idx..];
+            return format!("{prefix}{}", redact_path_segments(path_part));
+        }
+        return base.to_string();
+    }
+    redact_path_segments(base)
+}
+
 fn redact_url_value(raw: &str) -> String {
     if contains_bearer_or_cookie_token(raw) {
         return "[REDACTED]".to_string();
@@ -154,9 +190,13 @@ fn redact_url_value(raw: &str) -> String {
         None => (raw, None),
     };
     let redacted_head = if let Some((base, q)) = before_hash.split_once('?') {
-        format!("{base}?{}", redact_query_string_with_depth(q, 0))
+        format!(
+            "{}?{}",
+            redact_url_path_portion(base),
+            redact_query_string_with_depth(q, 0)
+        )
     } else {
-        before_hash.to_string()
+        redact_url_path_portion(before_hash)
     };
     match opt_frag {
         Some(frag) => format!("{redacted_head}#{}", redact_url_query_or_frag(frag)),
