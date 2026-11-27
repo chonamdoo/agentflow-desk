@@ -741,7 +741,7 @@ fn format_ws_response_head(
             out.extend_from_slice(b"\r\n");
             continue;
         }
-        if code != 101 && name.eq_ignore_ascii_case("access-control-allow-origin") {
+        if name.eq_ignore_ascii_case("access-control-allow-origin") {
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
             if let Ok(existing) = std::str::from_utf8(val) {

@@ -3965,6 +3965,14 @@ async fn proxy_restores_access_control_allow_origin_across_http_and_ws() {
                                 let _ = stream.flush().await;
                                 return;
                             }
+                            "/ws?cors_101=1" => {
+                                let resp = format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAccess-Control-Allow-Origin: http://LOCALHOST:{upstream_port}\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                return;
+                            }
                             _ => (
                                 "403 Forbidden",
                                 format!("http://10.0.2.2:{upstream_port}"),
@@ -4085,6 +4093,27 @@ async fn proxy_restores_access_control_allow_origin_across_http_and_ws() {
             .to_ascii_lowercase()
             .contains(&format!("access-control-allow-origin: http://10.0.2.2:{port}")),
         "expected restored WS ACAO in: {ws_text}"
+    );
+
+    let mut ws_101 = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws 101");
+    let ws_101_req = format!(
+        "GET /ws?cors_101=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    ws_101.write_all(ws_101_req.as_bytes()).await.expect("write ws 101");
+    ws_101.flush().await.expect("flush ws 101");
+    let mut ws_101_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_101.read_to_end(&mut ws_101_buf)).await;
+    let ws_101_text = String::from_utf8_lossy(&ws_101_buf);
+    assert!(ws_101_text.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected WS 101: {ws_101_text}");
+    assert!(
+        ws_101_text
+            .to_ascii_lowercase()
+            .contains(&format!("access-control-allow-origin: http://localhost:{port}")),
+        "expected restored WS 101 ACAO in: {ws_101_text}"
+    );
+    assert!(
+        ws_101_text.contains(&format!("http://LOCALHOST:{port}")),
+        "expected case-preserved WS 101 ACAO in: {ws_101_text}"
     );
 
     server.shutdown().await;
@@ -5017,4 +5046,131 @@ fn port_80_bare_origin_allowlist_and_acao_fidelity() {
         rewrite_acao_for_client("https://example.test", 4317, 80, true),
         "https://example.test"
     );
+}
+
+#[tokio::test]
+async fn ws_101_port_80_acao_and_rejected_ws_upgrade_empty_body() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ws 101 port 80 upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAccess-Control-Allow-Origin: http://localhost:{upstream_port}\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let target = UpstreamTarget::parse(&format!("http://127.0.0.1:{upstream_port}"))
+        .expect("parse ws upstream");
+
+    for (send_bare_origin, expected_acao) in [
+        (true, "access-control-allow-origin: http://localhost\r\n"),
+        (false, "access-control-allow-origin: http://localhost:80\r\n"),
+    ] {
+        let mut req_builder = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(HOST, "localhost")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket");
+        if send_bare_origin {
+            req_builder = req_builder.header(ORIGIN, "http://localhost");
+        }
+        let req = req_builder.body(()).expect("build ws parts");
+        let (parts, ()) = req.into_parts();
+        let (mut client_side, server_side) = tokio::io::duplex(4096);
+        let fwd_task = tokio::spawn({
+            let target = target.clone();
+            async move {
+                forward_websocket_upgrade(
+                    &target,
+                    &parts,
+                    server_side,
+                    &[],
+                    &[],
+                    WsUpgradeOpts {
+                        rust_port: 80,
+                        csp_host: Some("localhost"),
+                        strip_token: false,
+                        rust_set_cookie: None,
+                    },
+                )
+                .await;
+            }
+        });
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), client_side.read(&mut chunk))
+                .await
+                .expect("ws 101 read timeout")
+                .expect("ws 101 read err");
+            assert!(n > 0);
+            out.extend_from_slice(&chunk[..n]);
+            if out.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        drop(client_side);
+        let _ = tokio::time::timeout(Duration::from_secs(2), fwd_task).await;
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(out_text.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected 101: {out_text}");
+        assert!(
+            out_text.to_ascii_lowercase().contains(expected_acao),
+            "expected `{expected_acao}` in:\n{out_text}"
+        );
+    }
+
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn ws reject server");
+    let port = server.port();
+    let raw_unauth_ws = send_raw_http(
+        port,
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (head_part, body_part) = raw_unauth_ws
+        .split_once("\r\n\r\n")
+        .expect("CRLF terminator in 401 WS response");
+    assert!(head_part.starts_with("HTTP/1.1 401"), "unexpected status: {head_part}");
+    let head_lower = head_part.to_ascii_lowercase();
+    assert!(head_lower.contains("content-length: 0\r\n") || head_lower.ends_with("content-length: 0"));
+    assert!(head_lower.contains("connection: close"));
+    assert!(head_lower.contains("content-type: application/json"));
+    assert!(body_part.is_empty(), "expected empty body on rejected WS upgrade, got: {body_part:?}");
+
+    server.shutdown().await;
 }

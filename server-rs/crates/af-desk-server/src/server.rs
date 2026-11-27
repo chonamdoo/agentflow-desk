@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{HOST, SET_COOKIE};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
+use http_body_util::Full;
 use hyper::Response;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -340,6 +341,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;
         let skip_csp = has_upgrade_header(&head.parts);
+        let is_ws_upgrade = is_websocket_upgrade(&head.parts.headers);
 
         let auth_parts = match authorize_request(
             &head.parts,
@@ -370,6 +372,11 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 proxy_only: true,
             },
             AuthDecision::Respond(resp) => {
+                let resp = if is_ws_upgrade {
+                    resp.map(|_| Full::new(Bytes::new()))
+                } else {
+                    resp
+                };
                 let _ = write_buffered_response(&mut stream, resp, is_head, false, req_version)
                     .await;
                 finish_early_response(&mut stream).await;
@@ -395,6 +402,11 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         {
             Ok(bytes) => bytes,
             Err(err_resp) => {
+                let err_resp = if is_ws_upgrade {
+                    err_resp.map(|_| Full::new(Bytes::new()))
+                } else {
+                    err_resp
+                };
                 let _ = write_buffered_response(&mut stream, err_resp, is_head, false, req_version)
                     .await;
                 finish_early_response(&mut stream).await;
@@ -402,7 +414,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         };
 
-        if is_websocket_upgrade(&head.parts.headers) {
+        if is_ws_upgrade {
             if !auth_parts.proxy_only
                 && let Some(logger) = &state.shadow_logger
             {
