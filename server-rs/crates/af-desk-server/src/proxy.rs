@@ -168,13 +168,18 @@ impl UpstreamTarget {
         req_uri: &Uri,
         strip_token: bool,
     ) -> Result<Uri, http::uri::InvalidUri> {
-        let pq = if strip_token {
+        let raw_pq = if strip_token {
             strip_query_param(req_uri.path(), req_uri.query(), "token")
         } else {
             req_uri
                 .path_and_query()
                 .map_or("/", |value| value.as_str())
                 .to_string()
+        };
+        let pq = if raw_pq.starts_with('/') {
+            raw_pq
+        } else {
+            format!("/{raw_pq}")
         };
         let joined = if self.base_path.is_empty() {
             pq

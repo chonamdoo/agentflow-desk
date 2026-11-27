@@ -6929,3 +6929,182 @@ async fn round49_shadow_pass_b_options_star_and_pipelined_chunked_get() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn round50_shadow_subseg_options_star_abs_url_expect_and_many_trailers() {
+    for raw_path in [
+        "/api/remote-image/./grant-a/remote-image%5Cgrant-b",
+        "/api/remote-image/g1/remote-image%5Csecret",
+    ] {
+        let uri: http::Uri = raw_path.parse().expect("parse subseg grant uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(
+            !redacted.contains("grant-a")
+                && !redacted.contains("grant-b")
+                && !redacted.contains("g1")
+                && !redacted.contains("secret"),
+            "leaked grant in {raw_path} -> {redacted}"
+        );
+    }
+    let grant_real: http::Uri = "/api/remote-image/foo%5Cbar/../grant-real"
+        .parse()
+        .expect("parse grant-real");
+    let grant_real_redacted = redact_uri_path(&grant_real);
+    assert!(
+        !grant_real_redacted.contains("grant-real")
+            && grant_real_redacted.contains("[REDACTED sha256:"),
+        "expected grant-real redacted, got: {grant_real_redacted}"
+    );
+
+    let (upstream_addr, up_rx_handle) = {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind round50 mock upstream");
+        let addr = listener.local_addr().expect("upstream addr");
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = rx => {},
+                accept_res = listener.accept() => {
+                    if let Ok((mut conn, _)) = accept_res {
+                        let mut buf = Vec::new();
+                        let mut h_srx = tokio::sync::watch::channel(false).1;
+                        if let Ok(Some(head)) = read_http1_head(&mut conn, &mut buf, false, &mut h_srx).await {
+                            let pq = head.parts.uri.path_and_query().map_or("", |v| v.as_str()).to_string();
+                            let body = format!("{{\"pq\":\"{pq}\"}}");
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap();
+                            let _ = write_buffered_response(
+                                &mut conn,
+                                resp,
+                                false,
+                                false,
+                                http::Version::HTTP_11,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+        (addr, (tx, handle))
+    };
+
+    let mut proxy_cfg = test_config(0, HostMode::Normal);
+    proxy_cfg.legacy_upstream = Some(format!("http://{upstream_addr}"));
+    let proxy_srv = spawn_server(proxy_cfg, None)
+        .await
+        .expect("spawn proxy server");
+    let proxy_port = proxy_srv.port();
+
+    let proxied_triple_q = send_raw_http(
+        proxy_port,
+        format!(
+            "GET http:///localhost?q=z HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (ptq_head, ptq_body) = proxied_triple_q
+        .split_once("\r\n\r\n")
+        .expect("ptq head+body");
+    assert!(
+        ptq_head.starts_with("HTTP/1.1 200"),
+        "expected 200 on GET http:///localhost?q=z, got: {ptq_head}"
+    );
+    let ptq_json: Value = serde_json::from_str(ptq_body).expect("parse ptq body");
+    assert_eq!(ptq_json["pq"], "/?q=z");
+
+    let (up_tx, up_task) = up_rx_handle;
+    let _ = up_tx.send(());
+    let _ = up_task.await;
+    proxy_srv.shutdown().await;
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn round50 normal server");
+    let port = server.port();
+
+    for req_bytes in [
+        b"OPTIONS * HTTP/1.1\r\nHost: [::1]:4318\r\n\r\n".as_slice(),
+        b"OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1:65000\r\n\r\n".as_slice(),
+        b"GET HTTP://localhost/api/health HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+        b"GET ftp://x/api/health HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+    ] {
+        let raw = send_raw_http(port, req_bytes).await;
+        let (h, b) = raw.split_once("\r\n\r\n").expect("head+body");
+        assert!(
+            h.starts_with("HTTP/1.1 400"),
+            "expected empty 400 for {}, got: {h}",
+            String::from_utf8_lossy(req_bytes)
+        );
+        assert!(b.is_empty(), "expected empty body: {b:?}");
+    }
+
+    let enc_host_ok = send_raw_http(
+        port,
+        b"GET http:///local%68ost/api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert!(
+        enc_host_ok.starts_with("HTTP/1.1 200"),
+        "expected 200 on GET http:///local%68ost/api/health, got: {enc_host_ok}"
+    );
+
+    let exp_401 = send_raw_http(
+        port,
+        format!(
+            "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        exp_401.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401"),
+        "expected 100 Continue then 401, got: {exp_401}"
+    );
+
+    let exp_400 = send_raw_http(
+        port,
+        b"GET /api/health HTTP/1.1\r\nHost: a%zz\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        exp_400.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400"),
+        "expected 100 Continue then 400, got: {exp_400}"
+    );
+
+    let exp_417 = send_raw_http(
+        port,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: foo\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (e417_h, e417_b) = exp_417.split_once("\r\n\r\n").expect("417 head+body");
+    assert!(
+        e417_h.starts_with("HTTP/1.1 417"),
+        "expected empty 417 on Expect: foo, got: {exp_417}"
+    );
+    assert!(e417_b.is_empty(), "expected empty 417 body: {e417_b:?}");
+
+    let mut trailers = String::new();
+    for idx in 0..65 {
+        trailers.push_str(&format!("X-T{idx}: {idx}\r\n"));
+    }
+    let pipelined_65 = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{trailers}\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let pipe65_resp = send_raw_http(port, pipelined_65.as_bytes()).await;
+    assert_eq!(
+        pipe65_resp.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OK responses on 65-trailer pipelined chunked GET, got:\n{pipe65_resp}"
+    );
+
+    server.shutdown().await;
+}

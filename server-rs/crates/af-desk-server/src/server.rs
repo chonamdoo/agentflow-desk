@@ -22,8 +22,8 @@ use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
     BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, finish_early_response,
-    maybe_send_expect_100_continue, read_http1_body_with_discard, read_http1_head,
-    write_buffered_response, write_streamed_response,
+    read_http1_body_with_discard, read_http1_head, write_buffered_response,
+    write_streamed_response,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
@@ -395,13 +395,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         } else {
             ATTACHMENT_API_BODY_LIMIT_BYTES
         };
-        if !is_ws_upgrade
-            && maybe_send_expect_100_continue(&mut stream, &head.parts)
-                .await
-                .is_err()
-        {
-            break;
-        }
         let boot_hold_immediate_len = match head.framing {
             BodyFraming::Empty => Some(0),
             BodyFraming::ContentLength(len) if len <= max_body_bytes => Some(len),

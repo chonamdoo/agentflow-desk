@@ -660,7 +660,11 @@ fn run_path_pass(
 fn seg_matches_grants(seg: &str, grants: &[String]) -> bool {
     let mut cur = seg.to_string();
     for _ in 0..=MAX_QUERY_REDACT_DEPTH {
-        if grants.iter().any(|g| g == &cur) {
+        if grants.iter().any(|g| g == &cur)
+            || cur
+                .split(['/', '\\'])
+                .any(|sub| !sub.is_empty() && grants.iter().any(|g| g == sub))
+        {
             return true;
         }
         let next = crate::auth::percent_decode_strict(&cur);

@@ -54,7 +54,7 @@ fn hono_empty_err(status: StatusCode) -> HeadError {
     }
 }
 
-pub async fn read_http1_head<S: AsyncRead + Unpin>(
+pub async fn read_http1_head<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
     is_keepalive_reuse: bool,
@@ -209,6 +209,35 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
         skip_csp,
     })?;
     let keep_alive = determine_keep_alive(minor_version, &header_map);
+    let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
+    if minor_version >= 1 && header_map.contains_key(EXPECT) {
+        let mut has_100 = false;
+        let mut unsupported = false;
+        for val in header_map.get_all(EXPECT) {
+            let Ok(raw) = val.to_str() else {
+                unsupported = true;
+                break;
+            };
+            if raw.trim().eq_ignore_ascii_case("100-continue") {
+                has_100 = true;
+            } else {
+                unsupported = true;
+                break;
+            }
+        }
+        if unsupported || !has_100 {
+            return Err(hono_empty_err(StatusCode::EXPECTATION_FAILED));
+        }
+        if !is_ws
+            && (stream
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+                || stream.flush().await.is_err())
+        {
+            return Ok(None);
+        }
+    }
 
     let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
         head_err(
@@ -223,21 +252,16 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
     if uri_path_part.contains('\\') {
         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
     }
-    let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
     let is_abs_form = uri_str.starts_with("http://") || uri_str.starts_with("https://");
-    if is_abs_form && !is_valid_abs_form_url(&uri_str) {
-        return Err(hono_empty_err(if is_ws {
-            StatusCode::INTERNAL_SERVER_ERROR
-        } else {
-            StatusCode::BAD_REQUEST
-        }));
-    }
-    let uri_to_parse: std::borrow::Cow<'_, str> = if is_abs_form
-        && let Some((scheme, after_scheme)) = uri_str.split_once("://")
-        && after_scheme.starts_with('/')
-    {
-        let trimmed = after_scheme.trim_start_matches('/');
-        std::borrow::Cow::Owned(format!("{scheme}://{trimmed}"))
+    let uri_to_parse: std::borrow::Cow<'_, str> = if is_abs_form {
+        let Some(normalized) = normalize_abs_form_url(&uri_str) else {
+            return Err(hono_empty_err(if is_ws {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_REQUEST
+            }));
+        };
+        std::borrow::Cow::Owned(normalized)
     } else {
         std::borrow::Cow::Borrowed(&uri_str)
     };
@@ -269,7 +293,7 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
                 if trimmed.is_empty() {
                     return Err(hono_empty_err(StatusCode::BAD_REQUEST));
                 }
-                match validate_hono_build_url_host(trimmed, &uri_str, &uri) {
+                match validate_hono_build_url_host(trimmed, &uri_str) {
                     HostBuildResult::Ok => {}
                     HostBuildResult::RequestError400 => {
                         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
@@ -550,51 +574,95 @@ fn is_valid_url_port(port: &str, allow_empty: bool) -> bool {
     port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-fn is_valid_abs_form_url(uri_str: &str) -> bool {
-    let Some((_, after_scheme)) = uri_str.split_once("://") else {
-        return false;
-    };
+fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
+    let (scheme, after_scheme) = uri_str.split_once("://")?;
     let trimmed = after_scheme.trim_start_matches('/');
     let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
     let authority = &trimmed[..auth_end];
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let rest = &trimmed[auth_end..];
+    if authority.is_empty() {
+        return None;
+    }
+    let (userinfo_prefix, host_port) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (Some(user), hp),
+        None => (None, authority),
+    };
     if host_port.is_empty() {
-        return false;
+        return None;
     }
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some(close_idx) = after_open.find(']') else {
-            return false;
+    let norm_host_port = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let addr = after_open[..close_idx].parse::<std::net::Ipv6Addr>().ok()?;
+        let port_rest = &after_open[close_idx + 1..];
+        let norm_ip = format!("[{}]", format_whatwg_ipv6(addr));
+        if port_rest.is_empty() {
+            norm_ip
+        } else {
+            let port = port_rest.strip_prefix(':')?;
+            if !is_valid_url_port(port, true) {
+                return None;
+            }
+            if port.is_empty() {
+                norm_ip
+            } else {
+                format!("{norm_ip}:{port}")
+            }
+        }
+    } else {
+        let (host_raw, port_opt) = match host_port.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') || !is_valid_url_port(p, true) {
+                    return None;
+                }
+                (h, if p.is_empty() { None } else { Some(p) })
+            }
+            None => (host_port, None),
         };
-        if after_open[..close_idx]
-            .parse::<std::net::Ipv6Addr>()
-            .is_err()
+        if host_raw.is_empty() || !host_raw.bytes().all(is_valid_whatwg_host_char) {
+            return None;
+        }
+        let host_decoded = if host_raw.contains('%') {
+            decode_percent_whatwg_host(host_raw)?
+        } else {
+            host_raw.to_string()
+        };
+        if !host_decoded
+            .bytes()
+            .all(|b| b.is_ascii() && is_valid_whatwg_host_char(b))
         {
-            return false;
+            return None;
         }
-        let rest = &after_open[close_idx + 1..];
-        if rest.is_empty() {
-            return true;
+        let host_ascii = host_decoded.to_ascii_lowercase();
+        if validate_whatwg_host_name(&host_ascii) == HostBuildResult::UrlTypeError {
+            return None;
         }
-        let Some(port) = rest.strip_prefix(':') else {
-            return false;
-        };
-        return is_valid_url_port(port, true);
-    }
-    match host_port.split_once(':') {
-        Some((name, port)) => {
-            !port.contains(':')
-                && validate_whatwg_host_name(name) != HostBuildResult::UrlTypeError
-                && is_valid_url_port(port, true)
+        match port_opt {
+            Some(p) => format!("{host_ascii}:{p}"),
+            None => host_ascii,
         }
-        None => validate_whatwg_host_name(host_port) != HostBuildResult::UrlTypeError,
-    }
+    };
+    let norm_authority = match userinfo_prefix {
+        Some(u) => format!("{u}@{norm_host_port}"),
+        None => norm_host_port,
+    };
+    let norm_rest = if rest.is_empty() || rest.starts_with(['?', '#']) {
+        format!("/{rest}")
+    } else {
+        rest.to_string()
+    };
+    Some(format!("{scheme}://{norm_authority}{norm_rest}"))
 }
 
-fn validate_hono_build_url_host(host: &str, uri_str: &str, uri: &http::Uri) -> HostBuildResult {
+fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
+    let res = validate_hono_build_url_host_inner(host, uri_str);
+    if res == HostBuildResult::Ok && !uri_str.is_empty() && !uri_str.starts_with('/') {
+        return HostBuildResult::RequestError400;
+    }
+    res
+}
+
+fn validate_hono_build_url_host_inner(host: &str, uri_str: &str) -> HostBuildResult {
     if is_hono_fast_valid_host(host) {
-        if uri.scheme().is_none() && !uri_str.is_empty() && !uri_str.starts_with('/') {
-            return HostBuildResult::RequestError400;
-        }
         if is_hono_fast_valid_request_url(uri_str) && !has_hono_dot_segment(uri_str) {
             return HostBuildResult::Ok;
         }
@@ -785,22 +853,25 @@ fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
     }
 }
 
-fn has_expect_100_continue(headers: &HeaderMap) -> bool {
-    headers.get_all(EXPECT).iter().any(|val| {
-        val.to_str()
-            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue"))
-    })
-}
-
-pub(crate) async fn maybe_send_expect_100_continue<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    parts: &Parts,
-) -> std::io::Result<()> {
-    if parts.version == Version::HTTP_11 && has_expect_100_continue(&parts.headers) {
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-        stream.flush().await?;
-    }
-    Ok(())
+fn is_rfc7230_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn try_consume_buffered_chunked(buf: &mut Vec<u8>) -> bool {
@@ -812,14 +883,31 @@ fn try_consume_buffered_chunked(buf: &mut Vec<u8>) -> bool {
         };
         pos += idx;
         if size == 0 {
-            let mut trailer_headers = [httparse::EMPTY_HEADER; 64];
-            let Ok(httparse::Status::Complete((t_len, _))) =
-                httparse::parse_headers(&buf[pos..], &mut trailer_headers)
-            else {
-                return false;
-            };
-            buf.drain(..pos + t_len);
-            return true;
+            let trailer_start = pos;
+            let mut t_pos = pos;
+            loop {
+                if t_pos - trailer_start >= MAX_HEADER_BYTES {
+                    return false;
+                }
+                if buf[t_pos..].starts_with(b"\r\n") {
+                    buf.drain(..t_pos + 2);
+                    return true;
+                }
+                let Some(rel_end) = buf[t_pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return false;
+                };
+                if (t_pos - trailer_start) + rel_end + 2 > MAX_HEADER_BYTES {
+                    return false;
+                }
+                let line = &buf[t_pos..t_pos + rel_end];
+                let Some(colon) = line.iter().position(|&b| b == b':') else {
+                    return false;
+                };
+                if colon == 0 || !line[..colon].iter().copied().all(is_rfc7230_tchar) {
+                    return false;
+                }
+                t_pos += rel_end + 2;
+            }
         }
         let Ok(chunk_size) = usize::try_from(size) else {
             return false;
