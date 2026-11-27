@@ -556,13 +556,6 @@ fn is_redacted_sha_marker(seg: &str) -> bool {
         && seg[17..29].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_dot_segment(seg: &str) -> bool {
-    seg == "."
-        || seg == ".."
-        || seg.eq_ignore_ascii_case("%2e")
-        || seg.eq_ignore_ascii_case("%2e%2e")
-}
-
 fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (String, bool) {
     let body = if preserve_leading_slash {
         path.strip_prefix('/').unwrap_or(path)
@@ -578,7 +571,10 @@ fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (St
             continue;
         }
         if prev_remote_image {
-            if is_redacted_sha_marker(seg) || is_dot_segment(seg) {
+            if is_redacted_sha_marker(seg)
+                || crate::auth::is_single_dot(seg)
+                || crate::auth::is_double_dot(seg)
+            {
                 out_segments.push(seg.to_string());
             } else {
                 let digest = sha256_hex(seg.as_bytes());
@@ -632,36 +628,56 @@ fn resolve_whatwg_dot_segments(norm_path: &str, preserve_leading: bool) -> Strin
     }
 }
 
-fn redact_path_pass(norm_path: &str, preserve_leading: bool) -> (String, bool) {
-    let (step1_path, step1_changed) = redact_decoded_path_segments(norm_path, preserve_leading);
-    let resolved = resolve_whatwg_dot_segments(&step1_path, preserve_leading);
+struct PathPassResult {
+    step1: String,
+    step1_changed: bool,
+    step2_changed: bool,
+    output: String,
+}
+
+fn run_path_pass(norm_path: &str, preserve_leading: bool) -> PathPassResult {
+    let (step1, step1_changed) = redact_decoded_path_segments(norm_path, preserve_leading);
+    let resolved = resolve_whatwg_dot_segments(&step1, preserve_leading);
     let resolved_decoded = crate::auth::decode_hono_path(&resolved);
-    let (step2_path, step2_changed) =
-        redact_decoded_path_segments(&resolved_decoded, preserve_leading);
-    if step2_changed {
-        (step2_path, true)
+    let (step2, step2_changed) = redact_decoded_path_segments(&resolved_decoded, preserve_leading);
+    let output = if step2_changed {
+        step2
     } else if step1_changed {
-        if resolved_decoded.contains("[REDACTED sha256:") {
-            (resolved_decoded, true)
+        if resolved.contains("[REDACTED sha256:") {
+            resolved
         } else {
-            (step1_path, true)
+            step1.clone()
         }
     } else {
-        (norm_path.to_string(), false)
+        norm_path.to_string()
+    };
+    PathPassResult {
+        step1,
+        step1_changed,
+        step2_changed,
+        output,
     }
 }
 
 fn redact_path_segments(path: &str) -> String {
     let preserve_leading = path.starts_with(['/', '\\']);
     let lit_norm = strip_whatwg_url_ascii_tabs_newlines(path).replace('\\', "/");
-    let (pass_a, a_changed) = redact_path_pass(&lit_norm, preserve_leading);
-    let pass_b_norm = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::decode_hono_path(&pass_a))
+    let pass_a = run_path_pass(&lit_norm, preserve_leading);
+    let a_changed = pass_a.step1_changed || pass_a.step2_changed;
+    let b_input = if !pass_a.step2_changed
+        && (pass_a.step1.contains("%5c") || pass_a.step1.contains("%5C"))
+    {
+        &pass_a.step1
+    } else {
+        &pass_a.output
+    };
+    let pass_b_norm = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::decode_hono_path(b_input))
         .replace('\\', "/");
-    let (pass_b, b_changed) = redact_path_pass(&pass_b_norm, preserve_leading);
-    if b_changed {
-        pass_b
+    let pass_b = run_path_pass(&pass_b_norm, preserve_leading);
+    if pass_b.step1_changed || pass_b.step2_changed {
+        pass_b.output
     } else if a_changed {
-        pass_a
+        pass_a.output
     } else {
         path.to_string()
     }

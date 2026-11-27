@@ -455,6 +455,18 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         ("/api/remote-image/foo%5Cbar/../grant-real", "grant-real"),
         ("/api/remote-image%5Cgrant-bs-raw", "grant-bs-raw"),
         (
+            "/api/remote-image/.%2e/remote-image/grant-mixed-dot",
+            "grant-mixed-dot",
+        ),
+        (
+            "/api/remote-image/%2e./remote-image/grant-mixed-dot2",
+            "grant-mixed-dot2",
+        ),
+        (
+            "/api/remote-image/grant-1/remote-image%5Cfoo/../grant-2",
+            "grant-2",
+        ),
+        (
             "/api/remote-image/grant-a/foo//../remote-image//../grant-b",
             "grant-b",
         ),
@@ -6607,5 +6619,162 @@ async fn round47_hono_host_abs_url_chunked_get_and_boot_hold_parity() {
     assert_eq!(bh_json["error"]["code"], "host_boot_hold");
 
     drop(stream);
+    bh_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
+    let mixed_grant_uri: http::Uri = "/api/remote-image/grant-1/remote-image%5Cfoo/../grant-2"
+        .parse()
+        .expect("parse mixed grant uri");
+    let mixed_redacted = redact_uri_path(&mixed_grant_uri);
+    assert!(
+        !mixed_redacted.contains("grant-1") && !mixed_redacted.contains("grant-2"),
+        "expected both grant-1 and grant-2 redacted, got: {mixed_redacted}"
+    );
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn normal server");
+    let port = server.port();
+
+    let mut chunk_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect chunked get");
+    let chunk_head_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+    );
+    chunk_stream
+        .write_all(chunk_head_req.as_bytes())
+        .await
+        .expect("write partial chunked get");
+    chunk_stream.flush().await.expect("flush partial chunked");
+    let mut cg_buf = Vec::new();
+    let mut cg_tmp = [0u8; 2048];
+    let cg_wait = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = chunk_stream
+                .read(&mut cg_tmp)
+                .await
+                .expect("read chunked get");
+            if n == 0 {
+                break;
+            }
+            cg_buf.extend_from_slice(&cg_tmp[..n]);
+            let text = String::from_utf8_lossy(&cg_buf);
+            if let Some((_, b)) = text.split_once("\r\n\r\n")
+                && b.contains("\"ok\":true")
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        cg_wait.is_ok(),
+        "expected immediate 200 on incomplete chunked GET"
+    );
+    let cg_text = String::from_utf8_lossy(&cg_buf);
+    assert!(
+        cg_text.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {cg_text}"
+    );
+    drop(chunk_stream);
+
+    let bad_dot_raw = send_raw_http(
+        port,
+        b"GET /api/../health HTTP/1.1\r\nHost: 999.999.999.999\r\n\r\n",
+    )
+    .await;
+    let (bd_head, bd_body) = bad_dot_raw.split_once("\r\n\r\n").expect("head+body");
+    assert!(
+        bd_head.starts_with("HTTP/1.1 400"),
+        "expected empty 400 on invalid host + dot segment, got: {bd_head}"
+    );
+    assert!(bd_body.is_empty(), "expected empty body: {bd_body:?}");
+
+    let triple_slash = send_raw_http(
+        port,
+        format!("GET http:///api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    let (ts_head, ts_body) = triple_slash.split_once("\r\n\r\n").expect("head+body");
+    assert!(
+        ts_head.starts_with("HTTP/1.1 200"),
+        "expected 200 on GET http:///api/health, got: {ts_head}"
+    );
+    let ts_json: Value = serde_json::from_str(ts_body).expect("parse health json");
+    assert_eq!(ts_json["ok"], true);
+
+    server.shutdown().await;
+
+    let bh_server = spawn_server(test_config(0, HostMode::BootHold), None)
+        .await
+        .expect("spawn boot-hold server");
+    let bh_port = bh_server.port();
+
+    let oversized_chunk = "a".repeat(1_200_000);
+    let oversized_hex = format!("{:x}", oversized_chunk.len());
+    let bh_chunked_raw = format!(
+        "POST /api/af/start HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized_hex}\r\n{oversized_chunk}\r\n0\r\n\r\n"
+    );
+    let bh_413 = send_raw_http(bh_port, bh_chunked_raw.as_bytes()).await;
+    let (bh_413_head, _) = bh_413.split_once("\r\n\r\n").expect("413 head");
+    assert!(
+        bh_413_head.starts_with("HTTP/1.1 413"),
+        "expected 413 on oversized chunked POST /api/af/start in boot-hold, got: {bh_413_head}"
+    );
+
+    let bh_sessions_chunk_raw = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\n"
+    );
+    let bh_sessions_413 = send_raw_http(bh_port, bh_sessions_chunk_raw.as_bytes()).await;
+    let (bhs_413_head, _) = bh_sessions_413
+        .split_once("\r\n\r\n")
+        .expect("sessions 413 head");
+    assert!(
+        bhs_413_head.starts_with("HTTP/1.1 413"),
+        "expected 413 on >64 MiB chunked POST /api/sessions in boot-hold, got: {bhs_413_head}"
+    );
+
+    let mut exp_stream = TcpStream::connect(("127.0.0.1", bh_port))
+        .await
+        .expect("connect boot-hold expect");
+    let exp_req = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n"
+    );
+    exp_stream
+        .write_all(exp_req.as_bytes())
+        .await
+        .expect("write expect head");
+    exp_stream.flush().await.expect("flush expect head");
+
+    let mut exp_buf = Vec::new();
+    let mut exp_tmp = [0u8; 2048];
+    let exp_wait = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = exp_stream.read(&mut exp_tmp).await.expect("read 100+409");
+            if n == 0 {
+                break;
+            }
+            exp_buf.extend_from_slice(&exp_tmp[..n]);
+            let text = String::from_utf8_lossy(&exp_buf);
+            if text.contains("host_boot_hold") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        exp_wait.is_ok(),
+        "expected immediate 100 Continue + 409 host_boot_hold"
+    );
+    let exp_text = String::from_utf8_lossy(&exp_buf);
+    assert!(
+        exp_text.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 409"),
+        "expected 100 Continue followed by 409, got: {exp_text}"
+    );
+    drop(exp_stream);
+
     bh_server.shutdown().await;
 }

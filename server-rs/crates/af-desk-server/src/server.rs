@@ -21,8 +21,9 @@ use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_request_body_li
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    BodyFraming, MAX_HEADER_BYTES, finish_early_response, read_http1_body_with_discard,
-    read_http1_head, write_buffered_response, write_streamed_response,
+    BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, finish_early_response, has_expect_100_continue,
+    read_http1_body_with_discard, read_http1_head, write_buffered_response,
+    write_streamed_response,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
@@ -391,20 +392,43 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         } else {
             resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path)
         };
+        let boot_hold_immediate_len = match head.framing {
+            BodyFraming::Empty => Some(0),
+            BodyFraming::ContentLength(len) if len <= max_body_bytes => Some(len),
+            _ => None,
+        };
         if !is_ws_upgrade
-            && !auth_parts.proxy_only
-            && state.host_state.current_mode() == HostMode::BootHold
-            && auth_parts.decoded_path.starts_with("/api/")
-            && is_boot_hold_blocked_start_path(head.parts.method.as_str(), &auth_parts.decoded_path)
-            && !matches!(head.framing, BodyFraming::ContentLength(len) if len > max_body_bytes)
+            && is_boot_hold_blocked(
+                &state,
+                &head.parts.method,
+                &auth_parts.decoded_path,
+                auth_parts.proxy_only,
+            )
+            && let Some(cl_len) = boot_hold_immediate_len
         {
+            if cl_len > 0
+                && head.parts.version == Version::HTTP_11
+                && has_expect_100_continue(&head.parts.headers)
+                && buf.is_empty()
+            {
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
+            let (drained_body, keep_alive, needs_early_finish) = if cl_len == 0 {
+                (Vec::new(), head.keep_alive, false)
+            } else if buf.len() >= cl_len {
+                let drained: Vec<u8> = buf.drain(..cl_len).collect();
+                (drained, head.keep_alive, false)
+            } else {
+                (Vec::new(), false, true)
+            };
             if let Some(logger) = &state.shadow_logger {
                 logger
                     .log_request(
                         head.parts.method.as_str(),
                         &head.parts.uri,
                         &head.parts.headers,
-                        &[],
+                        &drained_body,
                     )
                     .await;
             }
@@ -412,30 +436,33 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 boot_hold_response(csp_host, skip_csp),
                 auth_parts.set_cookie,
             );
-            if head.framing != BodyFraming::Empty {
-                let _ =
-                    write_buffered_response(&mut stream, resp, is_head, false, req_version).await;
+            let ok = write_buffered_response(&mut stream, resp, is_head, keep_alive, req_version)
+                .await
+                .is_ok();
+            if needs_early_finish {
                 finish_early_response(&mut stream).await;
                 break;
             }
-            let ka = head.keep_alive;
-            let ok = write_buffered_response(&mut stream, resp, is_head, ka, req_version)
-                .await
-                .is_ok();
-            if !ok || !ka {
+            if !ok || !keep_alive {
                 break;
             }
             is_keepalive_reuse = true;
             continue;
         }
+        let immediate_chunked_get_head = state.upstream.is_none()
+            || (!auth_parts.proxy_only
+                && is_native_wave0_path(&head.parts.method, &auth_parts.decoded_path));
         let (body_bytes, body_discarded) = match read_http1_body_with_discard(
             &mut stream,
             &mut buf,
             &head.parts,
             head.framing,
             max_body_bytes,
-            csp_host,
-            skip_csp,
+            BodyReadCtx {
+                csp_host,
+                skip_csp,
+                immediate_chunked_get_head,
+            },
         )
         .await
         {
@@ -628,6 +655,23 @@ struct DispatchArgs<'a, S> {
     read_buf: &'a mut Vec<u8>,
 }
 
+fn is_boot_hold_blocked(
+    state: &ServerState,
+    method: &Method,
+    decoded_path: &str,
+    proxy_only: bool,
+) -> bool {
+    !proxy_only
+        && state.host_state.current_mode() == HostMode::BootHold
+        && decoded_path.starts_with("/api/")
+        && is_boot_hold_blocked_start_path(method.as_str(), decoded_path)
+}
+
+fn is_native_wave0_path(method: &Method, decoded_path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && matches!(decoded_path, "/api/health" | "/api/host/status")
+}
+
 async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
     args: DispatchArgs<'_, S>,
     state: &ServerState,
@@ -647,11 +691,7 @@ async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
         read_buf,
     } = args;
 
-    if !proxy_only
-        && state.host_state.current_mode() == HostMode::BootHold
-        && decoded_path.starts_with("/api/")
-        && is_boot_hold_blocked_start_path(parts.method.as_str(), decoded_path)
-    {
+    if is_boot_hold_blocked(state, &parts.method, decoded_path, proxy_only) {
         return ProxyOutcome::Buffered(attach_cookie(
             boot_hold_response(csp_host, skip_csp),
             set_cookie,

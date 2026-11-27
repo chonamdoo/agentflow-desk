@@ -232,7 +232,15 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             StatusCode::BAD_REQUEST
         }));
     }
-    let uri: http::Uri = uri_str.parse().map_err(|_| {
+    let uri_to_parse: std::borrow::Cow<'_, str> = if is_abs_form
+        && let Some((_, after_scheme)) = uri_str.split_once("://")
+        && after_scheme.starts_with('/')
+    {
+        std::borrow::Cow::Owned(format!("/{}", after_scheme.trim_start_matches('/')))
+    } else {
+        std::borrow::Cow::Borrowed(&uri_str)
+    };
+    let uri: http::Uri = uri_to_parse.as_ref().parse().map_err(|_| {
         head_err(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -260,7 +268,7 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
                 if trimmed.is_empty() {
                     return Err(hono_empty_err(StatusCode::BAD_REQUEST));
                 }
-                match validate_hono_build_url_host(trimmed) {
+                match validate_hono_build_url_host(trimmed, &uri_str) {
                     HostBuildResult::Ok => {}
                     HostBuildResult::RequestError400 => {
                         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
@@ -419,23 +427,14 @@ fn is_valid_whatwg_host_char(b: u8) -> bool {
         )
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_percent_whatwg_host(name: &str) -> Option<String> {
     let bytes = name.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            let hi = crate::auth::hex_val(*bytes.get(i + 1)?)?;
+            let lo = crate::auth::hex_val(*bytes.get(i + 2)?)?;
             decoded.push((hi << 4) | lo);
             i += 3;
         } else {
@@ -510,6 +509,39 @@ fn is_hono_fast_valid_host(host: &str) -> bool {
     }
 }
 
+fn is_hono_fast_valid_request_url(uri_str: &str) -> bool {
+    let Some(rest) = uri_str.strip_prefix('/') else {
+        return false;
+    };
+    rest.bytes().all(|b| {
+        matches!(
+            b,
+            b'!' | b'#' | b'$' | b'&'..=b';' | b'=' | b'?'..=b'[' | b']' | b'_' | b'a'..=b'z' | b'~'
+        )
+    })
+}
+
+fn has_hono_dot_segment(uri_str: &str) -> bool {
+    let bytes = uri_str.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'/' {
+            continue;
+        }
+        let after = &bytes[idx + 1..];
+        let dot_len = if after.starts_with(b"..") {
+            2
+        } else if after.starts_with(b".") {
+            1
+        } else {
+            continue;
+        };
+        if matches!(after.get(dot_len).copied(), None | Some(b'/' | b'?' | b'#')) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_url_port(port: &str, allow_empty: bool) -> bool {
     if port.is_empty() {
         return allow_empty;
@@ -521,10 +553,9 @@ fn is_valid_abs_form_url(uri_str: &str) -> bool {
     let Some((_, after_scheme)) = uri_str.split_once("://") else {
         return false;
     };
-    let auth_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..auth_end];
+    let trimmed = after_scheme.trim_start_matches('/');
+    let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let authority = &trimmed[..auth_end];
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     if host_port.is_empty() {
         return false;
@@ -558,8 +589,15 @@ fn is_valid_abs_form_url(uri_str: &str) -> bool {
     }
 }
 
-fn validate_hono_build_url_host(host: &str) -> HostBuildResult {
+fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
     if is_hono_fast_valid_host(host) {
+        if is_hono_fast_valid_request_url(uri_str) && !has_hono_dot_segment(uri_str) {
+            return HostBuildResult::Ok;
+        }
+        let name = host.split_once(':').map_or(host, |(n, _)| n);
+        if validate_whatwg_host_name(name) == HostBuildResult::UrlTypeError {
+            return HostBuildResult::UrlTypeError;
+        }
         return HostBuildResult::Ok;
     }
     if let Some(after_open) = host.strip_prefix('[') {
@@ -743,11 +781,18 @@ fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
     }
 }
 
-fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+pub(crate) fn has_expect_100_continue(headers: &HeaderMap) -> bool {
     headers.get_all(EXPECT).iter().any(|val| {
         val.to_str()
             .is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue"))
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BodyReadCtx<'a> {
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub immediate_chunked_get_head: bool,
 }
 
 pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
@@ -765,32 +810,43 @@ pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
         parts,
         framing,
         max_body_bytes,
-        csp_host,
-        skip_csp,
+        BodyReadCtx {
+            csp_host,
+            skip_csp,
+            immediate_chunked_get_head: false,
+        },
     )
     .await
     .map(|(bytes, _)| bytes)
 }
 
-pub async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
     parts: &Parts,
     framing: BodyFraming,
     max_body_bytes: usize,
-    csp_host: Option<&str>,
-    skip_csp: bool,
+    ctx: BodyReadCtx<'_>,
 ) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
     let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
         && !crate::proxy::is_websocket_upgrade(&parts.headers);
-    if ignore_get_head_body_limit && let BodyFraming::ContentLength(len) = framing {
-        return Ok((Bytes::new(), len > 0));
+    if ignore_get_head_body_limit {
+        if let BodyFraming::ContentLength(len) = framing {
+            return Ok((Bytes::new(), len > 0));
+        }
+        if framing == BodyFraming::Chunked && ctx.immediate_chunked_get_head {
+            return Ok((Bytes::new(), true));
+        }
     }
 
     if let BodyFraming::ContentLength(len) = framing
         && len > max_body_bytes
     {
-        return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
+        return Err(payload_too_large(
+            max_body_bytes,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if framing != BodyFraming::Empty
@@ -802,7 +858,13 @@ pub async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = stream.flush().await;
     }
 
-    let deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
+    let is_proxied_chunked_get = ignore_get_head_body_limit && framing == BodyFraming::Chunked;
+    let timeout_dur = if is_proxied_chunked_get {
+        Duration::from_millis(50)
+    } else {
+        BODY_READ_TIMEOUT
+    };
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     match tokio::time::timeout_at(
         deadline,
         read_body_inner(
@@ -811,20 +873,26 @@ pub async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unpin>(
             framing,
             max_body_bytes,
             ignore_get_head_body_limit,
-            csp_host,
-            skip_csp,
+            ctx.csp_host,
+            ctx.skip_csp,
         ),
     )
     .await
     {
         Ok(res) => res,
-        Err(_) => Err(json_error_opts(
-            StatusCode::REQUEST_TIMEOUT,
-            "request_timeout",
-            "Timed out reading request body",
-            csp_host,
-            skip_csp,
-        )),
+        Err(_) => {
+            if is_proxied_chunked_get {
+                Ok((Bytes::new(), true))
+            } else {
+                Err(json_error_opts(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request_timeout",
+                    "Timed out reading request body",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ))
+            }
+        }
     }
 }
 
