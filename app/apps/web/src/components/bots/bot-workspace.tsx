@@ -1,8 +1,12 @@
-import type {
-  StopReason,
-  VerifiedScopeReceipt,
-  WorkBoardSnapshot,
-  WorkBoardStreamMessage,
+import {
+  BOT_BROWSER_INTERACT_CAPABILITY,
+  BOT_BROWSER_READ_CAPABILITY,
+  type BotRealtimeEvent,
+  isBotEnvelope,
+  type StopReason,
+  type VerifiedScopeReceipt,
+  type WorkBoardSnapshot,
+  type WorkBoardStreamMessage,
 } from "@codeden/contracts";
 import {
   type FormEvent,
@@ -27,6 +31,8 @@ import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { useConnectionStore } from "@/stores/connection";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
 import {
@@ -42,6 +48,15 @@ import {
   applyWorkBoardStreamMessage,
   createEmptyWorkBoardProjection,
 } from "./bot-board-projection.hot";
+import {
+  applyBotBrowserScreenshot,
+  applyBotBrowserStep,
+  applyBotBrowserWall,
+  type BotBrowserActivityState,
+  BotBrowserCard,
+  type BotBrowserPendingApproval,
+  createEmptyBotBrowserState,
+} from "./bot-browser-card";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
@@ -63,7 +78,13 @@ import { BotRoutingPanel } from "./bot-routing-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
-import type { BotChatMessageRow, BotGenUiBlockRow, BotRunSummaryRow } from "./bots-api";
+import {
+  type BotChatMessageRow,
+  type BotGenUiBlockRow,
+  type BotRunSummaryRow,
+  patchBot,
+  postResolveBotBrowserWall,
+} from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoutineEditor } from "./routine-editor";
@@ -242,6 +263,16 @@ export interface BotWorkspaceProps {
   readonly onAcceptFirstChatProposal?: (botId: string, templateId: string) => void;
   readonly onRefreshWorkspace?: () => void;
   readonly listProjectSlashCommands?: CodeDenClient["listProjectSlashCommands"];
+  readonly browserStatesByBotId?: Readonly<Record<string, BotBrowserActivityState>>;
+  readonly onUpdateBotCapabilities?: (
+    botId: string,
+    capabilities: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>,
+  ) => Promise<void> | void;
+  readonly onResolveBrowserWall?: (
+    botId: string,
+    action: "finish" | "abort",
+    runId?: string | null,
+  ) => Promise<void> | void;
 }
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -509,6 +540,9 @@ export function BotWorkspace({
   reviewReceipt = null,
   onAcceptFirstChatProposal,
   onRefreshWorkspace,
+  browserStatesByBotId,
+  onUpdateBotCapabilities,
+  onResolveBrowserWall,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
@@ -538,8 +572,9 @@ export function BotWorkspace({
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
     [],
   );
-  const hostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
-  const bootHold = hostMode === "boot-hold";
+  const snapshotHostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
+  const storeHostMode = useConnectionStore((s) => s.hostMode);
+  const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
   const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
   const [runPromptCaret, setRunPromptCaret] = useState(0);
@@ -551,6 +586,15 @@ export function BotWorkspace({
     readonly botId: string;
   } | null>(null);
   const [availableConnectors, setAvailableConnectors] = useState<ExternalConnectorStatus[]>([]);
+  const [browserStateByBotId, setBrowserStateByBotId] = useState<
+    Record<string, BotBrowserActivityState>
+  >({});
+  const [browserWallBusyByBotId, setBrowserWallBusyByBotId] = useState<Record<string, boolean>>({});
+  const [optimisticCapabilitiesByBotId, setOptimisticCapabilitiesByBotId] = useState<
+    Record<string, ReadonlyArray<{ readonly capability: string; readonly granted: boolean }>>
+  >({});
+  const [browserCapBusyByBotId, setBrowserCapBusyByBotId] = useState<Record<string, boolean>>({});
+  const [browserCapError, setBrowserCapError] = useState<string | null>(null);
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
     boardSnapshot
@@ -667,10 +711,269 @@ export function BotWorkspace({
     };
   }, [showLiveComputerPanel, activeBotId, hasFrameSubscriber]);
 
+  useEffect(() => {
+    const handleEvent = (event: BotRealtimeEvent) => {
+      switch (event.type) {
+        case "bot.browser.step":
+          setBrowserStateByBotId((prev) => {
+            const botId = event.payload.botId;
+            const current = prev[botId] ?? createEmptyBotBrowserState();
+            return { ...prev, [botId]: applyBotBrowserStep(current, event.payload) };
+          });
+          break;
+        case "bot.browser.screenshot":
+          setBrowserStateByBotId((prev) => {
+            const botId = event.payload.botId;
+            const current = prev[botId] ?? createEmptyBotBrowserState();
+            return { ...prev, [botId]: applyBotBrowserScreenshot(current, event.payload) };
+          });
+          break;
+        case "bot.browser.wall":
+          setBrowserStateByBotId((prev) => {
+            const botId = event.payload.botId;
+            const current = prev[botId] ?? createEmptyBotBrowserState();
+            return { ...prev, [botId]: applyBotBrowserWall(current, event.payload) };
+          });
+          break;
+        case "bot.approval_resolved":
+          setBrowserStateByBotId((prev) => {
+            const botId = event.payload.botId;
+            const current = prev[botId];
+            if (
+              !current?.pendingApproval ||
+              current.pendingApproval.approvalId !== event.payload.approvalId
+            ) {
+              return prev;
+            }
+            return { ...prev, [botId]: { ...current, pendingApproval: null } };
+          });
+          break;
+      }
+    };
+    const offBot = onBotEvent(handleEvent);
+    const offLive = onLiveEvent((env) => {
+      if (!isBotEnvelope(env)) return;
+      handleEvent({
+        type: env.type,
+        payload: env.payload,
+        ts: env.ts,
+      } as BotRealtimeEvent);
+    });
+    return () => {
+      offBot();
+      offLive();
+    };
+  }, []);
+
+  const prevServerCapsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const changedBotIds: string[] = [];
+    const nextMap = new Map<string, string>();
+    for (const bot of bots) {
+      const sig = bot.capabilities
+        .map((c) => `${c.capability}:${c.granted ? 1 : 0}`)
+        .sort()
+        .join(",");
+      nextMap.set(bot.botId, sig);
+      if (prevServerCapsRef.current.get(bot.botId) !== sig) {
+        changedBotIds.push(bot.botId);
+      }
+    }
+    prevServerCapsRef.current = nextMap;
+    if (changedBotIds.length > 0) {
+      setOptimisticCapabilitiesByBotId((prev) => {
+        let mutated = false;
+        const next = { ...prev };
+        for (const id of changedBotIds) {
+          if (id in next) {
+            delete next[id];
+            mutated = true;
+          }
+        }
+        return mutated ? next : prev;
+      });
+    }
+  }, [bots]);
+
   const activeBotCards = useMemo(() => {
     if (!activeBot) return [];
     return needsYouCards.filter((card) => card.botId === activeBot.botId);
   }, [needsYouCards, activeBot]);
+
+  const activeBotCapabilities = useMemo(() => {
+    if (!activeBot) return [];
+    return optimisticCapabilitiesByBotId[activeBot.botId] ?? activeBot.capabilities;
+  }, [activeBot, optimisticCapabilitiesByBotId]);
+
+  const activeBotBrowserReadEnabled = activeBotCapabilities.some(
+    (c) => c.capability === BOT_BROWSER_READ_CAPABILITY && c.granted,
+  );
+  const activeBotBrowserInteractEnabled =
+    activeBotBrowserReadEnabled &&
+    activeBotCapabilities.some(
+      (c) => c.capability === BOT_BROWSER_INTERACT_CAPABILITY && c.granted,
+    );
+
+  const activeBotBrowserState = useMemo<BotBrowserActivityState>(() => {
+    if (!activeBot) return createEmptyBotBrowserState();
+    const base =
+      browserStatesByBotId?.[activeBot.botId] ??
+      browserStateByBotId[activeBot.botId] ??
+      createEmptyBotBrowserState();
+    const matchingBrowserApproval = activeBotCards.find(
+      (card) =>
+        card.kind === "approval" &&
+        (card.descriptor.tool === "browser_click" || card.descriptor.tool === "browser_type"),
+    );
+    if (!matchingBrowserApproval) {
+      return base;
+    }
+    const enrichedApproval: BotBrowserPendingApproval = {
+      cardId: matchingBrowserApproval.cardId,
+      approvalId: matchingBrowserApproval.approvalId,
+      botId: matchingBrowserApproval.botId,
+      runId: matchingBrowserApproval.runId,
+      tool: matchingBrowserApproval.descriptor.tool,
+      origin: base.pendingApproval?.origin || matchingBrowserApproval.descriptor.target,
+      url: base.pendingApproval?.url || matchingBrowserApproval.descriptor.target,
+      targetSummary:
+        base.pendingApproval?.targetSummary || matchingBrowserApproval.descriptor.target,
+      impactSummary:
+        matchingBrowserApproval.descriptor.tool === "browser_click"
+          ? "페이지 요소를 클릭하면 화면 상태나 외부 요청이 바뀔 수 있습니다."
+          : "페이지 입력란에 텍스트를 입력하면 내용이 전송되거나 저장될 수 있습니다.",
+      payloadSha256: matchingBrowserApproval.payloadSha256,
+      policyEpoch: matchingBrowserApproval.policyEpoch,
+      stepId: base.pendingApproval?.stepId,
+    };
+    return {
+      ...base,
+      pendingApproval: enrichedApproval,
+    };
+  }, [activeBot, activeBotCards, browserStateByBotId, browserStatesByBotId]);
+
+  const handleSetBrowserCapabilities = useCallback(
+    async (botId: string, readEnabled: boolean, interactEnabled: boolean) => {
+      if (estopActive || bootHold || browserCapBusyByBotId[botId]) return;
+      const targetBot = bots.find((b) => b.botId === botId);
+      const baseCaps = optimisticCapabilitiesByBotId[botId] ?? targetBot?.capabilities ?? [];
+      const preserved = baseCaps.filter(
+        (c) =>
+          c.capability !== BOT_BROWSER_READ_CAPABILITY &&
+          c.capability !== BOT_BROWSER_INTERACT_CAPABILITY,
+      );
+      const nextCapsRoster = [
+        ...preserved,
+        ...(readEnabled ? [{ capability: BOT_BROWSER_READ_CAPABILITY, granted: true }] : []),
+        ...(readEnabled && interactEnabled
+          ? [{ capability: BOT_BROWSER_INTERACT_CAPABILITY, granted: true }]
+          : []),
+      ];
+      const nextCapsPayload = nextCapsRoster.map((c) => ({
+        capability: c.capability,
+        scopeJson: c.capability === BOT_BROWSER_READ_CAPABILITY ? '{"enabled":true}' : "{}",
+      }));
+
+      setBrowserCapError(null);
+      setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: true }));
+      setOptimisticCapabilitiesByBotId((prev) => ({ ...prev, [botId]: nextCapsRoster }));
+
+      try {
+        if (onUpdateBotCapabilities) {
+          await onUpdateBotCapabilities(botId, nextCapsPayload);
+        } else {
+          const result = await patchBot(botId, { capabilities: nextCapsPayload });
+          if (!result.ok) {
+            setOptimisticCapabilitiesByBotId((prev) => {
+              const next = { ...prev };
+              delete next[botId];
+              return next;
+            });
+            setBrowserCapError(result.error);
+            return;
+          }
+        }
+        onRefreshWorkspace?.();
+      } catch (err) {
+        setOptimisticCapabilitiesByBotId((prev) => {
+          const next = { ...prev };
+          delete next[botId];
+          return next;
+        });
+        setBrowserCapError(
+          err instanceof Error ? err.message : "브라우저 권한을 저장하지 못했습니다.",
+        );
+      } finally {
+        setBrowserCapBusyByBotId((prev) => ({ ...prev, [botId]: false }));
+      }
+    },
+    [
+      bootHold,
+      bots,
+      browserCapBusyByBotId,
+      estopActive,
+      onRefreshWorkspace,
+      onUpdateBotCapabilities,
+      optimisticCapabilitiesByBotId,
+    ],
+  );
+
+  const handleBrowserApprovalAction = useCallback(
+    (approval: BotBrowserPendingApproval, action: "approve" | "deny" | "later") => {
+      if (action === "later") {
+        setBrowserStateByBotId((prev) => {
+          const current = prev[approval.botId];
+          if (!current) return prev;
+          return { ...prev, [approval.botId]: { ...current, pendingApproval: null } };
+        });
+        return;
+      }
+      if (approval.cardId && approval.payloadSha256 && typeof approval.policyEpoch === "number") {
+        onDispatchTicket({
+          cardId: approval.cardId,
+          approvalId: approval.approvalId,
+          action,
+          payloadSha256: approval.payloadSha256,
+          policyEpoch: approval.policyEpoch,
+        });
+      }
+      if (action === "deny") {
+        setBrowserStateByBotId((prev) => {
+          const current = prev[approval.botId];
+          if (!current) return prev;
+          return { ...prev, [approval.botId]: { ...current, pendingApproval: null } };
+        });
+      }
+    },
+    [onDispatchTicket],
+  );
+
+  const handleResolveBrowserWall = useCallback(
+    async (botId: string, action: "finish" | "abort", runId?: string | null) => {
+      if (browserWallBusyByBotId[botId]) return;
+      setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: true }));
+      try {
+        if (onResolveBrowserWall) {
+          await onResolveBrowserWall(botId, action, runId);
+        } else {
+          const result = await postResolveBotBrowserWall(botId, { action, runId });
+          if (!result.ok) {
+            setBrowserCapError(result.error);
+            return;
+          }
+        }
+        setBrowserStateByBotId((prev) => {
+          const current = prev[botId];
+          if (!current) return prev;
+          return { ...prev, [botId]: { ...current, activeWall: null } };
+        });
+        onRefreshWorkspace?.();
+      } finally {
+        setBrowserWallBusyByBotId((prev) => ({ ...prev, [botId]: false }));
+      }
+    },
+    [browserWallBusyByBotId, onRefreshWorkspace, onResolveBrowserWall],
+  );
 
   const chronologicalRuns = useMemo(() => {
     return [...botRuns].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
@@ -1503,6 +1806,20 @@ export function BotWorkspace({
               </div>
             ) : null}
 
+            <BotBrowserCard
+              botId={activeBot.botId}
+              botName={activeBot.name}
+              state={activeBotBrowserState}
+              gateBlocked={estopActive || bootHold}
+              busy={Boolean(browserWallBusyByBotId[activeBot.botId])}
+              onApproveStep={(approval) => handleBrowserApprovalAction(approval, "approve")}
+              onRejectStep={(approval) => handleBrowserApprovalAction(approval, "deny")}
+              onLaterStep={(approval) => handleBrowserApprovalAction(approval, "later")}
+              onResolveWall={(action, runId) => {
+                void handleResolveBrowserWall(activeBot.botId, action, runId);
+              }}
+            />
+
             <div
               data-testid="bot-runs-list"
               className="flex min-h-[200px] flex-col gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
@@ -2263,6 +2580,83 @@ export function BotWorkspace({
                   </dl>
                 </div>
 
+                <div
+                  data-testid="inspector-browser-settings"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                >
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                      내장 브라우저
+                    </span>
+                    <span className="rounded-[var(--r-pill,999px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      로컬 · 클라우드 지원
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="settings-browser-read-toggle"
+                      aria-pressed={activeBotBrowserReadEnabled}
+                      disabled={
+                        estopActive || bootHold || Boolean(browserCapBusyByBotId[activeBot.botId])
+                      }
+                      onClick={() => {
+                        const nextRead = !activeBotBrowserReadEnabled;
+                        void handleSetBrowserCapabilities(
+                          activeBot.botId,
+                          nextRead,
+                          nextRead ? activeBotBrowserInteractEnabled : false,
+                        );
+                      }}
+                      className={`flex items-center justify-between gap-2 rounded-[var(--r-sm,7px)] border px-2.5 py-1.5 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        activeBotBrowserReadEnabled
+                          ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] font-semibold text-foreground"
+                          : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <span>내장 브라우저</span>
+                      <span>{activeBotBrowserReadEnabled ? "켜짐" : "꺼짐"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="settings-browser-interact-toggle"
+                      aria-pressed={activeBotBrowserInteractEnabled}
+                      disabled={
+                        estopActive ||
+                        bootHold ||
+                        Boolean(browserCapBusyByBotId[activeBot.botId]) ||
+                        !activeBotBrowserReadEnabled
+                      }
+                      onClick={() => {
+                        if (!activeBotBrowserReadEnabled) return;
+                        void handleSetBrowserCapabilities(
+                          activeBot.botId,
+                          true,
+                          !activeBotBrowserInteractEnabled,
+                        );
+                      }}
+                      className={`flex items-center justify-between gap-2 rounded-[var(--r-sm,7px)] border px-2.5 py-1.5 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                        activeBotBrowserInteractEnabled
+                          ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] font-semibold text-foreground"
+                          : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <span>페이지 조작 (매번 확인)</span>
+                      <span>{activeBotBrowserInteractEnabled ? "켜짐" : "꺼짐"}</span>
+                    </button>
+                  </div>
+                  {estopActive || bootHold ? (
+                    <p className="mt-1.5 text-[10.5px] text-muted-foreground">
+                      전체 봇 멈춤 또는 시작 확인 중에는 브라우저 권한을 변경할 수 없습니다.
+                    </p>
+                  ) : null}
+                  {browserCapError ? (
+                    <p className="mt-1.5 text-[10.5px] text-[var(--failed,var(--status-failed))]">
+                      {browserCapError}
+                    </p>
+                  ) : null}
+                </div>
+
                 <BotConnectorBindings botId={activeBot.botId} connectors={availableConnectors} />
 
                 <details
@@ -2318,7 +2712,9 @@ export function BotWorkspace({
                           skillId: sk.name,
                           name: sk.name,
                         }))}
-                      onDefinitionsChanged={setWorkflowOptions}
+                      onDefinitionsChanged={(defs) =>
+                        setWorkflowOptions(Array.isArray(defs) ? defs : [])
+                      }
                     />
                   </div>
                 </details>
@@ -2620,13 +3016,13 @@ export function BotWorkspace({
                   </div>
                 ) : null}
 
-                {activeBot.capabilities.length > 0 ? (
+                {activeBotCapabilities.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
                     <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                       허용 기능
                     </p>
                     <ul className="flex flex-col gap-1.5">
-                      {activeBot.capabilities.map((cap) => (
+                      {activeBotCapabilities.map((cap) => (
                         <li
                           key={cap.capability}
                           className="flex items-center justify-between font-mono text-[11px]"

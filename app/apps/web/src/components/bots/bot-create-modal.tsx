@@ -1,4 +1,10 @@
-import type { BotCreateOptions, BotExecHost, BringItOverSource } from "@codeden/contracts";
+import {
+  BOT_BROWSER_INTERACT_CAPABILITY,
+  BOT_BROWSER_READ_CAPABILITY,
+  type BotCreateOptions,
+  type BotExecHost,
+  type BringItOverSource,
+} from "@codeden/contracts";
 import { type FormEvent, useEffect, useState } from "react";
 import { BotCharacter } from "./bot-character";
 import { BotCreateSelectors } from "./bot-create-selectors";
@@ -30,6 +36,10 @@ export interface CreateBotFormValues {
   readonly agentHarness?: string;
   readonly model?: string;
   readonly originTemplateId?: string;
+  readonly capabilities?: ReadonlyArray<{
+    readonly capability: string;
+    readonly scopeJson?: string;
+  }>;
 }
 
 export interface BotCreateModalProps {
@@ -140,9 +150,12 @@ export function BotCreateModal({
     initialAgents?.[0]?.harness ?? "",
   );
   const [preferredModel, setPreferredModel] = useState("");
-  const [originTemplateId, setOriginTemplateId] = useState<string | undefined>(
+  const [importedOriginTemplateId, setImportedOriginTemplateId] = useState<string | undefined>(
     initialDraft?.originTemplateId,
   );
+  const originTemplateId = initialDraft?.originTemplateId ?? importedOriginTemplateId;
+  const [browserReadEnabled, setBrowserReadEnabled] = useState(false);
+  const [browserInteractEnabled, setBrowserInteractEnabled] = useState(false);
 
   useEffect(() => {
     if (!open || (initialHosts && initialAgents && initialImportCandidates)) {
@@ -236,13 +249,24 @@ export function BotCreateModal({
     }
     setAutonomyLevel(0);
     setNlSuggestedPermission(null);
-    setOriginTemplateId(preview.sourceId ? `import:${preview.sourceId}` : undefined);
+    setBrowserReadEnabled(false);
+    setBrowserInteractEnabled(false);
+    setImportedOriginTemplateId(preview.sourceId ? `import:${preview.sourceId}` : undefined);
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
     const isImportedOrigin = Boolean(originTemplateId);
+    const capabilities =
+      !isImportedOrigin && browserReadEnabled
+        ? [
+            { capability: BOT_BROWSER_READ_CAPABILITY, scopeJson: '{"enabled":true}' },
+            ...(browserInteractEnabled
+              ? [{ capability: BOT_BROWSER_INTERACT_CAPABILITY, scopeJson: "{}" }]
+              : []),
+          ]
+        : [];
     onSubmit({
       displayName: displayName.trim(),
       slug: effectiveSlug,
@@ -252,12 +276,16 @@ export function BotCreateModal({
       execTier,
       avatarSeed: effectiveAvatarSeed,
       execHostId: selectedHostId,
+      capabilities,
       ...(selectedAgentHarness ? { agentHarness: selectedAgentHarness } : {}),
       ...(preferredModel.trim() ? { model: preferredModel.trim() } : {}),
       ...(originTemplateId ? { originTemplateId } : {}),
       ...(instructionsMd.trim().length > 0 ? { instructionsMd: instructionsMd.trim() } : {}),
     });
   };
+
+  const effectiveBrowserRead = !originTemplateId && browserReadEnabled;
+  const effectiveBrowserInteract = effectiveBrowserRead && browserInteractEnabled;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
@@ -432,6 +460,69 @@ export function BotCreateModal({
             selectedAgentHarness={selectedAgentHarness}
             onSelectAgentHarness={setSelectedAgentHarness}
           />
+
+          <div
+            data-testid="create-bot-browser-section"
+            className="flex flex-col gap-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-muted-foreground">내장 브라우저</span>
+              <span
+                data-testid="create-bot-browser-availability-pill"
+                className="rounded-[var(--r-pill,999px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                로컬 · 클라우드 지원
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                data-testid="create-bot-browser-read-toggle"
+                aria-pressed={effectiveBrowserRead}
+                disabled={Boolean(originTemplateId)}
+                onClick={() => {
+                  setBrowserReadEnabled((prev) => {
+                    const next = !prev;
+                    if (!next) {
+                      setBrowserInteractEnabled(false);
+                    }
+                    return next;
+                  });
+                }}
+                className={`flex items-center justify-between gap-2 rounded-[var(--r-sm,7px)] border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  effectiveBrowserRead
+                    ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] font-semibold text-foreground"
+                    : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>내장 브라우저</span>
+                <span className="text-[10.5px]">{effectiveBrowserRead ? "켜짐" : "꺼짐"}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="create-bot-browser-interact-toggle"
+                aria-pressed={effectiveBrowserInteract}
+                disabled={Boolean(originTemplateId) || !effectiveBrowserRead}
+                onClick={() => {
+                  if (!effectiveBrowserRead) return;
+                  setBrowserInteractEnabled((prev) => !prev);
+                }}
+                className={`flex items-center justify-between gap-2 rounded-[var(--r-sm,7px)] border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  effectiveBrowserInteract
+                    ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] font-semibold text-foreground"
+                    : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>페이지 조작 (매번 확인)</span>
+                <span className="text-[10.5px]">{effectiveBrowserInteract ? "켜짐" : "꺼짐"}</span>
+              </button>
+            </div>
+            {originTemplateId ? (
+              <p className="text-[10.5px] text-muted-foreground">
+                템플릿·가져오기 봇은 추가 권한 없이 생성되며 만든 뒤 설정에서 켤 수 있습니다.
+              </p>
+            ) : null}
+          </div>
 
           <details
             open={advancedOpen || duplicateSlugError}
