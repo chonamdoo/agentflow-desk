@@ -923,5 +923,20 @@ mod tests {
         assert_eq!(bool_mismatches[1].path, "$.token");
         assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
         assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+
+        let nested_a = json_snapshot(200, r#"{"msg":"{\"token\":\"S3CRET\"}","s":"\ud800"}"#);
+        let nested_b = json_snapshot(200, r#"{"msg":"{\"token\":\"OTHER\"}","s":"\ud800"}"#);
+        let nested_mismatches =
+            compare_http_responses("http-nested-surr", &nested_a, &nested_b, &BTreeMap::new());
+        assert_eq!(nested_mismatches.len(), 1);
+        assert!(!nested_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!nested_mismatches[0].candidate.contains("OTHER"));
+        assert!(nested_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let win_a = json_snapshot(200, r#"{"e":"open \"C:\\Users\\Éric\": x"}"#);
+        let win_b = json_snapshot(200, r#"{"e":"other"}"#);
+        let win_mismatches =
+            compare_http_responses("http-win-eric", &win_a, &win_b, &BTreeMap::new());
+        assert_eq!(win_mismatches.len(), 1);
     }
 }

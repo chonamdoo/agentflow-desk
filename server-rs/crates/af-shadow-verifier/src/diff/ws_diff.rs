@@ -488,5 +488,32 @@ mod tests {
         assert_eq!(bool_mismatches[1].path, "$[0].token");
         assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
         assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+
+        let nested_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"msg":"{\"token\":\"S3CRET\"}","s":"\ud800"}"#.to_string(),
+        }];
+        let nested_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"msg":"{\"token\":\"OTHER\"}","s":"\ud800"}"#.to_string(),
+        }];
+        let nested_mismatches =
+            compare_ws_transcripts("ws-nested-surr", &nested_a, &nested_b, &BTreeMap::new());
+        assert_eq!(nested_mismatches.len(), 1);
+        assert!(!nested_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!nested_mismatches[0].candidate.contains("OTHER"));
+        assert!(nested_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let win_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"e":"open \"C:\\Users\\Éric\": x"}"#.to_string(),
+        }];
+        let win_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"e":"other"}"#.to_string(),
+        }];
+        let win_mismatches =
+            compare_ws_transcripts("ws-win-eric", &win_a, &win_b, &BTreeMap::new());
+        assert_eq!(win_mismatches.len(), 1);
     }
 }

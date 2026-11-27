@@ -360,13 +360,7 @@ fn parse_hex4_bytes(bytes: &[u8]) -> Option<u16> {
     }
     let mut val = 0u16;
     for &b in &bytes[..4] {
-        let d = match b {
-            b'0'..=b'9' => u16::from(b - b'0'),
-            b'a'..=b'f' => u16::from(b - b'a' + 10),
-            b'A'..=b'F' => u16::from(b - b'A' + 10),
-            _ => return None,
-        };
-        val = (val << 4) | d;
+        val = (val << 4) | u16::from(hex_val(b)?);
     }
     Some(val)
 }
@@ -385,18 +379,18 @@ fn scan_json_like_quoted(text: &str, start: usize) -> Option<(usize, String)> {
         }
         if b == b'\\' {
             i += 1;
-            let esc = *bytes.get(i)?;
-            i += 1;
+            let esc = text[i..].chars().next()?;
+            i += esc.len_utf8();
             match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
                     if let Some(code) = bytes.get(i..i + 4).and_then(parse_hex4_bytes) {
                         i += 4;
                         if (0xD800..=0xDBFF).contains(&code)
@@ -414,7 +408,7 @@ fn scan_json_like_quoted(text: &str, start: usize) -> Option<(usize, String)> {
                         }
                     }
                 }
-                other => out.push(other as char),
+                other => out.push(other),
             }
             continue;
         }
@@ -432,18 +426,25 @@ fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn consume_quoted_to_end(bytes: &[u8], start: usize) -> usize {
+fn consume_quoted_to_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            i = (i + 2).min(bytes.len());
+            i += 1;
+            if let Some(ch) = text[i..].chars().next() {
+                i += ch.len_utf8();
+            }
             continue;
         }
         if b == b'"' {
             return i + 1;
         }
-        i += 1;
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
     }
     bytes.len()
 }
@@ -454,14 +455,14 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
         return val_start;
     };
     if first == b'"' {
-        return consume_quoted_to_end(bytes, val_start);
+        return consume_quoted_to_end(text, val_start);
     }
     if first == b'{' || first == b'[' {
         let mut depth = 0usize;
         let mut i = val_start;
         while i < bytes.len() {
             match bytes[i] {
-                b'"' => i = consume_quoted_to_end(bytes, i),
+                b'"' => i = consume_quoted_to_end(text, i),
                 b'{' | b'[' => {
                     depth += 1;
                     i += 1;
@@ -473,7 +474,12 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
                         return i;
                     }
                 }
-                _ => i += 1,
+                _ => {
+                    let Some(ch) = text[i..].chars().next() else {
+                        break;
+                    };
+                    i += ch.len_utf8();
+                }
             }
         }
         return bytes.len();
@@ -486,12 +492,18 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
         ) {
             break;
         }
-        i += 1;
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
     }
     i
 }
 
-fn redact_json_like_secrets(text: &str) -> String {
+fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return redacted_marker(text);
+    }
     if !text.contains('"') || !text.contains(':') {
         return text.to_string();
     }
@@ -500,24 +512,47 @@ fn redact_json_like_secrets(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            let Some((key_end, decoded_key)) = scan_json_like_quoted(text, i) else {
+            let Some((str_end, decoded)) = scan_json_like_quoted(text, i) else {
                 out.push_str(&text[i..]);
                 break;
             };
-            let colon_pos = skip_json_ws(bytes, key_end);
-            if bytes.get(colon_pos) == Some(&b':') && is_sensitive_json_key(&decoded_key) {
-                let val_start = skip_json_ws(bytes, colon_pos + 1);
-                let val_end = consume_json_like_value(text, val_start);
-                if val_end > val_start {
-                    out.push_str(&text[i..val_start]);
-                    let val_slice = &text[val_start..val_end];
-                    let _ = write!(out, "\"{}\"", redacted_marker(val_slice));
-                    i = val_end;
+            let colon_pos = skip_json_ws(bytes, str_end);
+            if bytes.get(colon_pos) == Some(&b':') {
+                if is_sensitive_json_key(&decoded) {
+                    let val_start = skip_json_ws(bytes, colon_pos + 1);
+                    let val_end = consume_json_like_value(text, val_start);
+                    if val_end > val_start {
+                        out.push_str(&text[i..val_start]);
+                        let val_slice = &text[val_start..val_end];
+                        let _ = write!(out, "\"{}\"", redacted_marker(val_slice));
+                        i = val_end;
+                        continue;
+                    }
+                }
+                out.push_str(&text[i..str_end]);
+                i = str_end;
+                continue;
+            }
+            if let Some(&next_b) = bytes.get(str_end)
+                && !matches!(
+                    next_b,
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if decoded.contains('"') && decoded.contains(':') {
+                let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
+                if inner != decoded {
+                    push_json_escaped_str(&inner, &mut out);
+                    i = str_end;
                     continue;
                 }
             }
-            out.push_str(&text[i..key_end]);
-            i = key_end;
+            out.push_str(&text[i..str_end]);
+            i = str_end;
             continue;
         }
         if let Some(ch) = text[i..].chars().next() {
@@ -528,6 +563,10 @@ fn redact_json_like_secrets(text: &str) -> String {
         }
     }
     out
+}
+
+fn redact_json_like_secrets(text: &str) -> String {
+    redact_json_like_secrets_with_depth(text, 0)
 }
 
 fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) -> String {
@@ -1028,6 +1067,9 @@ mod tests {
             (r#"{"token":"UNCLOSED_SECRET"#, &["UNCLOSED_SECRET"][..]),
             (r#"{"tok\u0065n":987654,"s":"\ud800"}"#, &["987654"][..]),
             (r#"{"secret":{"nested":"OBJ_SECRET"},"ok":true}"#, &["OBJ_SECRET"][..]),
+            (r#"{"msg":"{\"token\":\"NESTED_S3CRET\"}","s":"\ud800"}"#, &["NESTED_S3CRET"][..]),
+            (r#"x" {"token":"STRAY_S3CRET"}"#, &["STRAY_S3CRET"][..]),
+            ("\"token\":\"\\é", &["\\é"][..]),
         ];
         for (input, forbidden) in cases {
             let out = format_bytes_preview(input.as_bytes());
@@ -1043,5 +1085,8 @@ mod tests {
             redact_sensitive_text(r#"{"a_safe":"visible","ok":true}"#),
             r#"{"a_safe":"visible","ok":true}"#
         );
+        assert_eq!(redact_sensitive_text(r#""\é": "ok""#), r#""\é": "ok""#);
+        let win_path = r#"{"e":"open \"C:\\Users\\Éric\": x"}"#;
+        assert!(!redact_sensitive_text(win_path).is_empty());
     }
 }
