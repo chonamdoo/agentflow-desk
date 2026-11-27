@@ -764,7 +764,7 @@ pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
     let mut probe = [0u8; 512];
     loop {
         let watch_client = read_buf.len() < MAX_HEADER_BYTES;
-        let max_read = (MAX_HEADER_BYTES - read_buf.len()).min(probe.len());
+        let max_read = MAX_HEADER_BYTES.saturating_sub(read_buf.len()).min(probe.len());
         let frame_res = tokio::select! {
             next_frame = body.frame() => match next_frame {
                 Some(res) => res,

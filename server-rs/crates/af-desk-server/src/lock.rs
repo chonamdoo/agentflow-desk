@@ -13,6 +13,8 @@ static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum LockError {
     #[error("failed to acquire exclusive server lock (symlink rejected): {0}")]
     SymlinkRejected(PathBuf),
+    #[error("lock home is not a directory: {0}")]
+    NotDirectory(PathBuf),
     #[error("failed to acquire exclusive server lock (already held by pid {pid}): {path}")]
     AlreadyHeldByPid { pid: u32, path: PathBuf },
     #[error("failed to acquire exclusive server lock (already held): {0}")]
@@ -48,6 +50,22 @@ impl DeskServerLock {
         F1: FnOnce(),
         F2: FnOnce(),
     {
+        #[cfg(unix)]
+        let normalized_home = trim_trailing_separators(home_dir);
+        #[cfg(not(unix))]
+        let normalized_home = home_dir.to_path_buf();
+        let home_dir = normalized_home.as_path();
+
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(home_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(LockError::SymlinkRejected(home_dir.to_path_buf()));
+            }
+            if !meta.is_dir() {
+                return Err(LockError::NotDirectory(home_dir.to_path_buf()));
+            }
+        }
+
         fs::create_dir_all(home_dir).map_err(|source| LockError::Io {
             path: home_dir.to_path_buf(),
             source,
@@ -149,31 +167,50 @@ fn mutex_lock_path(home_dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn trim_trailing_separators(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
+}
+
+#[cfg(unix)]
 fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let trimmed = trim_trailing_separators(home_dir);
+    if let Ok(meta) = fs::symlink_metadata(&trimmed)
+        && meta.file_type().is_symlink()
+    {
+        return Err(LockError::SymlinkRejected(trimmed));
+    }
+
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(home_dir).map_err(|err| {
-        if let Ok(meta) = fs::symlink_metadata(home_dir)
+    let file = options.open(&trimmed).map_err(|err| {
+        if let Ok(meta) = fs::symlink_metadata(&trimmed)
             && meta.file_type().is_symlink()
         {
-            return LockError::SymlinkRejected(home_dir.to_path_buf());
+            return LockError::SymlinkRejected(trimmed.clone());
         }
         LockError::Io {
-            path: home_dir.to_path_buf(),
+            path: trimmed.clone(),
             source: err,
         }
     })?;
     let meta = file.metadata().map_err(|source| LockError::Io {
-        path: home_dir.to_path_buf(),
+        path: trimmed.clone(),
         source,
     })?;
     if !meta.is_dir() {
-        return Err(LockError::AlreadyHeld(home_dir.to_path_buf()));
+        return Err(LockError::NotDirectory(trimmed));
     }
     file.lock().map_err(|source| LockError::Io {
-        path: home_dir.to_path_buf(),
+        path: trimmed,
         source,
     })?;
     Ok(HomeMutexGuard { file })

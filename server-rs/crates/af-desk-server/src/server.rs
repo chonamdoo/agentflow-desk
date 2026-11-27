@@ -543,7 +543,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 async fn wait_client_disconnect<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) {
     let mut probe = [0u8; 512];
     while buf.len() < MAX_HEADER_BYTES {
-        let max_read = (MAX_HEADER_BYTES - buf.len()).min(probe.len());
+        let max_read = MAX_HEADER_BYTES.saturating_sub(buf.len()).min(probe.len());
         match stream.read(&mut probe[..max_read]).await {
             Ok(0) | Err(_) => return,
             Ok(n) => buf.extend_from_slice(&probe[..n]),

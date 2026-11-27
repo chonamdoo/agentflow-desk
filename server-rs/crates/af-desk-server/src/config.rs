@@ -111,6 +111,8 @@ pub enum ConfigError {
     ReservedTokenPrefix,
     #[error("missing required lock home: pass --lock-home or set AFDESK_LOCK_HOME / AFDESK_HOME / CODEDEN_HOME")]
     MissingLockHome,
+    #[error("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")]
+    MissingStranglerLockHome,
     #[error("--resume-cmd cannot be combined with --legacy-upstream")]
     ResumeCmdWithLegacyUpstream,
 }
@@ -177,11 +179,12 @@ impl Config {
         let env_lock_home = std::env::var(LOCK_HOME_ENV_VAR).ok();
         let env_afdesk_home = std::env::var(AFDESK_HOME_ENV_VAR).ok();
         let env_codeden_home = std::env::var(CODEDEN_HOME_ENV_VAR).ok();
-        let lock_home = resolve_lock_home(
+        let lock_home = resolve_lock_home_for_mode(
             lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
+            legacy_upstream.is_some(),
         )?;
 
         if legacy_upstream.is_some() && resume_cmd.is_some() {
@@ -211,13 +214,32 @@ pub fn resolve_lock_home(
     env_afdesk_home: Option<&str>,
     env_codeden_home: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
+    resolve_lock_home_for_mode(
+        cli_lock_home,
+        env_lock_home,
+        env_afdesk_home,
+        env_codeden_home,
+        false,
+    )
+}
+
+pub fn resolve_lock_home_for_mode(
+    cli_lock_home: Option<PathBuf>,
+    env_lock_home: Option<&str>,
+    env_afdesk_home: Option<&str>,
+    env_codeden_home: Option<&str>,
+    requires_dedicated: bool,
+) -> Result<PathBuf, ConfigError> {
     if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
         return Ok(dir);
     }
-    for candidate in [env_lock_home, env_afdesk_home, env_codeden_home]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(lock_env) = env_lock_home.filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(lock_env));
+    }
+    if requires_dedicated {
+        return Err(ConfigError::MissingStranglerLockHome);
+    }
+    for candidate in [env_afdesk_home, env_codeden_home].into_iter().flatten() {
         if !candidate.is_empty() {
             return Ok(PathBuf::from(candidate));
         }

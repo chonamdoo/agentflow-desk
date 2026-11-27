@@ -26,16 +26,18 @@ use af_desk_server::auth::{
     decode_hono_path, encode_uri_component, resolve_pathname, ui_content_security_policy,
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
-use af_desk_server::config::{Config, ConfigError, HostMode, resolve_lock_home};
+use af_desk_server::config::{
+    Config, ConfigError, HostMode, resolve_lock_home, resolve_lock_home_for_mode,
+};
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
-use af_desk_server::lock::{DeskServerLock, interpret_kill_probe};
+use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
 use af_desk_server::proxy::{
     UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
     rewrite_host_for_upstream,
 };
-use af_desk_server::routes_wave0::{
-    HostResumeResponse, ResumeHandler, command_resume_handler_with_budgets,
-};
+#[cfg(unix)]
+use af_desk_server::routes_wave0::command_resume_handler_with_budgets;
+use af_desk_server::routes_wave0::{HostResumeResponse, ResumeHandler};
 use af_desk_server::server::{ServerState, handle_connection, spawn_server};
 use af_desk_server::shadow_log::{redact_headers, redact_uri_path};
 
@@ -492,6 +494,38 @@ fn config_startup_guards_and_token_file() {
             .expect("preserve whitespace verbatim"),
         PathBuf::from(" /tmp/codeden space ")
     );
+    assert!(matches!(
+        resolve_lock_home_for_mode(
+            None,
+            None,
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-home"),
+            true
+        ),
+        Err(ConfigError::MissingStranglerLockHome)
+    ));
+    assert_eq!(
+        resolve_lock_home_for_mode(
+            None,
+            Some("/tmp/dedicated-strangler-lock"),
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-home"),
+            true
+        )
+        .expect("strangler accepts AFDESK_LOCK_HOME"),
+        PathBuf::from("/tmp/dedicated-strangler-lock")
+    );
+    assert_eq!(
+        resolve_lock_home_for_mode(
+            Some(PathBuf::from("/tmp/cli-strangler-lock")),
+            None,
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-home"),
+            true
+        )
+        .expect("strangler accepts explicit --lock-home"),
+        PathBuf::from("/tmp/cli-strangler-lock")
+    );
     if std::env::var_os("AFDESK_LOCK_HOME").is_none()
         && std::env::var_os("AFDESK_HOME").is_none()
         && std::env::var_os("CODEDEN_HOME").is_none()
@@ -661,6 +695,26 @@ fn config_startup_guards_and_token_file() {
     assert!(!no_lock_out.status.success());
     assert!(
         String::from_utf8_lossy(&no_lock_out.stderr).contains("missing required lock home")
+    );
+
+    let strangler_no_lock_out = Command::new(bin)
+        .env("AFDESK_HOME", "/tmp/ts-afdesk-home")
+        .env("CODEDEN_HOME", "/tmp/ts-codeden-home")
+        .env_remove("AFDESK_LOCK_HOME")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .expect("run af-desk-server strangler without dedicated lock home");
+    assert!(!strangler_no_lock_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&strangler_no_lock_out.stderr)
+            .contains("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")
     );
 
     let _ = std::fs::remove_file(token_path);
@@ -1047,132 +1101,137 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     assert_eq!(dot_allowed.status, 404);
     hold_server.shutdown().await;
 
-    let mut failing_cfg = test_config(0, HostMode::BootHold);
-    failing_cfg.resume_cmd = Some("echo 'hostctl resume boom' >&2; exit 7".to_string());
-    let fail_server = spawn_server(failing_cfg, None)
-        .await
-        .expect("spawn failing resume server");
-    let fail_res = send_http(
-        fail_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert_eq!(fail_res.status, 502);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fail_res.body).expect("parse 502 resume"),
-        json!({
-            "error": {
-                "code": "host_resume_failed",
-                "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c echo 'hostctl resume boom' >&2; exit 7\nhostctl resume boom\n"
-            }
-        })
-    );
-    fail_server.shutdown().await;
+    #[cfg(unix)]
+    {
+        let mut failing_cfg = test_config(0, HostMode::BootHold);
+        failing_cfg.resume_cmd = Some("echo 'hostctl resume boom' >&2; exit 7".to_string());
+        let fail_server = spawn_server(failing_cfg, None)
+            .await
+            .expect("spawn failing resume server");
+        let fail_res = send_http(
+            fail_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert_eq!(fail_res.status, 502);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fail_res.body).expect("parse 502 resume"),
+            json!({
+                "error": {
+                    "code": "host_resume_failed",
+                    "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c echo 'hostctl resume boom' >&2; exit 7\nhostctl resume boom\n"
+                }
+            })
+        );
+        fail_server.shutdown().await;
 
-    let mut quiet_fail_cfg = test_config(0, HostMode::BootHold);
-    quiet_fail_cfg.resume_cmd = Some("exit 7".to_string());
-    let quiet_fail_server = spawn_server(quiet_fail_cfg, None)
-        .await
-        .expect("spawn quiet failing resume server");
-    let quiet_fail_res = send_http(
-        quiet_fail_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert_eq!(quiet_fail_res.status, 502);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&quiet_fail_res.body).expect("parse quiet 502"),
-        json!({
-            "error": {
-                "code": "host_resume_failed",
-                "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n"
-            }
-        })
-    );
-    quiet_fail_server.shutdown().await;
+        let mut quiet_fail_cfg = test_config(0, HostMode::BootHold);
+        quiet_fail_cfg.resume_cmd = Some("exit 7".to_string());
+        let quiet_fail_server = spawn_server(quiet_fail_cfg, None)
+            .await
+            .expect("spawn quiet failing resume server");
+        let quiet_fail_res = send_http(
+            quiet_fail_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert_eq!(quiet_fail_res.status, 502);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&quiet_fail_res.body).expect("parse quiet 502"),
+            json!({
+                "error": {
+                    "code": "host_resume_failed",
+                    "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n"
+                }
+            })
+        );
+        quiet_fail_server.shutdown().await;
 
-    let mut early_close_cfg = test_config(0, HostMode::BootHold);
-    let early_cmd = "echo early >&2; exec 2>&-; sleep 0.12; exit 7";
-    early_close_cfg.resume_cmd = Some(early_cmd.to_string());
-    let early_server = spawn_server(early_close_cfg, None)
-        .await
-        .expect("spawn early-close resume server");
-    let early_res = send_http(
-        early_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert_eq!(early_res.status, 502);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&early_res.body).expect("parse early-close 502"),
-        json!({
-            "error": {
-                "code": "host_resume_failed",
-                "message": format!("Failed to invoke host resume helper: Command failed: /bin/sh -c {early_cmd}\nearly\n")
-            }
-        })
-    );
-    early_server.shutdown().await;
+        let mut early_close_cfg = test_config(0, HostMode::BootHold);
+        let early_cmd = "echo early >&2; exec 2>&-; sleep 0.12; exit 7";
+        early_close_cfg.resume_cmd = Some(early_cmd.to_string());
+        let early_server = spawn_server(early_close_cfg, None)
+            .await
+            .expect("spawn early-close resume server");
+        let early_res = send_http(
+            early_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert_eq!(early_res.status, 502);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&early_res.body).expect("parse early-close 502"),
+            json!({
+                "error": {
+                    "code": "host_resume_failed",
+                    "message": format!("Failed to invoke host resume helper: Command failed: /bin/sh -c {early_cmd}\nearly\n")
+                }
+            })
+        );
+        early_server.shutdown().await;
 
-    let mut overflow_cfg = test_config(0, HostMode::BootHold);
-    overflow_cfg.resume_cmd = Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a' >&2".to_string());
-    let overflow_server = spawn_server(overflow_cfg, None)
-        .await
-        .expect("spawn overflow resume server");
-    let overflow_res = send_http(
-        overflow_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert_eq!(overflow_res.status, 502);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&overflow_res.body).expect("parse overflow 502"),
-        json!({
-            "error": {
-                "code": "host_resume_failed",
-                "message": "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
-            }
-        })
-    );
-    overflow_server.shutdown().await;
+        let mut overflow_cfg = test_config(0, HostMode::BootHold);
+        overflow_cfg.resume_cmd =
+            Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a' >&2".to_string());
+        let overflow_server = spawn_server(overflow_cfg, None)
+            .await
+            .expect("spawn overflow resume server");
+        let overflow_res = send_http(
+            overflow_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert_eq!(overflow_res.status, 502);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&overflow_res.body).expect("parse overflow 502"),
+            json!({
+                "error": {
+                    "code": "host_resume_failed",
+                    "message": "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
+                }
+            })
+        );
+        overflow_server.shutdown().await;
 
-    let mut stdout_overflow_cfg = test_config(0, HostMode::BootHold);
-    stdout_overflow_cfg.resume_cmd = Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a'".to_string());
-    let stdout_overflow_server = spawn_server(stdout_overflow_cfg, None)
-        .await
-        .expect("spawn stdout overflow resume server");
-    let stdout_overflow_res = send_http(
-        stdout_overflow_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert_eq!(stdout_overflow_res.status, 502);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&stdout_overflow_res.body)
-            .expect("parse stdout overflow 502"),
-        json!({
-            "error": {
-                "code": "host_resume_failed",
-                "message": "Failed to invoke host resume helper: stdout maxBuffer length exceeded"
-            }
-        })
-    );
-    stdout_overflow_server.shutdown().await;
+        let mut stdout_overflow_cfg = test_config(0, HostMode::BootHold);
+        stdout_overflow_cfg.resume_cmd =
+            Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a'".to_string());
+        let stdout_overflow_server = spawn_server(stdout_overflow_cfg, None)
+            .await
+            .expect("spawn stdout overflow resume server");
+        let stdout_overflow_res = send_http(
+            stdout_overflow_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert_eq!(stdout_overflow_res.status, 502);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout_overflow_res.body)
+                .expect("parse stdout overflow 502"),
+            json!({
+                "error": {
+                    "code": "host_resume_failed",
+                    "message": "Failed to invoke host resume helper: stdout maxBuffer length exceeded"
+                }
+            })
+        );
+        stdout_overflow_server.shutdown().await;
+    }
 
     let hook: ResumeHandler = Arc::new(|| {
         Box::pin(async {
@@ -1210,78 +1269,81 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         .expect("server shuts down cleanly after resume")
         .expect("server exit ok");
 
-    let token_path = temp_path("drop-tok", "txt");
-    write_token_file(&token_path, &format!("{TEST_TOKEN}\n"));
-    let mode_path = temp_path("drop-mode", "txt");
-    std::fs::write(&mode_path, "boot-hold\n").expect("write drop mode file");
-    let drop_lock_home = temp_path("drop-lock", "dir");
-    let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut drop_child = Command::new(bin)
-        .args([
-            "--port",
-            "0",
-            "--host",
-            "127.0.0.1",
-            "--token-file",
-            token_path.to_str().unwrap(),
-            "--headless-host",
-            "--host-mode-file",
-            mode_path.to_str().unwrap(),
-            "--resume-cmd",
-            "sleep 0.15",
-            "--lock-home",
-            drop_lock_home.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn disconnect resume binary");
-    let drop_stdout = drop_child.stdout.take().expect("capture drop stdout");
-    let mut drop_reader = BufReader::new(drop_stdout);
-    let mut drop_ready = String::new();
-    drop_reader
-        .read_line(&mut drop_ready)
-        .expect("read drop ready line");
-    let drop_ready_json: Value = serde_json::from_str(drop_ready.trim()).expect("parse drop ready");
-    let drop_port = drop_ready_json["port"].as_u64().expect("drop port") as u16;
-    let mut client = TcpStream::connect(("127.0.0.1", drop_port))
-        .await
-        .expect("connect resume client");
-    let raw_resume_head = format!(
-        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{drop_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
-    );
-    client
-        .write_all(raw_resume_head.as_bytes())
-        .await
-        .expect("write resume head");
-    client.flush().await.expect("flush resume head");
-    let mut c100_buf = [0u8; 64];
-    let mut c100_len = 0usize;
-    while !expect_buf_contains(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n") {
-        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut c100_buf[c100_len..]))
+    #[cfg(unix)]
+    {
+        let token_path = temp_path("drop-tok", "txt");
+        write_token_file(&token_path, &format!("{TEST_TOKEN}\n"));
+        let mode_path = temp_path("drop-mode", "txt");
+        std::fs::write(&mode_path, "boot-hold\n").expect("write drop mode file");
+        let drop_lock_home = temp_path("drop-lock", "dir");
+        let bin = env!("CARGO_BIN_EXE_af-desk-server");
+        let mut drop_child = Command::new(bin)
+            .args([
+                "--port",
+                "0",
+                "--host",
+                "127.0.0.1",
+                "--token-file",
+                token_path.to_str().unwrap(),
+                "--headless-host",
+                "--host-mode-file",
+                mode_path.to_str().unwrap(),
+                "--resume-cmd",
+                "sleep 0.15",
+                "--lock-home",
+                drop_lock_home.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disconnect resume binary");
+        let drop_stdout = drop_child.stdout.take().expect("capture drop stdout");
+        let mut drop_reader = BufReader::new(drop_stdout);
+        let mut drop_ready = String::new();
+        drop_reader
+            .read_line(&mut drop_ready)
+            .expect("read drop ready line");
+        let drop_ready_json: Value = serde_json::from_str(drop_ready.trim()).expect("parse drop ready");
+        let drop_port = drop_ready_json["port"].as_u64().expect("drop port") as u16;
+        let mut client = TcpStream::connect(("127.0.0.1", drop_port))
             .await
-            .expect("100 continue timeout in resume test")
-            .expect("read 100 continue in resume test");
-        assert!(n > 0);
-        c100_len += n;
-    }
-    assert_eq!(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n");
-    client.write_all(b"hello").await.expect("write resume body");
-    client.flush().await.expect("flush resume body");
-    drop(client);
-    let drop_deadline = Instant::now() + Duration::from_secs(5);
-    let drop_status = loop {
-        if let Some(status) = drop_child.try_wait().expect("poll drop binary") {
-            break status;
+            .expect("connect resume client");
+        let raw_resume_head = format!(
+            "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{drop_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        );
+        client
+            .write_all(raw_resume_head.as_bytes())
+            .await
+            .expect("write resume head");
+        client.flush().await.expect("flush resume head");
+        let mut c100_buf = [0u8; 64];
+        let mut c100_len = 0usize;
+        while !expect_buf_contains(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut c100_buf[c100_len..]))
+                .await
+                .expect("100 continue timeout in resume test")
+                .expect("read 100 continue in resume test");
+            assert!(n > 0);
+            c100_len += n;
         }
-        assert!(Instant::now() < drop_deadline, "timed out waiting for disconnect resume exit");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(drop_status.code(), Some(0));
-    assert!(!drop_lock_home.join("desk.server.lock").exists());
-    let _ = std::fs::remove_file(token_path);
-    let _ = std::fs::remove_file(mode_path);
-    let _ = std::fs::remove_dir_all(&drop_lock_home);
+        assert_eq!(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"hello").await.expect("write resume body");
+        client.flush().await.expect("flush resume body");
+        drop(client);
+        let drop_deadline = Instant::now() + Duration::from_secs(5);
+        let drop_status = loop {
+            if let Some(status) = drop_child.try_wait().expect("poll drop binary") {
+                break status;
+            }
+            assert!(Instant::now() < drop_deadline, "timed out waiting for disconnect resume exit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(drop_status.code(), Some(0));
+        assert!(!drop_lock_home.join("desk.server.lock").exists());
+        let _ = std::fs::remove_file(token_path);
+        let _ = std::fs::remove_file(mode_path);
+        let _ = std::fs::remove_dir_all(&drop_lock_home);
+    }
 
     let duplex_cfg = test_config(0, HostMode::BootHold);
     let duplex_lock_home = duplex_cfg.lock_home.clone();
@@ -1327,35 +1389,38 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     duplex_state.release_lock();
     let _ = std::fs::remove_dir_all(&duplex_lock_home);
 
-    let partial_cmd = "printf 'partial-before-timeout\\n' >&2; sleep 5 & sleep 5";
-    let partial_handler = command_resume_handler_with_budgets(
-        partial_cmd.to_string(),
-        Duration::from_millis(150),
-        Duration::from_millis(200),
-    );
-    let partial_server = spawn_server(test_config(0, HostMode::BootHold), Some(partial_handler))
-        .await
-        .expect("spawn partial timeout server");
-    let partial_started = Instant::now();
-    let partial_res = send_http(
-        partial_server.port(),
-        Method::POST,
-        "/api/host/resume",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
-        None,
-    )
-    .await;
-    assert!(partial_started.elapsed() < Duration::from_secs(1));
-    assert_eq!(partial_res.status, 502);
-    let partial_json: Value = serde_json::from_slice(&partial_res.body).expect("parse partial 502");
-    assert_eq!(partial_json["error"]["code"], json!("host_resume_failed"));
-    assert_eq!(
-        partial_json["error"]["message"],
-        json!(format!(
-            "Failed to invoke host resume helper: Command failed: /bin/sh -c {partial_cmd}\npartial-before-timeout\n"
-        ))
-    );
-    partial_server.shutdown().await;
+    #[cfg(unix)]
+    {
+        let partial_cmd = "printf 'partial-before-timeout\\n' >&2; sleep 5 & sleep 5";
+        let partial_handler = command_resume_handler_with_budgets(
+            partial_cmd.to_string(),
+            Duration::from_millis(150),
+            Duration::from_millis(200),
+        );
+        let partial_server = spawn_server(test_config(0, HostMode::BootHold), Some(partial_handler))
+            .await
+            .expect("spawn partial timeout server");
+        let partial_started = Instant::now();
+        let partial_res = send_http(
+            partial_server.port(),
+            Method::POST,
+            "/api/host/resume",
+            &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+            None,
+        )
+        .await;
+        assert!(partial_started.elapsed() < Duration::from_secs(1));
+        assert_eq!(partial_res.status, 502);
+        let partial_json: Value = serde_json::from_slice(&partial_res.body).expect("parse partial 502");
+        assert_eq!(partial_json["error"]["code"], json!("host_resume_failed"));
+        assert_eq!(
+            partial_json["error"]["message"],
+            json!(format!(
+                "Failed to invoke host resume helper: Command failed: /bin/sh -c {partial_cmd}\npartial-before-timeout\n"
+            ))
+        );
+        partial_server.shutdown().await;
+    }
 }
 
 #[derive(Debug)]
@@ -4327,4 +4392,33 @@ async fn strangler_resume_and_shutdown_complete_even_if_client_disconnects() {
 
     let _ = up_tx.send(());
     let _ = upstream_task.await;
+}
+
+#[cfg(unix)]
+#[test]
+fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
+    let base = temp_path("lock-symlink-slash", "dir");
+    std::fs::create_dir_all(&base).expect("create temp base");
+    let real_dir = base.join("real-home");
+    std::fs::create_dir_all(&real_dir).expect("create real lock dir");
+    let sym_dir = base.join("sym-home");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("create dir symlink");
+    let regular_file = base.join("not-a-dir");
+    std::fs::write(&regular_file, "file").expect("create regular file");
+
+    assert!(matches!(
+        DeskServerLock::acquire(&sym_dir),
+        Err(LockError::SymlinkRejected(_))
+    ));
+    let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+    assert!(matches!(
+        DeskServerLock::acquire(&sym_with_slash),
+        Err(LockError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        DeskServerLock::acquire(&regular_file),
+        Err(LockError::NotDirectory(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
