@@ -5,11 +5,15 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -19,7 +23,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
@@ -34,14 +40,21 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotControlPolicy
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
@@ -55,6 +68,9 @@ fun ApprovalPanel(
     nowMs: Long,
     dispatch: (InboxUiIntent) -> Unit,
     modifier: Modifier = Modifier,
+    scope: String = MobileScope.MOBILE_STANDARD.wire,
+    estopActive: Boolean = false,
+    hostMode: HostMode = HostMode.NORMAL,
 ) {
     val tokens = AgentFlowTokens.colors
     val descriptor = item.descriptor
@@ -64,6 +80,15 @@ fun ApprovalPanel(
         else -> ButtonPhase.IDLE
     }
     val busy = phase != ButtonPhase.IDLE
+    val isOutboundSend = item.sendPreview != null || descriptor.actionClass == ActionClass.SEND
+    val canAct = if (isOutboundSend) {
+        BotControlPolicy.canApproveOutboundSend(scope, estopActive, hostMode)
+    } else {
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode != HostMode.QUARANTINE &&
+            hostMode != HostMode.ADOPTING
+    }
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
 
@@ -89,8 +114,25 @@ fun ApprovalPanel(
                 add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
             },
         )
+        item.sendPreview?.let { preview ->
+            OutboundSendPreviewCard(preview = preview)
+        }
         if (item.botProseNote.isNotBlank()) {
             BotProseCard(text = item.botProseNote)
+        }
+        if (!canAct) {
+            val blockReason = when {
+                estopActive -> "전체 봇 멈춤이 켜져 있어 승인·거절할 수 없습니다."
+                !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 승인·거절할 수 없습니다."
+                isOutboundSend && hostMode == HostMode.BOOT_HOLD -> "재개 대기 중에는 외부 전송을 승인할 수 없습니다."
+                else -> "현재 호스트 상태(${hostMode.labelKo})에서는 승인·거절할 수 없습니다."
+            }
+            NoticeBox(
+                title = "실행 잠김",
+                body = blockReason,
+                icon = DsIcons.Lock,
+                tone = NoticeTone.DANGER,
+            )
         }
         if (descriptor.actionClass.requiresBiometric) {
             NoticeBox(
@@ -100,15 +142,25 @@ fun ApprovalPanel(
                 tone = NoticeTone.WARN,
             )
         }
-        PhasedActionButton(
-            label = if (descriptor.actionClass.requiresBiometric) "지문으로 이번만 승인" else "이번만 승인",
-            phase = phase,
-            onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE)) },
-            modifier = Modifier.fillMaxWidth(),
-            icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
-        )
+        if (canAct) {
+            PhasedActionButton(
+                label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
+                phase = phase,
+                onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE)) },
+                modifier = Modifier.fillMaxWidth(),
+                icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
+            )
+        } else {
+            PrimaryActionButton(
+                label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
+                onClick = {},
+                enabled = false,
+                modifier = Modifier.fillMaxWidth(),
+                icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
+            )
+        }
         AnimatedVisibility(
-            visible = rejecting,
+            visible = rejecting && canAct,
             enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
             exit = fadeOut(AgentFlowMotion.springSpec()) + shrinkVertically(AgentFlowMotion.springSpec()),
         ) {
@@ -129,17 +181,17 @@ fun ApprovalPanel(
                     label = "거절 보내기",
                     onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy,
+                    enabled = !busy && canAct,
                     icon = DsIcons.Close,
                 )
             }
         }
         if (!rejecting) {
             DangerActionButton(
-                label = "거절하고 이유 적기",
+                label = "거절",
                 onClick = { rejecting = true },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !busy,
+                enabled = !busy && canAct,
                 icon = DsIcons.Close,
             )
         }
@@ -165,10 +217,62 @@ fun ApprovalPanel(
                 add(AuthorityEntry("actionClass", descriptor.actionClass.wireName))
                 add(AuthorityEntry("payloadSha256", descriptor.payloadSha256.take(16)))
                 add(AuthorityEntry("policyEpoch", descriptor.policyEpoch.toString()))
-                if (descriptor.tainted) add(AuthorityEntry("taint", "true"))
+                item.sendPreview?.let { add(AuthorityEntry("sendPayloadSha256", it.payloadSha256.take(16))) }
             },
         )
     }
+}
+
+@Composable
+fun OutboundSendPreviewCard(
+    preview: OutboundSendPreview,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val wellShape = RoundedCornerShape(AgentFlowRadius.md)
+    AuthoritySummaryCard(
+        modifier = modifier,
+        headerTitle = "AgentFlow 검증 요약 · 외부 전송 미리보기",
+        labelWidth = 78,
+        entries = buildList {
+            add(AuthorityEntry("채널", preview.kind.labelKo))
+            add(AuthorityEntry("계정", preview.accountLabel))
+            add(AuthorityEntry("대상/수신자", preview.recipientsOrTarget.joinToString(", ")))
+            preview.subject?.takeIf { it.isNotBlank() }?.let {
+                add(AuthorityEntry("제목", it))
+            }
+            if (preview.attachmentCount > 0) {
+                val shaHint = preview.attachmentSha256s.firstOrNull()?.take(12)?.let { " · $it" }.orEmpty()
+                add(AuthorityEntry("첨부 정보", "${preview.attachmentCount}개$shaHint"))
+            }
+        },
+        footer = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("본문 미리보기", style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
+                    StatusPill(preview.kind.labelKo, StatusTone.HUMAN)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(wellShape)
+                        .background(tokens.sunk, wellShape)
+                        .border(1.dp, tokens.line, wellShape)
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = preview.bodyPreview,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                    )
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -179,6 +283,9 @@ fun ApprovalScreen(
     dispatch: (InboxUiIntent) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    scope: String = MobileScope.MOBILE_STANDARD.wire,
+    estopActive: Boolean = false,
+    hostMode: HostMode = HostMode.NORMAL,
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
@@ -198,7 +305,17 @@ fun ApprovalScreen(
                 CardStateBadge(item.cardState)
             }
         }
-        item { ApprovalPanel(item, inbox, nowMs, dispatch) }
+        item {
+            ApprovalPanel(
+                item = item,
+                inbox = inbox,
+                nowMs = nowMs,
+                dispatch = dispatch,
+                scope = scope,
+                estopActive = estopActive,
+                hostMode = hostMode,
+            )
+        }
         item {
             CollapsibleDiagnosticsCard(
                 title = "문제 해결 정보 · 종료 코드 안내",

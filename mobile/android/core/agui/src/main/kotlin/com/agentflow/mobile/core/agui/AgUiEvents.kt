@@ -2,6 +2,9 @@ package com.agentflow.mobile.core.agui
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import com.agentflow.mobile.core.model.BotBrowserScreenshot
+import com.agentflow.mobile.core.model.BotBrowserStep
+import com.agentflow.mobile.core.model.BotBrowserWallAlert
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -195,6 +198,28 @@ sealed interface AgUiEvent {
     data class Custom(
         val name: String,
         val value: JsonElement,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
+    data class BotBrowserStepEvent(
+        val botId: String,
+        val runId: String?,
+        val step: BotBrowserStep,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
+    data class BotBrowserScreenshotEvent(
+        val botId: String,
+        val runId: String?,
+        val screenshot: BotBrowserScreenshot,
+        override val timestamp: Long,
+    ) : AgUiEvent
+
+    @Immutable
+    data class BotBrowserWallEvent(
+        val wall: BotBrowserWallAlert,
         override val timestamp: Long,
     ) : AgUiEvent
 }

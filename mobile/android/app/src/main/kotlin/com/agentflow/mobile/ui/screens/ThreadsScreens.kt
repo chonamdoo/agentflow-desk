@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -60,6 +61,7 @@ import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -76,31 +78,43 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotBrowserActivityState
+import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.BotControlPolicy
+import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormPlacement
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.McpInstallSummary
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ThreadBot
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -140,6 +154,7 @@ fun ThreadsScreen(
     onOpenPairing: () -> Unit = {},
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenCatalog: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
@@ -182,6 +197,28 @@ fun ThreadsScreen(
                 )
             }
             return@ScreenList
+        }
+        item(key = "catalog-entry", contentType = "catalog-entry") {
+            DsCard(onClick = onOpenCatalog) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text("봇 템플릿 카탈로그", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "미리 만들어진 봇 템플릿을 둘러보고 설치된 봇 상태를 제어합니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Icon(DsIcons.Chevron, contentDescription = "카탈로그 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                }
+            }
         }
         item(key = "section-bots", contentType = "section") { SectionLabel("봇") }
         if (bots.isEmpty()) {
@@ -268,6 +305,16 @@ fun BotThreadScreen(
     onOpenApproval: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    scope: String = MobileScope.MOBILE_STANDARD.wire,
+    estopActive: Boolean = false,
+    hostMode: HostMode = HostMode.NORMAL,
+    browserScreenshotsFlow: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
+        remember { MutableStateFlow(persistentMapOf()) },
+    onLoadBrowserScreenshot: (String, String) -> Unit = { _, _ -> },
+    onResolveBrowserWall: (String, String?, String) -> Unit = { _, _, _ -> },
+    onToggleBotPaused: (Boolean) -> Unit = {},
+    onToggleRoutinePaused: (String, Boolean) -> Unit = { _, _ -> },
+    onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
@@ -343,6 +390,24 @@ fun BotThreadScreen(
             mcpError = live.mcpError,
             canToggleMcp = canToggleMcp,
             onToggleMcpInstall = onToggleMcpInstall,
+            scope = scope,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            browserCapability = live.browserCapability,
+            browserActivity = stream.browserActivity,
+            dismissedWallKeys = live.dismissedWallKeys,
+            browserScreenshotsFlow = browserScreenshotsFlow,
+            isResolvingBrowserWall = live.isResolvingBrowserWall,
+            onLoadBrowserScreenshot = onLoadBrowserScreenshot,
+            onResolveBrowserWall = onResolveBrowserWall,
+            isTogglingBotState = live.isTogglingBotState,
+            onToggleBotPaused = onToggleBotPaused,
+            routines = live.routines,
+            busyRoutineIds = live.busyRoutineIds,
+            onToggleRoutinePaused = onToggleRoutinePaused,
+            workflows = live.workflows,
+            busyWorkflowRunIds = live.busyWorkflowRunIds,
+            onResolveWorkflowHandoff = onResolveWorkflowHandoff,
             onBack = onBack,
             modifier = Modifier.weight(1f),
         )
@@ -432,6 +497,24 @@ private fun BotThreadMessageList(
     mcpError: String?,
     canToggleMcp: Boolean,
     onToggleMcpInstall: (String, Boolean) -> Unit,
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+    browserCapability: BotBrowserCapabilityState,
+    browserActivity: BotBrowserActivityState,
+    dismissedWallKeys: ImmutableSet<String>,
+    browserScreenshotsFlow: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>,
+    isResolvingBrowserWall: Boolean,
+    onLoadBrowserScreenshot: (String, String) -> Unit,
+    onResolveBrowserWall: (String, String?, String) -> Unit,
+    isTogglingBotState: Boolean,
+    onToggleBotPaused: (Boolean) -> Unit,
+    routines: ImmutableList<BotRoutineSummary>,
+    busyRoutineIds: ImmutableSet<String>,
+    onToggleRoutinePaused: (String, Boolean) -> Unit,
+    workflows: ImmutableList<WorkflowRunSummary>,
+    busyWorkflowRunIds: ImmutableSet<String>,
+    onResolveWorkflowHandoff: (String, String, Boolean) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -445,7 +528,36 @@ private fun BotThreadMessageList(
             return@ScreenList
         }
         item(key = "bot-header", contentType = "bot-header") {
-            BotThreadHeader(bot = bot, connectionStatus = connectionStatus)
+            BotThreadHeader(
+                bot = bot,
+                connectionStatus = connectionStatus,
+                scope = scope,
+                estopActive = estopActive,
+                hostMode = hostMode,
+                isTogglingBotState = isTogglingBotState,
+                onToggleBotPaused = onToggleBotPaused,
+            )
+        }
+        if (browserCapability.readEnabled) {
+            item(key = "browser-cap", contentType = "browser-cap") {
+                BotBrowserCapabilityRow(capability = browserCapability)
+            }
+        }
+        if (browserActivity.hasActivity) {
+            item(key = "browser-activity", contentType = "browser-activity") {
+                BotBrowserActivityCard(
+                    botId = bot.botId,
+                    activity = browserActivity,
+                    dismissedWallKeys = dismissedWallKeys,
+                    screenshotsFlow = browserScreenshotsFlow,
+                    scope = scope,
+                    estopActive = estopActive,
+                    hostMode = hostMode,
+                    isResolvingWall = isResolvingBrowserWall,
+                    onLoadScreenshot = onLoadBrowserScreenshot,
+                    onResolveWall = onResolveBrowserWall,
+                )
+            }
         }
         if (streamError != null || historyError != null || bot.activeRunSummary.isNotBlank()) {
             item(key = "streaming-status", contentType = "streaming-status") {
@@ -492,7 +604,15 @@ private fun BotThreadMessageList(
                 key = { "apr-" + it.approvalId },
                 contentType = { "approval-panel" },
             ) { approval ->
-                ApprovalPanel(approval, inbox, nowMs, dispatchInbox)
+                ApprovalPanel(
+                    item = approval,
+                    inbox = inbox,
+                    nowMs = nowMs,
+                    dispatch = dispatchInbox,
+                    scope = scope,
+                    estopActive = estopActive,
+                    hostMode = hostMode,
+                )
             }
             if (hasAllowedBlocks) {
                 item(key = "authority-note", contentType = "caption") {
@@ -558,6 +678,63 @@ private fun BotThreadMessageList(
                         "아래 입력창에서 ${bot.displayName}에게 질문하거나 작업을 바로 요청할 수 있습니다."
                     },
                     emphasized = false,
+                )
+            }
+        }
+        if (workflows.isNotEmpty()) {
+            item(key = "workflows-section", contentType = "section") { SectionLabel("진행 중인 워크플로우") }
+            items(
+                items = workflows,
+                key = { "wf-" + it.workflowRunId },
+                contentType = { "workflow-run" },
+            ) { run ->
+                WorkflowRunCard(
+                    run = run,
+                    canResolve = BotControlPolicy.canResolveWorkflowHandoff(scope, estopActive, hostMode),
+                    isBusy = run.workflowRunId in busyWorkflowRunIds,
+                    scope = scope,
+                    estopActive = estopActive,
+                    onApprove = { handoffId -> onResolveWorkflowHandoff(run.workflowRunId, handoffId, true) },
+                    onReject = { handoffId -> onResolveWorkflowHandoff(run.workflowRunId, handoffId, false) },
+                )
+            }
+        }
+        if (routines.isNotEmpty()) {
+            item(key = "routines-section", contentType = "section") { SectionLabel("예약 스케줄") }
+            item(key = "routines-desktop-notice", contentType = "notice") {
+                NoticeBox(
+                    title = "스케줄 추가·수정은 데스크톱에서만",
+                    body = "새 예약과 실행 조건 변경은 데스크톱에서 합니다. 폰에서는 켜기·일시 멈춤만 지원합니다.",
+                    icon = DsIcons.Lock,
+                    emphasized = false,
+                )
+            }
+            if (hostMode == HostMode.BOOT_HOLD) {
+                item(key = "routines-boothold-notice", contentType = "notice") {
+                    NoticeBox(
+                        title = "재개 대기 중 예약 실행 보류",
+                        body = "재부팅 뒤 재개 대기 상태에서는 예약 작업이 자동으로 실행되지 않습니다.",
+                        tone = NoticeTone.WARN,
+                    )
+                }
+            }
+            items(
+                items = routines,
+                key = { "rt-" + it.routineId },
+                contentType = { "routine-row" },
+            ) { routine ->
+                BotRoutineCard(
+                    routine = routine,
+                    nowMs = nowMs,
+                    canToggle = BotControlPolicy.canToggleRoutine(
+                        scope = scope,
+                        estopActive = estopActive,
+                        hostMode = hostMode,
+                        currentlyPaused = routine.paused,
+                    ),
+                    showControls = MobileScope.isMobileOwner(scope),
+                    isBusy = routine.routineId in busyRoutineIds,
+                    onToggle = { onToggleRoutinePaused(routine.routineId, !routine.paused) },
                 )
             }
         }
@@ -628,17 +805,35 @@ private fun BotThreadMessageList(
 private fun BotThreadHeader(
     bot: BotSummary,
     connectionStatus: AgUiConnectionStatus,
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+    isTogglingBotState: Boolean,
+    onToggleBotPaused: (Boolean) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val canToggle = BotControlPolicy.canToggleBotState(
+        scope = scope,
+        estopActive = estopActive,
+        hostMode = hostMode,
+        currentlyPaused = bot.isPaused,
+    )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 ScreenTitle(bot.displayName)
                 Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            }
+            if (MobileScope.isMobileOwner(scope)) {
+                SecondaryActionButton(
+                    label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
+                    onClick = { onToggleBotPaused(!bot.isPaused) },
+                    enabled = canToggle && !isTogglingBotState,
+                )
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -649,6 +844,133 @@ private fun BotThreadHeader(
                 AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.REFUSAL)
                 AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
                 AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotRoutineCard(
+    routine: BotRoutineSummary,
+    nowMs: Long,
+    canToggle: Boolean,
+    showControls: Boolean,
+    isBusy: Boolean,
+    onToggle: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(routine.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                val nextRunText = routine.nextRunAtEpochMs?.let { nextMs ->
+                    val diffMin = ((nextMs - nowMs) / 60_000L).coerceAtLeast(0)
+                    "다음 실행 ${UiFormat.clock(nextMs)} (${diffMin}분 뒤)"
+                } ?: routine.cron?.let { "일정 · $it" } ?: "수동 · 대기"
+                Text(
+                    nextRunText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
+            StatusPill(routine.statusLabelKo, routine.statusTone)
+        }
+        if (showControls) {
+            SecondaryActionButton(
+                label = if (routine.paused) "다시 켜기" else "일시 멈춤",
+                onClick = onToggle,
+                enabled = canToggle && !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkflowRunCard(
+    run: WorkflowRunSummary,
+    canResolve: Boolean,
+    isBusy: Boolean,
+    scope: String,
+    estopActive: Boolean,
+    onApprove: (String) -> Unit,
+    onReject: (String) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val needsOwner = run.status.requiresOwnerAction
+    val borderOverride = if (needsOwner) tokens.needs.copy(alpha = 0.44f) else null
+    val barShape = RoundedCornerShape(AgentFlowRadius.pill)
+    DsCard(borderColorOverride = borderOverride) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(run.displayTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                Text(
+                    "${run.completedSteps} / ${run.stepCount} 단계",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg3,
+                )
+            }
+            StatusPill(run.status.labelKo, run.status.tone)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(barShape)
+                .background(tokens.sunk, barShape)
+                .border(1.dp, tokens.line, barShape),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(run.progressFraction.coerceAtLeast(0.04f))
+                    .height(6.dp)
+                    .background(tokens.toneColor(run.status.tone), barShape),
+            )
+        }
+        val handoff = run.pendingHandoff
+        if (needsOwner && handoff != null) {
+            if (handoff.questionOrGoal.isNotBlank()) {
+                Text(
+                    text = handoff.questionOrGoal,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+            }
+            if (!canResolve) {
+                val blockedReason = when {
+                    estopActive -> "전체 봇 멈춤 중에는 승인·거절할 수 없습니다."
+                    !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 승인·거절할 수 없습니다."
+                    else -> "현재 호스트 상태에서는 처리할 수 없습니다."
+                }
+                Text(blockedReason, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PrimaryActionButton(
+                        label = "승인",
+                        onClick = { onApprove(handoff.handoffId) },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        icon = DsIcons.Check,
+                    )
+                    DangerActionButton(
+                        label = "거절",
+                        onClick = { onReject(handoff.handoffId) },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        icon = DsIcons.Close,
+                    )
+                }
             }
         }
     }

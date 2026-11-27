@@ -3,11 +3,25 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
@@ -335,7 +349,21 @@ class BotLiveViewModel @Inject constructor(
     private val observeBotLiveRun: ObserveBotLiveRunUseCase,
     private val genUi: GenUiRepository,
     private val botChat: BotChatRepository,
+    private val botBrowser: BotBrowserRepository,
+    private val botOperations: BotOperationsRepository,
 ) : ViewModel() {
+
+    constructor(
+        observeBotLiveRun: ObserveBotLiveRunUseCase,
+        genUi: GenUiRepository,
+        botChat: BotChatRepository,
+    ) : this(
+        observeBotLiveRun = observeBotLiveRun,
+        genUi = genUi,
+        botChat = botChat,
+        botBrowser = NoOpBotBrowserRepository,
+        botOperations = NoOpBotOperationsRepository,
+    )
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
@@ -347,6 +375,11 @@ class BotLiveViewModel @Inject constructor(
 
     private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
     val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
+
+    private val mutableBrowserScreenshots =
+        MutableStateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>>(persistentMapOf())
+    val browserScreenshots: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
+        mutableBrowserScreenshots.asStateFlow()
 
     /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
@@ -419,6 +452,7 @@ class BotLiveViewModel @Inject constructor(
                             BotLiveUiIntent.McpInstallsLoaded(installs),
                         ).state
                     }
+                loadDetailInternal(bot.botId)
             }
         } else {
             mutableState.value = current.copy(
@@ -426,6 +460,7 @@ class BotLiveViewModel @Inject constructor(
                 streamState = AgUiStreamState(),
                 isLiveAttached = false,
             )
+            viewModelScope.launch { loadDetailInternal(bot.botId) }
         }
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
@@ -511,10 +546,205 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    fun refreshDetail(botId: String) {
+        viewModelScope.launch { loadDetailInternal(botId) }
+    }
+
+    private suspend fun loadDetailInternal(botId: String) {
+        botOperations.loadBotDetail(botId)
+            .onSuccess { detail ->
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value,
+                    BotLiveUiIntent.DetailLoaded(
+                        bot = detail.bot,
+                        browserCapability = detail.browserCapability,
+                        routines = detail.routines,
+                        workflows = detail.workflows,
+                    ),
+                ).state
+            }
+            .onFailure { error ->
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value,
+                    BotLiveUiIntent.DetailFailed(error.message ?: "봇 상세 정보를 불러오지 못했습니다"),
+                ).state
+            }
+    }
+
+    fun loadBrowserScreenshot(botId: String, artifactId: String) {
+        val key = "$botId:$artifactId"
+        if (mutableBrowserScreenshots.value[key] != null) return
+        setBrowserScreenshot(key, EvidenceViewModel.ImageState.Loading)
+        viewModelScope.launch {
+            val next = botBrowser.loadScreenshot(botId, artifactId).fold(
+                onSuccess = { bytes ->
+                    val bitmap = withContext(Dispatchers.Default) { decodeBoundedBitmap(bytes) }
+                    if (bitmap == null) {
+                        EvidenceViewModel.ImageState.Failed("브라우저 화면을 해석하지 못했습니다")
+                    } else {
+                        EvidenceViewModel.ImageState.Loaded(bitmap.asImageBitmap(), artifactId)
+                    }
+                },
+                onFailure = { error ->
+                    EvidenceViewModel.ImageState.Failed(error.message ?: "브라우저 화면을 불러오지 못했습니다")
+                },
+            )
+            setBrowserScreenshot(key, next)
+        }
+    }
+
+    fun resolveBrowserWall(botId: String, action: String, runId: String?, wallKey: String) {
+        if (mutableState.value.isResolvingBrowserWall) return
+        if (action == "later") {
+            mutableState.value = BotLiveReducer.reduce(
+                mutableState.value,
+                BotLiveUiIntent.BrowserWallResolved(wallKey),
+            ).state
+            return
+        }
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.BrowserWallResolveStarted,
+        ).state
+        viewModelScope.launch {
+            botBrowser.resolveWall(botId, action, runId)
+                .onSuccess {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BrowserWallResolved(wallKey),
+                    ).state
+                    submittedChannel.trySend("wall-$action")
+                    effectChannel.trySend("브라우저 작업을 마무리했습니다")
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "보안 확인 처리를 완료하지 못했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BrowserWallResolveFailed(msg),
+                    ).state
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    fun toggleBotPaused(botId: String, paused: Boolean) {
+        if (mutableState.value.isTogglingBotState) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.BotStateToggleStarted,
+        ).state
+        viewModelScope.launch {
+            botOperations.toggleBotPaused(botId, paused)
+                .onSuccess { updated ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BotStateToggled(updated),
+                    ).state
+                    submittedChannel.trySend("bot-state-$botId")
+                    effectChannel.trySend(if (paused) "이 봇을 멈췄습니다" else "이 봇을 다시 켰습니다")
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "봇 상태를 변경하지 못했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BotStateToggleFailed(msg),
+                    ).state
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) {
+        if (routineId in mutableState.value.busyRoutineIds) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.RoutineToggleStarted(routineId),
+        ).state
+        viewModelScope.launch {
+            botOperations.toggleRoutinePaused(botId, routineId, paused)
+                .onSuccess { updated ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineToggled(updated),
+                    ).state
+                    effectChannel.trySend(if (paused) "스케줄을 일시 멈춤했습니다" else "스케줄을 다시 켰습니다")
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "스케줄 상태를 변경하지 못했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.RoutineToggleFailed(routineId, msg),
+                    ).state
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    fun resolveWorkflowHandoff(runId: String, handoffId: String, approved: Boolean) {
+        if (runId in mutableState.value.busyWorkflowRunIds) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.WorkflowActionStarted(runId),
+        ).state
+        viewModelScope.launch {
+            botOperations.completeWorkflowHandoff(runId, handoffId, approved)
+                .onSuccess { updated ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.WorkflowUpdated(updated),
+                    ).state
+                    submittedChannel.trySend("workflow-$runId")
+                    effectChannel.trySend(if (approved) "워크플로우 단계를 승인했습니다" else "워크플로우 단계를 거절했습니다")
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "워크플로우 확인을 처리하지 못했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.WorkflowActionFailed(runId, msg),
+                    ).state
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
+    private fun setBrowserScreenshot(key: String, value: EvidenceViewModel.ImageState) {
+        mutableBrowserScreenshots.value = (mutableBrowserScreenshots.value + (key to value)).toImmutableMap()
+    }
+
+    private fun decodeBoundedBitmap(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 1200 || bounds.outHeight / sample > 1200) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
     override fun onCleared() {
         historyJob?.cancel()
         streamJob?.cancel()
         super.onCleared()
+    }
+
+    private object NoOpBotBrowserRepository : BotBrowserRepository {
+        override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
+            Result.failure(UnsupportedOperationException())
+    }
+
+    private object NoOpBotOperationsRepository : BotOperationsRepository {
+        override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean): Result<BotRoutineSummary> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?): Result<WorkflowRunSummary> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> =
+            Result.failure(UnsupportedOperationException())
     }
 }
 
@@ -978,6 +1208,120 @@ class SettingsViewModel @Inject constructor(
             hostRepository.signOutActiveDevice()
                 .onSuccess { notifier.clear(); effectChannel.trySend("이 기기의 연결을 끊었습니다") }
                 .onFailure { effectChannel.trySend(it.message ?: "연결을 끊지 못했습니다") }
+        }
+    }
+}
+
+@Immutable
+data class BotCatalogUiState(
+    val selectedCategoryId: String = "all",
+    val categories: ImmutableList<BotTemplateCategory> = persistentListOf(),
+    val templates: ImmutableList<BotTemplateSummary> = persistentListOf(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+    val busyBotIds: ImmutableSet<String> = persistentSetOf(),
+) {
+    val filteredTemplates: ImmutableList<BotTemplateSummary>
+        get() = if (selectedCategoryId == "all") {
+            templates
+        } else {
+            templates.filter { it.galleryCategory == selectedCategoryId }.toImmutableList()
+        }
+}
+
+@HiltViewModel
+class BotCatalogViewModel @Inject constructor(
+    private val botOperations: BotOperationsRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(BotCatalogUiState())
+    val state: StateFlow<BotCatalogUiState> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    private val refreshSignal = Channel<String>(Channel.BUFFERED)
+    val botMutated: Flow<String> = refreshSignal.receiveAsFlow()
+
+    fun load() {
+        mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
+        viewModelScope.launch {
+            botOperations.loadTemplates()
+                .onSuccess { (categories, templates) ->
+                    mutableState.value = mutableState.value.copy(
+                        categories = categories.toImmutableList(),
+                        templates = templates.toImmutableList(),
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        errorMessage = error.message ?: "봇 템플릿을 불러오지 못했습니다",
+                    )
+                }
+        }
+    }
+
+    fun selectCategory(categoryId: String) {
+        mutableState.value = mutableState.value.copy(selectedCategoryId = categoryId)
+    }
+
+    fun toggleBotPaused(botId: String, paused: Boolean) {
+        if (botId in mutableState.value.busyBotIds) return
+        mutableState.value = mutableState.value.copy(
+            busyBotIds = (mutableState.value.busyBotIds + botId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            botOperations.toggleBotPaused(botId, paused)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(
+                        busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
+                    )
+                    refreshSignal.trySend(botId)
+                    effectChannel.trySend(if (paused) "이 봇을 멈췄습니다" else "이 봇을 다시 켰습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(error.message ?: "봇 상태를 변경하지 못했습니다")
+                }
+        }
+    }
+}
+
+@Immutable
+data class ConnectorsUiState(
+    val connectors: ImmutableList<ConnectorHealthSummary> = persistentListOf(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+@HiltViewModel
+class ConnectorsViewModel @Inject constructor(
+    private val botOperations: BotOperationsRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(ConnectorsUiState())
+    val state: StateFlow<ConnectorsUiState> = mutableState.asStateFlow()
+
+    fun load() {
+        mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
+        viewModelScope.launch {
+            botOperations.loadConnectors()
+                .onSuccess { list ->
+                    mutableState.value = mutableState.value.copy(
+                        connectors = list.toImmutableList(),
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        isLoading = false,
+                        errorMessage = error.message ?: "연결 상태를 불러오지 못했습니다",
+                    )
+                }
         }
     }
 }

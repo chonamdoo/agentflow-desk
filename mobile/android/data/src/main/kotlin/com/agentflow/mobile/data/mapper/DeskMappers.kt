@@ -8,15 +8,22 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
+import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.BudgetRow
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DurationLabel
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.ExternalConnectorKind
+import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
@@ -25,6 +32,7 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
@@ -37,20 +45,31 @@ import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.QaTestResult
 import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.TemplateConnectorSlot
+import com.agentflow.mobile.core.model.TemplateTriggerSummary
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.core.model.WorkflowHandoffSummary
+import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
+import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.BotRoutineDto
+import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
+import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
+import com.agentflow.mobile.core.network.dto.OutboundSendPreviewDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.QaJobArtifactDto
 import com.agentflow.mobile.core.network.dto.QaJobResultDto
@@ -59,11 +78,18 @@ import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
     fun mapBot(dto: BotDto): BotSummary {
@@ -79,12 +105,14 @@ object DeskMappers {
             hueSlot = BotIdentity.of(seed).hue,
             policyEpoch = dto.policyEpoch,
             identitySeed = seed,
+            stateRaw = dto.state,
         )
     }
 
     fun mapApproval(dto: BotApprovalDto, matchingCard: NeedsYouCardDto?): BotApprovalItem {
         val actionClass = ActionClass.fromWire(matchingCard?.descriptor?.actionClass ?: dto.actionClass)
         val summary = (dto.summary ?: matchingCard?.summary)?.let(::mapSummary)
+        val sendPreview = (dto.sendPreview ?: matchingCard?.sendPreview)?.let(::mapOutboundSendPreview)
         return BotApprovalItem(
             approvalId = dto.approvalId,
             botId = dto.botId,
@@ -94,7 +122,12 @@ object DeskMappers {
             descriptor = ActionDescriptor(
                 toolName = firstNonBlank(summary?.tool, matchingCard?.descriptor?.tool, dto.actionId),
                 actionClass = actionClass,
-                target = firstNonBlank(summary?.target, matchingCard?.descriptor?.target, dto.runId),
+                target = firstNonBlank(
+                    summary?.target,
+                    matchingCard?.descriptor?.target,
+                    sendPreview?.recipientsOrTarget?.joinToString(", "),
+                    dto.runId,
+                ),
                 payloadSha256 = dto.payloadSha256.ifBlank { matchingCard?.payloadSha256.orEmpty() },
                 policyEpoch = dto.policyEpoch,
                 reversible = dto.reversible,
@@ -105,8 +138,123 @@ object DeskMappers {
             expiresAtEpochMs = dto.expiresAtMs,
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
             summary = summary,
+            sendPreview = sendPreview,
         )
     }
+
+    fun mapOutboundSendPreview(dto: OutboundSendPreviewDto): OutboundSendPreview = OutboundSendPreview(
+        connectorId = dto.connectorId,
+        kind = ExternalConnectorKind.fromWire(dto.kind),
+        accountLabel = dto.accountLabel,
+        recipientsOrTarget = dto.recipientsOrTarget.toImmutableList(),
+        subject = dto.subject?.takeIf { it.isNotBlank() },
+        bodyPreview = dto.bodyPreview,
+        attachmentCount = dto.attachmentCount,
+        attachmentSha256s = dto.attachmentSha256s.toImmutableList(),
+        threadId = dto.threadId?.takeIf { it.isNotBlank() },
+        payloadSha256 = dto.payloadSha256,
+    )
+
+    fun mapBrowserCapability(capabilities: List<BotCapabilityDto>): BotBrowserCapabilityState {
+        val names = capabilities.map { it.capability.trim().lowercase() }.toSet()
+        val hasRead = "browser.read" in names || "browser" in names || "browser.interact" in names
+        val hasInteract = "browser.interact" in names
+        return BotBrowserCapabilityState(
+            readEnabled = hasRead,
+            interactEnabled = hasInteract,
+            supportsLocalAndCloud = true,
+        )
+    }
+
+    fun mapBotRoutine(dto: BotRoutineDto, botId: String): BotRoutineSummary {
+        val paused = dto.watchDisabled || dto.state.equals("paused", ignoreCase = true)
+        return BotRoutineSummary(
+            routineId = dto.routineId,
+            botId = botId,
+            title = dto.title?.takeIf { it.isNotBlank() } ?: dto.routineId,
+            triggerKind = dto.triggerKind,
+            state = dto.state,
+            paused = paused,
+            cron = dto.cron?.takeIf { it.isNotBlank() },
+            timezone = dto.timezone?.takeIf { it.isNotBlank() },
+            scheduleMode = dto.scheduleMode?.takeIf { it.isNotBlank() },
+            nextRunAtEpochMs = dto.nextRunAtMs?.let(::normalizeEpochMs),
+            lastTickAtEpochMs = dto.lastTickAt?.let(::normalizeEpochMs),
+            lastTickResult = dto.lastTickResult?.takeIf { it.isNotBlank() },
+            consecutiveErrors = dto.consecutiveErrors,
+            needsYouCardId = dto.needsYouCardId?.takeIf { it.isNotBlank() },
+            workflowId = dto.workflowId?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    fun mapWorkflowHandoff(dto: WorkflowHandoffDto): WorkflowHandoffSummary {
+        val goalObj = runCatching { Json.parseToJsonElement(dto.goalJson) as? JsonObject }.getOrNull()
+        val questionOrGoal = goalObj?.let { obj ->
+            listOf("question", "goalPrompt", "taskSummary", "approvalLabel", "message")
+                .firstNotNullOfOrNull { key -> obj[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } }
+        }.orEmpty()
+        return WorkflowHandoffSummary(
+            handoffId = dto.handoffId,
+            workflowRunId = dto.workflowRunId,
+            stepIndex = dto.stepIndex,
+            kind = dto.kind,
+            state = dto.state,
+            escalationCardId = dto.escalationCardId?.takeIf { it.isNotBlank() },
+            questionOrGoal = questionOrGoal,
+            deadlineAtEpochMs = normalizeEpochMs(dto.deadlineAt),
+        )
+    }
+
+    fun mapWorkflowRun(
+        dto: WorkflowRunDto,
+        namesByWorkflowId: Map<String, String> = emptyMap(),
+        pendingHandoff: WorkflowHandoffSummary? = null,
+    ): WorkflowRunSummary = WorkflowRunSummary(
+        workflowRunId = dto.workflowRunId,
+        workflowId = dto.workflowId,
+        botId = dto.botId,
+        name = namesByWorkflowId[dto.workflowId].orEmpty(),
+        status = WorkflowRunStatus.fromWire(dto.status),
+        stepCount = dto.stepCount,
+        completedSteps = dto.completedSteps,
+        currentStepIndex = dto.currentStepIndex,
+        pendingHandoff = pendingHandoff,
+        updatedAtEpochMs = normalizeEpochMs(dto.updatedAt),
+    )
+
+    fun mapConnectorHealth(dto: ExternalConnectorStatusDto): ConnectorHealthSummary = ConnectorHealthSummary(
+        id = dto.id,
+        kind = ExternalConnectorKind.fromWire(dto.kind),
+        label = dto.label.ifBlank { dto.id },
+        transportMode = dto.transportMode,
+        state = ExternalConnectorState.fromWire(dto.state),
+        hasCredentials = dto.hasCredentials,
+        accountLabel = dto.accountLabel?.takeIf { it.isNotBlank() },
+        boundBotCount = dto.boundBotCount,
+        lastInboundAtEpochMs = parseInstantMs(dto.lastInboundAt),
+        lastOutboundAtEpochMs = parseInstantMs(dto.lastOutboundAt),
+        lastError = dto.lastError?.takeIf { it.isNotBlank() },
+    )
+
+    fun mapBotTemplateCategory(dto: BotTemplateCategoryDto): BotTemplateCategory = BotTemplateCategory(
+        id = dto.id,
+        labelKo = dto.labelKo.ifBlank { dto.id },
+    )
+
+    fun mapBotTemplate(dto: BotTemplateListingDto): BotTemplateSummary = BotTemplateSummary(
+        templateId = dto.templateId,
+        packId = dto.packId,
+        packVersion = dto.packVersion,
+        galleryCategory = dto.galleryCategory,
+        titleKo = dto.titleKo.ifBlank { dto.templateId },
+        summaryKo = dto.summaryKo,
+        source = dto.source,
+        firstStepsKo = dto.firstStepsKo.toImmutableList(),
+        bundledSkillNamesKo = dto.bundledSkills.map { it.nameKo.ifBlank { it.skillId } }.toImmutableList(),
+        defaultTriggers = dto.defaultTriggers.map { TemplateTriggerSummary(it.label, it.whenKo) }.toImmutableList(),
+        integrations = dto.integrations.map { TemplateConnectorSlot(it.slot, it.displayName, it.requirement, it.state) }.toImmutableList(),
+        needsSetup = dto.needsSetup,
+    )
 
     fun mapSummary(dto: ApprovalSummaryDto): ApprovalSummary = ApprovalSummary(
         tool = dto.tool?.takeIf { it.isNotBlank() },

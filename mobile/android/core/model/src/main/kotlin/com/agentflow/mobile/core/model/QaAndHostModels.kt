@@ -354,6 +354,61 @@ object QaActionPolicy {
         hostStatus != null && hostStatus.canUserResume(scope)
 }
 
+object BotControlPolicy {
+    fun canToggleBotState(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        currentlyPaused: Boolean,
+    ): Boolean {
+        if (!MobileScope.isMobileOwner(scope) || estopActive) return false
+        if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) return false
+        if (currentlyPaused && hostMode == HostMode.BOOT_HOLD) return false
+        return true
+    }
+
+    fun canToggleRoutine(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        currentlyPaused: Boolean,
+    ): Boolean {
+        if (!MobileScope.isMobileOwner(scope) || estopActive) return false
+        if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) return false
+        if (currentlyPaused && hostMode == HostMode.BOOT_HOLD) return false
+        return true
+    }
+
+    fun canResolveWorkflowHandoff(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode != HostMode.QUARANTINE &&
+            hostMode != HostMode.ADOPTING
+
+    fun canApproveOutboundSend(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode == HostMode.NORMAL
+
+    fun canResolveBrowserWall(
+        scope: String?,
+        estopActive: Boolean,
+        hostMode: HostMode,
+    ): Boolean =
+        MobileScope.isMobileOwner(scope) &&
+            !estopActive &&
+            hostMode != HostMode.QUARANTINE &&
+            hostMode != HostMode.ADOPTING
+}
+
 @Immutable
 data class QaRealDeviceCheckRow(
     val labelKo: String,

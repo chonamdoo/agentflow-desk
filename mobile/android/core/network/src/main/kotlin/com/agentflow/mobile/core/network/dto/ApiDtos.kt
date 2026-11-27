@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.network.dto
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class HealthResponseDto(
@@ -112,6 +113,7 @@ data class BotApprovalDto(
     val createdAt: String = "",
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
+    val sendPreview: OutboundSendPreviewDto? = null,
 )
 
 @Serializable
@@ -132,6 +134,7 @@ data class NeedsYouCardDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
+    val sendPreview: OutboundSendPreviewDto? = null,
 )
 
 @Serializable
@@ -805,4 +808,231 @@ data class McpInstallEnvelopeDto(
 data class McpInstallToggleRequestDto(
     val enabled: Boolean,
     val botId: String,
+)
+
+@Serializable
+data class OutboundSendPreviewDto(
+    val connectorId: String = "",
+    val kind: String = "slack",
+    val accountLabel: String = "",
+    val recipientsOrTarget: List<String> = emptyList(),
+    val subject: String? = null,
+    val bodyPreview: String = "",
+    val attachmentCount: Int = 0,
+    val attachmentSha256s: List<String> = emptyList(),
+    val threadId: String? = null,
+    val payloadSha256: String = "",
+)
+
+@Serializable
+data class BotCapabilityDto(
+    val botId: String = "",
+    val capability: String = "",
+    val scopeJson: String = "{}",
+)
+
+@Serializable
+data class BotRoutineDto(
+    val routineId: String,
+    val triggerKind: String = "schedule",
+    val state: String = "enabled",
+    val watchDisabled: Boolean = false,
+    val consecutiveErrors: Int = 0,
+    val lastTickResult: String? = null,
+    val lastTickAt: Long? = null,
+    val needsYouCardId: String? = null,
+    val title: String? = null,
+    val promptMd: String? = null,
+    val cron: String? = null,
+    val timezone: String? = null,
+    val scheduleMode: String? = null,
+    val nextRunAtMs: Long? = null,
+    val workflowId: String? = null,
+)
+
+@Serializable
+data class BotDetailResponseDto(
+    val bot: BotDto,
+    val estopActive: Boolean = false,
+    val capabilities: List<BotCapabilityDto> = emptyList(),
+    val routines: List<BotRoutineDto> = emptyList(),
+)
+
+@Serializable
+data class PatchBotRequestDto(
+    val state: String? = null,
+)
+
+@Serializable
+data class PatchBotResponseDto(
+    val bot: BotDto? = null,
+)
+
+@Serializable
+data class PatchBotRoutineRequestDto(
+    val paused: Boolean,
+)
+
+@Serializable
+data class PatchBotRoutineResponseDto(
+    val routineId: String = "",
+    val botId: String = "",
+    val paused: Boolean = false,
+    val state: String = "",
+)
+
+@Serializable
+data class ResolveBrowserWallRequestDto(
+    val action: String,
+    val runId: String? = null,
+)
+
+@Serializable
+data class ResolveBrowserWallResponseDto(
+    val ok: Boolean = false,
+    val botId: String = "",
+    val action: String = "",
+    val runId: String? = null,
+    val runState: String? = null,
+)
+
+@Serializable
+data class WorkflowRunDto(
+    val workflowRunId: String,
+    val workflowId: String = "",
+    val definitionVersion: Int = 1,
+    val definitionSha256: String = "",
+    val botId: String = "",
+    val status: String = "PENDING",
+    val stepCount: Int = 1,
+    val completedSteps: Int = 0,
+    val currentStepIndex: Int = 0,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class WorkflowRunsResponseDto(
+    val workflows: List<WorkflowRunDto> = emptyList(),
+)
+
+@Serializable
+data class WorkflowDefinitionDto(
+    val workflowId: String,
+    val botId: String = "",
+    val version: Int = 1,
+    val name: String = "",
+    val description: String = "",
+    val enabled: Boolean = false,
+)
+
+@Serializable
+data class WorkflowDefinitionsResponseDto(
+    val workflows: List<WorkflowDefinitionDto> = emptyList(),
+)
+
+@Serializable
+data class WorkflowHandoffDto(
+    val handoffId: String,
+    val workflowRunId: String = "",
+    val stepIndex: Int = 0,
+    val kind: String = "ask_owner",
+    val goalJson: String = "{}",
+    val deadlineAt: Long = 0L,
+    val state: String = "queued",
+    val escalationCardId: String? = null,
+    val resultJson: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class WorkflowRunStepsResponseDto(
+    val workflowRun: WorkflowRunDto? = null,
+    val handoffs: List<WorkflowHandoffDto> = emptyList(),
+)
+
+@Serializable
+data class CompleteWorkflowHandoffRequestDto(
+    val output: JsonObject,
+)
+
+@Serializable
+data class CompleteWorkflowHandoffResponseDto(
+    val workflowRun: WorkflowRunDto? = null,
+)
+
+@Serializable
+data class ExternalConnectorStatusDto(
+    val id: String,
+    val kind: String = "slack",
+    val label: String = "",
+    val transportMode: String = "socket",
+    val state: String = "disconnected",
+    val hasCredentials: Boolean = false,
+    val credentialFingerprint: String? = null,
+    val accountLabel: String? = null,
+    val scopes: List<String> = emptyList(),
+    val boundBotCount: Int = 0,
+    val lastInboundAt: String? = null,
+    val lastOutboundAt: String? = null,
+    val lastError: String? = null,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class ConnectorsResponseDto(
+    val connectors: List<ExternalConnectorStatusDto> = emptyList(),
+)
+
+@Serializable
+data class BotTemplateCategoryDto(
+    val id: String,
+    val labelKo: String = "",
+)
+
+@Serializable
+data class TemplateConnectorSlotDto(
+    val slot: String,
+    val displayName: String = "",
+    val requirement: String = "optional",
+    val groupId: String? = null,
+    val state: String? = null,
+)
+
+@Serializable
+data class TemplateBundledSkillRefDto(
+    val skillId: String,
+    val nameKo: String = "",
+)
+
+@Serializable
+data class TemplateDefaultTriggerDto(
+    val label: String = "off",
+    val whenKo: String = "",
+    val routineId: String? = null,
+)
+
+@Serializable
+data class BotTemplateListingDto(
+    val templateId: String,
+    val packId: String = "",
+    val packVersion: Int = 1,
+    val galleryCategory: String = "coding",
+    val titleKo: String = "",
+    val summaryKo: String = "",
+    val source: String = "builtin",
+    val sampleChatMd: String = "",
+    val firstStepsKo: List<String> = emptyList(),
+    val bundledSkills: List<TemplateBundledSkillRefDto> = emptyList(),
+    val defaultTriggers: List<TemplateDefaultTriggerDto> = emptyList(),
+    val integrations: List<TemplateConnectorSlotDto> = emptyList(),
+    val needsSetup: Boolean = false,
+)
+
+@Serializable
+data class BotTemplatesResponseDto(
+    val asOf: Long = 0L,
+    val categories: List<BotTemplateCategoryDto> = emptyList(),
+    val templates: List<BotTemplateListingDto> = emptyList(),
 )

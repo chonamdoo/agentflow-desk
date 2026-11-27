@@ -1,14 +1,20 @@
 package com.agentflow.mobile.domain.mvi
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -22,6 +28,7 @@ import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 
 data class Reduction<S, E>(
@@ -213,27 +220,57 @@ data class BotLiveUiState(
     val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
     val mcpBusyInstallIds: Set<String> = emptySet(),
     val mcpError: String? = null,
+    val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
+    val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
+    val workflows: ImmutableList<WorkflowRunSummary> = persistentListOf(),
+    val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
+    val busyWorkflowRunIds: ImmutableSet<String> = persistentSetOf(),
+    val isTogglingBotState: Boolean = false,
+    val isResolvingBrowserWall: Boolean = false,
+    val dismissedWallKeys: ImmutableSet<String> = persistentSetOf(),
+    val detailError: String? = null,
 )
 
+@Stable
 sealed interface BotLiveUiIntent {
-    data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
-    data class StreamUpdated(val stream: AgUiStreamState) : BotLiveUiIntent
-    data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
-    data object HistoryLoading : BotLiveUiIntent
-    data class HistoryLoaded(val conversationId: String?, val messages: List<BotChatMessage>) : BotLiveUiIntent
-    data class HistoryFailed(val message: String) : BotLiveUiIntent
-    data class ChatMessagesAppended(
+    @Immutable data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
+    @Immutable data class StreamUpdated(val stream: AgUiStreamState) : BotLiveUiIntent
+    @Immutable data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
+    @Immutable data object HistoryLoading : BotLiveUiIntent
+    @Immutable data class HistoryLoaded(val conversationId: String?, val messages: List<BotChatMessage>) : BotLiveUiIntent
+    @Immutable data class HistoryFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class ChatMessagesAppended(
         val conversationId: String?,
         val appended: List<BotChatMessage>,
     ) : BotLiveUiIntent
-    data class McpInstallsLoaded(val installs: List<McpInstallSummary>) : BotLiveUiIntent
-    data class McpToggleStarted(val installId: String) : BotLiveUiIntent
-    data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
-    data class McpFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class McpInstallsLoaded(val installs: List<McpInstallSummary>) : BotLiveUiIntent
+    @Immutable data class McpToggleStarted(val installId: String) : BotLiveUiIntent
+    @Immutable data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
+    @Immutable data class McpFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class DetailLoaded(
+        val bot: BotSummary,
+        val browserCapability: BotBrowserCapabilityState,
+        val routines: List<BotRoutineSummary>,
+        val workflows: List<WorkflowRunSummary>,
+    ) : BotLiveUiIntent
+    @Immutable data class DetailFailed(val message: String) : BotLiveUiIntent
+    @Immutable data object BotStateToggleStarted : BotLiveUiIntent
+    @Immutable data class BotStateToggled(val bot: BotSummary) : BotLiveUiIntent
+    @Immutable data class BotStateToggleFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class RoutineToggleStarted(val routineId: String) : BotLiveUiIntent
+    @Immutable data class RoutineToggled(val updated: BotRoutineSummary) : BotLiveUiIntent
+    @Immutable data class RoutineToggleFailed(val routineId: String, val message: String) : BotLiveUiIntent
+    @Immutable data class WorkflowActionStarted(val workflowRunId: String) : BotLiveUiIntent
+    @Immutable data class WorkflowUpdated(val updated: WorkflowRunSummary) : BotLiveUiIntent
+    @Immutable data class WorkflowActionFailed(val workflowRunId: String, val message: String) : BotLiveUiIntent
+    @Immutable data object BrowserWallResolveStarted : BotLiveUiIntent
+    @Immutable data class BrowserWallResolved(val wallKey: String) : BotLiveUiIntent
+    @Immutable data class BrowserWallResolveFailed(val message: String) : BotLiveUiIntent
 }
 
+@Stable
 sealed interface BotLiveUiEffect {
-    data class OpenApprovalInbox(val approvalId: String) : BotLiveUiEffect
+    @Immutable data class OpenApprovalInbox(val approvalId: String) : BotLiveUiEffect
 }
 
 object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEffect> {
@@ -291,6 +328,81 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     mcpBusyInstallIds = emptySet(),
                     mcpError = intent.message,
                 ),
+            )
+            is BotLiveUiIntent.DetailLoaded -> Reduction(
+                state.copy(
+                    bot = intent.bot,
+                    browserCapability = intent.browserCapability,
+                    routines = intent.routines.toImmutableList(),
+                    workflows = intent.workflows.toImmutableList(),
+                    detailError = null,
+                ),
+            )
+            is BotLiveUiIntent.DetailFailed -> Reduction(state.copy(detailError = intent.message))
+            BotLiveUiIntent.BotStateToggleStarted -> Reduction(state.copy(isTogglingBotState = true))
+            is BotLiveUiIntent.BotStateToggled -> Reduction(
+                state.copy(
+                    bot = intent.bot.copy(browserCapability = state.browserCapability),
+                    isTogglingBotState = false,
+                ),
+            )
+            is BotLiveUiIntent.BotStateToggleFailed -> Reduction(
+                state.copy(isTogglingBotState = false, detailError = intent.message),
+            )
+            is BotLiveUiIntent.RoutineToggleStarted -> Reduction(
+                state.copy(busyRoutineIds = (state.busyRoutineIds + intent.routineId).toImmutableSet()),
+            )
+            is BotLiveUiIntent.RoutineToggled -> Reduction(
+                state.copy(
+                    busyRoutineIds = (state.busyRoutineIds - intent.updated.routineId).toImmutableSet(),
+                    routines = state.routines.map { current ->
+                        if (current.routineId == intent.updated.routineId) {
+                            current.copy(
+                                paused = intent.updated.paused,
+                                state = intent.updated.state,
+                            )
+                        } else {
+                            current
+                        }
+                    }.toImmutableList(),
+                ),
+            )
+            is BotLiveUiIntent.RoutineToggleFailed -> Reduction(
+                state.copy(
+                    busyRoutineIds = (state.busyRoutineIds - intent.routineId).toImmutableSet(),
+                    detailError = intent.message,
+                ),
+            )
+            is BotLiveUiIntent.WorkflowActionStarted -> Reduction(
+                state.copy(busyWorkflowRunIds = (state.busyWorkflowRunIds + intent.workflowRunId).toImmutableSet()),
+            )
+            is BotLiveUiIntent.WorkflowUpdated -> Reduction(
+                state.copy(
+                    busyWorkflowRunIds = (state.busyWorkflowRunIds - intent.updated.workflowRunId).toImmutableSet(),
+                    workflows = state.workflows.map { current ->
+                        if (current.workflowRunId == intent.updated.workflowRunId) {
+                            intent.updated.copy(name = intent.updated.name.ifBlank { current.name })
+                        } else {
+                            current
+                        }
+                    }.toImmutableList(),
+                ),
+            )
+            is BotLiveUiIntent.WorkflowActionFailed -> Reduction(
+                state.copy(
+                    busyWorkflowRunIds = (state.busyWorkflowRunIds - intent.workflowRunId).toImmutableSet(),
+                    detailError = intent.message,
+                ),
+            )
+            BotLiveUiIntent.BrowserWallResolveStarted -> Reduction(state.copy(isResolvingBrowserWall = true))
+            is BotLiveUiIntent.BrowserWallResolved -> Reduction(
+                state.copy(
+                    isResolvingBrowserWall = false,
+                    dismissedWallKeys = (state.dismissedWallKeys + intent.wallKey).toImmutableSet(),
+                ),
+            )
+            is BotLiveUiIntent.BrowserWallResolveFailed -> Reduction(
+                state.copy(isResolvingBrowserWall = false, detailError = intent.message),
             )
         }
 

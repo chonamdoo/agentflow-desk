@@ -1,6 +1,8 @@
 package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.Serializable
 
 @Immutable
@@ -20,7 +22,12 @@ data class BotSummary(
     val sealedDeliverableCount: Int = 0,
     val avatarUrl: String? = null,
     val identitySeed: String = botId,
-)
+    val stateRaw: String = "",
+    val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
+) {
+    val isPaused: Boolean
+        get() = cardState == CardState.PAUSED || stateRaw.equals("paused", ignoreCase = true)
+}
 
 @Serializable
 data class BotRunStepSummary(
@@ -116,6 +123,229 @@ data class BotApprovalItem(
     val cardState: CardState = CardState.NEEDS_YOU,
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
+    val sendPreview: OutboundSendPreview? = null,
+)
+
+@Serializable
+enum class ExternalConnectorKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    SLACK("slack", "Slack"),
+    TELEGRAM("telegram", "Telegram"),
+    DISCORD("discord", "Discord"),
+    WHATSAPP("whatsapp", "WhatsApp"),
+    GMAIL("gmail", "Gmail"),
+    IMAP_SMTP("imap_smtp", "이메일"),
+    X("x", "X"),
+    THREADS("threads", "Threads"),
+    LINKEDIN("linkedin", "LinkedIn");
+
+    companion object {
+        fun fromWire(raw: String?): ExternalConnectorKind {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: SLACK
+        }
+    }
+}
+
+@Serializable
+enum class ExternalConnectorState(
+    val wire: String,
+    val labelKo: String,
+    val tone: StatusTone,
+) {
+    CONNECTED("connected", "연결됨", StatusTone.DONE),
+    RECONNECTING("reconnecting", "다시 연결 중…", StatusTone.NEEDS),
+    PAUSED("paused", "일시 멈춤", StatusTone.IDLE),
+    DISCONNECTED("disconnected", "미연결", StatusTone.IDLE),
+    ERROR("error", "오류", StatusTone.FAILED);
+
+    companion object {
+        fun fromWire(raw: String?): ExternalConnectorState {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: DISCONNECTED
+        }
+    }
+}
+
+@Immutable
+data class ConnectorHealthSummary(
+    val id: String,
+    val kind: ExternalConnectorKind,
+    val label: String,
+    val transportMode: String,
+    val state: ExternalConnectorState,
+    val hasCredentials: Boolean,
+    val accountLabel: String? = null,
+    val boundBotCount: Int = 0,
+    val lastInboundAtEpochMs: Long? = null,
+    val lastOutboundAtEpochMs: Long? = null,
+    val lastError: String? = null,
+) {
+    val transportLabelKo: String
+        get() = when (transportMode.trim().lowercase()) {
+            "socket" -> "아웃바운드 소켓"
+            "polling" -> "롱폴링"
+            "webhook" -> "웹훅"
+            "oauth_polling" -> "OAuth 동기화"
+            "imap_smtp" -> "IMAP · SMTP"
+            "oauth_rest" -> "OAuth 연결"
+            else -> transportMode
+        }
+}
+
+@Immutable
+@Serializable
+data class OutboundSendPreview(
+    val connectorId: String,
+    val kind: ExternalConnectorKind,
+    val accountLabel: String,
+    val recipientsOrTarget: ImmutableList<String>,
+    val subject: String? = null,
+    val bodyPreview: String,
+    val attachmentCount: Int = 0,
+    val attachmentSha256s: ImmutableList<String> = persistentListOf(),
+    val threadId: String? = null,
+    val payloadSha256: String,
+)
+
+@Immutable
+data class BotRoutineSummary(
+    val routineId: String,
+    val botId: String = "",
+    val title: String,
+    val triggerKind: String = "schedule",
+    val state: String = "enabled",
+    val paused: Boolean = false,
+    val cron: String? = null,
+    val timezone: String? = null,
+    val scheduleMode: String? = null,
+    val nextRunAtEpochMs: Long? = null,
+    val lastTickAtEpochMs: Long? = null,
+    val lastTickResult: String? = null,
+    val consecutiveErrors: Int = 0,
+    val needsYouCardId: String? = null,
+    val workflowId: String? = null,
+) {
+    val statusLabelKo: String
+        get() = when {
+            paused || state.equals("paused", ignoreCase = true) -> "멈춤"
+            state.equals("needs_you", ignoreCase = true) || !needsYouCardId.isNullOrBlank() -> "확인 필요"
+            else -> "켜짐"
+        }
+
+    val statusTone: StatusTone
+        get() = when {
+            paused || state.equals("paused", ignoreCase = true) -> StatusTone.IDLE
+            state.equals("needs_you", ignoreCase = true) || !needsYouCardId.isNullOrBlank() -> StatusTone.NEEDS
+            else -> StatusTone.DONE
+        }
+}
+
+@Serializable
+enum class WorkflowRunStatus(
+    val wire: String,
+    val labelKo: String,
+    val tone: StatusTone,
+) {
+    PENDING("PENDING", "대기 중", StatusTone.IDLE),
+    RUNNING("RUNNING", "실행 중", StatusTone.RUNNING),
+    WAITING_HANDOFF("WAITING_HANDOFF", "확인 필요", StatusTone.NEEDS),
+    SUCCEEDED("SUCCEEDED", "완료", StatusTone.DONE),
+    FAILED("FAILED", "실패", StatusTone.FAILED),
+    CANCELLED("CANCELLED", "취소됨", StatusTone.IDLE),
+    NEEDS_YOU("NEEDS_YOU", "확인 필요", StatusTone.NEEDS);
+
+    val requiresOwnerAction: Boolean
+        get() = this == WAITING_HANDOFF || this == NEEDS_YOU
+
+    companion object {
+        fun fromWire(raw: String?): WorkflowRunStatus {
+            val normalized = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: PENDING
+        }
+    }
+}
+
+@Immutable
+data class WorkflowHandoffSummary(
+    val handoffId: String,
+    val workflowRunId: String,
+    val stepIndex: Int,
+    val kind: String,
+    val state: String,
+    val escalationCardId: String? = null,
+    val questionOrGoal: String = "",
+    val deadlineAtEpochMs: Long = 0L,
+) {
+    val isPending: Boolean
+        get() = state.equals("queued", ignoreCase = true) || state.equals("dispatched", ignoreCase = true)
+}
+
+@Immutable
+data class WorkflowRunSummary(
+    val workflowRunId: String,
+    val workflowId: String,
+    val botId: String,
+    val name: String = "",
+    val status: WorkflowRunStatus,
+    val stepCount: Int,
+    val completedSteps: Int,
+    val currentStepIndex: Int,
+    val pendingHandoff: WorkflowHandoffSummary? = null,
+    val updatedAtEpochMs: Long = 0L,
+) {
+    val displayTitle: String
+        get() = name.ifBlank { workflowId }
+
+    val progressFraction: Float
+        get() = if (stepCount <= 0) 0f else (completedSteps.toFloat() / stepCount.toFloat()).coerceIn(0f, 1f)
+}
+
+@Immutable
+data class BotDetailSummary(
+    val bot: BotSummary,
+    val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
+    val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
+    val workflows: ImmutableList<WorkflowRunSummary> = persistentListOf(),
+    val estopActive: Boolean = false,
+)
+
+@Immutable
+data class TemplateConnectorSlot(
+    val slot: String,
+    val displayName: String,
+    val requirement: String,
+    val state: String? = null,
+)
+
+@Immutable
+data class TemplateTriggerSummary(
+    val label: String,
+    val whenKo: String,
+)
+
+@Immutable
+data class BotTemplateCategory(
+    val id: String,
+    val labelKo: String,
+)
+
+@Immutable
+data class BotTemplateSummary(
+    val templateId: String,
+    val packId: String,
+    val packVersion: Int,
+    val galleryCategory: String,
+    val titleKo: String,
+    val summaryKo: String,
+    val source: String,
+    val firstStepsKo: ImmutableList<String> = persistentListOf(),
+    val bundledSkillNamesKo: ImmutableList<String> = persistentListOf(),
+    val defaultTriggers: ImmutableList<TemplateTriggerSummary> = persistentListOf(),
+    val integrations: ImmutableList<TemplateConnectorSlot> = persistentListOf(),
+    val needsSetup: Boolean = false,
 )
 
 enum class ApprovalScopeChoice {

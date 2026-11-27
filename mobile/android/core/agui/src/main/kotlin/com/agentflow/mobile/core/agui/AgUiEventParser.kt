@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import java.time.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -22,7 +23,11 @@ object AgUiEventParser {
             throw AgUiParseException("Malformed AG-UI JSON frame")
         }
         val type = root.requiredString("type")
-        val timestamp = root.requiredLong("timestamp")
+        val timestamp = if (type.startsWith("bot.browser.")) {
+            root.flexibleTimestamp()
+        } else {
+            root.requiredLong("timestamp")
+        }
 
         return when (type) {
             "RUN_STARTED" -> AgUiEvent.RunStarted(
@@ -148,6 +153,21 @@ object AgUiEventParser {
                 timestamp = timestamp,
             )
 
+            BotBrowserEventMapper.EVENT_STEP -> BotBrowserEventMapper.parseStep(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                fallbackTimestamp = timestamp,
+            )
+
+            BotBrowserEventMapper.EVENT_SCREENSHOT -> BotBrowserEventMapper.parseScreenshot(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                fallbackTimestamp = timestamp,
+            )
+
+            BotBrowserEventMapper.EVENT_WALL -> BotBrowserEventMapper.parseWall(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                fallbackTimestamp = timestamp,
+            )
+
             else -> throw AgUiParseException("Unsupported AG-UI event type: $type")
         }
     }
@@ -207,4 +227,23 @@ object AgUiEventParser {
     private fun JsonObject.requiredLong(key: String): Long =
         this[key]?.jsonPrimitive?.longOrNull
             ?: throw AgUiParseException("Missing required integer field: $key")
+
+    private fun JsonObject.flexibleTimestamp(): Long {
+        this["timestamp"]?.jsonPrimitive?.longOrNull?.let { return it }
+        for (key in listOf("ts", "at", "capturedAt")) {
+            val prim = this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive ?: continue
+            prim.longOrNull?.let { return it }
+            val iso = prim.contentOrNull ?: continue
+            runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()?.let { return it }
+        }
+        (this["payload"] as? JsonObject)?.let { payload ->
+            for (key in listOf("at", "capturedAt")) {
+                val prim = payload[key]?.takeIf { it !is JsonNull }?.jsonPrimitive ?: continue
+                prim.longOrNull?.let { return it }
+                val iso = prim.contentOrNull ?: continue
+                runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()?.let { return it }
+            }
+        }
+        throw AgUiParseException("Missing required timestamp")
+    }
 }

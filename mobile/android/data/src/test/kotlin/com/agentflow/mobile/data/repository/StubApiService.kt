@@ -21,20 +21,34 @@ import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
+import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
+import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
+import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
+import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedActionTicketDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
@@ -110,6 +124,17 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()
     override suspend fun getMcpInstalls(): Response<McpInstallsResponseDto> = unused()
     override suspend fun toggleMcpInstall(installId: String, request: McpInstallToggleRequestDto): Response<McpInstallEnvelopeDto> = unused()
+    override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> = unused()
+    override suspend fun patchBot(botId: String, request: PatchBotRequestDto): Response<PatchBotResponseDto> = unused()
+    override suspend fun patchBotRoutine(botId: String, routineId: String, request: PatchBotRoutineRequestDto): Response<PatchBotRoutineResponseDto> = unused()
+    override suspend fun getBotBrowserScreenshot(botId: String, artifactId: String): Response<ResponseBody> = unused()
+    override suspend fun resolveBotBrowserWall(botId: String, request: ResolveBrowserWallRequestDto): Response<ResolveBrowserWallResponseDto> = unused()
+    override suspend fun getWorkflowRuns(botId: String?, status: String?, limit: Int?): Response<WorkflowRunsResponseDto> = unused()
+    override suspend fun getBotWorkflowDefinitions(botId: String): Response<WorkflowDefinitionsResponseDto> = unused()
+    override suspend fun getWorkflowRunSteps(runId: String): Response<WorkflowRunStepsResponseDto> = unused()
+    override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, request: CompleteWorkflowHandoffRequestDto): Response<CompleteWorkflowHandoffResponseDto> = unused()
+    override suspend fun getConnectors(): Response<ConnectorsResponseDto> = unused()
+    override suspend fun getBotTemplates(botId: String?): Response<BotTemplatesResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }
