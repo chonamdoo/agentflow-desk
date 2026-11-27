@@ -180,14 +180,11 @@ export async function assertResume502ByteParity(opts: {
   expect(diff.report.matched).toBe(1);
   expect(diff.report.mismatched).toBe(0);
 
-  const tsRes = await fetch(`${opts.legacyUrl}/api/host/resume`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${TOKEN}` },
-  });
-  const rustRes = await fetch(`${opts.candidateUrl}/api/host/resume`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${TOKEN}` },
-  });
+  const resumeReq = { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } };
+  const [tsRes, rustRes] = await Promise.all([
+    fetch(`${opts.legacyUrl}/api/host/resume`, resumeReq),
+    fetch(`${opts.candidateUrl}/api/host/resume`, resumeReq),
+  ]);
   const tsText = await tsRes.text();
   const rustText = await rustRes.text();
   expect(tsRes.status).toBe(502);
@@ -260,9 +257,7 @@ async function readWithDeadline(
       }),
     ]);
   } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -286,14 +281,9 @@ export async function assertSseStreamParity(opts: {
   const created = (await createRes.json()) as { bot?: { botId?: string } };
   const botId = created.bot?.botId;
   expect(typeof botId).toBe("string");
-  if (!botId) {
-    throw new Error("POST /api/bots did not return bot.botId");
-  }
+  if (!botId) throw new Error("POST /api/bots did not return bot.botId");
 
-  const sseHeaders = {
-    authorization: `Bearer ${TOKEN}`,
-    accept: "text/event-stream",
-  };
+  const sseHeaders = { authorization: `Bearer ${TOKEN}`, accept: "text/event-stream" };
   const [tsOnce, rustOnce] = await Promise.all([
     fetch(`${opts.legacyUrl}/api/ag-ui/bots/${botId}/stream?once=1`, { headers: sseHeaders }),
     fetch(`${opts.candidateUrl}/api/ag-ui/bots/${botId}/stream?once=1`, { headers: sseHeaders }),
@@ -327,9 +317,7 @@ export async function assertSseStreamParity(opts: {
   expect(liveRes.status).toBe(200);
   expect(liveRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
   const reader = liveRes.body?.getReader();
-  if (!reader) {
-    throw new Error("Live SSE response body reader unavailable");
-  }
+  if (!reader) throw new Error("Live SSE response body reader unavailable");
   let nextRead: Promise<{ value?: Uint8Array; done: boolean }> | undefined;
   try {
     const decoder = new TextDecoder();
@@ -344,20 +332,23 @@ export async function assertSseStreamParity(opts: {
     expect(liveEvents.length).toBeGreaterThanOrEqual(1);
     expect(liveEvents[0]?.data.type).toBe("STATE_SNAPSHOT");
 
-    const pendingRead = reader.read();
-    nextRead = pendingRead;
-    let holdTimer: ReturnType<typeof setTimeout> | undefined;
-    const holdOutcome = await Promise.race([
-      pendingRead.then((res) => ({ kind: "read" as const, res })),
-      new Promise<{ kind: "open" }>((resolveHold) => {
-        holdTimer = setTimeout(() => resolveHold({ kind: "open" }), 150);
-      }),
-    ]).finally(() => {
-      if (holdTimer !== undefined) {
-        clearTimeout(holdTimer);
-      }
-    });
-    if (holdOutcome.kind === "read") {
+    const holdUntil = Date.now() + 150;
+    while (Date.now() < holdUntil) {
+      const pendingRead = reader.read();
+      nextRead = pendingRead;
+      let holdTimer: ReturnType<typeof setTimeout> | undefined;
+      const holdOutcome = await Promise.race([
+        pendingRead.then((res) => ({ kind: "read" as const, res })),
+        new Promise<{ kind: "open" }>((resolveHold) => {
+          holdTimer = setTimeout(
+            () => resolveHold({ kind: "open" }),
+            Math.max(1, holdUntil - Date.now()),
+          );
+        }),
+      ]).finally(() => {
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
+      });
+      if (holdOutcome.kind === "open") break;
       expect(holdOutcome.res.done).toBe(false);
     }
   } finally {
