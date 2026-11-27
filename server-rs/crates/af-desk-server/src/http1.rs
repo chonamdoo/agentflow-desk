@@ -7,8 +7,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Vers
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
 use hyper::body::Incoming;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::proxy::{PinnedUpstreamConn, parse_connection_headers};
 use crate::routes_wave0::json_error_opts;
@@ -44,8 +43,8 @@ fn head_err(status: StatusCode, code: &str, message: &str, skip_csp: bool) -> He
     }
 }
 
-pub async fn read_http1_head(
-    stream: &mut TcpStream,
+pub async fn read_http1_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     is_keepalive_reuse: bool,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -383,8 +382,8 @@ fn has_expect_100_continue(headers: &HeaderMap) -> bool {
         .any(|val| val.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue")))
 }
 
-pub async fn read_http1_body(
-    stream: &mut TcpStream,
+pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     parts: &Parts,
     framing: BodyFraming,
@@ -425,8 +424,8 @@ pub async fn read_http1_body(
     }
 }
 
-async fn read_body_inner(
-    stream: &mut TcpStream,
+async fn read_body_inner<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     framing: BodyFraming,
     max_body_bytes: usize,
@@ -467,8 +466,8 @@ async fn read_body_inner(
     }
 }
 
-async fn read_chunked_body(
-    stream: &mut TcpStream,
+async fn read_chunked_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     max_body_bytes: usize,
     csp_host: Option<&str>,
@@ -574,8 +573,8 @@ async fn read_chunked_body(
     Ok(Bytes::from(out))
 }
 
-async fn drain_chunk_trailers(
-    stream: &mut TcpStream,
+async fn drain_chunk_trailers<S: AsyncRead + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     csp_host: Option<&str>,
     skip_csp: bool,
@@ -631,7 +630,7 @@ fn payload_too_large(max_size: usize, csp_host: Option<&str>, skip_csp: bool) ->
     )
 }
 
-pub async fn finish_early_response(stream: &mut TcpStream) {
+pub async fn finish_early_response<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
     let _ = stream.shutdown().await;
     let mut drain = [0u8; 4096];
     let _ = tokio::time::timeout(Duration::from_millis(50), async {
@@ -653,8 +652,8 @@ fn is_bodyless_response(status: StatusCode, is_head: bool) -> bool {
         || status == StatusCode::NOT_MODIFIED
 }
 
-pub async fn write_buffered_response(
-    stream: &mut TcpStream,
+pub async fn write_buffered_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     response: Response<Full<Bytes>>,
     is_head: bool,
     keep_alive: bool,
@@ -691,8 +690,8 @@ pub async fn write_buffered_response(
     stream.flush().await
 }
 
-pub async fn write_streamed_response(
-    stream: &mut TcpStream,
+pub async fn write_streamed_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     response: Response<Incoming>,
     mut upstream_conn: Option<PinnedUpstreamConn>,
     is_head: bool,

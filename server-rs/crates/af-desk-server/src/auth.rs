@@ -296,10 +296,8 @@ pub fn authorize_request(
                 resolved_path,
             };
         }
-        return AuthDecision::Respond(json_error_opts(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid token",
+        return AuthDecision::Respond(unauthorized_response(
+            parts,
             raw_host_header,
             skip_csp,
         ));
@@ -319,7 +317,7 @@ pub fn authorize_request(
         BearerHeader::Present(None) => {}
         BearerHeader::Absent => {
             if let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
-                && tokens_equal(cookie_token, &config.token)
+                && tokens_equal(&cookie_token, &config.token)
             {
                 return AuthDecision::Allow {
                     set_cookie: None,
@@ -331,27 +329,35 @@ pub fn authorize_request(
         }
     }
 
+    AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
+}
+
+fn unauthorized_response(
+    parts: &Parts,
+    raw_host_header: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
     if parts
         .headers
         .get(ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"))
     {
-        return AuthDecision::Respond(html_response(
+        return html_response(
             StatusCode::UNAUTHORIZED,
             UNAUTHORIZED_PAGE,
             raw_host_header,
             skip_csp,
-        ));
+        );
     }
 
-    AuthDecision::Respond(json_error_opts(
+    json_error_opts(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Missing or invalid token",
         raw_host_header,
         skip_csp,
-    ))
+    )
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -433,7 +439,7 @@ fn extract_bearer_header(parts: &Parts) -> BearerHeader<'_> {
     }
 }
 
-fn extract_cookie_token<'a>(parts: &'a Parts, cookie_name: &str) -> Option<&'a str> {
+fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
     for value in parts.headers.get_all(COOKIE) {
         let Ok(raw) = value.to_str() else {
             continue;
@@ -443,7 +449,12 @@ fn extract_cookie_token<'a>(parts: &'a Parts, cookie_name: &str) -> Option<&'a s
             if let Some((name, val)) = trimmed.split_once('=')
                 && name.trim() == cookie_name
             {
-                return Some(val.trim());
+                let raw_val = val.trim();
+                let unquoted = raw_val
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw_val);
+                return Some(percent_decode_strict(unquoted));
             }
         }
     }
@@ -630,6 +641,14 @@ fn is_uri_reserved(byte: u8) -> bool {
 }
 
 pub fn percent_decode(input: &str) -> String {
+    decode_percent_bytes(input, true)
+}
+
+pub fn percent_decode_strict(input: &str) -> String {
+    decode_percent_bytes(input, false)
+}
+
+fn decode_percent_bytes(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -642,7 +661,7 @@ pub fn percent_decode(input: &str) -> String {
             idx += 3;
             continue;
         }
-        if bytes[idx] == b'+' {
+        if plus_as_space && bytes[idx] == b'+' {
             out.push(b' ');
         } else {
             out.push(bytes[idx]);

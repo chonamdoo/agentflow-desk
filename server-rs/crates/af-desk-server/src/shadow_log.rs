@@ -126,11 +126,148 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     map
 }
 
+const MAX_QUERY_REDACT_DEPTH: usize = 8;
+
+fn extract_trailing_key(decoded_k: &str) -> &str {
+    let trimmed = decoded_k.trim();
+    let bytes = trimmed.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &trimmed[start..]
+}
+
 fn is_sensitive_query_param(decoded_key: &str) -> bool {
-    let lower = decoded_key.to_ascii_lowercase();
-    SENSITIVE_QUERY_TOKENS
-        .iter()
-        .any(|needle| lower == *needle || lower.contains(needle))
+    let normalized = extract_trailing_key(decoded_key);
+    let lower = normalized.to_ascii_lowercase();
+    !lower.is_empty()
+        && SENSITIVE_QUERY_TOKENS
+            .iter()
+            .any(|needle| lower == *needle || lower.contains(needle))
+}
+
+fn next_subpair_delim(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b';' || bytes[i] == b',' {
+            let rest = &input[i + 1..];
+            let next_seg = match rest.find([';', ',']) {
+                Some(end) => &rest[..end],
+                None => rest,
+            };
+            if next_seg.contains('=')
+                || next_seg.contains("%3d")
+                || next_seg.contains("%3D")
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return "[REDACTED]".to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let (seg, sep) = match next_subpair_delim(rest) {
+            Some(pos) => (&rest[..pos], Some(&rest[pos..pos + 1])),
+            None => (rest, None),
+        };
+        if let Some((raw_k, raw_v)) = seg.split_once('=') {
+            let decoded_k = crate::auth::percent_decode_strict(raw_k);
+            if is_sensitive_query_param(&decoded_k) {
+                out.push_str(raw_k);
+                out.push_str("=[REDACTED]");
+            } else {
+                out.push_str(raw_k);
+                out.push('=');
+                out.push_str(&redact_non_sensitive_value(raw_v, depth + 1));
+            }
+        } else {
+            let decoded_seg = crate::auth::percent_decode_strict(seg);
+            if decoded_seg.contains('=') {
+                let redacted = redact_non_sensitive_value(&decoded_seg, depth + 1);
+                if redacted != decoded_seg {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str(seg);
+                }
+            } else {
+                out.push_str(seg);
+            }
+        }
+        match sep {
+            Some(ch) => {
+                out.push_str(ch);
+                rest = &rest[seg.len() + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn redact_non_sensitive_value(raw_v: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return "[REDACTED]".to_string();
+    }
+    if let Some((prefix, nested_q)) = raw_v.split_once('?') {
+        let redacted_prefix = redact_delimited_subpairs(prefix, depth + 1);
+        let redacted_nested = redact_query_string_with_depth(nested_q, depth + 1);
+        return format!("{redacted_prefix}?{redacted_nested}");
+    }
+    if raw_v.contains('=') {
+        return redact_delimited_subpairs(raw_v, depth + 1);
+    }
+    let decoded_v = crate::auth::percent_decode_strict(raw_v);
+    if decoded_v.contains('=') {
+        let redacted = redact_non_sensitive_value(&decoded_v, depth + 1);
+        if redacted != decoded_v {
+            return "[REDACTED]".to_string();
+        }
+    }
+    raw_v.to_string()
+}
+
+fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return "[REDACTED]".to_string();
+    }
+    let redacted_pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                let decoded_pair = crate::auth::percent_decode_strict(pair);
+                if decoded_pair.contains('=') {
+                    let redacted = redact_query_string_with_depth(&decoded_pair, depth + 1);
+                    if redacted != decoded_pair {
+                        return "[REDACTED]".to_string();
+                    }
+                }
+                return pair.to_string();
+            };
+            let decoded_key = crate::auth::percent_decode_strict(raw_k);
+            if is_sensitive_query_param(&decoded_key) {
+                format!("{raw_k}=[REDACTED]")
+            } else {
+                let redacted_v = redact_non_sensitive_value(raw_v, depth + 1);
+                format!("{raw_k}={redacted_v}")
+            }
+        })
+        .collect();
+    redacted_pairs.join("&")
 }
 
 pub fn redact_uri_path(uri: &http::Uri) -> String {
@@ -138,26 +275,7 @@ pub fn redact_uri_path(uri: &http::Uri) -> String {
     let Some(query) = uri.query() else {
         return path.to_string();
     };
-    let redacted_pairs: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let (raw_key, has_eq) = match pair.split_once('=') {
-                Some((k, _)) => (k, true),
-                None => (pair, false),
-            };
-            let decoded_key = crate::auth::percent_decode(raw_key);
-            if is_sensitive_query_param(&decoded_key) {
-                if has_eq {
-                    format!("{raw_key}=[REDACTED]")
-                } else {
-                    raw_key.to_string()
-                }
-            } else {
-                pair.to_string()
-            }
-        })
-        .collect();
-    format!("{path}?{}", redacted_pairs.join("&"))
+    format!("{path}?{}", redact_query_string_with_depth(query, 0))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

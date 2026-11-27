@@ -31,7 +31,8 @@ use af_desk_server::proxy::{UpstreamTarget, WsUpgradeOpts, forward_websocket_upg
 use af_desk_server::routes_wave0::{
     HostResumeResponse, ResumeHandler, command_resume_handler_with_budgets,
 };
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{ServerState, handle_connection, spawn_server};
+use af_desk_server::shadow_log::redact_uri_path;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -166,6 +167,40 @@ fn path_resolution_and_hono_decoding_match_ts() {
     assert_eq!(decode_hono_path("/api/%e0%a4%80/%73"), "/api/\u{0900}/s");
     assert_eq!(decode_hono_path("/api/%FF%25%73"), "/api/%FF%2525s");
     assert_eq!(decode_hono_path("/api/%FF%25/%73"), "/api/%FF%2525/s");
+}
+
+#[test]
+fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
+    let cases = [
+        (
+            "/api/bots/status?redirect=https://example.test/cb?token=SECRET1",
+            "SECRET1",
+        ),
+        (
+            "/api/bots/status?redirect=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET2",
+            "SECRET2",
+        ),
+        ("/api/bots/status?a=1,token=part3,tail3", "tail3"),
+        (
+            "/api/bots/status?a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=DEEPSEC",
+            "DEEPSEC",
+        ),
+    ];
+    for (raw_uri, secret) in cases {
+        let uri: http::Uri = raw_uri.parse().expect("parse test uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        assert!(redacted.contains("[REDACTED]"), "missing marker in {redacted}");
+    }
+    let nested_pct: http::Uri =
+        "/api/bots/status?redirect=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET2"
+            .parse()
+            .expect("parse nested pct");
+    assert_eq!(redact_uri_path(&nested_pct), "/api/bots/status?redirect=[REDACTED]");
+    let comma_keep: http::Uri = "/api/bots/status?a=1,token=part3,tail3"
+        .parse()
+        .expect("parse comma keep");
+    assert_eq!(redact_uri_path(&comma_keep), "/api/bots/status?a=1,token=[REDACTED]");
 }
 
 #[test]
@@ -575,6 +610,35 @@ async fn auth_csp_redirect_and_security_match_ts() {
     .await;
     assert_eq!(cds_bad_query_token.status, 401);
     assert_eq!(String::from_utf8_lossy(&cds_bad_query_token.body), "Invalid token");
+
+    let cds_html_unauth = send_http(
+        port,
+        Method::GET,
+        "/dashboard",
+        &[
+            (AUTHORIZATION.as_str(), "Bearer cds_fake"),
+            (ACCEPT.as_str(), "text/html"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cds_html_unauth.status, 401);
+    assert_eq!(
+        cds_html_unauth.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=UTF-8")
+    );
+    assert!(String::from_utf8_lossy(&cds_html_unauth.body).contains("AgentFlow is locked"));
+
+    let encoded_cookie = format!("codeden_token_{port}=\"%30{}\"", &TEST_TOKEN[1..]);
+    let quoted_cookie_auth = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(COOKIE.as_str(), &encoded_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(quoted_cookie_auth.status, 200);
 
     let html_unauth = send_http(
         port,
@@ -1014,7 +1078,17 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         .await
         .expect("write resume head");
     client.flush().await.expect("flush resume head");
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut c100_buf = [0u8; 64];
+    let mut c100_len = 0usize;
+    while !expect_buf_contains(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut c100_buf[c100_len..]))
+            .await
+            .expect("100 continue timeout in resume test")
+            .expect("read 100 continue in resume test");
+        assert!(n > 0);
+        c100_len += n;
+    }
+    assert_eq!(&c100_buf[..c100_len], b"HTTP/1.1 100 Continue\r\n\r\n");
     client.write_all(b"hello").await.expect("write resume body");
     client.flush().await.expect("flush resume body");
     drop(client);
@@ -1031,6 +1105,50 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
     let _ = std::fs::remove_dir_all(&drop_lock_home);
+
+    let duplex_cfg = test_config(0, HostMode::BootHold);
+    let duplex_lock_home = duplex_cfg.lock_home.clone();
+    let duplex_hook: ResumeHandler = Arc::new(|| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(HostResumeResponse {
+                ok: true,
+                mode: HostMode::Normal,
+                restarting: true,
+            })
+        })
+    });
+    let duplex_state = Arc::new(
+        ServerState::from_config(duplex_cfg, 4317, Some(duplex_hook))
+            .await
+            .expect("build duplex server state"),
+    );
+    let mut deadline_rx = duplex_state.resume_deadline_tx.subscribe();
+    let shutdown_rx = duplex_state.shutdown_tx.subscribe();
+    let (mut client_half, server_half) = tokio::io::duplex(64);
+    let conn_task = tokio::spawn(handle_connection(
+        server_half,
+        "127.0.0.1".parse().unwrap(),
+        Arc::clone(&duplex_state),
+        shutdown_rx,
+    ));
+    let duplex_req = format!(
+        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:4317\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    client_half
+        .write_all(duplex_req.as_bytes())
+        .await
+        .expect("write duplex resume");
+    client_half.flush().await.expect("flush duplex resume");
+    drop(client_half);
+    tokio::time::timeout(Duration::from_secs(2), deadline_rx.changed())
+        .await
+        .expect("deadline notification timeout")
+        .expect("deadline channel closed");
+    assert!(deadline_rx.borrow().is_some());
+    let _ = conn_task.await;
+    duplex_state.release_lock();
+    let _ = std::fs::remove_dir_all(&duplex_lock_home);
 
     let partial_cmd = "printf 'partial-before-timeout\\n' >&2; sleep 5 & sleep 5";
     let partial_handler = command_resume_handler_with_budgets(
@@ -1350,6 +1468,16 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     );
     assert!(head_check.body.is_empty());
 
+    let nested_shadow_req = send_http(
+        port,
+        Method::GET,
+        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&a=1,token=part-sec3,tail-sec4&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(nested_shadow_req.status, 201);
+
     let mut sse_stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect sse");
@@ -1582,8 +1710,13 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(!raw_log.contains("hub-256-val"));
     assert!(!raw_log.contains("sl-sig"));
     assert!(!raw_log.contains("top-secret-pw"));
+    assert!(!raw_log.contains("nested-sec1"));
+    assert!(!raw_log.contains("nested-pct-sec2"));
+    assert!(!raw_log.contains("part-sec3"));
+    assert!(!raw_log.contains("tail-sec4"));
+    assert!(!raw_log.contains("depth8-sec5"));
     let lines: Vec<&str> = raw_log.lines().collect();
-    assert_eq!(lines.len(), 10);
+    assert_eq!(lines.len(), 11);
     let first: Value = serde_json::from_str(lines[0]).expect("parse first shadow log");
     assert_eq!(
         first["path"],

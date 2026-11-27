@@ -8,8 +8,8 @@ use http::header::{HOST, SET_COOKIE};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::Full;
 use hyper::Response;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -158,9 +158,9 @@ pub async fn spawn_server(
 
 pub struct ShutdownSignals {
     #[cfg(unix)]
-    sigterm: Option<tokio::signal::unix::Signal>,
+    sigterm: tokio::signal::unix::Signal,
     #[cfg(unix)]
-    sigint: Option<tokio::signal::unix::Signal>,
+    sigint: tokio::signal::unix::Signal,
 }
 
 impl ShutdownSignals {
@@ -168,12 +168,12 @@ impl ShutdownSignals {
         #[cfg(unix)]
         {
             Ok(Self {
-                sigterm: Some(tokio::signal::unix::signal(
+                sigterm: tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::terminate(),
-                )?),
-                sigint: Some(tokio::signal::unix::signal(
+                )?,
+                sigint: tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::interrupt(),
-                )?),
+                )?,
             })
         }
         #[cfg(not(unix))]
@@ -185,25 +185,9 @@ impl ShutdownSignals {
     pub async fn recv(&mut self) {
         #[cfg(unix)]
         {
-            match (self.sigterm.as_mut(), self.sigint.as_mut()) {
-                (Some(term), Some(int)) => {
-                    tokio::select! {
-                        _ = term.recv() => {}
-                        _ = int.recv() => {}
-                    }
-                }
-                (Some(term), None) => {
-                    tokio::select! {
-                        _ = term.recv() => {}
-                        _ = tokio::signal::ctrl_c() => {}
-                    }
-                }
-                (None, Some(int)) => {
-                    let _ = int.recv().await;
-                }
-                (None, None) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+            tokio::select! {
+                _ = self.sigterm.recv() => {}
+                _ = self.sigint.recv() => {}
             }
         }
         #[cfg(not(unix))]
@@ -304,8 +288,8 @@ struct AuthParts {
     proxy_only: bool,
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    mut stream: S,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,

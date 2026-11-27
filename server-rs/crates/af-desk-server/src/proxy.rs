@@ -10,7 +10,7 @@ use hyper::Response;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
@@ -310,10 +310,10 @@ pub async fn forward_request(
     }
 }
 
-pub async fn forward_websocket_upgrade(
+pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>(
     upstream: &UpstreamTarget,
     parts: &http::request::Parts,
-    mut client_stream: TcpStream,
+    mut client_stream: S,
     body_bytes: &[u8],
     client_leftover: &[u8],
     opts: WsUpgradeOpts<'_>,
@@ -565,8 +565,8 @@ fn attach_rust_set_cookie(resp: &mut Response<Full<Bytes>>, rust_set_cookie: Opt
     }
 }
 
-async fn write_ws_error(
-    client_stream: &mut TcpStream,
+async fn write_ws_error<S: AsyncWrite + Unpin>(
+    client_stream: &mut S,
     status: StatusCode,
     code: &str,
     message: &str,
