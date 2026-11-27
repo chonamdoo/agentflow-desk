@@ -190,12 +190,13 @@ pub async fn forward_request(
     };
 
     let dynamic_hop_headers = parse_connection_headers(&parts.headers);
-    let has_auth_header = parts.headers.contains_key(AUTHORIZATION);
+    let override_auth = opts.inject_bearer_token.is_some();
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host"
             || lower == "content-length"
+            || (override_auth && lower == "authorization")
             || HOP_BY_HOP_HEADERS.contains(&lower.as_str())
             || dynamic_hop_headers.contains(&lower)
         {
@@ -217,7 +218,7 @@ pub async fn forward_request(
         }
         outbound = outbound.header(name, value);
     }
-    if !has_auth_header && let Some(token) = opts.inject_bearer_token {
+    if let Some(token) = opts.inject_bearer_token {
         outbound = outbound.header(AUTHORIZATION, format!("Bearer {token}"));
     }
     outbound = outbound.header(HOST, &upstream.authority);
@@ -283,6 +284,7 @@ pub async fn forward_websocket_upgrade(
     upstream: &UpstreamTarget,
     parts: &http::request::Parts,
     mut client_stream: TcpStream,
+    body_bytes: &[u8],
     client_leftover: &[u8],
     opts: WsUpgradeOpts<'_>,
 ) {
@@ -350,7 +352,7 @@ pub async fn forward_websocket_upgrade(
         }
     };
 
-    let has_auth_header = parts.headers.contains_key(AUTHORIZATION);
+    let override_auth = opts.inject_bearer_token.is_some();
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
@@ -359,7 +361,11 @@ pub async fn forward_websocket_upgrade(
     );
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host" {
+        if lower == "host"
+            || lower == "content-length"
+            || lower == "transfer-encoding"
+            || (override_auth && lower == "authorization")
+        {
             continue;
         }
         let Ok(val_str) = value.to_str() else {
@@ -377,14 +383,23 @@ pub async fn forward_websocket_upgrade(
         req_head.push_str(&mapped);
         req_head.push_str("\r\n");
     }
-    if !has_auth_header && let Some(token) = opts.inject_bearer_token {
+    if let Some(token) = opts.inject_bearer_token {
         req_head.push_str(&format!("authorization: Bearer {token}\r\n"));
+    }
+    if !body_bytes.is_empty() {
+        req_head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
     }
     req_head.push_str("\r\n");
 
-    if upstream_stream.write_all(req_head.as_bytes()).await.is_err()
-        || (!client_leftover.is_empty()
-            && upstream_stream.write_all(client_leftover).await.is_err())
+    let mut outbound_buf = req_head.into_bytes();
+    if !body_bytes.is_empty() {
+        outbound_buf.extend_from_slice(body_bytes);
+    }
+    if !client_leftover.is_empty() {
+        outbound_buf.extend_from_slice(client_leftover);
+    }
+
+    if upstream_stream.write_all(&outbound_buf).await.is_err()
         || upstream_stream.flush().await.is_err()
     {
         return;
@@ -426,7 +441,13 @@ pub async fn forward_websocket_upgrade(
     let (head_len, code, reason, pairs) = match read_res {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(msg)) => {
-            let err_resp = json_error_opts(StatusCode::BAD_GATEWAY, "bad_gateway", msg, opts.csp_host, true);
+            let err_resp = json_error_opts(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                msg,
+                opts.csp_host,
+                true,
+            );
             let _ = crate::http1::write_buffered_response(
                 &mut client_stream,
                 err_resp,
@@ -464,7 +485,7 @@ pub async fn forward_websocket_upgrade(
             continue;
         }
         if name.eq_ignore_ascii_case("set-cookie") {
-            if dedup_cookie && is_install_token_set_cookie(&val) {
+            if dedup_cookie && is_exact_auth_set_cookie(&val, opts.rust_port, upstream.port) {
                 continue;
             }
             let translated = translate_set_cookie_bytes(&val, upstream.port, opts.rust_port);
@@ -479,9 +500,7 @@ pub async fn forward_websocket_upgrade(
         initial_out.extend_from_slice(&val);
         initial_out.extend_from_slice(b"\r\n");
     }
-    if code == 101
-        && let Some(cookie) = opts.rust_set_cookie
-    {
+    if let Some(cookie) = opts.rust_set_cookie {
         initial_out.extend_from_slice(format!("set-cookie: {cookie}\r\n").as_bytes());
     }
     initial_out.extend_from_slice(b"\r\n");
@@ -502,7 +521,13 @@ pub async fn forward_websocket_upgrade(
 }
 
 pub fn not_found_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
-    json_error_opts(StatusCode::NOT_FOUND, "not_found", "Not found", csp_host, skip_csp)
+    json_error_opts(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "Not found",
+        csp_host,
+        skip_csp,
+    )
 }
 
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
@@ -533,8 +558,10 @@ pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> Strin
         .join("; ")
 }
 
-fn is_install_token_set_cookie(raw: &[u8]) -> bool {
-    raw.starts_with(b"codeden_token_")
+fn is_exact_auth_set_cookie(raw: &[u8], rust_port: u16, upstream_port: u16) -> bool {
+    let rust_prefix = format!("codeden_token_{rust_port}=");
+    let upstream_prefix = format!("codeden_token_{upstream_port}=");
+    raw.starts_with(rust_prefix.as_bytes()) || raw.starts_with(upstream_prefix.as_bytes())
 }
 
 pub fn translate_set_cookie_bytes(raw: &[u8], from_port: u16, to_port: u16) -> Vec<u8> {
@@ -578,7 +605,7 @@ fn translate_response_headers(
     let mut updated_cookies = Vec::new();
     for value in headers.get_all(SET_COOKIE) {
         let bytes = value.as_bytes();
-        if dedup_set_cookie && is_install_token_set_cookie(bytes) {
+        if dedup_set_cookie && is_exact_auth_set_cookie(bytes, to_port, from_port) {
             continue;
         }
         updated_cookies.push(translate_set_cookie_bytes(bytes, from_port, to_port));
@@ -596,13 +623,19 @@ fn translate_response_headers(
         return;
     }
 
-    let rewritten_csps: Vec<HeaderValue> = headers
-        .get_all(&csp_name)
-        .iter()
-        .filter_map(|val| val.to_str().ok())
-        .map(|existing| rewrite_csp_host(existing, upstream_authority, csp_host))
-        .filter_map(|rewritten| HeaderValue::from_str(&rewritten).ok())
-        .collect();
+    let mut rewritten_csps: Vec<HeaderValue> = Vec::new();
+    for val in headers.get_all(&csp_name) {
+        if let Ok(existing) = val.to_str() {
+            let rewritten = rewrite_csp_host(existing, upstream_authority, csp_host);
+            if let Ok(new_val) = HeaderValue::from_str(&rewritten) {
+                rewritten_csps.push(new_val);
+            } else {
+                rewritten_csps.push(val.clone());
+            }
+        } else {
+            rewritten_csps.push(val.clone());
+        }
+    }
     if !rewritten_csps.is_empty() {
         headers.remove(&csp_name);
         for val in rewritten_csps {

@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 const DESK_SERVER_LOCK_FILENAME: &str = "desk.server.lock";
+const DESK_SERVER_MUTEX_FILENAME: &str = "desk.server.lock.mutex";
 static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -25,6 +26,7 @@ pub enum LockError {
 }
 
 pub struct DeskServerLock {
+    home_dir: PathBuf,
     lock_path: PathBuf,
     #[cfg(unix)]
     dev: u64,
@@ -39,6 +41,7 @@ impl DeskServerLock {
             path: home_dir.to_path_buf(),
             source,
         })?;
+        let _mutex_guard = acquire_home_mutex(home_dir)?;
         let lock_path = home_dir.join(DESK_SERVER_LOCK_FILENAME);
 
         for attempt in 0..2 {
@@ -46,6 +49,7 @@ impl DeskServerLock {
                 Ok((dev, ino)) => {
                     let _ = (dev, ino);
                     return Ok(Self {
+                        home_dir: home_dir.to_path_buf(),
                         lock_path,
                         #[cfg(unix)]
                         dev,
@@ -72,6 +76,9 @@ impl DeskServerLock {
             return;
         }
         self.released = true;
+        let Ok(_mutex_guard) = acquire_home_mutex(&self.home_dir) else {
+            return;
+        };
         let Ok(meta) = fs::symlink_metadata(&self.lock_path) else {
             return;
         };
@@ -93,6 +100,51 @@ impl Drop for DeskServerLock {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+struct HomeMutexGuard {
+    file: File,
+}
+
+impl Drop for HomeMutexGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
+    let mutex_path = home_dir.join(DESK_SERVER_MUTEX_FILENAME);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&mutex_path).map_err(|err| {
+        if let Ok(meta) = fs::symlink_metadata(&mutex_path)
+            && meta.file_type().is_symlink()
+        {
+            return LockError::SymlinkRejected(mutex_path.clone());
+        }
+        LockError::Io {
+            path: mutex_path.clone(),
+            source: err,
+        }
+    })?;
+    let meta = file.metadata().map_err(|source| LockError::Io {
+        path: mutex_path.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(LockError::AlreadyHeld(mutex_path));
+    }
+    file.lock().map_err(|source| LockError::Io {
+        path: mutex_path,
+        source,
+    })?;
+    Ok(HomeMutexGuard { file })
 }
 
 fn create_pid_lock_via_link(lock_path: &Path) -> Result<(u64, u64), LockError> {
@@ -302,28 +354,23 @@ pub fn interpret_kill_probe(success: bool, stderr: &str) -> bool {
 
 pub fn is_pid_alive(pid: u32) -> bool {
     let pid_arg = pid.to_string();
-    let output = match Command::new("/bin/kill")
-        .args(["-0", &pid_arg])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match Command::new("kill")
-                .args(["-0", &pid_arg])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-            {
-                Ok(out) => out,
-                Err(_) => return true,
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match Command::new(kill_bin)
+            .args(["-0", &pid_arg])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return interpret_kill_probe(out.status.success(), &stderr);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
         }
-        Err(_) => return true,
-    };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    interpret_kill_probe(output.status.success(), &stderr)
+    }
+    true
 }
 
 struct ReclaimGuard {

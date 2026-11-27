@@ -1,15 +1,16 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{HOST, SET_COOKIE};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::Full;
 use hyper::Response;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::auth::{AuthConfig, AuthDecision, authorize_request, has_upgrade_header, with_csp_header};
 use crate::body_limit::resolve_request_body_limit;
@@ -30,6 +31,9 @@ use crate::routes_wave0::{
 };
 use crate::shadow_log::ShadowLogger;
 
+const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
+const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct ServerState {
     pub config: Config,
     pub auth: AuthConfig,
@@ -39,7 +43,7 @@ pub struct ServerState {
     pub shadow_logger: Option<ShadowLogger>,
     pub resume_handler: Option<ResumeHandler>,
     pub lock: std::sync::Mutex<Option<DeskServerLock>>,
-    pub shutdown_notify: Arc<Notify>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl ServerState {
@@ -70,6 +74,7 @@ impl ServerState {
                 .clone()
                 .map(command_resume_handler)
         });
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
             config,
             auth,
@@ -79,7 +84,7 @@ impl ServerState {
             shadow_logger,
             resume_handler: effective_resume_handler,
             lock: std::sync::Mutex::new(lock),
-            shutdown_notify: Arc::new(Notify::new()),
+            shutdown_tx,
         })
     }
 
@@ -168,15 +173,22 @@ async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
-    let notify = Arc::clone(&state.shutdown_notify);
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let (conn_tx, mut conn_rx) = mpsc::channel::<()>(1);
     tokio::pin!(shutdown);
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
             _ = &mut shutdown => {
+                let _ = state.shutdown_tx.send(true);
                 break;
             }
-            _ = notify.notified() => {
-                break;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
             }
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
@@ -184,12 +196,17 @@ where
                     Err(_) => continue,
                 };
                 let conn_state = Arc::clone(&state);
+                let conn_guard = conn_tx.clone();
+                let conn_shutdown = state.shutdown_tx.subscribe();
                 tokio::spawn(async move {
-                    handle_connection(stream, peer_addr.ip(), conn_state).await;
+                    let _guard = conn_guard;
+                    handle_connection(stream, peer_addr.ip(), conn_state, conn_shutdown).await;
                 });
             }
         }
     }
+    drop(conn_tx);
+    let _ = tokio::time::timeout(DRAIN_CONNECTIONS_TIMEOUT, conn_rx.recv()).await;
     state.release_lock();
     Ok(())
 }
@@ -202,15 +219,24 @@ struct AuthParts {
     proxy_only: bool,
 }
 
-async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut buf = Vec::with_capacity(4096);
     let mut is_keepalive_reuse = false;
     loop {
-        let head = match read_http1_head(&mut stream, &mut buf, is_keepalive_reuse).await {
+        let head = match read_http1_head(&mut stream, &mut buf, is_keepalive_reuse, &mut shutdown_rx).await {
             Ok(Some(parsed)) => parsed,
             Ok(None) => break,
-            Err(err_resp) => {
-                let resp = with_csp_header(err_resp, None);
+            Err(head_err) => {
+                let resp = if head_err.skip_csp {
+                    head_err.response
+                } else {
+                    with_csp_header(head_err.response, None)
+                };
                 let _ = write_buffered_response(&mut stream, resp, false, false, Version::HTTP_11)
                     .await;
                 break;
@@ -309,6 +335,7 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
                     upstream,
                     &head.parts,
                     stream,
+                    &body_bytes,
                     &buf,
                     WsUpgradeOpts {
                         rust_port: state.auth.port,
@@ -320,7 +347,10 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
                 )
                 .await;
             } else {
-                let resp = attach_cookie(not_found_response(csp_host, skip_csp), auth_parts.set_cookie);
+                let resp = attach_cookie(
+                    not_found_response(csp_host, skip_csp),
+                    auth_parts.set_cookie,
+                );
                 let _ = write_buffered_response(&mut stream, resp, false, false, req_version)
                     .await;
             }
@@ -359,9 +389,9 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
         )
         .await;
 
-        let conn_keep_alive = head.keep_alive
-            && !(is_resume_call
-                && matches!(&outcome, ProxyOutcome::Buffered(r) if r.status() == StatusCode::OK));
+        let resume_succeeded = is_resume_call
+            && matches!(&outcome, ProxyOutcome::Buffered(r) if r.status() == StatusCode::OK);
+        let conn_keep_alive = head.keep_alive && !resume_succeeded;
 
         let keep_alive = match outcome {
             ProxyOutcome::Buffered(resp) => {
@@ -369,6 +399,16 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
                     .await
                     .is_err()
                 {
+                    break;
+                }
+                if resume_succeeded {
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    let shutdown_tx = state.shutdown_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RESUME_SHUTDOWN_DELAY).await;
+                        let _ = shutdown_tx.send(true);
+                    });
                     break;
                 }
                 conn_keep_alive
@@ -437,7 +477,6 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         host_state: &state.host_state,
         headless_host: state.config.headless_host,
         resume_handler: state.resume_handler.as_ref(),
-        shutdown_notify: Some(&state.shutdown_notify),
         csp_host,
         skip_csp,
         proxy_only,

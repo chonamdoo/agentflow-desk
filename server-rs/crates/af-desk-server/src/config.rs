@@ -104,6 +104,8 @@ pub enum ConfigError {
     },
     #[error("token must be at least {MIN_TOKEN_CHARS} characters")]
     TokenTooShort,
+    #[error("install token must not start with reserved prefix 'cds_'")]
+    ReservedTokenPrefix,
 }
 
 impl Config {
@@ -194,6 +196,9 @@ fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
 
     if raw.chars().count() < MIN_TOKEN_CHARS {
         return Err(ConfigError::TokenTooShort);
+    }
+    if raw.starts_with("cds_") {
+        return Err(ConfigError::ReservedTokenPrefix);
     }
     Ok(raw)
 }

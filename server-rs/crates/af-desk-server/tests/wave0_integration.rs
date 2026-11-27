@@ -8,9 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE,
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
+    SET_COOKIE,
 };
-use http::{HeaderMap, Method, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Response;
 use hyper_util::rt::TokioIo;
@@ -140,11 +141,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn path_resolution_and_hono_decoding_match_ts() {
+    assert_eq!(resolve_pathname("/api/sessions//."), "/api/sessions//");
     assert_eq!(resolve_pathname("/api/a//.."), "/api/a/");
     assert_eq!(resolve_pathname("/api/x/../stt"), "/api/stt");
     assert_eq!(resolve_pathname("/api/a/%2e%2e/b"), "/api/b");
     assert_eq!(resolve_pathname("/api/a/%252e/b"), "/api/a/%252e/b");
-    assert_eq!(decode_hono_path("/api/a/%252e/b"), "/api/a/%2e/b");
+    assert_eq!(decode_hono_path("/api/a/%252e/b"), "/api/a/%252e/b");
     assert_eq!(decode_hono_path("/api/sessions%2Ffork"), "/api/sessions%2Ffork");
     assert_eq!(decode_hono_path("/api/%73essions"), "/api/sessions");
 }
@@ -231,6 +233,8 @@ fn config_startup_guards_and_token_file() {
     .expect("parse valid config");
     assert_eq!(cfg.token, TEST_TOKEN);
     assert_eq!(cfg.host_mode, HostMode::BootHold);
+    assert_eq!(cfg.allowed_origins, vec!["http://localhost:5173"]);
+    assert_eq!(cfg.resume_cmd.as_deref(), Some("true"));
 
     assert!(
         Config::from_args(vec![
@@ -239,6 +243,20 @@ fn config_startup_guards_and_token_file() {
             "0".into(),
             "--token".into(),
             TEST_TOKEN.into(),
+        ])
+        .is_err()
+    );
+
+    assert!(
+        Config::from_args(vec![
+            "af-desk-server".into(),
+            "--port".into(),
+            "0".into(),
+            "--token".into(),
+            format!("cds_{TEST_TOKEN}"),
+            "--headless-host".into(),
+            "--host-mode".into(),
+            "normal".into(),
         ])
         .is_err()
     );
@@ -277,6 +295,51 @@ fn config_startup_guards_and_token_file() {
         let _ = std::fs::remove_file(bad_perm_path);
     }
 
+    let missing_mode_path = temp_path("missing-mode", "txt");
+    assert!(
+        Config::from_args(vec![
+            "af-desk-server".into(),
+            "--port".into(),
+            "0".into(),
+            "--token-file".into(),
+            token_path.display().to_string(),
+            "--headless-host".into(),
+            "--host-mode-file".into(),
+            missing_mode_path.display().to_string(),
+        ])
+        .is_err()
+    );
+
+    assert!(
+        Config::from_args(vec![
+            "af-desk-server".into(),
+            "--port".into(),
+            "0".into(),
+            "--token-file".into(),
+            token_path.display().to_string(),
+            "--host-mode".into(),
+            "boot-hold".into(),
+        ])
+        .is_err()
+    );
+
+    let quarantine_mode_path = temp_path("quarantine-mode", "txt");
+    std::fs::write(&quarantine_mode_path, "quarantine\n").expect("write quarantine mode");
+    assert!(
+        Config::from_args(vec![
+            "af-desk-server".into(),
+            "--port".into(),
+            "0".into(),
+            "--token-file".into(),
+            token_path.display().to_string(),
+            "--headless-host".into(),
+            "--host-mode-file".into(),
+            quarantine_mode_path.display().to_string(),
+        ])
+        .is_err()
+    );
+    let _ = std::fs::remove_file(quarantine_mode_path);
+
     assert!(
         Config::from_args(vec![
             "af-desk-server".into(),
@@ -305,8 +368,10 @@ fn desk_server_lock_fail_closed_eperm_and_inode_guard() {
     assert!(!interpret_kill_probe(false, "kill: 99999999: No such process"));
 
     let lock_home = temp_path("lock-home", "dir");
+    let mutex_path = lock_home.join("desk.server.lock.mutex");
     let mut lock = DeskServerLock::acquire(&lock_home).expect("acquire lock");
     assert!(lock.lock_path().exists());
+    assert!(mutex_path.exists());
     assert!(DeskServerLock::acquire(&lock_home).is_err());
 
     let replacement = b"1\n";
@@ -315,11 +380,13 @@ fn desk_server_lock_fail_closed_eperm_and_inode_guard() {
     std::fs::rename(&tmp_swap, lock.lock_path()).expect("swap inode");
     lock.release();
     assert!(lock.lock_path().exists());
+    assert!(mutex_path.exists());
 
     std::fs::write(lock.lock_path(), "99999999\n").expect("write stale pid");
     let mut reclaimed = DeskServerLock::acquire(&lock_home).expect("reclaim stale lock");
     reclaimed.release();
     assert!(!reclaimed.lock_path().exists());
+    assert!(mutex_path.exists());
 
     std::fs::write(reclaimed.lock_path(), "1\n").expect("write pid 1 lock");
     assert!(DeskServerLock::acquire(&lock_home).is_err());
@@ -336,16 +403,48 @@ async fn auth_csp_redirect_and_security_match_ts() {
 
     let reply = send_http(port, Method::GET, "/api/host/status", &[], None).await;
     assert_eq!(reply.status, 401);
-    assert!(
-        reply
-            .headers
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains(&format!("ws://127.0.0.1:{port}")))
+    assert_eq!(
+        reply.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/json")
     );
+    let csp = reply
+        .headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("csp header");
+    assert!(csp.contains(&format!("ws://127.0.0.1:{port}")));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).expect("parse 401 json"),
+        json!({
+            "error": {
+                "code": "unauthorized",
+                "message": "Missing or invalid token"
+            }
+        })
+    );
+
+    let bad_bearer = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(AUTHORIZATION.as_str(), "Bearer wrong-token")],
+        None,
+    )
+    .await;
+    assert_eq!(bad_bearer.status, 401);
 
     let ws_ticket_reply = send_http(port, Method::GET, "/ws?ticket=bogus", &[], None).await;
     assert_eq!(ws_ticket_reply.status, 401);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ws_ticket_reply.body).expect("parse ws 401 json"),
+        json!({
+            "error": {
+                "code": "sign_in_required",
+                "message": "Missing or invalid WebSocket ticket."
+            }
+        })
+    );
 
     let cds_unauth = send_http(
         port,
@@ -356,6 +455,64 @@ async fn auth_csp_redirect_and_security_match_ts() {
     )
     .await;
     assert_eq!(cds_unauth.status, 401);
+
+    let html_unauth = send_http(
+        port,
+        Method::GET,
+        "/dashboard",
+        &[(ACCEPT.as_str(), "text/html")],
+        None,
+    )
+    .await;
+    assert_eq!(html_unauth.status, 401);
+    assert_eq!(
+        html_unauth.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=UTF-8")
+    );
+    assert!(String::from_utf8_lossy(&html_unauth.body).contains("AgentFlow is locked"));
+
+    let xff_forbidden = send_http(
+        port,
+        Method::GET,
+        "/api/health",
+        &[("x-forwarded-for", "1.2.3.4")],
+        None,
+    )
+    .await;
+    assert_eq!(xff_forbidden.status, 403);
+
+    let bad_host = send_http(
+        port,
+        Method::GET,
+        "/api/health",
+        &[(HOST.as_str(), "evil.example:8080")],
+        None,
+    )
+    .await;
+    assert_eq!(bad_host.status, 403);
+
+    let cookie_auth = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(COOKIE.as_str(), &format!("codeden_token_{port}={TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(cookie_auth.status, 200);
+
+    let custom_origin = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[
+            (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+            (ORIGIN.as_str(), "http://localhost:5173"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(custom_origin.status, 200);
 
     let dup_same_origin_raw = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -521,17 +678,27 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                     let cap = Arc::clone(&captured_clone);
                     tokio::spawn(async move {
                         let mut buf = Vec::with_capacity(4096);
-                        let Ok(Some(head)) = read_http1_head(&mut stream, &mut buf, false).await else { return; };
+                        let (_srx_tx, mut srx) = tokio::sync::watch::channel(false);
+                        let Ok(Some(head)) = read_http1_head(&mut stream, &mut buf, false, &mut srx).await else { return; };
 
                         if head.parts.headers.get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+                            let Ok(ws_body) = read_http1_body(&mut stream, &mut buf, &head.parts, head.framing, 1024 * 1024, None, false).await else { return; };
                             cap.lock().await.push(CapturedUpstreamRequest {
                                 method: head.parts.method.to_string(),
                                 uri: head.parts.uri.to_string(),
                                 auth: head.parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                                 origin: head.parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                                 cookie: head.parts.headers.get(COOKIE).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
-                                body: String::new(),
+                                body: String::from_utf8_lossy(&ws_body).into_owned(),
                             });
+                            if head.parts.uri.to_string().contains("reject=1") {
+                                let reject_resp = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 18\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: codeden_token_other=keep; Path=/\r\n\r\n{{\"rejected\":true}}"
+                                );
+                                let _ = stream.write_all(reject_resp.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                return;
+                            }
                             let raw_101 = format!(
                                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Security-Policy: default-src 'self'\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\n\r\nhello-ws"
                             );
@@ -554,6 +721,55 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                             cookie: head.parts.headers.get(COOKIE).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                             body: String::from_utf8_lossy(&body_bytes).into_owned(),
                         });
+
+                        let uri_str = head.parts.uri.to_string();
+                        if uri_str == "/api/no-content" {
+                            let resp = Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            let _ = write_buffered_response(&mut stream, resp, false, false, head.parts.version).await;
+                            return;
+                        }
+                        if uri_str == "/api/head-check" {
+                            let head_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
+                            let _ = stream.write_all(head_raw).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        if uri_str == "/api/events" {
+                            let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = stream.write_all(sse.as_bytes()).await;
+                            let ev1 = b"data: event1\n\n";
+                            let ev2 = b"data: event2\n\n";
+                            let chunk1 = format!("{:x}\r\n", ev1.len());
+                            let chunk2 = format!("{:x}\r\n", ev2.len());
+                            let _ = stream.write_all(chunk1.as_bytes()).await;
+                            let _ = stream.write_all(ev1).await;
+                            let _ = stream.write_all(b"\r\n").await;
+                            let _ = stream.flush().await;
+                            let _ = stream.write_all(chunk2.as_bytes()).await;
+                            let _ = stream.write_all(ev2).await;
+                            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        if uri_str == "/api/continue" {
+                            let raw_100_200 = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            let _ = stream.write_all(raw_100_200).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        if uri_str == "/api/non-utf8-csp" {
+                            let non_utf8_csp = HeaderValue::from_bytes(b"default-src 'self' \xff").expect("non-utf8 header");
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-security-policy", non_utf8_csp)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap();
+                            let _ = write_buffered_response(&mut stream, resp, false, false, head.parts.version).await;
+                            return;
+                        }
 
                         let upstream_host = format!("127.0.0.1:{upstream_port}");
                         let upstream_csp = ui_content_security_policy(Some(&upstream_host));
@@ -593,13 +809,30 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     .await;
     assert_eq!(cds_health.status, 201);
 
+    let cds_post_health = send_http(
+        port,
+        Method::POST,
+        &format!("/api/health?token={TEST_TOKEN}"),
+        &[(AUTHORIZATION.as_str(), "Bearer cds_mobile_session")],
+        None,
+    )
+    .await;
+    assert_eq!(cds_post_health.status, 201);
+
     let token_only_api = send_http(
         port,
         Method::POST,
-        &format!("/api/bots/status?limit=5&hub.verify_token=wa-sec&token={TEST_TOKEN}"),
+        &format!("/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4&token={TEST_TOKEN}"),
         &[
+            (AUTHORIZATION.as_str(), "Bearer wrong-stale-token"),
             ("x-signature-ed25519", "ed-sig"),
             ("x-webhook-signature", "wh-sig"),
+            ("x-channel-token", "ch-tok"),
+            ("x-telegram-bot-api-secret-token", "tg-sec"),
+            ("x-hub-signature-256", "hub-256-val"),
+            ("x-slack-signature", "sl-sig"),
+            (ORIGIN.as_str(), &format!("http://127.0.0.1:{port}")),
+            (COOKIE.as_str(), &format!("codeden_token_{port}={TEST_TOKEN}; extra=1")),
             (CONTENT_TYPE.as_str(), "application/json"),
         ],
         Some(b"{\"password\":\"top-secret-pw\"}"),
@@ -631,11 +864,97 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(csp_headers.iter().all(|c| c.contains(&format!("ws://127.0.0.1:{port}"))));
     assert!(csp_headers.iter().all(|c| !c.contains(&format!("ws://127.0.0.1:{upstream_port}"))));
 
+    let no_content = send_http(
+        port,
+        Method::GET,
+        "/api/no-content",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(no_content.status, 204);
+    assert!(no_content.body.is_empty());
+    assert!(!no_content.headers.contains_key("transfer-encoding"));
+
+    let head_check = send_http(
+        port,
+        Method::HEAD,
+        "/api/head-check",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(head_check.status, 200);
+    assert_eq!(
+        head_check.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+        Some("42")
+    );
+    assert!(head_check.body.is_empty());
+
+    let sse_reply = send_http(
+        port,
+        Method::GET,
+        "/api/events",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(sse_reply.status, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&sse_reply.body),
+        "data: event1\n\ndata: event2\n\n"
+    );
+
+    let cont_reply = send_http(
+        port,
+        Method::GET,
+        "/api/continue",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(cont_reply.status, 200);
+    assert_eq!(&cont_reply.body, b"ok");
+
+    let non_utf8_reply = send_http(
+        port,
+        Method::GET,
+        "/api/non-utf8-csp",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(non_utf8_reply.status, 200);
+    assert_eq!(
+        non_utf8_reply
+            .headers
+            .get("content-security-policy")
+            .map(|v| v.as_bytes()),
+        Some(b"default-src 'self' \xff".as_slice())
+    );
+
+    let mut ws_reject_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect ws reject");
+    let ws_reject_req = format!(
+        "GET /ws?reject=1&token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_reject_stream.write_all(ws_reject_req.as_bytes()).await.expect("write ws reject");
+    ws_reject_stream.flush().await.expect("flush ws reject");
+    let mut reject_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_reject_stream.read_to_end(&mut reject_buf)).await;
+    let reject_text = String::from_utf8_lossy(&reject_buf);
+    assert!(reject_text.starts_with("HTTP/1.1 403"));
+    assert!(reject_text.contains(&format!("codeden_token_{port}={TEST_TOKEN}")));
+    assert!(reject_text.contains("codeden_token_other=keep; Path=/"));
+    assert!(!reject_text.contains("up-dup"));
+    drop(ws_reject_stream);
+
     let mut ws_stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect ws");
     let ws_req = format!(
-        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 7\r\n\r\nws-init"
     );
     ws_stream.write_all(ws_req.as_bytes()).await.expect("write ws req");
     ws_stream.flush().await.expect("flush ws req");
@@ -669,28 +988,56 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert_eq!(rec[0].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert!(rec[0].origin.is_none());
     assert!(rec[0].cookie.is_none());
-    assert_eq!(rec[1].uri, "/api/bots/status?limit=5&hub.verify_token=wa-sec");
-    assert_eq!(rec[1].auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
-    assert_eq!(rec[1].body, "{\"password\":\"top-secret-pw\"}");
-    assert_eq!(rec[2].uri, "/ws");
+    assert_eq!(rec[1].method, "POST");
+    assert_eq!(rec[1].uri, "/api/health");
+    assert_eq!(rec[1].auth.as_deref(), Some("Bearer cds_mobile_session"));
+    assert_eq!(
+        rec[2].uri,
+        "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4"
+    );
     assert_eq!(rec[2].auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+    assert_eq!(
+        rec[2].origin.as_deref(),
+        Some(format!("http://127.0.0.1:{upstream_port}").as_str())
+    );
+    assert_eq!(
+        rec[2].cookie.as_deref(),
+        Some(format!("codeden_token_{upstream_port}={TEST_TOKEN}; extra=1").as_str())
+    );
+    assert_eq!(rec[2].body, "{\"password\":\"top-secret-pw\"}");
+    let ws_capture = rec.iter().find(|r| r.uri == "/ws").expect("ws capture");
+    assert_eq!(ws_capture.auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+    assert_eq!(ws_capture.body, "ws-init");
     drop(rec);
 
     let raw_log = std::fs::read_to_string(&shadow_path).expect("read shadow log");
     assert!(!raw_log.contains("cds_mobile_session"));
+    assert!(!raw_log.contains("wrong-stale-token"));
     assert!(!raw_log.contains("wa-sec"));
+    assert!(!raw_log.contains("acc-1"));
+    assert!(!raw_log.contains("ref-2"));
+    assert!(!raw_log.contains("key-3"));
+    assert!(!raw_log.contains("sec-4"));
     assert!(!raw_log.contains("ed-sig"));
     assert!(!raw_log.contains("wh-sig"));
+    assert!(!raw_log.contains("ch-tok"));
+    assert!(!raw_log.contains("tg-sec"));
+    assert!(!raw_log.contains("hub-256-val"));
+    assert!(!raw_log.contains("sl-sig"));
     assert!(!raw_log.contains("top-secret-pw"));
     let lines: Vec<&str> = raw_log.lines().collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 8);
     let first: Value = serde_json::from_str(lines[0]).expect("parse first shadow log");
     assert_eq!(
         first["path"],
-        json!("/api/bots/status?limit=5&hub.verify_token=[REDACTED]&token=[REDACTED]")
+        json!("/api/bots/status?limit=5&hub.verify_token=[REDACTED]&access_token=[REDACTED]&refresh_token=[REDACTED]&api_key=[REDACTED]&client_secret=[REDACTED]&token=[REDACTED]")
     );
     assert_eq!(first["headers"]["x-signature-ed25519"], json!("[REDACTED]"));
     assert_eq!(first["headers"]["x-webhook-signature"], json!("[REDACTED]"));
+    assert_eq!(first["headers"]["x-channel-token"], json!("[REDACTED]"));
+    assert_eq!(first["headers"]["x-telegram-bot-api-secret-token"], json!("[REDACTED]"));
+    assert_eq!(first["headers"]["x-hub-signature-256"], json!("[REDACTED]"));
+    assert_eq!(first["headers"]["x-slack-signature"], json!("[REDACTED]"));
     assert_eq!(first["bodySha256"], json!(sha256_hex(b"{\"password\":\"top-secret-pw\"}")));
 
     let _ = std::fs::remove_file(&shadow_path);
@@ -739,10 +1086,27 @@ async fn body_limits_dot_resolved_and_framing_guards() {
     );
     assert!(send_raw_http(port, empty_comma_te.as_bytes()).await.starts_with("HTTP/1.1 400"));
 
+    let empty_te = format!(
+        "POST /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: \r\nConnection: close\r\n\r\n"
+    );
+    assert!(send_raw_http(port, empty_te.as_bytes()).await.starts_with("HTTP/1.1 400"));
+
+    let plus_cl = format!(
+        "POST /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello"
+    );
+    assert!(send_raw_http(port, plus_cl.as_bytes()).await.starts_with("HTTP/1.1 400"));
+
     let dup_cl_raw = format!(
         "POST /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
     );
     assert!(send_raw_http(port, dup_cl_raw.as_bytes()).await.starts_with("HTTP/1.1 400"));
+
+    let ws_bad_framing = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: +5\r\n\r\nhello"
+    );
+    let ws_bad_res = send_raw_http(port, ws_bad_framing.as_bytes()).await;
+    assert!(ws_bad_res.starts_with("HTTP/1.1 400"));
+    assert!(!ws_bad_res.to_ascii_lowercase().contains("content-security-policy"));
 
     server.shutdown().await;
 }

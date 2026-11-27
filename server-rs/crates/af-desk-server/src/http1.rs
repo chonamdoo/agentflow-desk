@@ -32,22 +32,41 @@ pub struct ParsedHttp1Head {
     pub keep_alive: bool,
 }
 
+pub struct HeadError {
+    pub response: Response<Full<Bytes>>,
+    pub skip_csp: bool,
+}
+
+fn head_err(status: StatusCode, code: &str, message: &str, skip_csp: bool) -> HeadError {
+    HeadError {
+        response: json_error_opts(status, code, message, None, skip_csp),
+        skip_csp,
+    }
+}
+
 pub async fn read_http1_head(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     is_keepalive_reuse: bool,
-) -> Result<Option<ParsedHttp1Head>, Response<Full<Bytes>>> {
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<ParsedHttp1Head>, HeadError> {
     if is_keepalive_reuse && buf.is_empty() {
+        if *shutdown_rx.borrow() {
+            return Ok(None);
+        }
         let mut first = [0u8; 4096];
-        match tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, stream.read(&mut first)).await {
+        let idle_read = tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(None),
+            res = tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, stream.read(&mut first)) => res,
+        };
+        match idle_read {
             Ok(Ok(0)) | Err(_) => return Ok(None),
             Ok(Ok(n)) => buf.extend_from_slice(&first[..n]),
             Ok(Err(_)) => {
-                return Err(json_error_opts(
+                return Err(head_err(
                     StatusCode::BAD_REQUEST,
                     "bad_request",
                     "Socket read failed",
-                    None,
                     false,
                 ));
             }
@@ -61,20 +80,18 @@ pub async fn read_http1_head(
         match req.parse(buf) {
             Ok(httparse::Status::Complete(len)) => {
                 let Some(method) = req.method else {
-                    return Err(json_error_opts(
+                    return Err(head_err(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Missing HTTP method",
-                        None,
                         false,
                     ));
                 };
                 let Some(path) = req.path else {
-                    return Err(json_error_opts(
+                    return Err(head_err(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Missing HTTP path",
-                        None,
                         false,
                     ));
                 };
@@ -87,21 +104,19 @@ pub async fn read_http1_head(
             }
             Ok(httparse::Status::Partial) => {
                 if buf.len() >= MAX_HEADER_BYTES {
-                    return Err(json_error_opts(
+                    return Err(head_err(
                         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                         "bad_request",
                         "HTTP headers exceed maximum size",
-                        None,
                         false,
                     ));
                 }
                 let wait_duration = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if wait_duration.is_zero() {
-                    return Err(json_error_opts(
+                    return Err(head_err(
                         StatusCode::REQUEST_TIMEOUT,
                         "request_timeout",
                         "Timed out waiting for HTTP headers",
-                        None,
                         false,
                     ));
                 }
@@ -109,20 +124,18 @@ pub async fn read_http1_head(
                 let n = match tokio::time::timeout(wait_duration, stream.read(&mut chunk)).await {
                     Ok(Ok(n)) => n,
                     Ok(Err(_)) => {
-                        return Err(json_error_opts(
+                        return Err(head_err(
                             StatusCode::BAD_REQUEST,
                             "bad_request",
                             "Socket read failed",
-                            None,
                             false,
                         ));
                     }
                     Err(_) => {
-                        return Err(json_error_opts(
+                        return Err(head_err(
                             StatusCode::REQUEST_TIMEOUT,
                             "request_timeout",
                             "Timed out waiting for HTTP headers",
-                            None,
                             false,
                         ));
                     }
@@ -131,22 +144,20 @@ pub async fn read_http1_head(
                     if buf.is_empty() {
                         return Ok(None);
                     }
-                    return Err(json_error_opts(
+                    return Err(head_err(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Unexpected EOF while reading HTTP headers",
-                        None,
                         false,
                     ));
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
             Err(_) => {
-                return Err(json_error_opts(
+                return Err(head_err(
                     StatusCode::BAD_REQUEST,
                     "bad_request",
                     "Malformed HTTP request",
-                    None,
                     false,
                 ));
             }
@@ -155,48 +166,51 @@ pub async fn read_http1_head(
 
     buf.drain(..head_len);
 
+    let skip_csp = header_pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("upgrade"));
+
     let mut header_map = HeaderMap::new();
     for (name, val) in header_pairs {
         let Ok(h_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            return Err(json_error_opts(
+            return Err(head_err(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid HTTP header name",
-                None,
-                false,
+                skip_csp,
             ));
         };
         let Ok(h_val) = HeaderValue::from_bytes(&val) else {
-            return Err(json_error_opts(
+            return Err(head_err(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid HTTP header value",
-                None,
-                false,
+                skip_csp,
             ));
         };
         header_map.append(h_name, h_val);
     }
 
-    let framing = determine_body_framing(&header_map).map_err(|err| *err)?;
+    let framing = determine_body_framing(&header_map, skip_csp).map_err(|err| HeadError {
+        response: *err,
+        skip_csp,
+    })?;
     let keep_alive = determine_keep_alive(minor_version, &header_map);
 
     let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
-        json_error_opts(
+        head_err(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Invalid HTTP method",
-            None,
-            false,
+            skip_csp,
         )
     })?;
     let uri: http::Uri = uri_str.parse().map_err(|_| {
-        json_error_opts(
+        head_err(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Invalid request URI",
-            None,
-            false,
+            skip_csp,
         )
     })?;
 
@@ -211,12 +225,11 @@ pub async fn read_http1_head(
         *headers_mut = header_map;
     }
     let req = builder.body(()).map_err(|_| {
-        json_error_opts(
+        head_err(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Failed to build request",
-            None,
-            false,
+            skip_csp,
         )
     })?;
     let (parts, _) = req.into_parts();
@@ -228,7 +241,10 @@ pub async fn read_http1_head(
     }))
 }
 
-fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Response<Full<Bytes>>>> {
+fn determine_body_framing(
+    headers: &HeaderMap,
+    skip_csp: bool,
+) -> Result<BodyFraming, Box<Response<Full<Bytes>>>> {
     let mut has_te = false;
     let mut te_tokens: Vec<String> = Vec::new();
     for val in headers.get_all(TRANSFER_ENCODING) {
@@ -239,7 +255,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Invalid Transfer-Encoding header",
                 None,
-                false,
+                skip_csp,
             ))
         })?;
         if raw.trim().is_empty() {
@@ -248,7 +264,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Empty Transfer-Encoding header",
                 None,
-                false,
+                skip_csp,
             )));
         }
         for tok in raw.split(',') {
@@ -259,7 +275,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                     "bad_request",
                     "Empty Transfer-Encoding token",
                     None,
-                    false,
+                    skip_csp,
                 )));
             }
             te_tokens.push(normalized);
@@ -274,7 +290,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Duplicate Content-Length headers",
                 None,
-                false,
+                skip_csp,
             )));
         }
         let raw = val.to_str().map_err(|_| {
@@ -283,7 +299,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Invalid Content-Length",
                 None,
-                false,
+                skip_csp,
             ))
         })?;
         let trimmed = raw.trim();
@@ -293,7 +309,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Invalid Content-Length",
                 None,
-                false,
+                skip_csp,
             )));
         }
         let parsed = trimmed.parse::<usize>().map_err(|_| {
@@ -302,7 +318,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Invalid Content-Length",
                 None,
-                false,
+                skip_csp,
             ))
         })?;
         content_length = Some(parsed);
@@ -315,7 +331,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "bad_request",
                 "Invalid or conflicting Transfer-Encoding header",
                 None,
-                false,
+                skip_csp,
             )));
         }
         if te_tokens.as_slice() != ["chunked"] {
@@ -324,7 +340,7 @@ fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Respon
                 "not_implemented",
                 "Unsupported Transfer-Encoding",
                 None,
-                false,
+                skip_csp,
             )));
         }
         return Ok(BodyFraming::Chunked);

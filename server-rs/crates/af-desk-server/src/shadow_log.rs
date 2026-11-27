@@ -24,14 +24,14 @@ const REDACTED_HEADERS: &[&str] = &[
     "x-webhook-signature",
 ];
 
-const SENSITIVE_QUERY_KEYS: &[&str] = &[
+const SENSITIVE_QUERY_TOKENS: &[&str] = &[
     "token",
-    "ticket",
-    "code",
-    "password",
     "secret",
+    "password",
+    "ticket",
     "key",
-    "hub.verify_token",
+    "authorization",
+    "code",
 ];
 
 #[derive(Debug, Serialize)]
@@ -126,6 +126,13 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     map
 }
 
+fn is_sensitive_query_param(decoded_key: &str) -> bool {
+    let lower = decoded_key.to_ascii_lowercase();
+    SENSITIVE_QUERY_TOKENS
+        .iter()
+        .any(|needle| lower == *needle || lower.contains(needle))
+}
+
 pub fn redact_uri_path(uri: &http::Uri) -> String {
     let path = uri.path();
     let Some(query) = uri.query() else {
@@ -138,8 +145,8 @@ pub fn redact_uri_path(uri: &http::Uri) -> String {
                 Some((k, _)) => (k, true),
                 None => (pair, false),
             };
-            let decoded_key = crate::auth::percent_decode(raw_key).to_ascii_lowercase();
-            if SENSITIVE_QUERY_KEYS.contains(&decoded_key.as_str()) {
+            let decoded_key = crate::auth::percent_decode(raw_key);
+            if is_sensitive_query_param(&decoded_key) {
                 if has_eq {
                     format!("{raw_key}=[REDACTED]")
                 } else {

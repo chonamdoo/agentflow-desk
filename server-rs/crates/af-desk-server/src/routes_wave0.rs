@@ -13,14 +13,13 @@ use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
-use tokio::sync::Notify;
 
 use crate::auth::with_csp_header;
 use crate::config::HostMode;
 
-const RESUME_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+const RESUME_WAIT_BUDGET: Duration = Duration::from_millis(14_500);
+const RESUME_KILL_BUDGET: Duration = Duration::from_millis(500);
 const MAX_RESUME_STDERR_BYTES: usize = 64 * 1024;
-const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,41 +108,47 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                     message: format!("Failed to invoke host resume helper: {err}"),
                 })?;
 
-            let stderr_task = child
+            let mut stderr_handle = child
                 .stderr
                 .take()
                 .map(|pipe| tokio::spawn(read_bounded_stderr(pipe)));
 
-            let wait_future = async {
+            let wait_res = tokio::time::timeout(RESUME_WAIT_BUDGET, async {
                 let status = child.wait().await;
-                let err_bytes = match stderr_task {
+                let err_bytes = match stderr_handle.take() {
                     Some(handle) => handle.await.unwrap_or_default(),
                     None => Vec::new(),
                 };
                 (status, err_bytes)
-            };
+            })
+            .await;
 
-            let (status, err_bytes) =
-                match tokio::time::timeout(RESUME_HELPER_TIMEOUT, wait_future).await {
-                    Ok((Ok(status), bytes)) => (status, bytes),
-                    Ok((Err(err), _)) => {
-                        return Err(ResumeError {
-                            status: StatusCode::BAD_GATEWAY,
-                            code: "host_resume_failed".to_string(),
-                            message: format!("Failed to invoke host resume helper: {err}"),
-                        });
+            let (status, err_bytes) = match wait_res {
+                Ok((Ok(status), bytes)) => (status, bytes),
+                Ok((Err(err), _)) => {
+                    if let Some(handle) = stderr_handle.take() {
+                        handle.abort();
                     }
-                    Err(_) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        return Err(ResumeError {
-                            status: StatusCode::BAD_GATEWAY,
-                            code: "host_resume_failed".to_string(),
-                            message: "Failed to invoke host resume helper: timed out after 15000ms"
-                                .to_string(),
-                        });
+                    return Err(ResumeError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "host_resume_failed".to_string(),
+                        message: format!("Failed to invoke host resume helper: {err}"),
+                    });
+                }
+                Err(_) => {
+                    if let Some(handle) = stderr_handle.take() {
+                        handle.abort();
                     }
-                };
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(RESUME_KILL_BUDGET, child.wait()).await;
+                    return Err(ResumeError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "host_resume_failed".to_string(),
+                        message: "Failed to invoke host resume helper: timed out after 15000ms"
+                            .to_string(),
+                    });
+                }
+            };
 
             if !status.success() {
                 let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
@@ -239,7 +244,6 @@ pub struct Wave0Context<'a> {
     pub host_state: &'a HostRuntimeState,
     pub headless_host: bool,
     pub resume_handler: Option<&'a ResumeHandler>,
-    pub shutdown_notify: Option<&'a Arc<Notify>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub proxy_only: bool,
@@ -315,13 +319,6 @@ pub async fn try_handle_wave0(
         return match handler().await {
             Ok(resumed) => {
                 guard.complete(resumed.mode);
-                if let Some(notify) = ctx.shutdown_notify {
-                    let trigger = Arc::clone(notify);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(RESUME_SHUTDOWN_DELAY).await;
-                        trigger.notify_waiters();
-                    });
-                }
                 Some(json_response_opts(
                     StatusCode::OK,
                     &resumed,

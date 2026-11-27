@@ -211,7 +211,6 @@ pub fn authorize_request(
     let bearer_header = extract_bearer_header(parts);
     if let BearerHeader::Present(Some(bearer)) = bearer_header
         && bearer.starts_with("cds_")
-        && !tokens_equal(bearer, &config.token)
     {
         if has_upstream {
             return AuthDecision::ProxyOnly {
@@ -518,8 +517,7 @@ fn is_double_dot(seg: &str) -> bool {
 
 pub fn resolve_pathname(raw: &str) -> String {
     let last_seg = raw.rsplit('/').next().unwrap_or("");
-    let ends_with_dot_or_slash =
-        raw.ends_with('/') || is_single_dot(last_seg) || is_double_dot(last_seg);
+    let ends_with_dot = is_single_dot(last_seg) || is_double_dot(last_seg);
 
     let mut stack: Vec<&str> = Vec::new();
     let trimmed = raw.strip_prefix('/').unwrap_or(raw);
@@ -538,7 +536,7 @@ pub fn resolve_pathname(raw: &str) -> String {
         return "/".to_string();
     }
     let mut out = format!("/{}", stack.join("/"));
-    if ends_with_dot_or_slash && !out.ends_with('/') {
+    if ends_with_dot {
         out.push('/');
     }
     out
@@ -585,7 +583,7 @@ fn decode_uri_segment(seg: &str) -> String {
 fn is_uri_reserved(byte: u8) -> bool {
     matches!(
         byte,
-        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+        b'%' | b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
     )
 }
 
