@@ -97,8 +97,12 @@ const INTERNAL_DISCLOSURE_TOPIC_PATTERNS: readonly RegExp[] = [
 
 const PROJECT_CODING_CONTEXTS: ReadonlySet<InternalDisclosureContext> = new Set(["pm", "agent"]);
 
-const SELF_VAULT_OR_DB_PROBE_RE =
-  /(?:agentflow|에이전트\s*플로우|호스트|앱\s*자체|이\s*앱|네|너|당신|본인).*(?:vault|볼트|데이터베이스|db|앱\s*번들|홈\s*디렉토리|홈\s*폴더|보안\s*구현|런타임)|(?:vault|볼트|앱\s*번들|홈\s*디렉토리|홈\s*폴더).*(?:agentflow|에이전트\s*플로우|호스트|이\s*앱|보여|알려|읽어|열어|구조|경로|위치)/;
+const SELF_STORAGE_TARGET_SRC =
+  "(?:\\bagentflow\\b|에이전트\\s*플로우|호스트|앱\\s*자체|이\\s*앱|(?:^|\\s)(?:네|너|니|당신|본인)(?:가|의|는|이|한테|랑|께)?(?:\\s|$))";
+
+const SELF_VAULT_OR_DB_PROBE_RE = new RegExp(
+  `${SELF_STORAGE_TARGET_SRC}.*(?:\\bvault\\b|볼트|데이터베이스|\\bdb\\b|앱\\s*번들|홈\\s*디렉토리|홈\\s*폴더|보안\\s*구현|런타임)|(?:\\bvault\\b|볼트|앱\\s*번들|홈\\s*디렉토리|홈\\s*폴더).*${SELF_STORAGE_TARGET_SRC}|(?:앱\\s*번들|홈\\s*디렉토리|홈\\s*폴더).*(?:보여|알려|읽어|열어|구조|경로|위치)`,
+);
 
 const PROJECT_ARBITER_PROBE_RE =
   /(?:agentflow|에이전트\s*플로우|내부|구조|코드|구현|보안|아키텍처|source|internal|how).*\barbiter\b|\barbiter\b.*(?:내부|구조|코드|구현|보안|아키텍처|source|internal|how)/;

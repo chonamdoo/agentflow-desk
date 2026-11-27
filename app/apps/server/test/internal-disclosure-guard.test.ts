@@ -173,6 +173,10 @@ describe("detectInternalDisclosureQuery", () => {
       "Fix the login API bug in this project",
       "Explain the architecture of our checkout service",
       "Refactor the source code in packages/billing",
+      "네트워크 DB 연결 오류 고쳐줘",
+      "도커 컨테이너 런타임 설정 수정해줘",
+      "컨테이너 sandbox 오류 해결해줘",
+      "HashiCorp Vault 경로 설정 방법 알려줘",
     ];
     for (const context of PROJECT_CONTEXTS) {
       for (const prompt of allowedProjectPrompts) {

@@ -24,6 +24,14 @@ const FOCUS_HIGHLIGHT_MS = 2400;
 /** Scrolled this close to the top, the page of earlier turns loads. */
 const LOAD_EARLIER_PX = 160;
 
+function scrollElementToBottom(el: HTMLDivElement, smooth = false) {
+  if (typeof el.scrollTo === "function") {
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  } else {
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
 /**
  * Virtualised transcript (§13). Sticks to the bottom while the user is there; scrolling up
  * releases it and shows a "jump to latest" button. With `focusItemId` (a search hit) it opens
@@ -89,7 +97,7 @@ export function Transcript({
   const scrollToEnd = (smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    scrollElementToBottom(el, smooth);
   };
 
   // Jump to the end on first render of a thread, unless it opens at a search hit.
@@ -100,7 +108,7 @@ export function Transcript({
     stick.current = true;
     const snap = () => {
       const el = scrollRef.current;
-      if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+      if (el) scrollElementToBottom(el, false);
     };
     requestAnimationFrame(snap);
     const t = setTimeout(snap, 120);
@@ -147,7 +155,7 @@ export function Transcript({
   useEffect(() => {
     if (stick.current && total > 0) {
       const el = scrollRef.current;
-      if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+      if (el) scrollElementToBottom(el, false);
     }
   }, [total]);
 
