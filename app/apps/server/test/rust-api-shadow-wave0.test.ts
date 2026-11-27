@@ -1,337 +1,23 @@
-import { type ChildProcess, execFile, spawn } from "node:child_process";
-import {
-  chmodSync,
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import net from "node:net";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { join } from "node:path";
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
-
-const execFileAsync = promisify(execFile);
-
-const TOKEN = "rust-api-wave0-shadow-token-0123456789abcdef";
-const TEST_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(TEST_DIR, "../../../..");
-const CARGO_MANIFEST = join(REPO_ROOT, "server-rs/Cargo.toml");
-const TARGET_DEBUG = join(REPO_ROOT, "server-rs/target/debug");
-const DESK_SERVER_BIN = join(
-  TARGET_DEBUG,
-  process.platform === "win32" ? "af-desk-server.exe" : "af-desk-server",
-);
-const VERIFIER_BIN = join(
-  TARGET_DEBUG,
-  process.platform === "win32" ? "af-shadow-verifier.exe" : "af-shadow-verifier",
-);
-const WAVE0_CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-cassette.jsonl");
-const BOOTHOLD_CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-boothold-cassette.jsonl");
-const STARTUP_TIMEOUT_MS = 15_000;
-const STOP_TIMEOUT_MS = 3_000;
-
-interface ReadyLine {
-  ready: boolean;
-  url: string;
-  port: number;
-}
-
-interface ShadowMismatch {
-  case_id: string;
-  kind: string;
-  path: string;
-  legacy: string;
-  candidate: string;
-  fingerprint: string;
-}
-
-interface ShadowDiffReport {
-  ok: boolean;
-  total: number;
-  matched: number;
-  mismatched: number;
-  mismatches: ShadowMismatch[];
-  fingerprints: Record<string, number>;
-}
-
-interface RustServerHandle {
-  url: string;
-  port: number;
-  stop: () => Promise<void>;
-}
-
-interface RawHttpResponse {
-  statusLine: string;
-  headers: Record<string, string>;
-  body: string;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
-  await new Promise<void>((resolveExit) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(killTimer);
-      resolveExit();
-    };
-    child.once("exit", finish);
-    child.kill("SIGTERM");
-    const killTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-      finish();
-    }, STOP_TIMEOUT_MS);
-  });
-}
-
-function tryParseReadyLine(line: string): ReadyLine | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("{")) return undefined;
-  try {
-    const parsed = JSON.parse(trimmed) as Partial<ReadyLine>;
-    if (
-      parsed.ready === true &&
-      typeof parsed.url === "string" &&
-      typeof parsed.port === "number"
-    ) {
-      return { ready: true, url: parsed.url, port: parsed.port };
-    }
-    return undefined;
-  } catch (err) {
-    void err;
-    return undefined;
-  }
-}
-
-async function spawnRustCandidate(opts: {
-  version: string;
-  legacyUpstream?: string;
-  tokenFile: string;
-  hostModeFile?: string;
-  headlessHost?: boolean;
-  resumeCmd?: string;
-  shadowLog?: string;
-  handles: RustServerHandle[];
-}): Promise<RustServerHandle> {
-  const args = [
-    "--port",
-    "0",
-    "--host",
-    "127.0.0.1",
-    "--token-file",
-    opts.tokenFile,
-    "--version",
-    opts.version,
-  ];
-  if (opts.legacyUpstream) {
-    args.push("--legacy-upstream", opts.legacyUpstream);
-  }
-  if (opts.hostModeFile) {
-    args.push("--host-mode-file", opts.hostModeFile);
-  } else {
-    args.push("--host-mode", "normal");
-  }
-  if (opts.headlessHost) {
-    args.push("--headless-host");
-  }
-  if (opts.resumeCmd) {
-    args.push("--resume-cmd", opts.resumeCmd);
-  }
-  if (opts.shadowLog) {
-    args.push("--shadow-log", opts.shadowLog);
-  }
-
-  const child = spawn(DESK_SERVER_BIN, args, {
-    cwd: REPO_ROOT,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  const stop = () => stopChild(child);
-
-  const ready = await new Promise<ReadyLine>((resolveReady, rejectReady) => {
-    let stdoutBuf = "";
-    let stderrBuf = "";
-    let settled = false;
-
-    const cleanupListeners = () => {
-      child.stderr?.off("data", onStderr);
-      child.stdout?.off("data", onStdout);
-      child.off("error", onError);
-      child.off("exit", onExit);
-    };
-
-    const fail = (reason: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanupListeners();
-      void stop().finally(() => {
-        rejectReady(new Error(`${reason}\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`));
-      });
-    };
-
-    const timer = setTimeout(() => {
-      fail(`af-desk-server did not emit ready JSON within ${STARTUP_TIMEOUT_MS}ms`);
-    }, STARTUP_TIMEOUT_MS);
-
-    const onStderr = (chunk: string) => {
-      stderrBuf += chunk;
-    };
-
-    const onStdout = (chunk: string) => {
-      stdoutBuf += chunk;
-      for (const line of stdoutBuf.split(/\r?\n/)) {
-        const parsed = tryParseReadyLine(line);
-        if (parsed) {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          cleanupListeners();
-          resolveReady(parsed);
-          return;
-        }
-      }
-    };
-
-    const onError = (err: Error) => {
-      fail(`af-desk-server spawn error: ${err.message}`);
-    };
-
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      fail(`af-desk-server exited prematurely (code=${String(code)}, signal=${String(signal)})`);
-    };
-
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", onStderr);
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", onStdout);
-    child.once("error", onError);
-    child.once("exit", onExit);
-  });
-
-  const handle: RustServerHandle = {
-    url: ready.url,
-    port: ready.port,
-    stop,
-  };
-  opts.handles.push(handle);
-  return handle;
-}
-
-async function runShadowVerifier(opts: {
-  legacyUrl: string;
-  candidateUrl: string;
-  cassettePath: string;
-  tokenFile: string;
-}): Promise<{ exitCode: number; report: ShadowDiffReport; stderr: string }> {
-  return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(
-      VERIFIER_BIN,
-      [
-        "replay",
-        "--legacy",
-        opts.legacyUrl,
-        "--candidate",
-        opts.candidateUrl,
-        "--cassette",
-        opts.cassettePath,
-        "--token-file",
-        opts.tokenFile,
-      ],
-      {
-        cwd: REPO_ROOT,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-
-    child.once("error", (err) => {
-      rejectRun(err);
-    });
-
-    child.once("close", (code) => {
-      try {
-        const report = JSON.parse(stdout) as ShadowDiffReport;
-        resolveRun({ exitCode: code ?? -1, report, stderr });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        rejectRun(
-          new Error(
-            `Failed to parse af-shadow-verifier JSON (${message}); exit=${String(code)}\nstdout: ${stdout}\nstderr: ${stderr}`,
-          ),
-        );
-      }
-    });
-  });
-}
-
-async function sendRawRequest(port: number, payload: Buffer): Promise<RawHttpResponse> {
-  return new Promise((resolveRaw, rejectRaw) => {
-    const socket = net.connect(port, "127.0.0.1", () => {
-      socket.write(payload);
-    });
-    const chunks: Buffer[] = [];
-    socket.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-    });
-    socket.on("error", rejectRaw);
-    socket.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      const sepIdx = raw.indexOf("\r\n\r\n");
-      const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
-      const body = sepIdx >= 0 ? raw.slice(sepIdx + 4) : "";
-      const lines = head.split("\r\n");
-      const statusLine = lines[0] ?? "";
-      const headers: Record<string, string> = {};
-      for (const line of lines.slice(1)) {
-        const colon = line.indexOf(":");
-        if (colon > 0) {
-          headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
-        }
-      }
-      resolveRaw({ statusLine, headers, body });
-    });
-  });
-}
-
-function loadBootHoldBlockedCases(): Array<{ id: string; path: string }> {
-  const raw = readFileSync(BOOTHOLD_CASSETTE_PATH, "utf8");
-  const out: Array<{ id: string; path: string }> = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parsed = JSON.parse(trimmed) as { id: string; method?: string; path: string };
-    if (parsed.method === "POST" && parsed.path !== "/api/host/resume") {
-      out.push({ id: parsed.id, path: parsed.path });
-    }
-  }
-  return out;
-}
+import {
+  BOOTHOLD_CASSETTE_PATH,
+  buildRustWorkspace,
+  countCassetteCases,
+  createTokenFile,
+  loadBootHoldBlockedCases,
+  type RustServerHandle,
+  runShadowVerifier,
+  sendRawRequest,
+  spawnRustCandidate,
+  TOKEN,
+  WAVE0_CASSETTE_PATH,
+} from "./helpers/rust-api-shadow-harness";
 
 describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   const rustHandles: RustServerHandle[] = [];
@@ -340,15 +26,9 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   let tsServer: RunningServer | undefined;
 
   beforeAll(async () => {
-    await execFileAsync("cargo", ["build", "--manifest-path", CARGO_MANIFEST, "--offline"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    await buildRustWorkspace();
     dataDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-w0-"));
-    tokenFile = join(dataDir, "shadow.token");
-    writeFileSync(tokenFile, TOKEN, { mode: 0o600 });
-    chmodSync(tokenFile, 0o600);
+    tokenFile = createTokenFile(dataDir);
     tsServer = await startServer({
       port: 0,
       dataDir,
@@ -387,6 +67,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     if (!tsServer || !tokenFile) {
       throw new Error("TS legacy server or token file was not initialized");
     }
+    expect(countCassetteCases(WAVE0_CASSETTE_PATH)).toBe(15);
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
@@ -523,7 +204,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       });
 
       const blockedCases = loadBootHoldBlockedCases();
-      expect(blockedCases.length).toBeGreaterThanOrEqual(27);
+      expect(blockedCases.length).toBe(27);
       for (const blocked of blockedCases) {
         const res = await fetch(`${rust.url}${blocked.path}`, {
           method: "POST",
@@ -563,10 +244,11 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     }
   });
 
-  it("achieves 100% parity across boot-hold 14 patterns, resume 200/502, and standalone 500", async () => {
+  it("achieves 100% parity across boot-hold 14 patterns, resume 200 clean shutdown, 502 error parity, and standalone 500", async () => {
     if (!tokenFile) {
       throw new Error("Token file was not initialized");
     }
+    expect(countCassetteCases(BOOTHOLD_CASSETTE_PATH)).toBe(30);
     const bootHoldDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-bh-"));
     const modeFile = join(bootHoldDir, "host-mode");
     writeFileSync(modeFile, "boot-hold\n", "utf8");
@@ -574,6 +256,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     let failingTs: RunningServer | undefined;
     let bootHoldTs: RunningServer | undefined;
     try {
+      const failureDetail = "resume helper failed deterministically";
       failingTs = await startServer({
         port: 0,
         dataDir: join(bootHoldDir, "ts-fail"),
@@ -585,7 +268,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         host: {
           modeFile,
           resumeHelper: async () => {
-            throw new Error("boom");
+            throw new Error(failureDetail);
           },
         },
       });
@@ -595,23 +278,51 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
-        resumeCmd: "false",
+        resumeCmd: `printf '%s' ${JSON.stringify(failureDetail)} >&2; exit 1`,
         handles: rustHandles,
       });
-      const ts502 = await fetch(`${failingTs.url}/api/host/resume`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${TOKEN}` },
+
+      const resume502Cassette = join(bootHoldDir, "resume-502-cassette.jsonl");
+      writeFileSync(
+        resume502Cassette,
+        `${JSON.stringify({
+          kind: "http",
+          id: "boot-hold-host-resume-502",
+          method: "POST",
+          path: "/api/host/resume",
+          headers: {},
+          auth: "bearer",
+          body: null,
+          volatile: {},
+        })}\n`,
+        "utf8",
+      );
+      const resume502Diff = await runShadowVerifier({
+        legacyUrl: failingTs.url,
+        candidateUrl: failingRust.url,
+        cassettePath: resume502Cassette,
+        tokenFile,
       });
+      expect(resume502Diff.exitCode).toBe(0);
+      expect(resume502Diff.report.ok).toBe(true);
+      expect(resume502Diff.report.total).toBe(1);
+      expect(resume502Diff.report.matched).toBe(1);
+      expect(resume502Diff.report.mismatched).toBe(0);
+
       const rust502 = await fetch(`${failingRust.url}/api/host/resume`, {
         method: "POST",
         headers: { authorization: `Bearer ${TOKEN}` },
       });
-      expect(ts502.status).toBe(502);
       expect(rust502.status).toBe(502);
-      const ts502Body = (await ts502.json()) as { error: { code: string } };
-      const rust502Body = (await rust502.json()) as { error: { code: string } };
-      expect(ts502Body.error.code).toBe("host_resume_failed");
-      expect(rust502Body.error.code).toBe("host_resume_failed");
+      const rust502Body = (await rust502.json()) as {
+        error: { code: string; message: string };
+      };
+      expect(rust502Body).toEqual({
+        error: {
+          code: "host_resume_failed",
+          message: `Failed to invoke host resume helper: ${failureDetail}`,
+        },
+      });
       await failingRust.stop();
       await failingTs.close({ stopRunner: false });
       failingTs = undefined;
@@ -628,10 +339,21 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         headers: { authorization: `Bearer ${TOKEN}` },
       });
       expect(rust500.status).toBe(500);
-      const rust500Body = (await rust500.json()) as { error: { code: string } };
-      expect(rust500Body.error.code).toBe("host_resume_unavailable");
+      const rust500Body = (await rust500.json()) as {
+        error: { code: string; message: string };
+      };
+      expect(rust500Body).toEqual({
+        error: {
+          code: "host_resume_unavailable",
+          message: "Host resume handler is not configured",
+        },
+      });
       await standaloneRust.stop();
 
+      let resolveTsShutdown: (exitCode: number) => void = () => {};
+      const tsShutdownCode = new Promise<number>((resolveShutdown) => {
+        resolveTsShutdown = resolveShutdown;
+      });
       bootHoldTs = await startServer({
         port: 0,
         dataDir: join(bootHoldDir, "ts-ok"),
@@ -641,6 +363,9 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         checkSetupOnStart: false,
         afdeskFlags: { headlessHost: true },
         host: { modeFile, resumeHelper: async () => {} },
+        onShutdownRequest: (exitCode) => {
+          resolveTsShutdown(exitCode);
+        },
       });
       const rust = await spawnRustCandidate({
         version: CODEDEN_VERSION,
@@ -666,24 +391,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(report.mismatched).toBe(0);
       expect(report.mismatches).toEqual([]);
 
-      const afterResumeStatus = await fetch(`${rust.url}/api/host/status`, {
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      expect(afterResumeStatus.status).toBe(200);
-      const statusJson = (await afterResumeStatus.json()) as {
-        mode: string;
-        canResume: boolean;
-      };
-      expect(statusJson.mode).toBe("normal");
-      expect(statusJson.canResume).toBe(false);
-
-      const secondResume = await fetch(`${rust.url}/api/host/resume`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      expect(secondResume.status).toBe(409);
-      const secondResumeJson = (await secondResume.json()) as { error: { code: string } };
-      expect(secondResumeJson.error.code).toBe("host_resume_forbidden");
+      await expect(tsShutdownCode).resolves.toBe(0);
+      await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
     } finally {
       if (failingTs) {
         await failingTs.close({ stopRunner: false });
