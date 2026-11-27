@@ -19,6 +19,7 @@ import {
   writeCassetteLines,
 } from "./helpers/rust-api-shadow-harness";
 import {
+  assertQueryTokenMobilePairParity,
   assertStranglerHostResumeParity,
   buildRustWorkspace,
   createTokenFile,
@@ -228,15 +229,14 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         const body = (await res.json()) as { error: { code: string } };
         expect(body.error.code).toBe("host_boot_hold");
       }
-
-      const cdsRes = await fetch(`${rust.url}/api/host/resume`, {
+      const cdsRes = await fetch(`${rust.url}/api/sessions`, {
         method: "POST",
-        headers: { authorization: "Bearer cds_unverified" },
+        headers: { authorization: "Bearer cds_unverified", "content-type": "application/json" },
+        body: "{}",
       });
       expect(cdsRes.status).toBe(401);
       const cdsBody = (await cdsRes.json()) as { error: { code: string } };
       expect(cdsBody.error.code).toBe("unauthorized");
-
       const normalResumeRes = await fetch(`${rust.url}/api/host/resume`, {
         method: "POST",
         headers: { authorization: `Bearer ${TOKEN}` },
@@ -244,13 +244,12 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(normalResumeRes.status).toBe(409);
       const normalResumeBody = (await normalResumeRes.json()) as { error: { code: string } };
       expect(normalResumeBody.error.code).toBe("host_resume_forbidden");
-
+      await assertQueryTokenMobilePairParity(tsServer.url, rust.url);
       const secretQueryRes = await fetch(
         `${rust.url}/api/host/status?redirect=https://example.test/cb?token=NESTED_SECRET&token[]=BRACKET_SECRET`,
         { headers: { authorization: `Bearer ${TOKEN}` } },
       );
       expect(secretQueryRes.status).toBe(200);
-
       assertShadowLogRedacted(
         shadowLog,
         [TOKEN, "cds_unverified", "NESTED_SECRET", "BRACKET_SECRET"],

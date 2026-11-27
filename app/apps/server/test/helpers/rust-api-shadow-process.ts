@@ -378,3 +378,21 @@ export async function assertStranglerHostResumeParity(opts: {
     db.close();
   }
 }
+
+export async function assertQueryTokenMobilePairParity(
+  legacyUrl: string,
+  candidateUrl: string,
+): Promise<void> {
+  const path = `/api/network/mobile-pair?token=${encodeURIComponent(TOKEN)}`;
+  const req = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
+  const [legacyRes, candidateRes] = await Promise.all([
+    fetch(`${legacyUrl}${path}`, req),
+    fetch(`${candidateUrl}${path}`, req),
+  ]);
+  for (const res of [legacyRes, candidateRes]) {
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("unauthorized");
+    expect(body.error.message).toBe("Local owner authentication is required.");
+  }
+}
