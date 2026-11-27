@@ -7,20 +7,23 @@ import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
 import {
   BOOTHOLD_CASSETTE_PATH,
+  buildNonAsciiOriginRequest,
   buildRustWorkspace,
   countCassetteCases,
   createTokenFile,
   loadBootHoldBlockedCases,
-  type RustServerHandle,
   runShadowVerifier,
+  type ServerProcessHandle,
   sendRawRequest,
   spawnRustCandidate,
+  spawnTsBootHoldChild,
   TOKEN,
   WAVE0_CASSETTE_PATH,
+  writeCassetteLines,
 } from "./helpers/rust-api-shadow-harness";
 
 describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
-  const rustHandles: RustServerHandle[] = [];
+  const processHandles: ServerProcessHandle[] = [];
   let dataDir: string | undefined;
   let tokenFile: string | undefined;
   let tsServer: RunningServer | undefined;
@@ -41,15 +44,15 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 120_000);
 
   afterEach(async () => {
-    while (rustHandles.length > 0) {
-      const handle = rustHandles.pop();
+    while (processHandles.length > 0) {
+      const handle = processHandles.pop();
       if (handle) await handle.stop();
     }
   });
 
   afterAll(async () => {
-    while (rustHandles.length > 0) {
-      const handle = rustHandles.pop();
+    while (processHandles.length > 0) {
+      const handle = processHandles.pop();
       if (handle) await handle.stop();
     }
     if (tsServer) {
@@ -72,7 +75,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
       tokenFile,
-      handles: rustHandles,
+      handles: processHandles,
     });
     const { exitCode, report } = await runShadowVerifier({
       legacyUrl: tsServer.url,
@@ -97,7 +100,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       version: "0.0.0-mutant",
       legacyUpstream: tsServer.url,
       tokenFile,
-      handles: rustHandles,
+      handles: processHandles,
     });
     const { exitCode, report } = await runShadowVerifier({
       legacyUrl: tsServer.url,
@@ -122,13 +125,12 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
       tokenFile,
-      handles: rustHandles,
+      handles: processHandles,
     });
 
     const overOneMib = "x".repeat(1024 * 1024 + 1);
-    const bodyLimitCassette = join(dataDir, "body-limit-cassette.jsonl");
-    const cases = [
-      JSON.stringify({
+    const bodyLimitCassette = writeCassetteLines(join(dataDir, "body-limit-cassette.jsonl"), [
+      {
         kind: "http",
         id: "body-limit-normal-413",
         method: "POST",
@@ -137,8 +139,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         auth: "bearer",
         body: JSON.stringify({ pad: overOneMib }),
         volatile: {},
-      }),
-      JSON.stringify({
+      },
+      {
         kind: "http",
         id: "body-limit-sessions-over-1mib",
         method: "POST",
@@ -147,9 +149,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         auth: "bearer",
         body: JSON.stringify({ projectId: "missing", prompt: overOneMib }),
         volatile: {},
-      }),
-    ];
-    writeFileSync(bodyLimitCassette, `${cases.join("\n")}\n`, "utf8");
+      },
+    ]);
 
     const { exitCode, report } = await runShadowVerifier({
       legacyUrl: tsServer.url,
@@ -163,17 +164,11 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     expect(report.matched).toBe(2);
     expect(report.mismatched).toBe(0);
 
-    const buildNonAsciiOriginReq = (port: number) =>
-      Buffer.concat([
-        Buffer.from(
-          `GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: http://`,
-        ),
-        Buffer.from([0x80]),
-        Buffer.from("evil.example\r\nConnection: close\r\n\r\n"),
-      ]);
-
-    const legacyRaw = await sendRawRequest(tsServer.port, buildNonAsciiOriginReq(tsServer.port));
-    const candidateRaw = await sendRawRequest(rust.port, buildNonAsciiOriginReq(rust.port));
+    const legacyRaw = await sendRawRequest(
+      tsServer.port,
+      buildNonAsciiOriginRequest(tsServer.port),
+    );
+    const candidateRaw = await sendRawRequest(rust.port, buildNonAsciiOriginRequest(rust.port));
     expect(legacyRaw.statusLine).toMatch(/^HTTP\/1\.1 403 /);
     expect(candidateRaw.statusLine).toMatch(/^HTTP\/1\.1 403 /);
     expect(candidateRaw.headers["content-type"]).toBe(legacyRaw.headers["content-type"]);
@@ -200,7 +195,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         headlessHost: true,
         resumeCmd: `touch ${JSON.stringify(resumeMarker)}`,
         shadowLog,
-        handles: rustHandles,
+        handles: processHandles,
       });
 
       const blockedCases = loadBootHoldBlockedCases();
@@ -244,7 +239,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     }
   });
 
-  it("achieves 100% parity across boot-hold 14 patterns, resume 200 clean shutdown, 502 error parity, and standalone 500", async () => {
+  it("achieves 100% parity across boot-hold 14 patterns, resume 200 OS exit-0, 502 error parity, and standalone 500", async () => {
     if (!tokenFile) {
       throw new Error("Token file was not initialized");
     }
@@ -254,7 +249,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     writeFileSync(modeFile, "boot-hold\n", "utf8");
 
     let failingTs: RunningServer | undefined;
-    let bootHoldTs: RunningServer | undefined;
     try {
       const failureDetail = "resume helper failed deterministically";
       failingTs = await startServer({
@@ -279,13 +273,11 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         hostModeFile: modeFile,
         headlessHost: true,
         resumeCmd: `printf '%s' ${JSON.stringify(failureDetail)} >&2; exit 1`,
-        handles: rustHandles,
+        handles: processHandles,
       });
 
-      const resume502Cassette = join(bootHoldDir, "resume-502-cassette.jsonl");
-      writeFileSync(
-        resume502Cassette,
-        `${JSON.stringify({
+      const resume502Cassette = writeCassetteLines(join(bootHoldDir, "resume-502.jsonl"), [
+        {
           kind: "http",
           id: "boot-hold-host-resume-502",
           method: "POST",
@@ -294,9 +286,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
           auth: "bearer",
           body: null,
           volatile: {},
-        })}\n`,
-        "utf8",
-      );
+        },
+      ]);
       const resume502Diff = await runShadowVerifier({
         legacyUrl: failingTs.url,
         candidateUrl: failingRust.url,
@@ -332,7 +323,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
-        handles: rustHandles,
+        handles: processHandles,
       });
       const rust500 = await fetch(`${standaloneRust.url}/api/host/resume`, {
         method: "POST",
@@ -350,35 +341,24 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       });
       await standaloneRust.stop();
 
-      let resolveTsShutdown: (exitCode: number) => void = () => {};
-      const tsShutdownCode = new Promise<number>((resolveShutdown) => {
-        resolveTsShutdown = resolveShutdown;
-      });
-      bootHoldTs = await startServer({
-        port: 0,
+      const tsBootHoldChild = await spawnTsBootHoldChild({
         dataDir: join(bootHoldDir, "ts-ok"),
-        token: TOKEN,
-        runner: false,
-        secrets: "memory",
-        checkSetupOnStart: false,
-        afdeskFlags: { headlessHost: true },
-        host: { modeFile, resumeHelper: async () => {} },
-        onShutdownRequest: (exitCode) => {
-          resolveTsShutdown(exitCode);
-        },
+        tokenFile,
+        modeFile,
+        handles: processHandles,
       });
       const rust = await spawnRustCandidate({
         version: CODEDEN_VERSION,
-        legacyUpstream: bootHoldTs.url,
+        legacyUpstream: tsBootHoldChild.url,
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
         resumeCmd: "true",
-        handles: rustHandles,
+        handles: processHandles,
       });
 
       const { exitCode, report } = await runShadowVerifier({
-        legacyUrl: bootHoldTs.url,
+        legacyUrl: tsBootHoldChild.url,
         candidateUrl: rust.url,
         cassettePath: BOOTHOLD_CASSETTE_PATH,
         tokenFile,
@@ -391,14 +371,11 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(report.mismatched).toBe(0);
       expect(report.mismatches).toEqual([]);
 
-      await expect(tsShutdownCode).resolves.toBe(0);
+      await expect(tsBootHoldChild.waitForExit()).resolves.toEqual({ code: 0, signal: null });
       await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
     } finally {
       if (failingTs) {
         await failingTs.close({ stopRunner: false });
-      }
-      if (bootHoldTs) {
-        await bootHoldTs.close({ stopRunner: false });
       }
       rmSync(bootHoldDir, { recursive: true, force: true });
     }

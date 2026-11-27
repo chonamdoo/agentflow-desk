@@ -1,8 +1,9 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -12,6 +13,8 @@ export const TOKEN = "rust-api-wave0-shadow-token-0123456789abcdef";
 const HELPERS_DIR = dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = dirname(HELPERS_DIR);
 const REPO_ROOT = resolve(TEST_DIR, "../../../..");
+const SERVER_PKG_DIR = join(REPO_ROOT, "app/apps/server");
+const SERVER_ENTRY_URL = pathToFileURL(join(SERVER_PKG_DIR, "src/server.ts")).href;
 const CARGO_MANIFEST = join(REPO_ROOT, "server-rs/Cargo.toml");
 const TARGET_DEBUG = join(REPO_ROOT, "server-rs/target/debug");
 const DESK_SERVER_BIN = join(
@@ -28,7 +31,7 @@ export const BOOTHOLD_CASSETTE_PATH = join(
   "fixtures/rust-api-wave0-boothold-cassette.jsonl",
 );
 
-const STARTUP_TIMEOUT_MS = 15_000;
+const STARTUP_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 3_000;
 const EXIT_WAIT_TIMEOUT_MS = 5_000;
 
@@ -56,16 +59,16 @@ export interface ShadowDiffReport {
   fingerprints: Record<string, number>;
 }
 
-export interface RustExitResult {
+export interface ProcessExitResult {
   code: number | null;
   signal: NodeJS.Signals | null;
 }
 
-export interface RustServerHandle {
+export interface ServerProcessHandle {
   url: string;
   port: number;
   stop: () => Promise<void>;
-  waitForExit: (timeoutMs?: number) => Promise<RustExitResult>;
+  waitForExit: (timeoutMs?: number) => Promise<ProcessExitResult>;
 }
 
 export interface RawHttpResponse {
@@ -131,50 +134,22 @@ function tryParseReadyLine(line: string): ReadyLine | undefined {
   }
 }
 
-export async function spawnRustCandidate(opts: {
-  version: string;
-  legacyUpstream?: string;
-  tokenFile: string;
-  hostModeFile?: string;
-  headlessHost?: boolean;
-  resumeCmd?: string;
-  shadowLog?: string;
-  handles: RustServerHandle[];
-}): Promise<RustServerHandle> {
-  const args = [
-    "--port",
-    "0",
-    "--host",
-    "127.0.0.1",
-    "--token-file",
-    opts.tokenFile,
-    "--version",
-    opts.version,
-  ];
-  if (opts.legacyUpstream) {
-    args.push("--legacy-upstream", opts.legacyUpstream);
-  }
-  if (opts.hostModeFile) {
-    args.push("--host-mode-file", opts.hostModeFile);
-  } else {
-    args.push("--host-mode", "normal");
-  }
-  if (opts.headlessHost) {
-    args.push("--headless-host");
-  }
-  if (opts.resumeCmd) {
-    args.push("--resume-cmd", opts.resumeCmd);
-  }
-  if (opts.shadowLog) {
-    args.push("--shadow-log", opts.shadowLog);
-  }
-
-  const child = spawn(DESK_SERVER_BIN, args, {
-    cwd: REPO_ROOT,
+async function spawnReadyProcess(opts: {
+  label: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  handles: ServerProcessHandle[];
+}): Promise<ServerProcessHandle> {
+  const child = spawn(opts.command, opts.args, {
+    cwd: opts.cwd,
+    env: opts.env,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   });
 
-  const exitPromise = new Promise<RustExitResult>((resolveExit) => {
+  const exitPromise = new Promise<ProcessExitResult>((resolveExit) => {
     child.once("exit", (code, signal) => {
       resolveExit({ code, signal });
     });
@@ -182,13 +157,13 @@ export async function spawnRustCandidate(opts: {
 
   const stop = () => stopChild(child);
 
-  const waitForExit = (timeoutMs = EXIT_WAIT_TIMEOUT_MS): Promise<RustExitResult> => {
+  const waitForExit = (timeoutMs = EXIT_WAIT_TIMEOUT_MS): Promise<ProcessExitResult> => {
     if (child.exitCode !== null || child.signalCode !== null) {
       return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
     }
-    return new Promise<RustExitResult>((resolveWait, rejectWait) => {
+    return new Promise<ProcessExitResult>((resolveWait, rejectWait) => {
       const timer = setTimeout(() => {
-        rejectWait(new Error(`af-desk-server did not exit within ${timeoutMs}ms`));
+        rejectWait(new Error(`${opts.label} did not exit within ${timeoutMs}ms`));
       }, timeoutMs);
       void exitPromise.then((result) => {
         clearTimeout(timer);
@@ -220,7 +195,7 @@ export async function spawnRustCandidate(opts: {
     };
 
     const timer = setTimeout(() => {
-      fail(`af-desk-server did not emit ready JSON within ${STARTUP_TIMEOUT_MS}ms`);
+      fail(`${opts.label} did not emit ready JSON within ${STARTUP_TIMEOUT_MS}ms`);
     }, STARTUP_TIMEOUT_MS);
 
     const onStderr = (chunk: string) => {
@@ -243,11 +218,11 @@ export async function spawnRustCandidate(opts: {
     };
 
     const onError = (err: Error) => {
-      fail(`af-desk-server spawn error: ${err.message}`);
+      fail(`${opts.label} spawn error: ${err.message}`);
     };
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      fail(`af-desk-server exited prematurely (code=${String(code)}, signal=${String(signal)})`);
+      fail(`${opts.label} exited prematurely (code=${String(code)}, signal=${String(signal)})`);
     };
 
     child.stderr?.setEncoding("utf8");
@@ -258,7 +233,7 @@ export async function spawnRustCandidate(opts: {
     child.once("exit", onExit);
   });
 
-  const handle: RustServerHandle = {
+  const handle: ServerProcessHandle = {
     url: ready.url,
     port: ready.port,
     stop,
@@ -266,6 +241,97 @@ export async function spawnRustCandidate(opts: {
   };
   opts.handles.push(handle);
   return handle;
+}
+
+export async function spawnRustCandidate(opts: {
+  version: string;
+  legacyUpstream?: string;
+  tokenFile: string;
+  hostModeFile?: string;
+  headlessHost?: boolean;
+  resumeCmd?: string;
+  shadowLog?: string;
+  handles: ServerProcessHandle[];
+}): Promise<ServerProcessHandle> {
+  const args = [
+    "--port",
+    "0",
+    "--host",
+    "127.0.0.1",
+    "--token-file",
+    opts.tokenFile,
+    "--version",
+    opts.version,
+  ];
+  if (opts.legacyUpstream) {
+    args.push("--legacy-upstream", opts.legacyUpstream);
+  }
+  if (opts.hostModeFile) {
+    args.push("--host-mode-file", opts.hostModeFile);
+  } else {
+    args.push("--host-mode", "normal");
+  }
+  if (opts.headlessHost) {
+    args.push("--headless-host");
+  }
+  if (opts.resumeCmd) {
+    args.push("--resume-cmd", opts.resumeCmd);
+  }
+  if (opts.shadowLog) {
+    args.push("--shadow-log", opts.shadowLog);
+  }
+
+  return spawnReadyProcess({
+    label: "af-desk-server",
+    command: DESK_SERVER_BIN,
+    args,
+    cwd: REPO_ROOT,
+    handles: opts.handles,
+  });
+}
+
+export async function spawnTsBootHoldChild(opts: {
+  dataDir: string;
+  tokenFile: string;
+  modeFile: string;
+  handles: ServerProcessHandle[];
+}): Promise<ServerProcessHandle> {
+  const tsxEntry = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+  const script = [
+    'import { readFileSync } from "node:fs";',
+    `import { startServer } from ${JSON.stringify(SERVER_ENTRY_URL)};`,
+    "const dataDir = process.env.SHADOW_TS_DATA_DIR;",
+    "const tokenFile = process.env.SHADOW_TS_TOKEN_FILE;",
+    "const modeFile = process.env.SHADOW_TS_MODE_FILE;",
+    'if (!dataDir || !tokenFile || !modeFile) throw new Error("missing shadow ts env");',
+    'const token = readFileSync(tokenFile, "utf8").trim();',
+    "const srv = await startServer({",
+    "  port: 0,",
+    "  dataDir,",
+    "  token,",
+    "  runner: false,",
+    '  secrets: "memory",',
+    "  checkSetupOnStart: false,",
+    "  afdeskFlags: { headlessHost: true },",
+    "  host: { modeFile, resumeHelper: async () => {} },",
+    "  onShutdownRequest: (exitCode) => process.exit(exitCode),",
+    "});",
+    'process.stdout.write(JSON.stringify({ ready: true, url: srv.url, port: srv.port }) + "\\n");',
+  ].join("\n");
+
+  return spawnReadyProcess({
+    label: "ts-boot-hold-child",
+    command: process.execPath,
+    args: ["--import", tsxEntry, "--input-type=module", "-e", script],
+    cwd: SERVER_PKG_DIR,
+    env: {
+      ...process.env,
+      SHADOW_TS_DATA_DIR: opts.dataDir,
+      SHADOW_TS_TOKEN_FILE: opts.tokenFile,
+      SHADOW_TS_MODE_FILE: opts.modeFile,
+    },
+    handles: opts.handles,
+  });
 }
 
 export async function runShadowVerifier(opts: {
@@ -354,6 +420,22 @@ export async function sendRawRequest(port: number, payload: Buffer): Promise<Raw
       resolveRaw({ statusLine, headers, body });
     });
   });
+}
+
+export function buildNonAsciiOriginRequest(port: number, token = TOKEN): Buffer {
+  return Buffer.concat([
+    Buffer.from(
+      `GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nOrigin: http://`,
+    ),
+    Buffer.from([0x80]),
+    Buffer.from("evil.example\r\nConnection: close\r\n\r\n"),
+  ]);
+}
+
+export function writeCassetteLines(filePath: string, entries: readonly unknown[]): string {
+  const body = entries.map((entry) => JSON.stringify(entry)).join("\n");
+  writeFileSync(filePath, `${body}\n`, "utf8");
+  return filePath;
 }
 
 export function countCassetteCases(cassettePath: string): number {
