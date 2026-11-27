@@ -42,6 +42,12 @@ use crate::theme::{
 use crate::thread_pane::{
     MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_inline_markdown,
 };
+use crate::working_card::{
+    WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
+    WorkingDetails, WorkingHeaderKind, WorkingRoomData, WorkingRoomEntry, WorkingStage,
+    WorkingStep, WorkingStepKind, WorkingVisualState, default_failed_note, default_late_note,
+    default_stopped_note, format_done_summary, render_working_card, render_working_room,
+};
 
 actions!(
     bots_pane,
@@ -1088,6 +1094,18 @@ fn short_run_id(run_id: &str) -> String {
     format!("#{prefix}")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BotWorkingTurnState {
+    started_at_ms: u64,
+    last_activity_ms: u64,
+    final_elapsed_ms: Option<u64>,
+    outcome: Option<WorkingVisualState>,
+    details_expanded: bool,
+    last_prompt: Option<String>,
+    streaming_message_id: Option<String>,
+    error_detail: Option<String>,
+}
+
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     theme_mode: ThemeMode,
@@ -1130,6 +1148,7 @@ pub struct BotsPane {
     liveness_epoch: Instant,
     last_liveness_tick_ms: u64,
     quiet_watchers: HashMap<String, QuietRunWatcher>,
+    working_turns_by_bot: HashMap<String, BotWorkingTurnState>,
     recovery_policies: HashMap<String, RecoveryPolicy>,
     liveness_poll_gen: u64,
     liveness_poll_task: Option<gpui::Task<()>>,
@@ -1193,6 +1212,7 @@ impl BotsPane {
             liveness_epoch: Instant::now(),
             last_liveness_tick_ms: 0,
             quiet_watchers: HashMap::new(),
+            working_turns_by_bot: HashMap::new(),
             recovery_policies: HashMap::new(),
             liveness_poll_gen: 0,
             liveness_poll_task: None,
@@ -1324,6 +1344,25 @@ impl BotsPane {
             .entry(bot_id.to_string())
             .or_default()
             .on_activity(now);
+        self.working_turns_by_bot
+            .entry(bot_id.to_string())
+            .and_modify(|turn| {
+                turn.last_activity_ms = now;
+                turn.outcome = None;
+                turn.final_elapsed_ms = None;
+                turn.streaming_message_id = Some(message_id.to_string());
+                turn.error_detail = None;
+            })
+            .or_insert_with(|| BotWorkingTurnState {
+                started_at_ms: now,
+                last_activity_ms: now,
+                final_elapsed_ms: None,
+                outcome: None,
+                details_expanded: false,
+                last_prompt: None,
+                streaming_message_id: Some(message_id.to_string()),
+                error_detail: None,
+            });
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
             policy.reset();
         }
@@ -1388,6 +1427,14 @@ impl BotsPane {
                 created_label: None,
                 work_titles: Vec::new(),
             });
+        }
+        let now = self.now_ms();
+        if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
+            turn.last_activity_ms = now;
+            turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
+            turn.outcome = Some(WorkingVisualState::Done);
+            turn.streaming_message_id = None;
+            turn.error_detail = None;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -1753,6 +1800,16 @@ impl BotsPane {
             cx.notify();
             return;
         }
+        let now = self.now_ms();
+        if let Some(ref err_text) = error
+            && let Some(bot) = self.active_bot().cloned()
+            && let Some(turn) = self.working_turns_by_bot.get_mut(&bot.bot_id)
+            && turn.outcome.is_none()
+        {
+            turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
+            turn.outcome = Some(WorkingVisualState::Failed);
+            turn.error_detail = Some(err_text.clone());
+        }
         self.error_message = error;
         cx.notify();
     }
@@ -1800,15 +1857,58 @@ impl BotsPane {
                 if !watcher.is_active() {
                     watcher.start(now);
                 }
-            } else if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
-                watcher.stop();
-                if let Some(policy) = self.recovery_policies.get_mut(&bot.bot_id)
-                    && !matches!(
-                        bot.state.trim().to_ascii_lowercase().as_str(),
-                        "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
-                    )
+                self.working_turns_by_bot
+                    .entry(bot.bot_id.clone())
+                    .and_modify(|turn| {
+                        if turn.outcome.is_some() {
+                            turn.started_at_ms = now;
+                            turn.last_activity_ms = now;
+                            turn.final_elapsed_ms = None;
+                            turn.outcome = None;
+                            turn.details_expanded = false;
+                            turn.error_detail = None;
+                        }
+                    })
+                    .or_insert_with(|| BotWorkingTurnState {
+                        started_at_ms: now,
+                        last_activity_ms: now,
+                        final_elapsed_ms: None,
+                        outcome: None,
+                        details_expanded: false,
+                        last_prompt: runs.first().map(|r| r.prompt.clone()),
+                        streaming_message_id: None,
+                        error_detail: None,
+                    });
+            } else {
+                if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
+                    watcher.stop();
+                    if let Some(policy) = self.recovery_policies.get_mut(&bot.bot_id)
+                        && !matches!(
+                            bot.state.trim().to_ascii_lowercase().as_str(),
+                            "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
+                        )
+                    {
+                        policy.reset();
+                    }
+                }
+                if let Some(turn) = self.working_turns_by_bot.get_mut(&bot.bot_id)
+                    && turn.outcome.is_none()
                 {
-                    policy.reset();
+                    turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
+                    let next_outcome = if self.estop_active || is_bot_paused(bot) {
+                        WorkingVisualState::Stopped
+                    } else if runs.first().is_some_and(|r| {
+                        matches!(
+                            r.state.trim().to_ascii_uppercase().as_str(),
+                            "FAILED" | "ERROR" | "BLOCKED"
+                        )
+                    }) {
+                        WorkingVisualState::Failed
+                    } else {
+                        WorkingVisualState::Done
+                    };
+                    turn.outcome = Some(next_outcome);
+                    turn.streaming_message_id = None;
                 }
             }
         }
@@ -1832,7 +1932,7 @@ impl BotsPane {
         let poll_gen = self.liveness_poll_gen;
         let task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this
                     .update(cx, |pane, cx| pane.on_liveness_poll_tick(poll_gen, cx))
                     .unwrap_or(false);
@@ -2202,12 +2302,205 @@ impl BotsPane {
             .entry(bot_id.clone())
             .or_default()
             .on_activity(now);
+        self.working_turns_by_bot.insert(
+            bot_id.clone(),
+            BotWorkingTurnState {
+                started_at_ms: now,
+                last_activity_ms: now,
+                final_elapsed_ms: None,
+                outcome: None,
+                details_expanded: false,
+                last_prompt: Some(trimmed.clone()),
+                streaming_message_id: None,
+                error_detail: None,
+            },
+        );
         if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
             policy.reset();
         }
         self.sync_liveness_poll_timer(cx);
         (self.callbacks.on_run_prompt)(bot_id, trimmed);
         cx.notify();
+    }
+
+    fn stop_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
+            turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
+            turn.outcome = Some(WorkingVisualState::Stopped);
+            turn.streaming_message_id = None;
+        }
+        if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
+            watcher.stop();
+        }
+        self.sync_liveness_poll_timer(cx);
+        (self.callbacks.on_toggle_state)(bot_id.to_string(), "paused".to_string());
+        cx.notify();
+    }
+
+    fn retry_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let prompt = self
+            .working_turns_by_bot
+            .get(bot_id)
+            .and_then(|t| t.last_prompt.clone())
+            .or_else(|| {
+                self.messages_by_bot
+                    .get(bot_id)
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .rev()
+                            .find(|m| m.role.trim().eq_ignore_ascii_case("user"))
+                            .map(|m| m.content.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.runs_by_bot
+                    .get(bot_id)
+                    .and_then(|runs| runs.first())
+                    .map(|r| r.prompt.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let now = self.now_ms();
+        self.quiet_watchers
+            .entry(bot_id.to_string())
+            .or_default()
+            .on_activity(now);
+        self.working_turns_by_bot.insert(
+            bot_id.to_string(),
+            BotWorkingTurnState {
+                started_at_ms: now,
+                last_activity_ms: now,
+                final_elapsed_ms: None,
+                outcome: None,
+                details_expanded: false,
+                last_prompt: Some(prompt.clone()),
+                streaming_message_id: None,
+                error_detail: None,
+            },
+        );
+        if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
+            policy.reset();
+        }
+        self.sync_liveness_poll_timer(cx);
+        (self.callbacks.on_run_prompt)(bot_id.to_string(), prompt);
+        cx.notify();
+    }
+
+    fn toggle_bot_working_details(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
+            turn.details_expanded = !turn.details_expanded;
+            cx.notify();
+        }
+    }
+
+    fn build_working_card_for_bot(
+        &self,
+        bot: &BotListItemView,
+        runs: &[BotRunItemView],
+        messages: &[BotChatMessageView],
+        liveness: SessionLiveness,
+        palette: &'static ThemePalette,
+    ) -> Option<WorkingCardData> {
+        let now_ms = self.now_ms();
+        let turn = self.working_turns_by_bot.get(&bot.bot_id);
+        let browser_steps = self
+            .browser_state_by_bot
+            .get(&bot.bot_id)
+            .map(|st| st.steps.as_slice())
+            .unwrap_or(&[]);
+        build_bot_working_card_data(
+            bot,
+            runs,
+            messages,
+            browser_steps,
+            liveness,
+            turn,
+            now_ms,
+            palette,
+        )
+    }
+
+    fn build_concurrent_working_room(
+        &self,
+        room_name: &str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<WorkingRoomData> {
+        let mut entries = Vec::new();
+        let mut active_bot_ids = Vec::new();
+        for bot in &self.bots {
+            let runs = self
+                .runs_by_bot
+                .get(&bot.bot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let messages = self
+                .messages_by_bot
+                .get(&bot.bot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let liveness = self.bot_liveness(bot);
+            if let Some(card) =
+                self.build_working_card_for_bot(bot, runs, messages, liveness, palette)
+            {
+                if card.visual_state.is_active_turn() {
+                    active_bot_ids.push(bot.bot_id.clone());
+                }
+                let pane_stop = cx.entity().clone();
+                let pane_retry = cx.entity().clone();
+                let pane_toggle = cx.entity().clone();
+                let bid_stop = bot.bot_id.clone();
+                let bid_retry = bot.bot_id.clone();
+                let bid_toggle = bot.bot_id.clone();
+                entries.push(WorkingRoomEntry {
+                    card,
+                    callbacks: WorkingCardCallbacks {
+                        on_stop: Some(Arc::new(move |cx| {
+                            let id = bid_stop.clone();
+                            pane_stop.update(cx, |this, cx| {
+                                this.stop_bot_working_turn(&id, cx);
+                            });
+                        })),
+                        on_retry: Some(Arc::new(move |cx| {
+                            let id = bid_retry.clone();
+                            pane_retry.update(cx, |this, cx| {
+                                this.retry_bot_working_turn(&id, cx);
+                            });
+                        })),
+                        on_toggle_details: Some(Arc::new(move |cx| {
+                            let id = bid_toggle.clone();
+                            pane_toggle.update(cx, |this, cx| {
+                                this.toggle_bot_working_details(&id, cx);
+                            });
+                        })),
+                        on_copy_command: Some(Arc::new(move |cmd, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                        })),
+                    },
+                });
+            }
+        }
+        if active_bot_ids.len() < 2 {
+            return None;
+        }
+        let pane_stop_all = cx.entity().clone();
+        Some(WorkingRoomData {
+            id: "bots-concurrent-room".to_string(),
+            room_name: room_name.to_string(),
+            entries,
+            on_stop_all: Some(Arc::new(move |cx| {
+                let ids = active_bot_ids.clone();
+                pane_stop_all.update(cx, |this, cx| {
+                    for id in &ids {
+                        this.stop_bot_working_turn(id, cx);
+                    }
+                });
+            })),
+        })
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3843,7 +4136,20 @@ impl BotsPane {
         let inline_confirm_cards =
             filter_inline_confirm_cards(bot_approval_cards, &self.dismissed_confirm_card_ids);
 
-        if total_entries == 0 && visible_genui.is_empty() {
+        let bot_liveness = self.bot_liveness(bot);
+        let working_card =
+            self.build_working_card_for_bot(bot, runs, messages, bot_liveness, palette);
+        let streaming_msg_id = self
+            .working_turns_by_bot
+            .get(&bot.bot_id)
+            .and_then(|t| t.streaming_message_id.as_deref())
+            .filter(|_| {
+                working_card
+                    .as_ref()
+                    .is_some_and(|card| card.visual_state.is_active_turn())
+            });
+
+        if total_entries == 0 && visible_genui.is_empty() && working_card.is_none() {
             let state_tone = roster_status_badge(bot, runs, bot_approval_cards).tone;
             feed_inner = feed_inner.child(
                 div()
@@ -3898,6 +4204,9 @@ impl BotsPane {
             );
         } else if msg_count > 0 {
             for (ix, msg) in filtered_messages {
+                if streaming_msg_id == Some(msg.message_id.as_str()) {
+                    continue;
+                }
                 let copied = self.copied_item_id.as_deref() == Some(msg.message_id.as_str());
                 feed_inner = feed_inner.child(render_chat_message_bubble(
                     ix,
@@ -3928,6 +4237,47 @@ impl BotsPane {
                     cx,
                 ));
             }
+        }
+
+        if let Some(room_data) = self.build_concurrent_working_room("동시 응답 중인 봇", palette, cx)
+        {
+            feed_inner = feed_inner.child(render_working_room(&room_data, palette));
+        } else if let Some(card_data) = working_card {
+            let pane_stop = cx.entity().clone();
+            let pane_retry = cx.entity().clone();
+            let pane_toggle = cx.entity().clone();
+            let bot_id_stop = bot.bot_id.clone();
+            let bot_id_retry = bot.bot_id.clone();
+            let bot_id_toggle = bot.bot_id.clone();
+            let callbacks = WorkingCardCallbacks {
+                on_stop: Some(Arc::new(move |cx| {
+                    let id = bot_id_stop.clone();
+                    pane_stop.update(cx, |this, cx| {
+                        this.stop_bot_working_turn(&id, cx);
+                    });
+                })),
+                on_retry: Some(Arc::new(move |cx| {
+                    let id = bot_id_retry.clone();
+                    pane_retry.update(cx, |this, cx| {
+                        this.retry_bot_working_turn(&id, cx);
+                    });
+                })),
+                on_toggle_details: Some(Arc::new(move |cx| {
+                    let id = bot_id_toggle.clone();
+                    pane_toggle.update(cx, |this, cx| {
+                        this.toggle_bot_working_details(&id, cx);
+                    });
+                })),
+                on_copy_command: Some(Arc::new(move |cmd, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                })),
+            };
+            feed_inner = feed_inner.child(render_working_card(
+                &card_data,
+                &callbacks,
+                palette,
+                false,
+            ));
         }
 
         let gate_blocked =
@@ -7906,6 +8256,190 @@ fn render_untrusted_web_snippet_card(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_bot_working_card_data(
+    bot: &BotListItemView,
+    runs: &[BotRunItemView],
+    messages: &[BotChatMessageView],
+    browser_steps: &[BotBrowserStepEvent],
+    liveness: SessionLiveness,
+    turn: Option<&BotWorkingTurnState>,
+    now_ms: u64,
+    palette: &'static ThemePalette,
+) -> Option<WorkingCardData> {
+    let streaming_msg = messages
+        .iter()
+        .rev()
+        .find(|m| m.created_label.as_deref() == Some("응답 중"));
+    let running_run = runs.iter().find(|r| {
+        matches!(
+            r.state.trim().to_ascii_uppercase().as_str(),
+            "RUNNING" | "WORKING" | "ACTIVE" | "PRECHECK" | "VERIFYING" | "QUEUED"
+        )
+    });
+    let is_liveness_active = matches!(
+        liveness,
+        SessionLiveness::Active | SessionLiveness::QuietProbing | SessionLiveness::Stalled
+    );
+    let turn_outcome = turn.and_then(|t| t.outcome);
+    let is_active =
+        turn_outcome.is_none() && (streaming_msg.is_some() || running_run.is_some() || is_liveness_active || turn.is_some());
+
+    if !is_active && turn_outcome.is_none() {
+        return None;
+    }
+
+    let elapsed_ms = if is_active {
+        turn.map(|t| now_ms.saturating_sub(t.started_at_ms))
+            .unwrap_or(0)
+    } else {
+        turn.and_then(|t| t.final_elapsed_ms)
+            .or_else(|| turn.map(|t| now_ms.saturating_sub(t.started_at_ms)))
+            .unwrap_or(0)
+    };
+
+    let silent_ms = if is_active {
+        turn.map(|t| now_ms.saturating_sub(t.last_activity_ms))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let streaming_prose = streaming_msg
+        .map(|m| clean_bot_response(&m.content))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut steps = Vec::new();
+    let mut commands = Vec::new();
+
+    for bstep in browser_steps.iter().rev().take(4).rev() {
+        let label = format!("브라우저 {}", browser_step_kind_ko(&bstep.kind));
+        let detail = bstep
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!bstep.url.trim().is_empty()).then_some(bstep.url.as_str()))
+            .map(|s| s.trim().to_string());
+        if let Some(ref d) = detail {
+            commands.push(format!("{label}: {d}"));
+        }
+        let status_lower = bstep.status.trim().to_ascii_lowercase();
+        let step = if matches!(status_lower.as_str(), "failed" | "error") {
+            WorkingStep::failed(WorkingStepKind::RunCommand, label, detail)
+        } else if matches!(status_lower.as_str(), "running" | "pending" | "in_progress") {
+            WorkingStep::running(WorkingStepKind::RunCommand, label, detail)
+        } else {
+            WorkingStep::done(WorkingStepKind::RunCommand, label, detail)
+        };
+        steps.push(step);
+    }
+
+    if steps.is_empty()
+        && let Some(run) = running_run
+    {
+        let summary = run
+            .summary
+            .as_deref()
+            .map(humanize_bot_summary)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| humanize_bot_summary(&run.prompt));
+        let detail = (!summary.is_empty()).then_some(summary);
+        if let Some(ref d) = detail {
+            commands.push(d.clone());
+        }
+        steps.push(WorkingStep::running(
+            WorkingStepKind::RunCommand,
+            "명령 1개 실행 중",
+            detail,
+        ));
+    }
+
+    let is_late = is_active
+        && (silent_ms >= WORKING_LATE_THRESHOLD_MS
+            || matches!(
+                liveness,
+                SessionLiveness::QuietProbing | SessionLiveness::Stalled
+            ));
+
+    let visual_state = if is_late {
+        WorkingVisualState::Late
+    } else if is_active {
+        WorkingVisualState::Active
+    } else {
+        turn_outcome.unwrap_or(WorkingVisualState::Done)
+    };
+
+    if is_active && steps.is_empty() {
+        steps.push(WorkingStep::running(
+            WorkingStepKind::Thinking,
+            "무엇을 할지 고르는 중",
+            None,
+        ));
+    } else if visual_state == WorkingVisualState::Stopped
+        && let Some(last) = steps.last_mut()
+    {
+        last.status = crate::working_card::WorkingStepStatus::Skipped;
+    }
+
+    let stage = if visual_state == WorkingVisualState::Done {
+        WorkingStage::Done
+    } else if liveness == SessionLiveness::NeedsYou
+        || running_run.is_some_and(|r| r.state.trim().eq_ignore_ascii_case("QUEUED"))
+    {
+        WorkingStage::Waiting
+    } else if streaming_prose.is_some() {
+        WorkingStage::Writing
+    } else if !browser_steps.is_empty() || running_run.is_some() {
+        WorkingStage::UsingTools
+    } else {
+        WorkingStage::Thinking
+    };
+
+    let note = match visual_state {
+        WorkingVisualState::Late => Some(default_late_note((silent_ms / 1000).max(20))),
+        WorkingVisualState::Stopped => Some(default_stopped_note()),
+        WorkingVisualState::Failed => Some(default_failed_note(
+            turn.and_then(|t| t.error_detail.as_deref()),
+        )),
+        WorkingVisualState::Active | WorkingVisualState::Done => None,
+    };
+
+    let done_summary = if visual_state == WorkingVisualState::Done {
+        format_done_summary(commands.len(), 0)
+    } else {
+        None
+    };
+
+    let avatar = resolve_bot_avatar(
+        bot.avatar_seed.as_deref(),
+        &format!("{}{}", bot.bot_id, bot.role),
+        palette.agents.len(),
+    );
+
+    Some(WorkingCardData {
+        id: format!("bot-{}", bot.bot_id),
+        header: WorkingHeaderKind::Bot(WorkingBotIdentity {
+            name: display_bot_title(bot).to_string(),
+            avatar,
+        }),
+        stage,
+        visual_state,
+        elapsed_ms,
+        done_summary,
+        steps,
+        streaming_prose,
+        note,
+        details: WorkingDetails {
+            commands,
+            files: Vec::new(),
+            time_breakdown: None,
+        },
+        details_expanded: turn.is_some_and(|t| t.details_expanded),
+        waiting_in_room: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8761,5 +9295,87 @@ mod tests {
         assert_eq!(prose, "핵심 요약입니다.");
         assert_eq!(snippets.len(), 1);
         assert_eq!(snippets[0].origin, "https://docs.example.com");
+    }
+
+    #[test]
+    fn bot_working_card_tracks_streaming_late_stopped_failed_and_done_states() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let bot = sample_bot("bot-1", "Content Studio", "content", Some("content_studio"), "running");
+
+        let streaming_msgs = vec![BotChatMessageView {
+            message_id: "m-1".to_string(),
+            role: "assistant".to_string(),
+            content: "초안을 정리하고 있습니다".to_string(),
+            created_label: Some("응답 중".to_string()),
+            work_titles: Vec::new(),
+        }];
+        let active_turn = BotWorkingTurnState {
+            started_at_ms: 1_000,
+            last_activity_ms: 4_000,
+            final_elapsed_ms: None,
+            outcome: None,
+            details_expanded: false,
+            last_prompt: Some("릴리스 노트 작성".to_string()),
+            streaming_message_id: Some("m-1".to_string()),
+            error_detail: None,
+        };
+
+        let writing = build_bot_working_card_data(
+            &bot,
+            &[],
+            &streaming_msgs,
+            &[],
+            SessionLiveness::Active,
+            Some(&active_turn),
+            9_000,
+            palette,
+        )
+        .expect("active streaming turn should build working card");
+        assert!(!writing.header.is_plain());
+        assert_eq!(writing.stage, WorkingStage::Writing);
+        assert_eq!(writing.visual_state, WorkingVisualState::Active);
+        assert_eq!(writing.elapsed_ms, 8_000);
+        assert_eq!(writing.formatted_elapsed(), "8초");
+        assert!(writing.shows_streaming_prose());
+
+        let late = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::QuietProbing,
+            Some(&active_turn),
+            30_000,
+            palette,
+        )
+        .expect("late turn should build working card");
+        assert_eq!(late.visual_state, WorkingVisualState::Late);
+        assert!(late.note.is_some());
+
+        let done_turn = BotWorkingTurnState {
+            started_at_ms: 1_000,
+            last_activity_ms: 5_200,
+            final_elapsed_ms: Some(4_200),
+            outcome: Some(WorkingVisualState::Done),
+            details_expanded: false,
+            last_prompt: Some("릴리스 노트 작성".to_string()),
+            streaming_message_id: None,
+            error_detail: None,
+        };
+        let done = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Idle,
+            Some(&done_turn),
+            6_000,
+            palette,
+        )
+        .expect("completed turn should collapse in place");
+        assert_eq!(done.visual_state, WorkingVisualState::Done);
+        assert_eq!(done.stage, WorkingStage::Done);
+        assert_eq!(done.formatted_elapsed(), "4.2초");
+        assert!(!done.shows_steps());
     }
 }

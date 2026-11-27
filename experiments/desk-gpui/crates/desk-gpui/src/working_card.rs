@@ -1,0 +1,1856 @@
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString,
+    Styled, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, radius, type_scale,
+};
+
+pub const WORKING_CARD_MAX_WIDTH_PX: f32 = 620.0;
+pub const WORKING_BOT_AVATAR_SIZE_PX: f32 = 26.0;
+pub const WORKING_LATE_THRESHOLD_MS: u64 = 20_000;
+pub const WORKING_SKIPPED_STEP_OPACITY: f32 = 0.5;
+pub const WORKING_ROOM_WAIT_OPACITY: f32 = 0.62;
+
+pub const HEADER_TINT_ALPHA: u8 = 0x1a;
+pub const HEADER_TINT_BORDER_ALPHA: u8 = 0x47;
+pub const ROOM_PILL_BG_ALPHA: u8 = 0x21;
+pub const ROOM_PILL_BORDER_ALPHA: u8 = 0x61;
+
+pub const ADR0005_FORBIDDEN_WORKING_TOKENS: [&str; 22] = [
+    "orchestrator",
+    "run.done",
+    "no_git_sha",
+    "codeden",
+    "soul",
+    "bot workspace",
+    "inspector",
+    "원장",
+    "대기함",
+    "card_state",
+    "waiting.kind",
+    "e-stop",
+    "비상정지",
+    "l0",
+    "l1",
+    "l2",
+    "l3",
+    "처리 중",
+    "로딩 중",
+    "잠시만요",
+    "당신",
+    "%",
+];
+
+pub fn with_alpha(hex: u32, alpha: u8) -> Rgba {
+    rgba((hex << 8) | u32::from(alpha))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingStage {
+    Thinking,
+    UsingTools,
+    Writing,
+    Waiting,
+    Done,
+}
+
+impl WorkingStage {
+    pub const ALL: [Self; 5] = [
+        Self::Thinking,
+        Self::UsingTools,
+        Self::Writing,
+        Self::Waiting,
+        Self::Done,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Thinking => "생각 중",
+            Self::UsingTools => "도구 쓰는 중",
+            Self::Writing => "글 쓰는 중",
+            Self::Waiting => "기다리는 중",
+            Self::Done => "완료",
+        }
+    }
+
+    pub fn live_label_ko(self) -> &'static str {
+        match self {
+            Self::Thinking => "생각 중…",
+            Self::UsingTools => "작업 중…",
+            Self::Writing => "쓰는 중…",
+            Self::Waiting => "기다리는 중…",
+            Self::Done => "",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Thinking => "◐",
+            Self::UsingTools => "▸",
+            Self::Writing => "✎",
+            Self::Waiting => "◌",
+            Self::Done => "✓",
+        }
+    }
+
+    pub fn tone(self) -> StatusTone {
+        match self {
+            Self::Thinking | Self::UsingTools | Self::Writing => StatusTone::Running,
+            Self::Waiting => StatusTone::Needs,
+            Self::Done => StatusTone::Done,
+        }
+    }
+
+    pub fn color_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Thinking | Self::UsingTools => palette.running,
+            Self::Writing => palette.ember,
+            Self::Waiting => palette.needs,
+            Self::Done => palette.done,
+        }
+    }
+
+    pub fn shows_live_bar(self) -> bool {
+        !matches!(self, Self::Done)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingVisualState {
+    Active,
+    Late,
+    Stopped,
+    Failed,
+    Done,
+}
+
+impl WorkingVisualState {
+    pub fn header_status_label(self, done_summary: Option<&str>) -> String {
+        match self {
+            Self::Active => "작업 중".to_string(),
+            Self::Late => "응답이 늦습니다".to_string(),
+            Self::Stopped => "사람이 멈췄습니다".to_string(),
+            Self::Failed => "멈춤 — 명령이 실패했습니다".to_string(),
+            Self::Done => match done_summary.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(summary) => format!("완료 · {summary}"),
+                None => "완료".to_string(),
+            },
+        }
+    }
+
+    pub fn header_bg(self, palette: &ThemePalette) -> Rgba {
+        match self {
+            Self::Active | Self::Stopped => rgb(palette.s1),
+            Self::Late => with_alpha(palette.needs, HEADER_TINT_ALPHA),
+            Self::Failed => with_alpha(palette.failed, HEADER_TINT_ALPHA),
+            Self::Done => rgb(palette.sunk),
+        }
+    }
+
+    pub fn header_ground_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Done => palette.sunk,
+            Self::Active | Self::Late | Self::Stopped | Self::Failed => palette.s1,
+        }
+    }
+
+    pub fn header_bottom_border(self, palette: &ThemePalette) -> Option<Rgba> {
+        match self {
+            Self::Late => Some(with_alpha(palette.needs, HEADER_TINT_BORDER_ALPHA)),
+            Self::Failed => Some(with_alpha(palette.failed, HEADER_TINT_BORDER_ALPHA)),
+            Self::Active | Self::Stopped | Self::Done => None,
+        }
+    }
+
+    pub fn status_color_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Active | Self::Done => palette.fg2,
+            Self::Late => palette.needs,
+            Self::Stopped => palette.fg3,
+            Self::Failed => palette.failed,
+        }
+    }
+
+    pub fn elapsed_color_hex(self, is_plain: bool, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Late => palette.needs,
+            _ if is_plain => palette.fg2,
+            _ => palette.fg3,
+        }
+    }
+
+    pub fn bot_pip_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Active | Self::Late | Self::Stopped => palette.running,
+            Self::Failed => palette.failed,
+            Self::Done => palette.idle,
+        }
+    }
+
+    pub fn uses_danger_stop(self) -> bool {
+        matches!(self, Self::Late)
+    }
+
+    pub fn is_active_turn(self) -> bool {
+        matches!(self, Self::Active | Self::Late)
+    }
+
+    pub fn shows_live_bar(self, stage: WorkingStage) -> bool {
+        matches!(self, Self::Active) && stage.shows_live_bar()
+    }
+
+    pub fn action_label_ko(self, details_expanded: bool) -> &'static str {
+        match self {
+            Self::Active | Self::Late => "멈추기",
+            Self::Stopped | Self::Failed => "다시 하기",
+            Self::Done => {
+                if details_expanded {
+                    "세부 접기"
+                } else {
+                    "세부 보기"
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkingBotIdentity {
+    pub name: String,
+    pub avatar: ResolvedBotAvatar,
+}
+
+#[derive(Clone)]
+pub enum WorkingHeaderKind {
+    Bot(WorkingBotIdentity),
+    Plain,
+}
+
+impl WorkingHeaderKind {
+    pub fn is_plain(&self) -> bool {
+        matches!(self, Self::Plain)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingStepKind {
+    Thinking,
+    ReadFiles,
+    RunCommand,
+    Write,
+    Generic,
+}
+
+impl WorkingStepKind {
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Thinking => IconName::Sparkles,
+            Self::ReadFiles => IconName::Folder,
+            Self::RunCommand => IconName::Terminal,
+            Self::Write => IconName::Pencil,
+            Self::Generic => IconName::Sessions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingStepStatus {
+    Running,
+    Done,
+    Skipped,
+    Failed,
+}
+
+impl WorkingStepStatus {
+    pub fn icon_color_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Running => palette.running,
+            Self::Failed => palette.failed,
+            Self::Done | Self::Skipped => palette.fg4,
+        }
+    }
+
+    pub fn label_color_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Running => palette.fg,
+            Self::Done | Self::Skipped | Self::Failed => palette.fg2,
+        }
+    }
+
+    pub fn is_semibold(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Skipped => WORKING_SKIPPED_STEP_OPACITY,
+            Self::Running | Self::Done | Self::Failed => 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingStep {
+    pub kind: WorkingStepKind,
+    pub label: String,
+    pub detail: Option<String>,
+    pub status: WorkingStepStatus,
+}
+
+impl WorkingStep {
+    pub fn running(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            detail,
+            status: WorkingStepStatus::Running,
+        }
+    }
+
+    pub fn done(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            detail,
+            status: WorkingStepStatus::Done,
+        }
+    }
+
+    pub fn skipped(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            detail,
+            status: WorkingStepStatus::Skipped,
+        }
+    }
+
+    pub fn failed(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            detail,
+            status: WorkingStepStatus::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingNoteKind {
+    Warn,
+    Bad,
+    Info,
+}
+
+impl WorkingNoteKind {
+    pub fn color_hex(self, palette: &ThemePalette) -> u32 {
+        match self {
+            Self::Warn => palette.needs,
+            Self::Bad => palette.failed,
+            Self::Info => palette.fg4,
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Warn => "△",
+            Self::Bad => "✕",
+            Self::Info => "ⓘ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingNote {
+    pub kind: WorkingNoteKind,
+    pub lead: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingFileEntry {
+    pub path: String,
+    pub line_count_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkingTimeBreakdown {
+    pub thinking_ms: u64,
+    pub tool_ms: u64,
+    pub writing_ms: u64,
+}
+
+impl WorkingTimeBreakdown {
+    pub fn total_ms(self) -> u64 {
+        self.thinking_ms
+            .saturating_add(self.tool_ms)
+            .saturating_add(self.writing_ms)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.total_ms() == 0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkingDetails {
+    pub commands: Vec<String>,
+    pub files: Vec<WorkingFileEntry>,
+    pub time_breakdown: Option<WorkingTimeBreakdown>,
+}
+
+impl WorkingDetails {
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+            && self.files.is_empty()
+            && self
+                .time_breakdown
+                .is_none_or(WorkingTimeBreakdown::is_empty)
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkingCardData {
+    pub id: String,
+    pub header: WorkingHeaderKind,
+    pub stage: WorkingStage,
+    pub visual_state: WorkingVisualState,
+    pub elapsed_ms: u64,
+    pub done_summary: Option<String>,
+    pub steps: Vec<WorkingStep>,
+    pub streaming_prose: Option<String>,
+    pub note: Option<WorkingNote>,
+    pub details: WorkingDetails,
+    pub details_expanded: bool,
+    pub waiting_in_room: bool,
+}
+
+impl WorkingCardData {
+    pub fn shows_steps(&self) -> bool {
+        if self.steps.is_empty() {
+            return false;
+        }
+        self.visual_state != WorkingVisualState::Done || self.details_expanded
+    }
+
+    pub fn shows_details(&self) -> bool {
+        self.details_expanded && !self.details.is_empty()
+    }
+
+    pub fn shows_streaming_prose(&self) -> bool {
+        self.visual_state != WorkingVisualState::Done
+            && self
+                .streaming_prose
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn shows_note(&self) -> bool {
+        self.note.is_some()
+            && (self.visual_state != WorkingVisualState::Done || self.details_expanded)
+    }
+
+    pub fn shows_live_bar(&self) -> bool {
+        self.visual_state.shows_live_bar(self.stage)
+    }
+
+    pub fn has_body(&self) -> bool {
+        self.shows_steps()
+            || self.shows_streaming_prose()
+            || self.shows_note()
+            || self.shows_live_bar()
+            || self.shows_details()
+    }
+
+    pub fn formatted_elapsed(&self) -> String {
+        format_elapsed_ko(
+            self.elapsed_ms,
+            self.visual_state == WorkingVisualState::Done,
+        )
+    }
+
+    pub fn card_opacity(&self) -> f32 {
+        if self.waiting_in_room {
+            WORKING_ROOM_WAIT_OPACITY
+        } else {
+            1.0
+        }
+    }
+}
+
+pub type WorkingActionHandler = Arc<dyn Fn(&mut gpui::App) + Send + Sync>;
+pub type WorkingCopyHandler = Arc<dyn Fn(String, &mut gpui::App) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct WorkingCardCallbacks {
+    pub on_stop: Option<WorkingActionHandler>,
+    pub on_retry: Option<WorkingActionHandler>,
+    pub on_toggle_details: Option<WorkingActionHandler>,
+    pub on_copy_command: Option<WorkingCopyHandler>,
+}
+
+#[derive(Clone)]
+pub struct WorkingRoomEntry {
+    pub card: WorkingCardData,
+    pub callbacks: WorkingCardCallbacks,
+}
+
+#[derive(Clone)]
+pub struct WorkingRoomData {
+    pub id: String,
+    pub room_name: String,
+    pub entries: Vec<WorkingRoomEntry>,
+    pub on_stop_all: Option<WorkingActionHandler>,
+}
+
+pub fn format_elapsed_ko(elapsed_ms: u64, show_tenths: bool) -> String {
+    if elapsed_ms >= 60_000 {
+        let total_secs = elapsed_ms / 1000;
+        let mins = total_secs / 60;
+        let rem_secs = total_secs % 60;
+        return format!("{mins}:{rem_secs:02}");
+    }
+    if show_tenths && elapsed_ms >= 100 {
+        let tenths = (elapsed_ms + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac > 0 {
+            return format!("{whole}.{frac}초");
+        }
+        return format!("{whole}초");
+    }
+    format!("{}초", elapsed_ms / 1000)
+}
+
+pub fn format_done_summary(command_count: usize, file_count: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if command_count > 0 {
+        parts.push(format!("명령 {command_count}개"));
+    }
+    if file_count > 0 {
+        parts.push(format!("파일 {file_count}개"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+pub fn default_late_note(silent_secs: u64) -> WorkingNote {
+    let secs = silent_secs.max(20);
+    WorkingNote {
+        kind: WorkingNoteKind::Warn,
+        lead: Some(format!("{secs}초째 아무 소식이 없습니다.")),
+        body: "명령이 뭔가를 기다리고 있을 수 있습니다. 멈추면 여기까지 한 것은 그대로 남습니다."
+            .to_string(),
+    }
+}
+
+pub fn default_stopped_note() -> WorkingNote {
+    WorkingNote {
+        kind: WorkingNoteKind::Info,
+        lead: Some("여기까지 끝내고 멈췄습니다.".to_string()),
+        body: "다시 하기를 누르면 같은 자리에서 이어서 합니다.".to_string(),
+    }
+}
+
+pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
+    let detail = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} 다시 하기를 누르면 같은 자리에서 이어서 합니다."))
+        .unwrap_or_else(|| {
+            "무엇이 실패했는지 그대로 남겼습니다. 다시 하기를 누르면 같은 자리에서 이어서 합니다."
+                .to_string()
+        });
+    WorkingNote {
+        kind: WorkingNoteKind::Bad,
+        lead: Some("명령이 실패했습니다.".to_string()),
+        body: detail,
+    }
+}
+
+pub fn room_active_count(entries: &[WorkingRoomEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry.card.visual_state.is_active_turn())
+        .count()
+}
+
+pub fn room_count_label_ko(active_count: usize) -> String {
+    if active_count == 0 {
+        "모두 마침".to_string()
+    } else {
+        format!("{active_count}명이 답하는 중")
+    }
+}
+
+pub fn room_stop_all_label_ko(active_count: usize) -> &'static str {
+    match active_count {
+        0 | 1 => "멈추기",
+        2 => "둘 다 멈추기",
+        _ => "모두 멈추기",
+    }
+}
+
+fn render_spinner_ring(size_px: f32, color_hex: u32) -> Div {
+    div()
+        .size(px(size_px))
+        .rounded_full()
+        .flex_shrink_0()
+        .border_2()
+        .border_color(with_alpha(color_hex, 0x45))
+        .border_t_2()
+        .child(
+            div()
+                .size(px((size_px - 6.0).max(4.0)))
+                .rounded_full()
+                .bg(with_alpha(color_hex, 0x26)),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+fn render_stop_square(color: Hsla) -> Div {
+    div()
+        .size(px(9.0))
+        .rounded(px(2.0))
+        .flex_shrink_0()
+        .bg(color)
+}
+
+fn render_header_action_button(
+    card_id: &str,
+    visual_state: WorkingVisualState,
+    details_expanded: bool,
+    callbacks: &WorkingCardCallbacks,
+    palette: &'static ThemePalette,
+) -> Option<gpui::Stateful<Div>> {
+    let label = visual_state.action_label_ko(details_expanded);
+    let btn_id = SharedString::from(format!("wk-action-{card_id}"));
+
+    match visual_state {
+        WorkingVisualState::Active | WorkingVisualState::Late => {
+            let on_stop = callbacks.on_stop.clone()?;
+            let is_danger = visual_state.uses_danger_stop();
+            let (fg, bg, border) = if is_danger {
+                danger_pill_colors(palette)
+            } else {
+                (rgb(palette.fg), rgb(palette.s2), rgba(palette.line2))
+            };
+            Some(
+                div()
+                    .id(btn_id)
+                    .min_h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .hover(move |s| {
+                        if is_danger {
+                            s.bg(with_alpha(palette.failed, 0x38))
+                        } else {
+                            s.bg(rgb(palette.s3))
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        on_stop(cx);
+                    })
+                    .child(render_stop_square(Hsla::from(fg)))
+                    .child(label),
+            )
+        }
+        WorkingVisualState::Stopped | WorkingVisualState::Failed => {
+            let on_retry = callbacks.on_retry.clone()?;
+            Some(
+                div()
+                    .id(btn_id)
+                    .min_h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        on_retry(cx);
+                    })
+                    .child(icon_svg(
+                        IconName::Refresh,
+                        13.0,
+                        Hsla::from(rgb(palette.fg2)),
+                    ))
+                    .child(label),
+            )
+        }
+        WorkingVisualState::Done => {
+            let on_toggle = callbacks.on_toggle_details.clone()?;
+            let chevron = if details_expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            Some(
+                div()
+                    .id(btn_id)
+                    .min_h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        on_toggle(cx);
+                    })
+                    .child(icon_svg(chevron, 13.0, Hsla::from(rgb(palette.fg2))))
+                    .child(label),
+            )
+        }
+    }
+}
+
+fn render_working_header(
+    data: &WorkingCardData,
+    callbacks: &WorkingCardCallbacks,
+    palette: &'static ThemePalette,
+) -> Div {
+    let is_plain = data.header.is_plain();
+    let is_done = data.visual_state == WorkingVisualState::Done;
+    let has_body = data.has_body();
+    let elapsed_text = data.formatted_elapsed();
+    let status_text = data
+        .visual_state
+        .header_status_label(data.done_summary.as_deref());
+    let elapsed_color = data.visual_state.elapsed_color_hex(is_plain, palette);
+    let status_color = data.visual_state.status_color_hex(palette);
+
+    let mut header = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(11.0))
+        .px(px(15.0))
+        .py(px(12.0))
+        .bg(data.visual_state.header_bg(palette));
+
+    header = if has_body {
+        header.rounded_t(px(radius::LG - 1.0))
+    } else {
+        header.rounded(px(radius::LG - 1.0))
+    };
+
+    if let Some(bottom_border) = data.visual_state.header_bottom_border(palette) {
+        header = header.border_b_1().border_color(bottom_border);
+    }
+
+    match &data.header {
+        WorkingHeaderKind::Bot(bot) => {
+            let pip_hex = data.visual_state.bot_pip_hex(palette);
+            let ground_hex = data.visual_state.header_ground_hex(palette);
+            header = header
+                .child(render_resolved_bot_avatar(
+                    &bot.avatar,
+                    palette,
+                    Some(pip_hex),
+                    WORKING_BOT_AVATAR_SIZE_PX,
+                    ground_hex,
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(bot.name.clone()),
+                );
+            if is_done {
+                header = header.child(icon_svg(
+                    IconName::Check,
+                    15.0,
+                    Hsla::from(rgb(palette.done)),
+                ));
+            } else {
+                header = header.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .flex_shrink_0()
+                        .child("·"),
+                );
+            }
+        }
+        WorkingHeaderKind::Plain => {
+            if is_done {
+                header = header.child(icon_svg(
+                    IconName::Check,
+                    15.0,
+                    Hsla::from(rgb(palette.done)),
+                ));
+            }
+        }
+    }
+
+    let elapsed_el = div()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .when(is_plain, |d| d.font_weight(FontWeight::SEMIBOLD))
+        .text_color(rgb(elapsed_color))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(elapsed_text);
+
+    let status_el = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(status_color))
+        .child(status_text);
+
+    header = header.child(elapsed_el).child(status_el);
+
+    if let Some(action_btn) = render_header_action_button(
+        &data.id,
+        data.visual_state,
+        data.details_expanded,
+        callbacks,
+        palette,
+    ) {
+        header = header.child(action_btn);
+    }
+
+    header
+}
+
+fn render_step_row(step: &WorkingStep, is_first: bool, palette: &'static ThemePalette) -> Div {
+    let icon_color = step.status.icon_color_hex(palette);
+    let label_color = step.status.label_color_hex(palette);
+    let opacity = step.status.opacity();
+
+    let leading: gpui::AnyElement = if step.status == WorkingStepStatus::Running {
+        render_spinner_ring(14.0, icon_color).into_any_element()
+    } else {
+        icon_svg(step.kind.icon(), 15.0, Hsla::from(rgb(icon_color))).into_any_element()
+    };
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(15.0))
+        .py(px(10.0))
+        .when(!is_first, |d| d.border_t_1().border_color(rgba(palette.line)))
+        .when(opacity < 1.0, |d| d.opacity(opacity))
+        .child(leading)
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .when(step.status.is_semibold(), |d| {
+                    d.font_weight(FontWeight::SEMIBOLD)
+                })
+                .text_color(rgb(label_color))
+                .child(step.label.clone()),
+        );
+
+    let detail_text = step.detail.as_deref().unwrap_or("");
+    row = row.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS3))
+            .line_height(px(type_scale::LH_XS3))
+            .text_color(rgb(palette.fg4))
+            .child(detail_text.to_string()),
+    );
+
+    if step.status == WorkingStepStatus::Done {
+        row = row.child(icon_svg(
+            IconName::Check,
+            14.0,
+            Hsla::from(rgb(palette.done)),
+        ));
+    }
+
+    row
+}
+
+fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px(px(15.0))
+        .py(px(13.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_end()
+        .gap(px(3.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(24.0))
+                .text_color(rgb(palette.fg2))
+                .child(prose.to_string()),
+        )
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(15.0))
+                .mb(px(4.0))
+                .rounded(px(2.0))
+                .flex_shrink_0()
+                .bg(rgb(palette.ember)),
+        )
+}
+
+fn render_live_bar(stage: WorkingStage, palette: &'static ThemePalette) -> Div {
+    let color = stage.color_hex(palette);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(15.0))
+        .py(px(11.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .rounded_b(px(radius::LG - 1.0))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .text_color(rgb(palette.fg3))
+        .child(render_spinner_ring(14.0, color))
+        .child(stage.live_label_ko())
+}
+
+fn render_note_bar(note: &WorkingNote, is_bottom: bool, palette: &'static ThemePalette) -> Div {
+    let icon_color = note.kind.color_hex(palette);
+    let icon_el: gpui::AnyElement = match note.kind {
+        WorkingNoteKind::Warn => icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(icon_color)))
+            .mt(px(1.0))
+            .into_any_element(),
+        WorkingNoteKind::Bad => icon_svg(IconName::Close, 15.0, Hsla::from(rgb(icon_color)))
+            .mt(px(1.0))
+            .into_any_element(),
+        WorkingNoteKind::Info => div()
+            .text_size(px(13.0))
+            .line_height(px(15.0))
+            .mt(px(1.0))
+            .text_color(rgb(icon_color))
+            .flex_shrink_0()
+            .child(note.kind.glyph())
+            .into_any_element(),
+    };
+
+    let mut text_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(4.0))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(18.0))
+        .text_color(rgb(palette.fg3));
+
+    if let Some(lead) = note.lead.as_deref().filter(|s| !s.trim().is_empty()) {
+        text_col = text_col.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(lead.to_string()),
+        );
+    }
+    if !note.body.trim().is_empty() {
+        text_col = text_col.child(note.body.clone());
+    }
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(15.0))
+        .py(px(12.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .when(is_bottom, |d| d.rounded_b(px(radius::LG - 1.0)))
+        .child(icon_el)
+        .child(text_col)
+}
+
+fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static ThemePalette) -> Div {
+    div()
+        .text_size(px(type_scale::XS3))
+        .line_height(px(type_scale::LH_XS3))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.fg4))
+        .mb(px(7.0))
+        .child(text.into())
+}
+
+fn render_expanded_details(
+    card_id: &str,
+    elapsed_label: &str,
+    details: &WorkingDetails,
+    callbacks: &WorkingCardCallbacks,
+    palette: &'static ThemePalette,
+) -> Div {
+    let mut wrap = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(13.0))
+        .px(px(15.0))
+        .py(px(13.0))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .rounded_b(px(radius::LG - 1.0));
+
+    if !details.commands.is_empty() {
+        let mut cmds_col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(render_detail_section_label("실행한 명령 — 전체", palette));
+
+        for (ix, cmd) in details.commands.iter().enumerate() {
+            let mut cmd_box = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .px(px(13.0))
+                .py(px(11.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .line_height(px(17.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(cmd.clone()),
+                );
+
+            if let Some(on_copy) = callbacks.on_copy_command.clone() {
+                let cmd_owned = cmd.clone();
+                let copy_id = SharedString::from(format!("wk-cmd-copy-{card_id}-{ix}"));
+                cmd_box = cmd_box.child(
+                    div()
+                        .id(copy_id)
+                        .min_h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .flex()
+                        .items_center()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_copy(cmd_owned.clone(), cx);
+                        })
+                        .child("복사"),
+                );
+            }
+
+            cmds_col = cmds_col.child(cmd_box);
+        }
+
+        wrap = wrap.child(cmds_col);
+    }
+
+    if !details.files.is_empty() {
+        let mut files_col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(render_detail_section_label(
+                format!("읽은 파일 {}개", details.files.len()),
+                palette,
+            ));
+
+        for file in &details.files {
+            let mut row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .child(icon_svg(
+                    IconName::Folder,
+                    14.0,
+                    Hsla::from(rgb(palette.fg4)),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(file.path.clone()),
+                );
+
+            if let Some(lines) = file.line_count_label.as_deref() {
+                row = row.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg4))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(lines.to_string()),
+                );
+            }
+
+            files_col = files_col.child(row);
+        }
+
+        wrap = wrap.child(files_col);
+    }
+
+    if let Some(breakdown) = details.time_breakdown
+        && !breakdown.is_empty()
+    {
+        let total = breakdown.total_ms().max(1) as f32;
+        let segments = [
+            ("생각", breakdown.thinking_ms, palette.agent_color(1)),
+            ("명령", breakdown.tool_ms, palette.agent_color(4)),
+            ("쓰기", breakdown.writing_ms, rgb(palette.ember)),
+        ];
+
+        let mut bar = div()
+            .w_full()
+            .h(px(7.0))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .overflow_hidden();
+
+        let mut legend = div()
+            .w_full()
+            .mt(px(9.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(14.0))
+            .text_size(px(type_scale::XS3))
+            .text_color(rgb(palette.fg4));
+
+        for (label, ms, color) in segments {
+            if ms == 0 {
+                continue;
+            }
+            let ratio = (ms as f32 / total).max(0.04);
+            bar = bar.child(div().h_full().flex_grow().w(gpui::relative(ratio)).bg(color));
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(color))
+                    .child(format!("{label} {}", format_elapsed_ko(ms, true))),
+            );
+        }
+
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(render_detail_section_label(
+                    format!("{elapsed_label}가 어디에 쓰였나"),
+                    palette,
+                ))
+                .child(bar)
+                .child(legend),
+        );
+    }
+
+    wrap
+}
+
+pub fn render_working_card(
+    data: &WorkingCardData,
+    callbacks: &WorkingCardCallbacks,
+    palette: &'static ThemePalette,
+    fill_width: bool,
+) -> Div {
+    let mut card = div()
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .when(!fill_width, |d| d.max_w(px(WORKING_CARD_MAX_WIDTH_PX)))
+        .min_w_0()
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col();
+
+    let card_opacity = data.card_opacity();
+    if card_opacity < 1.0 {
+        card = card.opacity(card_opacity);
+    }
+
+    card = card.child(render_working_header(data, callbacks, palette));
+
+    if data.shows_steps() {
+        let mut steps_wrap = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(rgba(palette.line));
+        for (ix, step) in data.steps.iter().enumerate() {
+            steps_wrap = steps_wrap.child(render_step_row(step, ix == 0, palette));
+        }
+        card = card.child(steps_wrap);
+    }
+
+    if data.shows_streaming_prose()
+        && let Some(prose) = data.streaming_prose.as_deref()
+    {
+        card = card.child(render_streaming_prose(prose, palette));
+    }
+
+    let shows_details = data.shows_details();
+    let shows_live = data.shows_live_bar();
+
+    if data.shows_note()
+        && let Some(note) = data.note.as_ref()
+    {
+        card = card.child(render_note_bar(note, !shows_live && !shows_details, palette));
+    }
+
+    if shows_live {
+        card = card.child(render_live_bar(data.stage, palette));
+    }
+
+    if shows_details {
+        let elapsed_label = data.formatted_elapsed();
+        card = card.child(render_expanded_details(
+            &data.id,
+            &elapsed_label,
+            &data.details,
+            callbacks,
+            palette,
+        ));
+    }
+
+    card
+}
+
+pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalette) -> Div {
+    let active_count = room_active_count(&room.entries);
+    let count_label = room_count_label_ko(active_count);
+    let stop_all_label = room_stop_all_label_ko(active_count);
+
+    let mut header = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .rounded_t(px(radius::XL - 1.0))
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .child(room.room_name.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(10.0))
+                .py(px(2.0))
+                .rounded(px(radius::PILL))
+                .bg(with_alpha(palette.running, ROOM_PILL_BG_ALPHA))
+                .border_1()
+                .border_color(with_alpha(palette.running, ROOM_PILL_BORDER_ALPHA))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS3))
+                .text_color(rgb(palette.running))
+                .whitespace_nowrap()
+                .when(active_count > 0, |d| {
+                    d.child(render_spinner_ring(12.0, palette.running))
+                })
+                .child(count_label),
+        )
+        .child(div().flex_1());
+
+    if active_count > 0
+        && let Some(on_stop_all) = room.on_stop_all.clone()
+    {
+        let stop_all_id = SharedString::from(format!("wk-room-stop-all-{}", room.id));
+        header = header.child(
+            div()
+                .id(stop_all_id)
+                .min_h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_stop_all(cx);
+                })
+                .child(render_stop_square(Hsla::from(rgb(palette.fg))))
+                .child(stop_all_label),
+        );
+    }
+
+    let mut body = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0));
+
+    for entry in &room.entries {
+        body = body.child(render_working_card(
+            &entry.card,
+            &entry.callbacks,
+            palette,
+            true,
+        ));
+    }
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{DARK_PALETTE, LIGHT_PALETTE};
+
+    fn sample_bot_header(name: &str, idx: usize) -> WorkingHeaderKind {
+        WorkingHeaderKind::Bot(WorkingBotIdentity {
+            name: name.to_string(),
+            avatar: ResolvedBotAvatar::Preset(idx),
+        })
+    }
+
+    fn sample_card(
+        header: WorkingHeaderKind,
+        stage: WorkingStage,
+        visual_state: WorkingVisualState,
+    ) -> WorkingCardData {
+        WorkingCardData {
+            id: "sample".to_string(),
+            header,
+            stage,
+            visual_state,
+            elapsed_ms: 9_000,
+            done_summary: None,
+            steps: vec![
+                WorkingStep::done(WorkingStepKind::Thinking, "무엇을 할지 고르는 중", None),
+                WorkingStep::done(
+                    WorkingStepKind::ReadFiles,
+                    "파일 3개 읽음",
+                    Some("src/auth/login.tsx · +2".to_string()),
+                ),
+                WorkingStep::running(
+                    WorkingStepKind::RunCommand,
+                    "명령 1개 실행 중",
+                    Some("cargo test --workspace".to_string()),
+                ),
+            ],
+            streaming_prose: None,
+            note: None,
+            details: WorkingDetails::default(),
+            details_expanded: false,
+            waiting_in_room: false,
+        }
+    }
+
+    #[test]
+    fn all_five_working_stages_expose_exact_korean_labels_glyphs_and_colors() {
+        assert_eq!(WorkingStage::ALL.len(), 5);
+
+        let expected = [
+            (
+                WorkingStage::Thinking,
+                "생각 중",
+                "생각 중…",
+                "◐",
+                StatusTone::Running,
+                DARK_PALETTE.running,
+                LIGHT_PALETTE.running,
+                true,
+            ),
+            (
+                WorkingStage::UsingTools,
+                "도구 쓰는 중",
+                "작업 중…",
+                "▸",
+                StatusTone::Running,
+                DARK_PALETTE.running,
+                LIGHT_PALETTE.running,
+                true,
+            ),
+            (
+                WorkingStage::Writing,
+                "글 쓰는 중",
+                "쓰는 중…",
+                "✎",
+                StatusTone::Running,
+                DARK_PALETTE.ember,
+                LIGHT_PALETTE.ember,
+                true,
+            ),
+            (
+                WorkingStage::Waiting,
+                "기다리는 중",
+                "기다리는 중…",
+                "◌",
+                StatusTone::Needs,
+                DARK_PALETTE.needs,
+                LIGHT_PALETTE.needs,
+                true,
+            ),
+            (
+                WorkingStage::Done,
+                "완료",
+                "",
+                "✓",
+                StatusTone::Done,
+                DARK_PALETTE.done,
+                LIGHT_PALETTE.done,
+                false,
+            ),
+        ];
+
+        for (stage, label, live, glyph, tone, dark_hex, light_hex, shows_live) in expected {
+            assert_eq!(stage.label_ko(), label);
+            assert_eq!(stage.live_label_ko(), live);
+            assert_eq!(stage.glyph(), glyph);
+            assert_eq!(stage.tone(), tone);
+            assert_eq!(stage.color_hex(&DARK_PALETTE), dark_hex);
+            assert_eq!(stage.color_hex(&LIGHT_PALETTE), light_hex);
+            assert_eq!(stage.shows_live_bar(), shows_live);
+        }
+    }
+
+    #[test]
+    fn elapsed_formatting_always_renders_concrete_duration_per_rule_one() {
+        assert_eq!(format_elapsed_ko(0, false), "0초");
+        assert_eq!(format_elapsed_ko(1_000, false), "1초");
+        assert_eq!(format_elapsed_ko(3_000, false), "3초");
+        assert_eq!(format_elapsed_ko(59_999, false), "59초");
+        assert_eq!(format_elapsed_ko(60_000, false), "1:00");
+        assert_eq!(format_elapsed_ko(72_000, false), "1:12");
+        assert_eq!(format_elapsed_ko(4_200, true), "4.2초");
+        assert_eq!(format_elapsed_ko(12_400, true), "12.4초");
+        assert_eq!(format_elapsed_ko(6_000, true), "6초");
+        assert_eq!(format_elapsed_ko(72_400, true), "1:12");
+    }
+
+    #[test]
+    fn bot_vs_plain_header_differentiates_elapsed_emphasis_and_identity() {
+        let bot_header = sample_bot_header("Content Studio", 3);
+        let plain_header = WorkingHeaderKind::Plain;
+
+        assert!(!bot_header.is_plain());
+        assert!(plain_header.is_plain());
+
+        assert_eq!(
+            WorkingVisualState::Active.elapsed_color_hex(false, &DARK_PALETTE),
+            DARK_PALETTE.fg3
+        );
+        assert_eq!(
+            WorkingVisualState::Active.elapsed_color_hex(true, &DARK_PALETTE),
+            DARK_PALETTE.fg2
+        );
+        assert_eq!(
+            WorkingVisualState::Late.elapsed_color_hex(false, &DARK_PALETTE),
+            DARK_PALETTE.needs
+        );
+        assert_eq!(
+            WorkingVisualState::Late.elapsed_color_hex(true, &DARK_PALETTE),
+            DARK_PALETTE.needs
+        );
+    }
+
+    #[test]
+    fn visual_states_match_ds_working_spec_for_late_stop_fail_and_done() {
+        assert_eq!(
+            WorkingVisualState::Late.header_bg(&DARK_PALETTE),
+            with_alpha(DARK_PALETTE.needs, 0x1a)
+        );
+        assert_eq!(
+            WorkingVisualState::Late.header_bottom_border(&DARK_PALETTE),
+            Some(with_alpha(DARK_PALETTE.needs, 0x47))
+        );
+        assert_eq!(
+            WorkingVisualState::Late.status_color_hex(&DARK_PALETTE),
+            DARK_PALETTE.needs
+        );
+        assert_eq!(
+            WorkingVisualState::Late.header_status_label(None),
+            "응답이 늦습니다"
+        );
+        assert!(WorkingVisualState::Late.uses_danger_stop());
+        assert_eq!(WorkingVisualState::Late.action_label_ko(false), "멈추기");
+
+        assert_eq!(
+            WorkingVisualState::Stopped.status_color_hex(&DARK_PALETTE),
+            DARK_PALETTE.fg3
+        );
+        assert_eq!(
+            WorkingVisualState::Stopped.header_status_label(None),
+            "사람이 멈췄습니다"
+        );
+        assert_eq!(
+            WorkingVisualState::Stopped.action_label_ko(false),
+            "다시 하기"
+        );
+
+        assert_eq!(
+            WorkingVisualState::Failed.header_bg(&DARK_PALETTE),
+            with_alpha(DARK_PALETTE.failed, 0x1a)
+        );
+        assert_eq!(
+            WorkingVisualState::Failed.header_bottom_border(&DARK_PALETTE),
+            Some(with_alpha(DARK_PALETTE.failed, 0x47))
+        );
+        assert_eq!(
+            WorkingVisualState::Failed.status_color_hex(&DARK_PALETTE),
+            DARK_PALETTE.failed
+        );
+        assert_eq!(
+            WorkingVisualState::Failed.bot_pip_hex(&DARK_PALETTE),
+            DARK_PALETTE.failed
+        );
+        assert_eq!(
+            WorkingVisualState::Failed.header_status_label(None),
+            "멈춤 — 명령이 실패했습니다"
+        );
+
+        assert_eq!(
+            WorkingVisualState::Done.header_bg(&DARK_PALETTE),
+            rgb(DARK_PALETTE.sunk)
+        );
+        assert_eq!(
+            WorkingVisualState::Done.header_ground_hex(&DARK_PALETTE),
+            DARK_PALETTE.sunk
+        );
+        assert_eq!(
+            WorkingVisualState::Done.bot_pip_hex(&DARK_PALETTE),
+            DARK_PALETTE.idle
+        );
+        assert_eq!(
+            WorkingVisualState::Done.header_status_label(Some("명령 1개 · 파일 3개")),
+            "완료 · 명령 1개 · 파일 3개"
+        );
+        assert_eq!(WorkingVisualState::Done.action_label_ko(false), "세부 보기");
+        assert_eq!(WorkingVisualState::Done.action_label_ko(true), "세부 접기");
+    }
+
+    #[test]
+    fn done_card_collapses_in_place_and_expands_steps_notes_and_details() {
+        let mut card = sample_card(
+            sample_bot_header("Content Studio", 3),
+            WorkingStage::Done,
+            WorkingVisualState::Done,
+        );
+        card.elapsed_ms = 4_200;
+        card.done_summary = format_done_summary(1, 3);
+        card.note = Some(default_stopped_note());
+        card.details = WorkingDetails {
+            commands: vec!["cargo test --workspace".to_string()],
+            files: vec![WorkingFileEntry {
+                path: "src/auth/login.tsx".to_string(),
+                line_count_label: Some("142줄".to_string()),
+            }],
+            time_breakdown: Some(WorkingTimeBreakdown {
+                thinking_ms: 1_100,
+                tool_ms: 1_200,
+                writing_ms: 1_900,
+            }),
+        };
+
+        assert!(!card.shows_steps());
+        assert!(!card.shows_details());
+        assert!(!card.shows_note());
+        assert!(!card.shows_live_bar());
+        assert!(!card.has_body());
+        assert_eq!(card.formatted_elapsed(), "4.2초");
+
+        card.details_expanded = true;
+        assert!(card.shows_steps());
+        assert!(card.shows_details());
+        assert!(card.shows_note());
+        assert!(card.has_body());
+    }
+
+    #[test]
+    fn steps_and_notes_expose_exact_visual_styles() {
+        assert_eq!(
+            WorkingStepStatus::Running.icon_color_hex(&DARK_PALETTE),
+            DARK_PALETTE.running
+        );
+        assert!(WorkingStepStatus::Running.is_semibold());
+        assert_eq!(WorkingStepStatus::Running.opacity(), 1.0);
+
+        assert_eq!(
+            WorkingStepStatus::Done.icon_color_hex(&DARK_PALETTE),
+            DARK_PALETTE.fg4
+        );
+        assert!(!WorkingStepStatus::Done.is_semibold());
+        assert_eq!(WorkingStepStatus::Done.opacity(), 1.0);
+
+        assert_eq!(
+            WorkingStepStatus::Skipped.opacity(),
+            WORKING_SKIPPED_STEP_OPACITY
+        );
+        assert_eq!(WorkingStepStatus::Skipped.opacity(), 0.5);
+
+        assert_eq!(
+            WorkingNoteKind::Warn.color_hex(&DARK_PALETTE),
+            DARK_PALETTE.needs
+        );
+        assert_eq!(
+            WorkingNoteKind::Bad.color_hex(&DARK_PALETTE),
+            DARK_PALETTE.failed
+        );
+        assert_eq!(
+            WorkingNoteKind::Info.color_hex(&DARK_PALETTE),
+            DARK_PALETTE.fg4
+        );
+    }
+
+    #[test]
+    fn room_layout_preserves_ask_order_counts_active_bots_and_dims_waiting_bots() {
+        let mut done_bot = sample_card(
+            sample_bot_header("Content Studio", 3),
+            WorkingStage::Done,
+            WorkingVisualState::Done,
+        );
+        done_bot.elapsed_ms = 12_400;
+
+        let mut late_bot = sample_card(
+            sample_bot_header("Coder Bridge", 1),
+            WorkingStage::UsingTools,
+            WorkingVisualState::Late,
+        );
+        late_bot.elapsed_ms = 48_000;
+
+        let mut waiting_bot = sample_card(
+            sample_bot_header("Ops Watch", 5),
+            WorkingStage::Waiting,
+            WorkingVisualState::Active,
+        );
+        waiting_bot.elapsed_ms = 5_000;
+        waiting_bot.waiting_in_room = true;
+
+        assert_eq!(done_bot.card_opacity(), 1.0);
+        assert_eq!(waiting_bot.card_opacity(), WORKING_ROOM_WAIT_OPACITY);
+        assert_eq!(waiting_bot.card_opacity(), 0.62);
+
+        let room = WorkingRoomData {
+            id: "release-room".to_string(),
+            room_name: "11월 릴리스 룸".to_string(),
+            entries: vec![
+                WorkingRoomEntry {
+                    card: done_bot,
+                    callbacks: WorkingCardCallbacks::default(),
+                },
+                WorkingRoomEntry {
+                    card: late_bot,
+                    callbacks: WorkingCardCallbacks::default(),
+                },
+                WorkingRoomEntry {
+                    card: waiting_bot,
+                    callbacks: WorkingCardCallbacks::default(),
+                },
+            ],
+            on_stop_all: None,
+        };
+
+        assert_eq!(room_active_count(&room.entries), 2);
+        assert_eq!(room_count_label_ko(2), "2명이 답하는 중");
+        assert_eq!(room_count_label_ko(1), "1명이 답하는 중");
+        assert_eq!(room_stop_all_label_ko(1), "멈추기");
+        assert_eq!(room_stop_all_label_ko(2), "둘 다 멈추기");
+        assert_eq!(room_stop_all_label_ko(3), "모두 멈추기");
+
+        let _rendered_dark = render_working_room(&room, &DARK_PALETTE);
+        let _rendered_light = render_working_room(&room, &LIGHT_PALETTE);
+    }
+
+    #[test]
+    fn all_working_copy_enforces_adr0005_and_four_rules_with_zero_forbidden_tokens() {
+        let late_note = default_late_note(20);
+        let stop_note = default_stopped_note();
+        let fail_note = default_failed_note(None);
+
+        let mut samples = vec![
+            WorkingVisualState::Active.header_status_label(None),
+            WorkingVisualState::Late.header_status_label(None),
+            WorkingVisualState::Stopped.header_status_label(None),
+            WorkingVisualState::Failed.header_status_label(None),
+            WorkingVisualState::Done.header_status_label(format_done_summary(1, 3).as_deref()),
+            WorkingVisualState::Active.action_label_ko(false).to_string(),
+            WorkingVisualState::Stopped.action_label_ko(false).to_string(),
+            WorkingVisualState::Done.action_label_ko(false).to_string(),
+            WorkingVisualState::Done.action_label_ko(true).to_string(),
+            room_count_label_ko(0),
+            room_count_label_ko(1),
+            room_count_label_ko(2),
+            room_stop_all_label_ko(1).to_string(),
+            room_stop_all_label_ko(2).to_string(),
+            room_stop_all_label_ko(3).to_string(),
+            late_note.lead.unwrap_or_default(),
+            late_note.body,
+            stop_note.lead.unwrap_or_default(),
+            stop_note.body,
+            fail_note.lead.unwrap_or_default(),
+            fail_note.body,
+            format_elapsed_ko(3_000, false),
+            format_elapsed_ko(4_200, true),
+            format_elapsed_ko(72_000, false),
+        ];
+        for stage in WorkingStage::ALL {
+            samples.push(stage.label_ko().to_string());
+            samples.push(stage.live_label_ko().to_string());
+        }
+
+        for copy in samples {
+            let lower = copy.to_ascii_lowercase();
+            for forbidden in ADR0005_FORBIDDEN_WORKING_TOKENS {
+                assert!(
+                    !lower.contains(forbidden),
+                    "ADR-0005 / 규칙 넷 위반 토큰 `{forbidden}` 발견: `{copy}`"
+                );
+            }
+        }
+    }
+}

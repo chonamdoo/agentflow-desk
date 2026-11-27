@@ -35,6 +35,7 @@ mod terminal;
 mod theme;
 mod thread_pane;
 mod workflow_modal;
+mod working_card;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2142,6 +2143,7 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = status;
                             pane.set_items(session_id, items);
+                            pane.sync_working_timer(cx);
                             pane.error_message = None;
                             cx.notify();
                         });

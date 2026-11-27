@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use desk_protocol::{ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord};
 use gpui::{
@@ -24,6 +24,12 @@ use crate::task_pane::normalize_session_title;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
     badge_for_session_status, danger_pill_colors, primary_action_style, radius, status_badge,
+};
+use crate::working_card::{
+    WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
+    WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
+    WorkingVisualState, default_failed_note, default_late_note, default_stopped_note,
+    format_done_summary, render_working_card,
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
@@ -294,6 +300,14 @@ pub struct ThreadPane {
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
+    working_started_at: Option<Instant>,
+    working_last_activity_at: Option<Instant>,
+    working_final_elapsed_ms: Option<u64>,
+    working_details_expanded: bool,
+    working_stopped_by_user: bool,
+    working_last_prompt: Option<String>,
+    working_tick_gen: u64,
+    working_tick_task: Option<gpui::Task<()>>,
 }
 
 impl ThreadPane {
@@ -339,6 +353,14 @@ impl ThreadPane {
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
+            working_started_at: None,
+            working_last_activity_at: None,
+            working_final_elapsed_ms: None,
+            working_details_expanded: false,
+            working_stopped_by_user: false,
+            working_last_prompt: None,
+            working_tick_gen: 0,
+            working_tick_task: None,
         }
     }
 
@@ -423,6 +445,142 @@ impl ThreadPane {
         self.loading = false;
         self.sending = false;
         self.error_message = None;
+        self.reset_working_tracking();
+    }
+
+    fn reset_working_tracking(&mut self) {
+        self.working_started_at = None;
+        self.working_last_activity_at = None;
+        self.working_final_elapsed_ms = None;
+        self.working_details_expanded = false;
+        self.working_stopped_by_user = false;
+        self.working_last_prompt = None;
+        self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
+        self.working_tick_task = None;
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.sending || can_interrupt_session(&self.session_status)
+    }
+
+    pub fn sync_working_timer(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.is_turn_active() {
+            if self.working_started_at.is_none() {
+                self.working_started_at = Some(now);
+            }
+            if self.working_last_activity_at.is_none() {
+                self.working_last_activity_at = Some(now);
+            }
+            self.working_final_elapsed_ms = None;
+            self.working_stopped_by_user = false;
+            if self.working_tick_task.is_some() {
+                return;
+            }
+            self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
+            let tick_gen = self.working_tick_gen;
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(1))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |pane, cx| {
+                            if pane.working_tick_gen != tick_gen || !pane.is_turn_active() {
+                                pane.working_tick_task = None;
+                                return false;
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            });
+            self.working_tick_task = Some(task);
+        } else {
+            if let Some(started) = self.working_started_at
+                && self.working_final_elapsed_ms.is_none()
+            {
+                let elapsed = now.saturating_duration_since(started).as_millis();
+                self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+            }
+            if self.working_tick_task.is_some() {
+                self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
+                self.working_tick_task = None;
+            }
+        }
+    }
+
+    fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
+        build_thread_working_card_data(
+            self.session_id.as_deref().unwrap_or("draft"),
+            &self.session_status,
+            self.sending,
+            &self.items,
+            self.error_message.as_deref(),
+            self.working_started_at,
+            self.working_last_activity_at,
+            self.working_final_elapsed_ms,
+            self.working_stopped_by_user,
+            self.working_details_expanded,
+            now,
+        )
+    }
+
+    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(started) = self.working_started_at
+            && self.working_final_elapsed_ms.is_none()
+        {
+            let elapsed = Instant::now().saturating_duration_since(started).as_millis();
+            self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+        }
+        self.working_stopped_by_user = true;
+        self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
+        self.working_tick_task = None;
+        self.trigger_stop_or_interrupt();
+        cx.notify();
+    }
+
+    fn trigger_stop_or_interrupt(&self) {
+        if self.controls_ready() && can_interrupt_session(&self.session_status) {
+            (self.on_interrupt)();
+        } else if self.controls_ready() && can_stop_session(&self.session_status) {
+            (self.on_stop_session)();
+        }
+    }
+
+    fn retry_last_working_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.sending || !self.can_send() {
+            return;
+        }
+        let prompt = self
+            .working_last_prompt
+            .clone()
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .rev()
+                    .find(|item| item.role_kind == ThreadRoleKind::User)
+                    .map(|item| item.body.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(text) = prompt else {
+            return;
+        };
+        let now = Instant::now();
+        self.sending = true;
+        self.error_message = None;
+        self.working_started_at = Some(now);
+        self.working_last_activity_at = Some(now);
+        self.working_final_elapsed_ms = None;
+        self.working_stopped_by_user = false;
+        self.working_details_expanded = false;
+        self.sync_working_timer(cx);
+        (self.on_send)(text);
+        cx.notify();
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -451,6 +609,7 @@ impl ThreadPane {
             self.text_selection.borrow_mut().clear();
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
+            self.reset_working_tracking();
         }
         self.loading = true;
         self.error_message = None;
@@ -480,9 +639,36 @@ impl ThreadPane {
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let old_count = self.visible_item_count();
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
+        let items_changed = self.items != items;
         let should_scroll = !was_same_session || self.is_near_bottom();
         self.displayed_session_id = Some(sid);
         self.items = items;
+        if let Some(last_user) = self
+            .items
+            .iter()
+            .rev()
+            .find(|it| it.role_kind == ThreadRoleKind::User)
+        {
+            let trimmed = last_user.body.trim();
+            if !trimmed.is_empty() {
+                self.working_last_prompt = Some(trimmed.to_string());
+            }
+        }
+        let now = Instant::now();
+        if self.is_turn_active() {
+            if self.working_started_at.is_none() {
+                self.working_started_at = Some(now);
+            }
+            if items_changed || self.working_last_activity_at.is_none() {
+                self.working_last_activity_at = Some(now);
+            }
+            self.working_final_elapsed_ms = None;
+        } else if let Some(started) = self.working_started_at
+            && self.working_final_elapsed_ms.is_none()
+        {
+            let elapsed = now.saturating_duration_since(started).as_millis();
+            self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+        }
         if let Some(sel) = &self.selected_item_id
             && !self.items.iter().any(|it| &it.id == sel)
         {
@@ -665,8 +851,16 @@ impl ThreadPane {
             return;
         }
         if let Some(text) = self.composer.take_for_send() {
+            let now = Instant::now();
             self.sending = true;
             self.error_message = None;
+            self.working_started_at = Some(now);
+            self.working_last_activity_at = Some(now);
+            self.working_final_elapsed_ms = None;
+            self.working_stopped_by_user = false;
+            self.working_details_expanded = false;
+            self.working_last_prompt = Some(text.clone());
+            self.sync_working_timer(cx);
             (self.on_send)(text);
             cx.notify();
         }
@@ -1601,6 +1795,46 @@ impl Render for ThreadPane {
         };
 
         let mut root = root.child(body);
+        if let Some(working_card) = self.build_working_card_data(Instant::now()) {
+            let pane_stop = cx.entity().clone();
+            let pane_retry = cx.entity().clone();
+            let pane_toggle = cx.entity().clone();
+            let callbacks = WorkingCardCallbacks {
+                on_stop: Some(Arc::new(move |cx| {
+                    pane_stop.update(cx, |this, cx| {
+                        this.stop_active_working_turn(cx);
+                    });
+                })),
+                on_retry: Some(Arc::new(move |cx| {
+                    pane_retry.update(cx, |this, cx| {
+                        this.retry_last_working_prompt(cx);
+                    });
+                })),
+                on_toggle_details: Some(Arc::new(move |cx| {
+                    pane_toggle.update(cx, |this, cx| {
+                        this.working_details_expanded = !this.working_details_expanded;
+                        cx.notify();
+                    });
+                })),
+                on_copy_command: Some(Arc::new(move |cmd, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                })),
+            };
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .pb_1()
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(render_working_card(
+                        &working_card,
+                        &callbacks,
+                        palette,
+                        false,
+                    ))),
+            );
+        }
         if let Some(detail) = selected_detail {
             let detail_copy_id = format!("detail:{}", detail.id);
             let detail_copied = self.copied_item_id.as_deref() == Some(detail_copy_id.as_str());
@@ -2979,6 +3213,236 @@ fn render_folded_approval_row(
         )
 }
 
+fn compact_single_line(raw: &str, max_chars: usize) -> String {
+    let joined: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = joined.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn is_file_read_tool_item(item: &ThreadItemView) -> bool {
+    let badge_lower = item.badge.trim().to_ascii_lowercase();
+    badge_lower.contains("read")
+        || badge_lower.contains("파일")
+        || badge_lower.contains("view")
+        || badge_lower.contains("list")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_thread_working_card_data(
+    session_key: &str,
+    session_status: &str,
+    sending: bool,
+    items: &[ThreadItemView],
+    error_message: Option<&str>,
+    working_started_at: Option<Instant>,
+    working_last_activity_at: Option<Instant>,
+    working_final_elapsed_ms: Option<u64>,
+    working_stopped_by_user: bool,
+    working_details_expanded: bool,
+    now: Instant,
+) -> Option<WorkingCardData> {
+    let normalized_status = session_status.trim().to_ascii_lowercase();
+    let is_active = sending || can_interrupt_session(session_status);
+    let has_tracked_turn = working_started_at.is_some()
+        || working_final_elapsed_ms.is_some()
+        || working_stopped_by_user;
+    let is_failed_status = matches!(normalized_status.as_str(), "failed" | "error");
+    let is_stopped_status = working_stopped_by_user
+        || matches!(
+            normalized_status.as_str(),
+            "interrupted" | "aborted" | "cancelled" | "stopped"
+        );
+
+    if !is_active && !has_tracked_turn && !is_failed_status {
+        return None;
+    }
+
+    let elapsed_ms = if is_active {
+        working_started_at
+            .map(|started| now.saturating_duration_since(started).as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    } else if let Some(final_ms) = working_final_elapsed_ms {
+        final_ms
+    } else {
+        working_started_at
+            .map(|started| now.saturating_duration_since(started).as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    };
+
+    let silent_ms = if is_active {
+        working_last_activity_at
+            .or(working_started_at)
+            .map(|last| now.saturating_duration_since(last).as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let last_user_ix = items
+        .iter()
+        .rposition(|item| item.role_kind == ThreadRoleKind::User);
+    let turn_items = match last_user_ix {
+        Some(ix) => &items[ix + 1..],
+        None => items,
+    };
+
+    let mut steps = Vec::new();
+    let mut commands = Vec::new();
+    let mut files = Vec::new();
+    let mut turn_error: Option<String> = None;
+    let mut streaming_prose: Option<String> = None;
+
+    for item in turn_items {
+        match item.role_kind {
+            ThreadRoleKind::Tool => {
+                let body_trimmed = item.body.trim();
+                let one_line = (!body_trimmed.is_empty()).then(|| compact_single_line(body_trimmed, 96));
+                if is_file_read_tool_item(item) {
+                    if !body_trimmed.is_empty() {
+                        files.push(WorkingFileEntry {
+                            path: compact_single_line(body_trimmed, 96),
+                            line_count_label: item.meta.clone(),
+                        });
+                    }
+                    steps.push(WorkingStep::done(
+                        WorkingStepKind::ReadFiles,
+                        "파일 읽음",
+                        one_line,
+                    ));
+                } else {
+                    if !body_trimmed.is_empty() {
+                        commands.push(body_trimmed.to_string());
+                    }
+                    steps.push(WorkingStep::done(
+                        WorkingStepKind::RunCommand,
+                        "명령 실행함",
+                        one_line,
+                    ));
+                }
+            }
+            ThreadRoleKind::HookSummary => {
+                let label = compact_single_line(item.body.trim(), 64);
+                if !label.is_empty() {
+                    steps.push(WorkingStep::done(
+                        WorkingStepKind::Generic,
+                        label,
+                        item.meta.clone(),
+                    ));
+                }
+            }
+            ThreadRoleKind::Error => {
+                let reason = compact_single_line(item.body.trim(), 96);
+                turn_error = Some(reason.clone());
+                steps.push(WorkingStep::failed(
+                    WorkingStepKind::RunCommand,
+                    "명령 실패",
+                    (!reason.is_empty()).then_some(reason),
+                ));
+            }
+            ThreadRoleKind::Assistant => {
+                let trimmed = item.body.trim();
+                if !trimmed.is_empty() && is_active {
+                    streaming_prose = Some(compact_single_line(trimmed, 220));
+                }
+            }
+            ThreadRoleKind::TurnHeader | ThreadRoleKind::User | ThreadRoleKind::Other => {}
+        }
+    }
+
+    let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
+    let is_failed = !is_active && (is_failed_status || turn_error.is_some());
+    let is_stopped = !is_active && !is_failed && is_stopped_status;
+
+    if is_active {
+        if let Some(last) = steps.last_mut()
+            && streaming_prose.is_none()
+        {
+            last.status = crate::working_card::WorkingStepStatus::Running;
+            if last.kind == WorkingStepKind::RunCommand {
+                last.label = "명령 실행 중".to_string();
+            } else if last.kind == WorkingStepKind::ReadFiles {
+                last.label = "파일 읽는 중".to_string();
+            }
+        } else if steps.is_empty() {
+            steps.push(WorkingStep::running(
+                WorkingStepKind::Thinking,
+                "무엇을 할지 고르는 중",
+                None,
+            ));
+        }
+    } else if is_stopped
+        && let Some(last) = steps.last_mut()
+    {
+        last.status = crate::working_card::WorkingStepStatus::Skipped;
+    }
+
+    let visual_state = if is_late {
+        WorkingVisualState::Late
+    } else if is_active {
+        WorkingVisualState::Active
+    } else if is_failed {
+        WorkingVisualState::Failed
+    } else if is_stopped {
+        WorkingVisualState::Stopped
+    } else {
+        WorkingVisualState::Done
+    };
+
+    let stage = if !is_active && visual_state == WorkingVisualState::Done {
+        WorkingStage::Done
+    } else if matches!(normalized_status.as_str(), "waiting" | "queued") {
+        WorkingStage::Waiting
+    } else if streaming_prose.is_some() {
+        WorkingStage::Writing
+    } else if !commands.is_empty() || !files.is_empty() {
+        WorkingStage::UsingTools
+    } else {
+        WorkingStage::Thinking
+    };
+
+    let note = match visual_state {
+        WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
+        WorkingVisualState::Stopped => Some(default_stopped_note()),
+        WorkingVisualState::Failed => Some(default_failed_note(
+            turn_error.as_deref().or(error_message),
+        )),
+        WorkingVisualState::Active | WorkingVisualState::Done => None,
+    };
+
+    let done_summary = if visual_state == WorkingVisualState::Done {
+        format_done_summary(commands.len(), files.len())
+    } else {
+        None
+    };
+
+    Some(WorkingCardData {
+        id: format!("thread-{session_key}"),
+        header: WorkingHeaderKind::Plain,
+        stage,
+        visual_state,
+        elapsed_ms,
+        done_summary,
+        steps,
+        streaming_prose,
+        note,
+        details: WorkingDetails {
+            commands,
+            files,
+            time_breakdown: None,
+        },
+        details_expanded: working_details_expanded,
+        waiting_in_room: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3135,5 +3599,110 @@ mod tests {
         let (fallback_heading, fallback_hint) = new_task_empty_copy(None);
         assert_eq!(fallback_heading, "새 작업");
         assert!(fallback_hint.contains("PM에게 할 일을 입력하면 바로 시작합니다."));
+    }
+
+    #[test]
+    fn thread_working_card_uses_plain_header_and_tracks_active_late_stopped_and_done() {
+        let base = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "로그인 오류 고쳐 줘".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "t-1".to_string(),
+                badge: "Read".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "src/auth/login.tsx".to_string(),
+                meta: Some("142줄".to_string()),
+            },
+            ThreadItemView {
+                id: "t-2".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo test --workspace".to_string(),
+                meta: None,
+            },
+        ];
+
+        let active = build_thread_working_card_data(
+            "sess-1",
+            "working",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base + Duration::from_secs(5)),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(9),
+        )
+        .expect("active thread should show plain working card");
+        assert!(active.header.is_plain());
+        assert_eq!(active.stage, WorkingStage::UsingTools);
+        assert_eq!(active.visual_state, WorkingVisualState::Active);
+        assert_eq!(active.formatted_elapsed(), "9초");
+        assert_eq!(active.steps.len(), 2);
+
+        let late = build_thread_working_card_data(
+            "sess-1",
+            "working",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(25),
+        )
+        .expect("silent >20s thread should enter late state");
+        assert_eq!(late.visual_state, WorkingVisualState::Late);
+        assert!(late.note.is_some());
+
+        let stopped = build_thread_working_card_data(
+            "sess-1",
+            "interrupted",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            Some(12_000),
+            true,
+            false,
+            base + Duration::from_secs(12),
+        )
+        .expect("stopped thread should show stopped working card");
+        assert_eq!(stopped.visual_state, WorkingVisualState::Stopped);
+        assert_eq!(
+            stopped.steps.last().map(|s| s.status),
+            Some(crate::working_card::WorkingStepStatus::Skipped)
+        );
+
+        let done = build_thread_working_card_data(
+            "sess-1",
+            "completed",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            Some(4_200),
+            false,
+            false,
+            base + Duration::from_secs(5),
+        )
+        .expect("completed tracked turn should collapse in place");
+        assert_eq!(done.visual_state, WorkingVisualState::Done);
+        assert_eq!(done.stage, WorkingStage::Done);
+        assert_eq!(done.formatted_elapsed(), "4.2초");
+        assert_eq!(done.done_summary.as_deref(), Some("명령 1개 · 파일 1개"));
+        assert!(!done.shows_steps());
     }
 }
