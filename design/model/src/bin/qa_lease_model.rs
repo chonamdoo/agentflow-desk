@@ -1,0 +1,562 @@
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+use af_design_model::{Outcome, Step, StepKind, explore, found, report};
+
+const Q: i32 = 0;
+const LS: i32 = 1;
+const RN: i32 = 2;
+const UK: i32 = 3;
+const RP: i32 = 4;
+const CN: i32 = 5;
+
+const F13: [&str; 13] = [
+    "att", "h", "hs", "rw", "jn", "dv", "execs", "res", "jres", "link", "nd", "cq", "res0",
+];
+
+type State13 = [i32; 13];
+
+#[derive(Clone, Copy)]
+struct Cfg13 {
+    lease_expiry: bool,
+    requeue_running: bool,
+    journal_exclusive: bool,
+    start_ack_first: bool,
+    rerun_on_restart: bool,
+    reap_before_report: bool,
+    cancel_optimistic: bool,
+    first_wins: bool,
+    late_report: bool,
+    clock_jump: bool,
+}
+
+impl Default for Cfg13 {
+    fn default() -> Self {
+        Self {
+            lease_expiry: true,
+            requeue_running: false,
+            journal_exclusive: true,
+            start_ack_first: true,
+            rerun_on_restart: false,
+            reap_before_report: true,
+            cancel_optimistic: false,
+            first_wins: true,
+            late_report: true,
+            clock_jump: false,
+        }
+    }
+}
+
+const INIT13: State13 = [Q, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0];
+
+fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
+    let [att, h, hs, rw, jn, dv, execs, res, jres, link, nd, cq, res0] = *s;
+    let o = std::cell::RefCell::new(Vec::new());
+    let up = link == 1 && nd == 1;
+
+    let env = |lab: String, t: State13| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::State(t),
+        });
+    };
+    let prog = |lab: String, t: State13| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+    };
+    let start = |lab: &str, force: bool, next_rw: i32| {
+        if jn != 0 && c.journal_exclusive && !force {
+            let mut nx = *s;
+            nx[1] = if jres != 0 { 4 } else { 5 };
+            nx[4] = 1;
+            nx[3] = next_rw;
+            o.borrow_mut().push(Step {
+                label: format!("{lab} → 저널에 이미 있음: 실행하지 않고 저널의 것으로 보고"),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        } else if execs >= 1 {
+            o.borrow_mut().push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("Q1 같은 작업이 기기에서 두 번 실행을 시작했다"),
+            });
+        } else {
+            let mut nx = *s;
+            nx[1] = 3;
+            nx[4] = 1;
+            nx[5] = 1;
+            nx[6] = execs + 1;
+            nx[3] = next_rw;
+            o.borrow_mut().push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+    };
+
+    if (att == RP || att == CN) && dv == 1 {
+        o.borrow_mut().push(Step {
+            label: "검사".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("Q3 끝 상태인데 기기가 점유돼 있다"),
+        });
+    }
+    if res0 != 0 && res != res0 {
+        o.borrow_mut().push(Step {
+            label: "검사".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("Q2 기록된 결과가 처음 기록과 다르다"),
+        });
+    }
+
+    if link == 1 {
+        let mut t = *s;
+        t[9] = 0;
+        t[3] = 0;
+        env("net:연결 끊김(가던 응답은 유실)".to_string(), t);
+    } else {
+        let mut t = *s;
+        t[9] = 1;
+        env("net:연결 복구".to_string(), t);
+    }
+    if nd == 1 {
+        let mut t = *s;
+        t[10] = 0;
+        t[3] = 0;
+        t[1] = match h {
+            1 | 2 => 0,
+            3 => 5,
+            _ => h,
+        };
+        env("fault:노드 프로세스가 죽음(자식은 기기에 남을 수 있다)".to_string(), t);
+    } else {
+        let mut t = *s;
+        t[10] = 1;
+        env("노드 재시작".to_string(), t);
+    }
+    if rw != 0 {
+        let mut t = *s;
+        t[3] = 0;
+        env("net:응답 유실".to_string(), t);
+    }
+    if cq == 0 && (att == Q || att == LS || att == RN || att == UK) {
+        if att == Q {
+            let mut t = *s;
+            t[11] = 1;
+            t[0] = CN;
+            env("user:QA 취소(아무도 쥐지 않음) → 취소 완료".to_string(), t);
+        } else if c.cancel_optimistic {
+            let mut t = *s;
+            t[11] = 1;
+            t[0] = CN;
+            env("user:QA 취소 → [변이] 바로 '취소 완료'".to_string(), t);
+        } else {
+            let mut t = *s;
+            t[11] = 1;
+            env("user:QA 취소 → '취소 요청됨'".to_string(), t);
+        }
+    }
+    if up && res != 0 && h == 4 {
+        let other = if res != 1 { 1 } else { 2 };
+        if c.first_wins {
+            env("bug:노드가 다른 내용으로 다시 보고 → 409, 변화 없음".to_string(), *s);
+        } else {
+            let mut t = *s;
+            t[7] = other;
+            env("bug:노드가 다른 내용으로 다시 보고 → [변이] 덮어씀".to_string(), t);
+        }
+    }
+    if c.clock_jump {
+        if att == LS {
+            let mut t = *s;
+            t[0] = Q;
+            t[2] = if h == 1 || h == 2 || rw == 1 { 1 } else { hs };
+            env("clock:시계가 뛰어 임대가 일찍 만료(시작 전) → 대기".to_string(), t);
+        } else if att == RN {
+            let mut t = *s;
+            t[0] = UK;
+            env("clock:시계가 뛰어 임대가 일찍 만료(실행 중) → 미확인".to_string(), t);
+        }
+    }
+
+    let silent = link == 0 || nd == 0 || (h == 0 && rw == 0);
+    if c.lease_expiry && silent {
+        if att == LS {
+            let mut t = *s;
+            t[0] = Q;
+            t[2] = if h == 1 || h == 2 || rw == 1 { 1 } else { hs };
+            prog("S:heartbeat 없음, 임대 만료(시작 전) → 대기".to_string(), t);
+        } else if att == RN {
+            if c.requeue_running {
+                let mut t = *s;
+                t[0] = Q;
+                t[2] = if h != 0 { 1 } else { hs };
+                prog("S:[변이] 임대 만료(실행 중) → 대기".to_string(), t);
+            } else {
+                let mut t = *s;
+                t[0] = UK;
+                prog("S:heartbeat 없음, 임대 만료(실행 중) → 미확인".to_string(), t);
+            }
+        }
+    }
+    if att == Q && cq == 1 {
+        let mut t = *s;
+        t[0] = CN;
+        prog("S:취소 요청 + 아무도 쥐지 않음 → 취소 완료".to_string(), t);
+    }
+
+    if up && h == 0 && rw == 0 {
+        if att == Q && cq == 0 {
+            let mut t = *s;
+            t[0] = LS;
+            t[3] = 1;
+            t[2] = 0;
+            prog("N:claim → S 가 임대를 줌".to_string(), t);
+        } else if att == LS {
+            let mut t = *s;
+            t[3] = 1;
+            t[2] = 0;
+            prog("N:claim → S 가 같은 임대를 다시 줌".to_string(), t);
+        } else if att == RN && jn == 0 {
+            let mut t = *s;
+            t[3] = 2;
+            t[2] = 0;
+            prog(
+                "N:claim → S 가 '실행 중'인 임대를 알려 줌(ack 유실 뒤 재시작). 저널에 없음 → ack 로 취급"
+                    .to_string(),
+                t,
+            );
+        } else if att == UK && jn == 0 {
+            let mut t = *s;
+            t[0] = Q;
+            prog(
+                "N:claim → S 가 '미확인'인 임대를 알려 줌. 저널에 없음 → 반납, 대기로".to_string(),
+                t,
+            );
+        } else if (att == RN || att == UK) && jn == 1 {
+            let mut t = *s;
+            t[1] = if jres != 0 { 4 } else { 5 };
+            t[2] = 0;
+            prog(
+                "N:claim → S 가 쥐고 있던 임대를 알려 줌. 저널에 있음 → 저널의 것으로 보고 준비"
+                    .to_string(),
+                t,
+            );
+        }
+    }
+    if up && rw == 1 {
+        let mut t = *s;
+        t[1] = 1;
+        t[3] = 0;
+        prog("N:임대 수신".to_string(), t);
+    }
+    if nd == 1 && h == 1 && rw == 0 {
+        if !c.start_ack_first {
+            start("N:[변이] started 의 ack 없이 기기 실행 시작", false, rw);
+        } else if link == 1 {
+            if att == LS && hs == 0 && cq == 1 {
+                let mut t = *s;
+                t[0] = CN;
+                t[1] = 0;
+                prog("N:started → S 가 취소 요청을 보고 임대를 거둠 → 취소 완료".to_string(), t);
+            } else if att == LS && hs == 0 {
+                let mut t = *s;
+                t[0] = RN;
+                t[1] = 2;
+                t[3] = 2;
+                prog("N:started → S 가 '실행 중'으로 기록, ack 를 보냄".to_string(), t);
+            } else {
+                let mut t = *s;
+                t[1] = 0;
+                t[2] = 0;
+                prog("N:started → S 가 거절(낡은 임대) → 실행하지 않고 버림".to_string(), t);
+            }
+        }
+    }
+    if up && h == 2 && rw == 2 {
+        start("N:started 의 ack 수신 → 저널에 시작 표지, 기기 실행 시작", false, 0);
+    }
+    if up && h == 0 && rw == 2 {
+        start("N:재시작 뒤 ack 수신 → 저널에 시작 표지, 기기 실행 시작", false, 0);
+    }
+    if up && h == 2 && rw == 0 {
+        if att == RN && hs == 0 {
+            let mut t = *s;
+            t[3] = 2;
+            prog(
+                "N:ack 유실 → started 를 다시 보냄(같은 임대) → S 가 ack 를 다시 보냄".to_string(),
+                t,
+            );
+        } else if att == UK && hs == 0 && jn == 0 {
+            let mut t = *s;
+            t[0] = Q;
+            t[1] = 0;
+            prog("N:ack 유실 뒤 임대 만료 → 저널에 없음 → 반납, 대기로".to_string(), t);
+        } else {
+            let mut t = *s;
+            t[1] = 0;
+            t[2] = 0;
+            prog("N:started 재시도 → S 가 거절 → 버림".to_string(), t);
+        }
+    }
+    if nd == 1 && h == 3 {
+        if cq == 1 && link == 1 {
+            let mut t = *s;
+            t[1] = 0;
+            t[5] = 0;
+            if att == RN || att == UK {
+                t[0] = CN;
+            }
+            prog("N:실행 중 취소 확인 → 프로세스 종료·기기 반납 뒤 ack".to_string(), t);
+        }
+        for (r, name) in [(1, "PASS"), (2, "FAIL"), (3, "BLOCKED")] {
+            let mut t = *s;
+            t[1] = 4;
+            t[8] = r;
+            t[5] = 0;
+            prog(format!("N:실행 끝({name}), 저널에 결과, 기기 반납"), t);
+        }
+    }
+    if nd == 1 && h == 5 {
+        if c.rerun_on_restart {
+            start("N:[변이] 재시작 뒤 저널을 무시하고 자동 재실행", true, rw);
+        } else if c.reap_before_report {
+            let mut t = *s;
+            t[1] = 4;
+            t[8] = 3;
+            t[5] = 0;
+            prog(
+                "N:재시작, 시작 표지만 있음 → 남은 자식 종료·기기 반납 → BLOCKED(interrupted) 를 저널에"
+                    .to_string(),
+                t,
+            );
+        } else {
+            let mut t = *s;
+            t[1] = 4;
+            t[8] = 3;
+            prog(
+                "N:[변이] 재시작, 남은 자식을 확인하지 않고 BLOCKED(interrupted) 를 저널에"
+                    .to_string(),
+                t,
+            );
+        }
+    }
+    if up && h == 4 && rw == 0 {
+        let ok_state = att == RN || (c.late_report && att == UK);
+        if ok_state && hs == 0 && res == 0 {
+            let mut t = *s;
+            t[7] = jres;
+            t[12] = jres;
+            t[0] = RP;
+            t[3] = 3;
+            prog("N:증거를 올린 뒤 결과 보고 → S 가 기록, ack 를 보냄".to_string(), t);
+        } else if att == RP && res == jres {
+            let mut t = *s;
+            t[3] = 3;
+            prog("N:같은 결과를 다시 보고 → 200(변화 없음), ack 를 다시 보냄".to_string(), t);
+        } else {
+            let mut t = *s;
+            t[1] = 0;
+            t[2] = 0;
+            t[4] = if hs != 0 { 1 } else { 2 };
+            prog("N:결과 보고 → S 가 거절(취소됨, 낡은 임대) → 저널을 닫음".to_string(), t);
+        }
+    }
+    if up && h == 4 && rw == 3 {
+        let mut t = *s;
+        t[1] = 0;
+        t[3] = 0;
+        t[4] = 2;
+        prog("N:report 의 ack 수신 → 저널을 닫음".to_string(), t);
+    }
+    o.into_inner()
+}
+
+fn sinks13(s: &State13) -> Vec<&'static str> {
+    let [att, _, _, _, _, _, _, _, _, link, nd, _, _] = *s;
+    let mut bad = Vec::new();
+    if link == 1 && nd == 1 {
+        if att != RP && att != CN {
+            bad.push("Q4");
+        }
+    } else if att == LS || att == RN {
+        bad.push("Q5");
+    }
+    bad
+}
+
+fn check13(name: &str, cfg: &Cfg13, must: &[&str], never: &[&str], show: bool) -> bool {
+    let res = explore(
+        INIT13,
+        cfg,
+        show,
+        trans13,
+        sinks13,
+        None::<fn(&State13) -> &'static str>,
+        None::<fn(&State13) -> bool>,
+    );
+    let ok = report(name, &res, &F13, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must
+        .iter()
+        .copied()
+        .filter(|m| !got.contains(*m))
+        .collect();
+    let extra: Vec<&str> = never
+        .iter()
+        .copied()
+        .filter(|m| got.contains(*m))
+        .collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() { "나옴" } else { "!! 안 나옴" }
+        );
+    }
+    if !never.is_empty() {
+        println!(
+            "    나오면 안 되는 성질 {}: {}",
+            never.join(","),
+            if extra.is_empty() { "안 나옴" } else { "!! 나옴" }
+        );
+    }
+    ok && missing.is_empty() && extra.is_empty()
+}
+
+fn main() -> ExitCode {
+    let show = std::env::args().any(|a| a == "--trace");
+    let mut ok = true;
+    println!("== 모델 13: QA 임대와 결과(응답 유실, 노드 재시작, 취소, 재제출) ==");
+    ok &= check13("설계(모든 장치 켬)", &Cfg13::default(), &[], &[], false);
+    println!("-- 겹침 확인: 꺼도 반례가 없어야 한다");
+    ok &= check13(
+        "시계가 뛰어 임대가 일찍 만료돼도",
+        &Cfg13 {
+            clock_jump: true,
+            ..Cfg13::default()
+        },
+        &[],
+        &[],
+        false,
+    );
+    ok &= check13(
+        "노드 저널의 배타 예약 끔(서버가 실행 중 만료를 되돌리지 않으므로)",
+        &Cfg13 {
+            journal_exclusive: false,
+            ..Cfg13::default()
+        },
+        &[],
+        &[],
+        false,
+    );
+    println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
+    let muts: [(Cfg13, &str, &[&str], &[&str]); 9] = [
+        (
+            Cfg13 {
+                requeue_running: true,
+                ..Cfg13::default()
+            },
+            "qa_requeue_running 실행 중 만료를 대기로 되돌림",
+            &["Q3"],
+            &["Q1"],
+        ),
+        (
+            Cfg13 {
+                requeue_running: true,
+                journal_exclusive: false,
+                ..Cfg13::default()
+            },
+            "qa_requeue_no_journal 되돌림 + 저널 예약 없음",
+            &["Q1"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                rerun_on_restart: true,
+                ..Cfg13::default()
+            },
+            "qa_rerun_on_restart 재시작 뒤 저널을 무시하고 재실행",
+            &["Q1"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                start_ack_first: false,
+                ..Cfg13::default()
+            },
+            "qa_no_start_ack ack 없이 기기 실행 시작",
+            &["Q3"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                first_wins: false,
+                ..Cfg13::default()
+            },
+            "qa_overwrite 다른 내용의 재보고가 덮어씀",
+            &["Q2"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                cancel_optimistic: true,
+                ..Cfg13::default()
+            },
+            "qa_cancel_optimistic 누르자마자 '취소 완료'",
+            &["Q3"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                reap_before_report: false,
+                ..Cfg13::default()
+            },
+            "qa_no_reap 남은 자식을 확인하지 않고 보고",
+            &["Q3"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                late_report: false,
+                ..Cfg13::default()
+            },
+            "qa_no_late_report 미확인 뒤의 늦은 보고를 받지 않음",
+            &["Q4"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                lease_expiry: false,
+                ..Cfg13::default()
+            },
+            "qa_no_lease_expiry 임대에 기한 없음",
+            &["Q5"],
+            &[],
+        ),
+    ];
+    let mut n = 0;
+    for (cfg, name, must, never) in muts {
+        let good = check13(name, &cfg, must, never, show);
+        if good {
+            n += 1;
+        }
+        ok &= good;
+    }
+    println!("변이 검출: {n} / {}", muts.len());
+    println!("결과: {}", if ok { "기대대로" } else { "기대와 다른 항목 있음" });
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

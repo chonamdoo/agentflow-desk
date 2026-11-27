@@ -11,26 +11,25 @@ use desk_protocol::{
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
-    BotPatchRequest, BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest,
-    BotTemplatesResponse, ConnectionState, CreateBotRequest, CreateBotRoutineRequest,
-    CreateBotWorkflowRequest, CreateProviderAccountRequest, CreateQaRequestBody, DeskClient,
-    DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
-    ExternalConnectorKind, ExternalConnectorStatus, FactorySettings, GenUiBlock, HostMode,
-    HostResumeResponse,
-    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
+    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
+    CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    CreateProviderAccountRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
+    FactorySettings, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse,
+    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
     McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
     OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
     ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, PtyBinding,
-    PtyBindingStore, PtyClient,
-    PtyEvent, QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RuntimeResponse, SendExecuteRequest, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse,
-    UpdateProviderAccountRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
-    WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, classify_project_remove_op,
-    parse_af_abort_outcome,
+    PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RateLimitsResponse,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SendExecuteRequest,
+    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_op, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -218,6 +217,8 @@ pub enum BackendMsg {
         routines: Vec<BotRoutineSummary>,
         workflows: Vec<WorkflowDefinitionRecord>,
         workflow_runs: Vec<WorkflowRunRecord>,
+        provider_preference: Option<BotProviderPreference>,
+        provider_binding: Option<BotProviderBinding>,
     },
     OpenRoutineModal {
         bot_id: String,
@@ -1158,6 +1159,8 @@ impl BackendController {
             let req = StartSessionRequest {
                 project_id: submit.project_id,
                 provider: submit.provider,
+                model: submit.model,
+                effort: submit.effort,
                 account_id: submit.account_id,
                 purpose: None,
                 title: None,
@@ -1167,6 +1170,60 @@ impl BackendController {
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::SessionStarted(res)).await;
+        });
+    }
+
+    pub fn update_session_model(
+        &self,
+        session_id: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let req = UpdateSessionRequest {
+                model: Some(model),
+                effort: Some(effort),
+            };
+            if let Err(err) = client.update_session(&session_id, &req).await {
+                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                return;
+            }
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+        });
+    }
+
+    pub fn update_role_provider_defaults(
+        &self,
+        role_key: &'static str,
+        provider: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let patch = serde_json::json!({
+                "providers": {
+                    role_key: {
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                    }
+                }
+            });
+            if let Err(err) = client.patch_settings(&patch).await {
+                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                return;
+            }
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
         });
     }
 
@@ -1653,6 +1710,33 @@ impl BackendController {
                         Err(err) => Err(err.to_string()),
                     }
                 }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn patch_bot_model(
+        &self,
+        bot_id: String,
+        harness: Option<String>,
+        model: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let patch = BotPatchRequest {
+                agent_harness: Some(harness),
+                model: Some(model),
+                ..Default::default()
+            };
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -2781,16 +2865,16 @@ async fn fetch_and_emit_bot_scope(
     let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
-    let routines = if let Ok(detail) = detail_res {
+    let (routines, provider_preference, provider_binding) = if let Ok(detail) = detail_res {
         let _ = tx
             .send(BackendMsg::BotBrowserCapabilities {
                 bot_id: bot_id.to_string(),
                 capabilities: detail.capabilities,
             })
             .await;
-        detail.routines
+        (detail.routines, detail.provider_preference, detail.provider_binding)
     } else {
-        Vec::new()
+        (Vec::new(), None, None)
     };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
@@ -2809,6 +2893,8 @@ async fn fetch_and_emit_bot_scope(
             routines,
             workflows,
             workflow_runs,
+            provider_preference,
+            provider_binding,
         })
         .await;
     let _ = tx

@@ -128,11 +128,12 @@ export function createCompositeBotModelExecutor(
   }
   return {
     async execute(req: BotModelExecutionRequest): Promise<string> {
-      if (isHttpTextHarness(req.binding?.harness)) {
+      const effectiveHarness = req.preferredHarness ?? req.binding?.harness;
+      if (isHttpTextHarness(effectiveHarness)) {
         if (!opts.httpTextExecutor) {
           throw new BotModelExecutionError(
             "http_text_executor_unavailable",
-            `HTTP text executor is unavailable for harness '${req.binding?.harness ?? "unknown"}'`,
+            `HTTP text executor is unavailable for harness '${effectiveHarness ?? "unknown"}'`,
           );
         }
         return opts.httpTextExecutor.execute(req);
@@ -190,6 +191,8 @@ export interface BotModelExecutionRequest {
   readonly instructionsMd?: string;
   readonly allowedMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
+  readonly preferredHarness?: string | null;
+  readonly preferredModel?: string | null;
   readonly requiredCapabilities?: readonly string[];
   readonly projectId?: string;
   readonly timeoutMs?: number;
@@ -270,6 +273,8 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly history?: readonly BotChatHistoryMessage[];
   readonly allowedMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
+  readonly preferredHarness?: string | null;
+  readonly preferredModel?: string | null;
   readonly requiredCapabilities?: readonly string[];
   readonly bindingIdOverride?: string;
   readonly timeoutMs?: number;
@@ -390,23 +395,69 @@ function resolveUtilityModel(
   return fromDirect ?? options?.settings?.().utilityModel;
 }
 
+function readBotProviderPreferenceFromDb(
+  db: DatabaseSync,
+  botId: string,
+): { readonly harness: string | null; readonly model: string | null } | null {
+  if (!hasSqliteTable(db, "desk_flags")) return null;
+  const row = db.prepare("SELECT value FROM desk_flags WHERE key = ?").get(`bot_pref:${botId}`) as
+    | { readonly value?: string }
+    | undefined;
+  if (typeof row?.value !== "string") return null;
+  try {
+    const parsed = JSON.parse(row.value) as { harness?: unknown; model?: unknown };
+    return {
+      harness: typeof parsed.harness === "string" ? parsed.harness : null,
+      model: typeof parsed.model === "string" ? parsed.model : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function resolveLiveExecutionTarget(
   binding: BotModelBindingInfo | null,
   available: readonly string[],
   rawAvailable: readonly string[],
   disabled: ReadonlySet<string>,
   utility: BotModelUtilityConfig | undefined,
+  preferred?: {
+    readonly harness?: string | null;
+    readonly model?: string | null;
+    readonly enforceExpectedBinding?: boolean;
+  },
 ): { readonly providerId: string; readonly model?: string } {
+  const prefHarnessRaw = !preferred?.enforceExpectedBinding ? preferred?.harness?.trim() : undefined;
+  const prefHarness = prefHarnessRaw && prefHarnessRaw !== "auto" ? prefHarnessRaw : undefined;
+  const prefModel = !preferred?.enforceExpectedBinding ? preferred?.model?.trim() || undefined : undefined;
+
+  if (prefHarness) {
+    const mappedPref = resolveProviderIdForHarness(prefHarness) ?? prefHarness;
+    if (disabled.has(mappedPref)) {
+      throw new BotModelExecutionError(
+        "provider_disabled",
+        `Provider '${mappedPref}' is disabled in settings`,
+      );
+    }
+    if (available.includes(mappedPref)) {
+      const sameHarnessBindingModel =
+        binding && binding.harness.trim().toLowerCase() === prefHarness.toLowerCase()
+          ? binding.model?.trim() || undefined
+          : undefined;
+      return { providerId: mappedPref, model: prefModel ?? sameHarnessBindingModel };
+    }
+  }
+
   if (!binding) {
     const chosenRaw = utility?.provider?.trim();
     const chosen = chosenRaw && chosenRaw !== "auto" ? chosenRaw : undefined;
     if (chosen && available.includes(chosen)) {
       const utilityModel = utility?.model?.trim() || undefined;
-      return { providerId: chosen, model: utilityModel };
+      return { providerId: chosen, model: prefModel ?? utilityModel };
     }
     const firstEligible = available[0];
     if (firstEligible) {
-      return { providerId: firstEligible };
+      return { providerId: firstEligible, ...(prefModel ? { model: prefModel } : {}) };
     }
     if (rawAvailable.some((id) => disabled.has(id))) {
       throw new BotModelExecutionError(
@@ -434,7 +485,7 @@ function resolveLiveExecutionTarget(
       `Unsupported bot harness '${binding.harness}'`,
     );
   }
-  const explicitModel = binding.model?.trim() || undefined;
+  const explicitModel = prefModel ?? (binding.model?.trim() || undefined);
   if (mapped === "generic-acp") {
     for (const candidate of ACP_PROVIDER_CANDIDATES) {
       if (available.includes(candidate)) {
@@ -564,6 +615,14 @@ function validateExpectedBindingAndCapabilities(opts: {
   }
 }
 
+function withBotA2UiGuidance(systemPrompt: string): string {
+  const lower = systemPrompt.toLowerCase();
+  if (lower.includes("```a2ui") || lower.includes("```genui")) {
+    return systemPrompt;
+  }
+  return `${systemPrompt}\n\n[UI rule] Do not emit a2ui/genui blocks for plain prose or decoration. Only when the owner must select among options or provide structured input, include one \`\`\`a2ui fenced JSON block (choice_list or form).`;
+}
+
 export function createRunnerBotModelExecutor(
   runner: RunnerPort | undefined,
   options?: CreateRunnerBotModelExecutorOptions,
@@ -596,6 +655,11 @@ export function createRunnerBotModelExecutor(
         rawAvailable,
         disabled,
         resolveUtilityModel(options),
+        {
+          harness: req.preferredHarness,
+          model: req.preferredModel,
+          enforceExpectedBinding: Boolean(req.expectedBinding),
+        },
       );
       validateExpectedBindingAndCapabilities({
         target,
@@ -606,7 +670,7 @@ export function createRunnerBotModelExecutor(
         capabilitiesByProvider,
       });
       const timeoutMs = resolveBotOneShotTimeoutMs(req.timeoutMs);
-      const primaryModel = req.binding ? target.model : (target.model ?? undefined);
+      const primaryModel = target.model;
       const allowedMcpTools = req.allowedMcpTools !== undefined ? [...req.allowedMcpTools] : [];
       let streamedAnyDelta = false;
       let streamedLastProvider = target.providerId;
@@ -652,7 +716,7 @@ export function createRunnerBotModelExecutor(
           const raw = await awaitWithAbort(
             oneShot.oneShot(providerId, {
               prompt: composeTurnPrompt(req.prompt, req.ownerMessages),
-              system: req.instructionsMd ?? req.bot.role,
+              system: withBotA2UiGuidance(req.instructionsMd ?? req.bot.role),
               ...(req.history && req.history.length > 0 ? { messages: req.history } : {}),
               ...(req.stream ? { stream: true } : {}),
               ...(attemptModel ? { model: attemptModel } : {}),
@@ -4052,6 +4116,9 @@ export async function executeBotRunLive(
           );
         }
 
+        const botPref = !expectedBinding
+          ? readBotProviderPreferenceFromDb(db, bot.botId)
+          : null;
         const ownerInput = stepIdx === 0 ? collectPendingOwnerMessages(runtime, runId) : null;
         const rawOutput = await modelExecutor.execute({
           bot,
@@ -4066,6 +4133,8 @@ export async function executeBotRunLive(
           ...(instructionsMd !== undefined ? { instructionsMd } : {}),
           allowedMcpTools: effectiveAllowedMcpTools,
           ...(expectedBinding ? { expectedBinding } : {}),
+          ...(botPref?.harness ? { preferredHarness: botPref.harness } : {}),
+          ...(botPref?.model ? { preferredModel: botPref.model } : {}),
           ...(mergedRequiredCapabilities
             ? { requiredCapabilities: mergedRequiredCapabilities }
             : {}),

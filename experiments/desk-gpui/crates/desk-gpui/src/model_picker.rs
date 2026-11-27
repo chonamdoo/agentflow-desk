@@ -1,0 +1,702 @@
+use std::sync::Arc;
+
+use desk_protocol::ProviderInfo;
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemePalette, radius};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerModelOption {
+    pub id: String,
+    pub label: String,
+    pub resolved_id: Option<String>,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerProvider {
+    pub id: String,
+    pub display_name: String,
+    pub supports_effort: bool,
+    pub models: Vec<PickerModelOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider> {
+    providers
+        .iter()
+        .map(|provider| {
+            let supports_effort = provider
+                .capabilities
+                .get("reasoningEffort")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let models = provider
+                .models
+                .iter()
+                .filter_map(|raw| {
+                    let id = raw.get("id")?.as_str()?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = raw
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id)
+                        .to_string();
+                    let resolved_id = raw
+                        .get("resolvedId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let efforts = raw
+                        .get("efforts")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| e.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let default_effort = raw
+                        .get("defaultEffort")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let is_default = raw
+                        .get("isDefault")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some(PickerModelOption {
+                        id: id.to_string(),
+                        label,
+                        resolved_id,
+                        efforts,
+                        default_effort,
+                        is_default,
+                    })
+                })
+                .collect();
+            PickerProvider {
+                id: provider.id.clone(),
+                display_name: provider.display_name.clone(),
+                supports_effort,
+                models,
+            }
+        })
+        .collect()
+}
+
+pub fn effort_label_ko(effort: &str) -> &'static str {
+    match effort.trim() {
+        "minimal" => "최소",
+        "low" => "낮음",
+        "medium" => "중간",
+        "high" => "높음",
+        "xhigh" => "매우 높음",
+        "max" => "최대",
+        _ => "기본",
+    }
+}
+
+pub fn resolve_selected_model<'a>(
+    provider: &'a PickerProvider,
+    model_id: Option<&str>,
+) -> Option<&'a PickerModelOption> {
+    if let Some(target) = model_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(matched) = provider.models.iter().find(|opt| {
+            opt.id == target || opt.resolved_id.as_deref() == Some(target)
+        })
+    {
+        return Some(matched);
+    }
+    provider
+        .models
+        .iter()
+        .find(|opt| opt.is_default)
+        .or_else(|| provider.models.first())
+}
+
+pub fn clamp_effort_for_model(
+    provider: &PickerProvider,
+    model_id: Option<&str>,
+    requested: Option<&str>,
+) -> Option<String> {
+    if !provider.supports_effort {
+        return None;
+    }
+    let model = resolve_selected_model(provider, model_id)?;
+    if model.efforts.is_empty() {
+        return None;
+    }
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && model.efforts.iter().any(|e| e == req)
+    {
+        return Some(req.to_string());
+    }
+    if let Some(default_effort) = model.default_effort.as_deref()
+        && model.efforts.iter().any(|e| e == default_effort)
+    {
+        return Some(default_effort.to_string());
+    }
+    if model.efforts.iter().any(|e| e == "medium") {
+        return Some("medium".to_string());
+    }
+    model.efforts.first().cloned()
+}
+
+pub fn normalize_selection(
+    providers: &[PickerProvider],
+    selection: &ModelSelection,
+    show_effort: bool,
+) -> Option<ModelSelection> {
+    let provider = providers
+        .iter()
+        .find(|p| p.id == selection.provider)
+        .or_else(|| providers.first())?;
+    let model_opt = resolve_selected_model(provider, selection.model.as_deref());
+    let model = model_opt.map(|m| m.id.clone()).or_else(|| selection.model.clone());
+    let effort = if show_effort {
+        clamp_effort_for_model(provider, model.as_deref(), selection.effort.as_deref())
+    } else {
+        None
+    };
+    Some(ModelSelection {
+        provider: provider.id.clone(),
+        model,
+        effort,
+    })
+}
+
+pub fn format_picker_trigger_label(
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    show_effort: bool,
+) -> String {
+    let Some(sel) = selection else {
+        if let Some(first_provider) = providers.first() {
+            if let Some(default_model) = resolve_selected_model(first_provider, None) {
+                return if show_effort
+                    && let Some(effort) = clamp_effort_for_model(first_provider, Some(&default_model.id), None)
+                {
+                    format!("{} · {}", default_model.label, effort_label_ko(&effort))
+                } else {
+                    default_model.label.clone()
+                };
+            }
+            return first_provider.display_name.clone();
+        }
+        return "모델 선택".to_string();
+    };
+    let Some(provider) = providers.iter().find(|p| p.id == sel.provider) else {
+        let base = sel
+            .model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&sel.provider);
+        return if show_effort
+            && let Some(eff) = sel.effort.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            format!("{base} · {}", effort_label_ko(eff))
+        } else {
+            base.to_string()
+        };
+    };
+    let model_label = resolve_selected_model(provider, sel.model.as_deref())
+        .map(|m| m.label.as_str())
+        .or_else(|| sel.model.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&provider.display_name);
+    if show_effort
+        && let Some(effort) = clamp_effort_for_model(provider, sel.model.as_deref(), sel.effort.as_deref())
+    {
+        return format!("{model_label} · {}", effort_label_ko(&effort));
+    }
+    model_label.to_string()
+}
+
+pub fn render_model_picker_trigger(
+    id: impl Into<SharedString>,
+    label: String,
+    open: bool,
+    disabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    let id_shared: SharedString = id.into();
+    div()
+        .child(
+            div()
+                .id(id_shared)
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(radius::MD))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .bg(if open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .when(!disabled, |d| d.hover(|s| s.bg(rgb(palette.s3))))
+                .border_1()
+                .border_color(if open {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if disabled {
+                    rgb(palette.fg4)
+                } else if open {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .when(!disabled, |d| {
+                    d.cursor_pointer().on_click(move |ev, win, app| on_click(ev, win, app))
+                })
+                .child(
+                    div()
+                        .max_w(px(210.0))
+                        .truncate()
+                        .child(label),
+                )
+                .child(icon_svg(
+                    IconName::ChevronDown,
+                    12.0,
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
+                )),
+        )
+}
+
+pub type ModelTabSwitchHandler = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type ModelSelectHandler = Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_model_picker_popover(
+    id_prefix: &'static str,
+    providers: &[PickerProvider],
+    selection: Option<&ModelSelection>,
+    active_tab_provider: Option<&str>,
+    lock_provider_for_session: bool,
+    show_effort: bool,
+    palette: &'static ThemePalette,
+    on_switch_tab: ModelTabSwitchHandler,
+    on_select: ModelSelectHandler,
+) -> AnyElement {
+    let resolved_tab_id = if lock_provider_for_session {
+        selection
+            .map(|s| s.provider.as_str())
+            .or(active_tab_provider)
+            .or_else(|| providers.first().map(|p| p.id.as_str()))
+    } else {
+        active_tab_provider
+            .filter(|id| providers.iter().any(|p| p.id == *id))
+            .or_else(|| selection.map(|s| s.provider.as_str()))
+            .or_else(|| providers.first().map(|p| p.id.as_str()))
+    };
+
+    let active_provider = resolved_tab_id
+        .and_then(|id| providers.iter().find(|p| p.id == id))
+        .or_else(|| providers.first());
+
+    let selected_provider_id = selection.map(|s| s.provider.as_str());
+    let selected_model_id = selection.and_then(|s| s.model.as_deref());
+    let selected_effort = selection.and_then(|s| s.effort.as_deref());
+
+    let mut card = div()
+        .id((id_prefix, 0usize))
+        .occlude()
+        .w(px(300.0))
+        .max_w(px(340.0))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.surface_popover))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_2())
+        .p(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
+
+    if providers.len() > 1 {
+        let mut tabs = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+        for (ix, provider) in providers.iter().enumerate() {
+            let is_active = active_provider.is_some_and(|p| p.id == provider.id);
+            let is_locked_other = lock_provider_for_session && !is_active;
+            let pid = provider.id.clone();
+            let switch_cb = Arc::clone(&on_switch_tab);
+            tabs = tabs.child(
+                div()
+                    .id((id_prefix, 100 + ix))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(if is_active {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.surface_popover)
+                    })
+                    .when(!is_active && !is_locked_other, |d| {
+                        d.hover(|s| s.bg(rgb(palette.s2)))
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_locked_other {
+                        rgb(palette.fg4)
+                    } else if is_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .when(!is_locked_other, |d| {
+                        d.cursor_pointer().on_click(move |_, win, app| {
+                            switch_cb(pid.clone(), win, app);
+                        })
+                    })
+                    .child(provider.display_name.clone()),
+            );
+        }
+        card = card.child(tabs);
+    }
+
+    if lock_provider_for_session && providers.len() > 1 {
+        card = card.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(palette.fg3))
+                .child("진행 중인 대화는 현재 공급자 모델만 변경 가능"),
+        );
+    }
+
+    if let Some(provider) = active_provider {
+        if provider.models.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("사용 가능한 모델 정보가 없습니다."),
+            );
+        } else {
+            let active_model_in_tab = if selected_provider_id == Some(provider.id.as_str()) {
+                resolve_selected_model(provider, selected_model_id).map(|m| m.id.as_str())
+            } else {
+                None
+            };
+
+            let mut list = div()
+                .id((id_prefix, 1usize))
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+
+            for (ix, opt) in provider.models.iter().enumerate() {
+                let is_selected = active_model_in_tab == Some(opt.id.as_str());
+                let next_effort = if show_effort {
+                    clamp_effort_for_model(provider, Some(&opt.id), selected_effort)
+                } else {
+                    None
+                };
+                let next_sel = ModelSelection {
+                    provider: provider.id.clone(),
+                    model: Some(opt.id.clone()),
+                    effort: next_effort,
+                };
+                let select_cb = Arc::clone(&on_select);
+                list = list.child(
+                    div()
+                        .id((id_prefix, 200 + ix))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .bg(if is_selected {
+                            palette.tint_bg(palette.ember)
+                        } else {
+                            rgb(palette.surface_popover)
+                        })
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(palette.tint_bg(palette.ember))
+                            } else {
+                                s.bg(rgb(palette.s2))
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(move |_, win, app| {
+                            select_cb(next_sel.clone(), win, app);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(if is_selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_selected {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg2)
+                                        })
+                                        .truncate()
+                                        .child(opt.label.clone()),
+                                )
+                                .when(opt.is_default, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(radius::XS))
+                                            .bg(rgb(palette.s2))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(palette.fg3))
+                                            .child("기본"),
+                                    )
+                                }),
+                        )
+                        .when(is_selected, |d| {
+                            d.child(icon_svg(
+                                IconName::Check,
+                                13.0,
+                                Hsla::from(rgb(palette.ember)),
+                            ))
+                        }),
+                );
+            }
+            card = card.child(list);
+
+            if show_effort
+                && provider.supports_effort
+                && let Some(model_for_effort) = resolve_selected_model(
+                    provider,
+                    if selected_provider_id == Some(provider.id.as_str()) {
+                        selected_model_id
+                    } else {
+                        None
+                    },
+                )
+                && !model_for_effort.efforts.is_empty()
+            {
+                let current_effort = clamp_effort_for_model(
+                    provider,
+                    Some(&model_for_effort.id),
+                    if selected_provider_id == Some(provider.id.as_str()) {
+                        selected_effort
+                    } else {
+                        None
+                    },
+                );
+                let mut effort_row = div()
+                    .w_full()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .child("추론 강도"),
+                    );
+                let mut pills = div().w_full().flex().flex_wrap().gap(px(4.0));
+                for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
+                    let is_active = current_effort.as_deref() == Some(effort.as_str());
+                    let next_sel = ModelSelection {
+                        provider: provider.id.clone(),
+                        model: Some(model_for_effort.id.clone()),
+                        effort: Some(effort.clone()),
+                    };
+                    let select_cb = Arc::clone(&on_select);
+                    pills = pills.child(
+                        div()
+                            .id((id_prefix, 400 + ix))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(radius::SM))
+                            .bg(if is_active {
+                                palette.tint_bg(palette.ember)
+                            } else {
+                                rgb(palette.s2)
+                            })
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(if is_active {
+                                palette.tint_border(palette.ember)
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                rgb(palette.ember)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .cursor_pointer()
+                            .on_click(move |_, win, app| {
+                                select_cb(next_sel.clone(), win, app);
+                            })
+                            .child(effort_label_ko(effort)),
+                    );
+                }
+                effort_row = effort_row.child(pills);
+                card = card.child(effort_row);
+            }
+        }
+    }
+
+    card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_providers() -> Vec<ProviderInfo> {
+        vec![
+            ProviderInfo {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                capabilities: json!({ "reasoningEffort": true }),
+                models: vec![
+                    json!({
+                        "id": "opus",
+                        "label": "Claude Opus 5.5",
+                        "resolvedId": "claude-opus-5-5",
+                        "efforts": ["low", "medium", "high", "max"],
+                        "defaultEffort": "medium",
+                        "isDefault": true
+                    }),
+                    json!({
+                        "id": "sonnet",
+                        "label": "Claude Sonnet",
+                        "efforts": ["low", "medium", "high"],
+                        "defaultEffort": "medium"
+                    }),
+                ],
+            },
+            ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: json!({ "reasoningEffort": true }),
+                models: vec![json!({
+                    "id": "gpt-6.2-sol",
+                    "label": "GPT-6.2 Sol",
+                    "efforts": ["low", "medium", "high", "xhigh"],
+                    "defaultEffort": "high",
+                    "isDefault": true
+                })],
+            },
+        ]
+    }
+
+    #[test]
+    fn parses_providers_and_clamps_effort_safely() {
+        let providers = parse_picker_providers(&sample_providers());
+        assert_eq!(providers.len(), 2);
+        assert!(providers[0].supports_effort);
+        assert_eq!(providers[0].models.len(), 2);
+
+        assert_eq!(
+            clamp_effort_for_model(&providers[0], Some("opus"), Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            clamp_effort_for_model(&providers[0], Some("sonnet"), Some("max")),
+            Some("medium".to_string())
+        );
+        assert_eq!(
+            clamp_effort_for_model(&providers[1], Some("gpt-6.2-sol"), None),
+            Some("high".to_string())
+        );
+    }
+
+    #[test]
+    fn formats_trigger_label_with_and_without_effort() {
+        let providers = parse_picker_providers(&sample_providers());
+        let sel = ModelSelection {
+            provider: "claude".to_string(),
+            model: Some("claude-opus-5-5".to_string()),
+            effort: Some("medium".to_string()),
+        };
+        assert_eq!(
+            format_picker_trigger_label(&providers, Some(&sel), true),
+            "Claude Opus 5.5 · 중간"
+        );
+        assert_eq!(
+            format_picker_trigger_label(&providers, Some(&sel), false),
+            "Claude Opus 5.5"
+        );
+        let fallback = ModelSelection {
+            provider: "unknown".to_string(),
+            model: Some("custom-model".to_string()),
+            effort: Some("high".to_string()),
+        };
+        assert_eq!(
+            format_picker_trigger_label(&providers, Some(&fallback), true),
+            "custom-model · 높음"
+        );
+    }
+}

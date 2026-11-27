@@ -53,12 +53,40 @@ pub enum MessageAttachment {
 pub struct StartSessionRequest {
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub account_id: Option<String>,
     pub purpose: Option<String>,
     pub title: Option<String>,
     pub text: Option<String>,
     pub attachments: Vec<MessageAttachment>,
     pub create_worktree: Option<bool>,
+}
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Request payload for `PATCH /api/sessions/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub effort: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +108,10 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     purpose: Option<&'a str>,
@@ -99,6 +131,16 @@ impl Serialize for StartSessionRequest {
             .filter(|s| !s.is_empty());
         let provider = self
             .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort = self
+            .effort
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -137,6 +179,8 @@ impl Serialize for StartSessionRequest {
         let wire = StartSessionWire {
             project_id,
             provider,
+            model,
+            effort,
             account_id,
             purpose,
             title,

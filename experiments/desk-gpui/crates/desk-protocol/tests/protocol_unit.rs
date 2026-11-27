@@ -614,6 +614,8 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
     let req = StartSessionRequest {
         project_id: None,
         provider: Some("fake".to_string()),
+        model: None,
+        effort: None,
         account_id: None,
         purpose: Some("Check inbox".to_string()),
         title: Some("P3 Session".to_string()),

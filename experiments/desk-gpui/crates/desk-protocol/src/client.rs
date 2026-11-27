@@ -21,11 +21,12 @@ use crate::mcp_marketplace::{
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, StartSessionOutcome,
-    StartSessionRequest,
+    StartSessionRequest, UpdateSessionRequest,
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
-    DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Snapshot,
+    DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
+    Snapshot,
 };
 
 #[derive(Serialize)]
@@ -473,6 +474,31 @@ impl DeskClient {
             status: status.as_u16(),
             message: String::from_utf8_lossy(&bytes).into_owned(),
         })
+    }
+
+    /// Calls `PATCH /api/sessions/:id` to update session model or reasoning effort.
+    pub async fn update_session(
+        &self,
+        session_id: &str,
+        req: &UpdateSessionRequest,
+    ) -> Result<Session, DeskError> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/sessions")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_sid);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     /// Calls `POST /api/sessions/:id/stop` to stop a running session.
@@ -1168,6 +1194,113 @@ mod tests {
                 .as_deref(),
             Some("sess-pm-4")
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_session_and_update_session_send_model_and_effort() {
+        use crate::{StartSessionOutcome, StartSessionRequest, UpdateSessionRequest};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut buf1 = vec![0u8; 4096];
+            let n1 = stream1.read(&mut buf1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf1[..n1]).into_owned();
+            assert!(
+                req1.starts_with("POST /api/sessions HTTP/1.1"),
+                "unexpected start_session request: {req1}"
+            );
+            let body1: serde_json::Value =
+                serde_json::from_str(req1.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+            assert_eq!(body1["provider"], "claude");
+            assert_eq!(body1["model"], "opus");
+            assert_eq!(body1["effort"], "medium");
+            let resp1 = json!({
+                "status": "started",
+                "sessionId": "sess-model-1"
+            })
+            .to_string();
+            let http1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp1.len(),
+                resp1
+            );
+            stream1.write_all(http1.as_bytes()).await.unwrap();
+
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let mut buf2 = vec![0u8; 4096];
+            let n2 = stream2.read(&mut buf2).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf2[..n2]).into_owned();
+            assert!(
+                req2.starts_with("PATCH /api/sessions/sess-model-1 HTTP/1.1"),
+                "unexpected update_session request: {req2}"
+            );
+            let body2: serde_json::Value =
+                serde_json::from_str(req2.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+            assert_eq!(body2, json!({ "model": "opus", "effort": "high" }));
+            let resp2 = json!({
+                "id": "sess-model-1",
+                "role": "orchestrator",
+                "provider": "claude",
+                "model": "opus",
+                "effort": "high",
+                "status": "idle",
+                "createdAt": "2026-11-27T00:00:00Z",
+                "updatedAt": "2026-11-27T00:00:01Z"
+            })
+            .to_string();
+            let http2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp2.len(),
+                resp2
+            );
+            stream2.write_all(http2.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let started = client
+            .start_session(&StartSessionRequest {
+                project_id: None,
+                provider: Some("claude".to_string()),
+                model: Some("opus".to_string()),
+                effort: Some("medium".to_string()),
+                account_id: None,
+                purpose: None,
+                title: None,
+                text: Some("hello".to_string()),
+                attachments: Vec::new(),
+                create_worktree: Some(false),
+            })
+            .await
+            .unwrap();
+        match started {
+            StartSessionOutcome::Started { session_id, .. } => {
+                assert_eq!(session_id, "sess-model-1");
+            }
+            other => panic!("expected Started, got {other:?}"),
+        }
+
+        let updated = client
+            .update_session(
+                "sess-model-1",
+                &UpdateSessionRequest {
+                    model: Some(Some("opus".to_string())),
+                    effort: Some(Some("high".to_string())),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.provider, "claude");
+        assert_eq!(updated.model.as_deref(), Some("opus"));
+        assert_eq!(updated.effort.as_deref(), Some("high"));
 
         server.await.unwrap();
     }

@@ -28,6 +28,8 @@ pub struct ProjectOption {
 pub struct NewSessionSubmit {
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub account_id: Option<String>,
     pub create_worktree: bool,
     pub text: String,
@@ -169,6 +171,8 @@ impl NewSessionState {
         Some(NewSessionSubmit {
             project_id: self.selected_project().map(|p| p.id.clone()),
             provider: self.selected_provider_id.clone(),
+            model: None,
+            effort: None,
             account_id: self.selected_account_id.clone(),
             create_worktree: self.create_worktree,
             text,

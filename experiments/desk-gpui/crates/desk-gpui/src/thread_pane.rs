@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiBlock, MessageAttachment,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -23,8 +24,16 @@ use crate::composer::{
     estimate_wrapped_rows, paint_wrapped_selection, remove_composer_attachment,
     render_attach_button, render_attachment_chips,
 };
+use crate::genui_view::{
+    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiRenderContext,
+    GenUiToggleHandler, render_genui_block,
+};
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
+use crate::model_picker::{
+    ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
+    render_model_picker_popover, render_model_picker_trigger,
+};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
     context_menu_container, context_menu_divider, context_menu_header, context_menu_item,
@@ -282,6 +291,24 @@ pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str)
     }
 }
 
+enum A2UiThreadAction {
+    SelectChoice {
+        block_id: String,
+        label: String,
+    },
+    SubmitForm {
+        block_id: String,
+        summary: String,
+    },
+    Toggle {
+        block_id: String,
+        toggle_id: String,
+        enabled: bool,
+    },
+}
+
+type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -326,6 +353,12 @@ pub struct ThreadPane {
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
+    on_change_model: Option<ModelChangeHandler>,
+    picker_providers: Vec<PickerProvider>,
+    model_selection: Option<ModelSelection>,
+    model_picker_open: bool,
+    model_picker_tab_provider: Option<String>,
+    lock_provider_for_session: bool,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
@@ -334,6 +367,10 @@ pub struct ThreadPane {
     working_last_prompt: Option<String>,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
+    submitted_a2ui_labels: HashMap<String, String>,
+    a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
+    a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
+    _a2ui_action_task: gpui::Task<()>,
 }
 
 impl ThreadPane {
@@ -343,6 +380,19 @@ impl ThreadPane {
         on_interrupt: InterruptHandler,
         on_stop_session: StopSessionHandler,
     ) -> Self {
+        let (a2ui_action_tx, a2ui_action_rx) = async_channel::unbounded::<A2UiThreadAction>();
+        let a2ui_action_task = cx.spawn(async move |this, cx| {
+            while let Ok(action) = a2ui_action_rx.recv().await {
+                if this
+                    .update(cx, |pane, cx| {
+                        pane.handle_a2ui_action(action, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -387,6 +437,12 @@ impl ThreadPane {
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
+            on_change_model: None,
+            picker_providers: Vec::new(),
+            model_selection: None,
+            model_picker_open: false,
+            model_picker_tab_provider: None,
+            lock_provider_for_session: false,
             working_started_at: None,
             working_last_activity_at: None,
             working_final_elapsed_ms: None,
@@ -395,6 +451,10 @@ impl ThreadPane {
             working_last_prompt: None,
             working_tick_gen: 0,
             working_tick_task: None,
+            submitted_a2ui_labels: HashMap::new(),
+            a2ui_toggle_overrides: HashMap::new(),
+            a2ui_action_tx,
+            _a2ui_action_task: a2ui_action_task,
         }
     }
 
@@ -404,6 +464,75 @@ impl ThreadPane {
 
     pub fn set_on_send_with_attachments(&mut self, handler: SendMessageWithAttachmentsHandler) {
         self.on_send_with_attachments = Some(handler);
+    }
+
+    pub fn set_on_change_model(&mut self, handler: ModelChangeHandler) {
+        self.on_change_model = Some(handler);
+    }
+
+    pub fn set_model_picker_state(
+        &mut self,
+        providers: Vec<PickerProvider>,
+        selection: Option<ModelSelection>,
+        lock_provider_for_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = selection.and_then(|sel| {
+            normalize_selection(&providers, &sel, true).or(Some(sel))
+        });
+        let unchanged = self.picker_providers == providers
+            && self.model_selection == normalized
+            && self.lock_provider_for_session == lock_provider_for_session;
+        if unchanged {
+            return;
+        }
+        self.picker_providers = providers;
+        self.model_selection = normalized;
+        self.lock_provider_for_session = lock_provider_for_session;
+        if let Some(sel) = &self.model_selection {
+            self.model_picker_tab_provider = Some(sel.provider.clone());
+        }
+        cx.notify();
+    }
+
+    fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+        } else {
+            self.model_picker_open = true;
+            if let Some(sel) = &self.model_selection {
+                self.model_picker_tab_provider = Some(sel.provider.clone());
+            } else if let Some(first) = self.picker_providers.first() {
+                self.model_picker_tab_provider = Some(first.id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_model_picker(&mut self, cx: &mut Context<Self>) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+            cx.notify();
+        }
+    }
+
+    fn switch_model_picker_tab(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        if self.lock_provider_for_session {
+            return;
+        }
+        self.model_picker_tab_provider = Some(provider_id);
+        cx.notify();
+    }
+
+    fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
+        let normalized = normalize_selection(&self.picker_providers, &next, true).unwrap_or(next);
+        self.model_selection = Some(normalized.clone());
+        self.model_picker_tab_provider = Some(normalized.provider.clone());
+        self.model_picker_open = false;
+        if let Some(cb) = &self.on_change_model {
+            cb(self.session_id.clone(), normalized);
+        }
+        cx.notify();
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -531,7 +660,64 @@ impl ThreadPane {
         self.pending_attachments.clear();
         self.last_submitted_draft = None;
         self.composer_scroll_y = px(0.0);
+        self.submitted_a2ui_labels.clear();
+        self.a2ui_toggle_overrides.clear();
         self.reset_working_tracking();
+    }
+
+    fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.sending || !self.can_send() || text.trim().is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.sending = true;
+        self.error_message = None;
+        self.working_started_at = Some(now);
+        self.working_last_activity_at = Some(now);
+        self.working_final_elapsed_ms = None;
+        self.working_stopped_by_user = false;
+        self.working_details_expanded = false;
+        self.working_last_prompt = Some(text.clone());
+        self.sync_working_timer(cx);
+        self.force_scroll_to_bottom = true;
+        self.snap_to_bottom();
+        if let Some(handler) = &self.on_send_with_attachments {
+            handler(text, Vec::new());
+        } else {
+            (self.on_send)(text);
+        }
+        cx.notify();
+    }
+
+    fn handle_a2ui_action(&mut self, action: A2UiThreadAction, cx: &mut Context<Self>) {
+        match action {
+            A2UiThreadAction::SelectChoice { block_id, label } => {
+                if self.sending || !self.can_send() {
+                    return;
+                }
+                self.submitted_a2ui_labels.insert(block_id, label.clone());
+                self.submit_a2ui_reply(label, cx);
+            }
+            A2UiThreadAction::SubmitForm { block_id, summary } => {
+                if self.sending || !self.can_send() {
+                    return;
+                }
+                self.submitted_a2ui_labels
+                    .insert(block_id, summary.clone());
+                self.submit_a2ui_reply(summary, cx);
+            }
+            A2UiThreadAction::Toggle {
+                block_id,
+                toggle_id,
+                enabled,
+            } => {
+                self.a2ui_toggle_overrides
+                    .entry(block_id)
+                    .or_default()
+                    .insert(toggle_id, enabled);
+                cx.notify();
+            }
+        }
     }
 
     fn reset_working_tracking(&mut self) {
@@ -704,6 +890,8 @@ impl ThreadPane {
             self.pending_attachments.clear();
             self.last_submitted_draft = None;
             self.composer_scroll_y = px(0.0);
+            self.submitted_a2ui_labels.clear();
+            self.a2ui_toggle_overrides.clear();
             self.reset_working_tracking();
         }
         self.loading = true;
@@ -1127,6 +1315,11 @@ impl ThreadPane {
         match ks.key.as_str() {
             "escape" => {
                 if self.composer.is_composing() {
+                    return;
+                }
+                if self.model_picker_open {
+                    self.close_model_picker(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if self.context_menu.take().is_some() {
@@ -1948,7 +2141,19 @@ impl Render for ThreadPane {
             let pane_entity = cx.entity().clone();
             div().flex_1().w_full().min_h_0().child(
                 list(self.list_state.clone(), move |visible_ix, _window, cx| {
-                    let (orig_ix, item_opt, is_selected, mode, selection, focus_handle, copied) = {
+                    let (
+                        orig_ix,
+                        item_opt,
+                        is_selected,
+                        mode,
+                        selection,
+                        focus_handle,
+                        copied,
+                        submitted_a2ui_labels,
+                        a2ui_toggle_overrides,
+                        a2ui_tx,
+                        can_submit_a2ui,
+                    ) = {
                         let pane = pane_entity.read(cx);
                         let pair = pane.visible_item_at(visible_ix);
                         let orig_ix = pair.map(|(ix, _)| ix).unwrap_or(visible_ix);
@@ -1967,6 +2172,10 @@ impl Render for ThreadPane {
                             pane.text_selection.clone(),
                             pane.focus_handle.clone(),
                             copied,
+                            pane.submitted_a2ui_labels.clone(),
+                            pane.a2ui_toggle_overrides.clone(),
+                            pane.a2ui_action_tx.clone(),
+                            !pane.sending && pane.can_send(),
                         )
                     };
                     let Some(item) = item_opt else {
@@ -1982,6 +2191,10 @@ impl Render for ThreadPane {
                         selection,
                         focus_handle,
                         pane_entity.clone(),
+                        &submitted_a2ui_labels,
+                        &a2ui_toggle_overrides,
+                        a2ui_tx,
+                        can_submit_a2ui,
                     )
                 })
                 .size_full()
@@ -2252,40 +2465,110 @@ impl Render for ThreadPane {
                                     .child("/ 스킬"),
                             ),
                     )
-                    .child(if self.can_stop_composer_turn() {
-                        render_composer_stop_button(
-                            "thread-send-btn",
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.stop_active_working_turn(cx);
-                            }),
-                        )
-                    } else {
+                    .child(
                         div()
-                            .id("thread-send-btn")
-                            .size(px(32.0))
-                            .rounded(px(radius::MD))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .bg(send_bg)
-                            .hover(|s| s.shadow(palette.lift_2()))
-                            .active(|s| s.shadow(palette.lift_1()))
-                            .shadow(palette.lift_1())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_send(cx);
-                            }))
-                            .child(icon_svg(
-                                if self.sending {
-                                    IconName::ArrowUp
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                15.0,
-                                Hsla::from(send_fg),
-                            ))
-                    }),
+                            .gap(px(8.0))
+                            .when(!self.picker_providers.is_empty() || self.model_selection.is_some(), |d| {
+                                let label = format_picker_trigger_label(
+                                    &self.picker_providers,
+                                    self.model_selection.as_ref(),
+                                    true,
+                                );
+                                let pane_for_picker = cx.entity().clone();
+                                let pane_for_close = cx.entity().clone();
+                                let pane_for_tab = cx.entity().clone();
+                                let pane_for_sel = cx.entity().clone();
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .when(self.model_picker_open, |wrap| {
+                                            wrap.on_mouse_down_out(move |_, _, app| {
+                                                pane_for_close.update(app, |this, cx| {
+                                                    this.close_model_picker(cx);
+                                                });
+                                            })
+                                        })
+                                        .child(render_model_picker_trigger(
+                                            "thread-model-picker-btn",
+                                            label,
+                                            self.model_picker_open,
+                                            false,
+                                            palette,
+                                            move |_, _, cx| {
+                                                pane_for_picker.update(cx, |this, cx| {
+                                                    this.toggle_model_picker(cx);
+                                                });
+                                            },
+                                        ))
+                                        .when(
+                                            self.model_picker_open && !self.picker_providers.is_empty(),
+                                            |wrap| {
+                                                wrap.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom(px(36.0))
+                                                        .right_0()
+                                                        .child(render_model_picker_popover(
+                                                            "thread-model-popover",
+                                                            &self.picker_providers,
+                                                            self.model_selection.as_ref(),
+                                                            self.model_picker_tab_provider.as_deref(),
+                                                            self.lock_provider_for_session,
+                                                            true,
+                                                            palette,
+                                                            Arc::new(move |pid, _, app| {
+                                                                pane_for_tab.update(app, |this, cx| {
+                                                                    this.switch_model_picker_tab(pid, cx);
+                                                                });
+                                                            }),
+                                                            Arc::new(move |sel, _, app| {
+                                                                pane_for_sel.update(app, |this, cx| {
+                                                                    this.select_model_option(sel, cx);
+                                                                });
+                                                            }),
+                                                        )),
+                                                )
+                                            },
+                                        ),
+                                )
+                            })
+                            .child(if self.can_stop_composer_turn() {
+                                render_composer_stop_button(
+                                    "thread-send-btn",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.stop_active_working_turn(cx);
+                                    }),
+                                )
+                            } else {
+                                div()
+                                    .id("thread-send-btn")
+                                    .size(px(32.0))
+                                    .rounded(px(radius::MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(send_bg)
+                                    .hover(|s| s.shadow(palette.lift_2()))
+                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .shadow(palette.lift_1())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_send(cx);
+                                    }))
+                                    .child(icon_svg(
+                                        if self.sending {
+                                            IconName::ArrowUp
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        15.0,
+                                        Hsla::from(send_fg),
+                                    ))
+                            }),
+                    ),
             );
 
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
@@ -2659,15 +2942,29 @@ fn render_thread_item(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
+    submitted_a2ui_labels: &HashMap<String, String>,
+    a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
+    a2ui_tx: async_channel::Sender<A2UiThreadAction>,
+    can_submit_a2ui: bool,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
         ThreadRoleKind::User => {
             render_user_message(ix, item, copied, palette, selection, focus_handle, pane)
         }
-        ThreadRoleKind::Assistant => {
-            render_assistant_message(ix, item, copied, palette, selection, focus_handle, pane)
-        }
+        ThreadRoleKind::Assistant => render_assistant_message(
+            ix,
+            item,
+            copied,
+            palette,
+            selection,
+            focus_handle,
+            pane,
+            submitted_a2ui_labels,
+            a2ui_toggle_overrides,
+            a2ui_tx,
+            can_submit_a2ui,
+        ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => {
             render_tool_row(ix, item, is_selected, palette, selection, focus_handle, pane)
@@ -2839,6 +3136,88 @@ fn render_user_message(
     .into_any_element()
 }
 
+pub(crate) fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let content = match &parsed {
+        serde_json::Value::Object(map) => {
+            let has_kind = map
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_component_type = map
+                .get("componentType")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_a2ui = map.contains_key("a2ui")
+                || map
+                    .get("components")
+                    .is_some_and(serde_json::Value::is_array)
+                || map
+                    .get("messages")
+                    .is_some_and(serde_json::Value::is_array);
+            if !has_kind && !has_component_type && !has_a2ui {
+                return None;
+            }
+            parsed
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            serde_json::json!({ "a2ui": parsed })
+        }
+        _ => return None,
+    };
+
+    let mut wire = serde_json::Map::new();
+    wire.insert(
+        "blockId".to_string(),
+        serde_json::Value::String(block_id.to_string()),
+    );
+    wire.insert(
+        "botId".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    wire.insert(
+        "status".to_string(),
+        serde_json::Value::String("open".to_string()),
+    );
+    wire.insert("content".to_string(), content);
+    serde_json::from_value::<GenUiBlock>(serde_json::Value::Object(wire)).ok()
+}
+
+fn format_inline_a2ui_form_reply(
+    block: &GenUiBlock,
+    values: &HashMap<String, String>,
+) -> String {
+    let mut parts = Vec::new();
+    for field in block.fields() {
+        if let Some(val) = values.get(&field.id).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            let label = if field.label.trim().is_empty() {
+                field.id.as_str()
+            } else {
+                field.label.trim()
+            };
+            parts.push(format!("{label}: {val}"));
+        }
+    }
+    if parts.is_empty() {
+        let mut keys: Vec<&String> = values.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(val) = values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                parts.push(format!("{key}: {val}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "제출 완료".to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_message(
     ix: usize,
@@ -2848,7 +3227,12 @@ fn render_assistant_message(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
+    submitted_a2ui_labels: &HashMap<String, String>,
+    a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
+    a2ui_tx: async_channel::Sender<A2UiThreadAction>,
+    can_submit_a2ui: bool,
 ) -> AnyElement {
+    let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks = parse_message_blocks(&item.body);
     let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
 
@@ -2880,6 +3264,109 @@ fn render_assistant_message(
                 lang,
                 content: code,
             } => {
+                if lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
+                {
+                    let block_id = format!("{}:a2ui:{}", item.id, b_ix);
+                    if let Some(label) = submitted_a2ui_labels.get(&block_id) {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.done))
+                                        .child("✓"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg2))
+                                        .child(format!("선택 완료 · {label}")),
+                                ),
+                        );
+                        continue;
+                    }
+                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
+                        let callbacks = if can_submit_a2ui {
+                            let choice_tx = a2ui_tx.clone();
+                            let block_for_choice = a2ui_block.clone();
+                            let on_select_choice: GenUiChoiceHandler =
+                                Arc::new(move |bid: String, option_id: String| {
+                                    let label = block_for_choice
+                                        .options()
+                                        .into_iter()
+                                        .find(|opt| opt.id == option_id)
+                                        .map(|opt| opt.title.trim().to_string())
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or(option_id);
+                                    let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
+                                        block_id: bid,
+                                        label,
+                                    });
+                                });
+                            let form_tx = a2ui_tx.clone();
+                            let block_for_form = a2ui_block.clone();
+                            let on_submit_form: GenUiFormSubmitHandler = Arc::new(
+                                move |bid: String, values: HashMap<String, String>| {
+                                    let summary =
+                                        format_inline_a2ui_form_reply(&block_for_form, &values);
+                                    let _ = form_tx.try_send(A2UiThreadAction::SubmitForm {
+                                        block_id: bid,
+                                        summary,
+                                    });
+                                },
+                            );
+                            let toggle_tx = a2ui_tx.clone();
+                            let on_toggle: GenUiToggleHandler =
+                                Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
+                                    let _ = toggle_tx.try_send(A2UiThreadAction::Toggle {
+                                        block_id: bid,
+                                        toggle_id,
+                                        enabled,
+                                    });
+                                });
+                            GenUiCallbacks {
+                                on_submit_form: Some(on_submit_form),
+                                on_select_choice: Some(on_select_choice),
+                                on_toggle: Some(on_toggle),
+                            }
+                        } else {
+                            GenUiCallbacks::default()
+                        };
+                        let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                        ctx.toggle_overrides = a2ui_toggle_overrides.get(&block_id);
+                        content = content.child(render_genui_block(&a2ui_block, &ctx));
+                        continue;
+                    }
+                    if is_streaming_item {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
+                }
+
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
@@ -3643,7 +4130,7 @@ pub(crate) fn build_thread_working_card_data(
     let mut commands = Vec::new();
     let mut files = Vec::new();
     let mut turn_error: Option<String> = None;
-    let mut streaming_prose: Option<String> = None;
+    let mut has_streaming_reply = false;
 
     for item in turn_items {
         match item.role_kind {
@@ -3691,9 +4178,8 @@ pub(crate) fn build_thread_working_card_data(
                 );
             }
             ThreadRoleKind::Assistant => {
-                let trimmed = item.body.trim();
-                if !trimmed.is_empty() && is_active {
-                    streaming_prose = Some(compact_single_line(trimmed, 220));
+                if !item.body.trim().is_empty() && is_active {
+                    has_streaming_reply = true;
                 }
             }
             ThreadRoleKind::TurnHeader
@@ -3706,19 +4192,20 @@ pub(crate) fn build_thread_working_card_data(
     let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
     let is_failed = !is_active && (is_failed_status || turn_error.is_some());
     let is_stopped = !is_active && !is_failed && is_stopped_status;
+    let has_real_work = !commands.is_empty() || !files.is_empty();
+
+    if (is_active && has_streaming_reply && !has_real_work && !is_late)
+        || (!is_active && !is_failed && !is_stopped && !has_real_work)
+    {
+        return None;
+    }
 
     if is_active {
         if let Some(last) = steps.last_mut()
-            && streaming_prose.is_none()
+            && !has_streaming_reply
             && last.status == crate::working_card::WorkingStepStatus::Done
         {
             last.status = crate::working_card::WorkingStepStatus::Running;
-        } else if steps.is_empty() {
-            steps.push(WorkingStep::running(
-                WorkingStepKind::Thinking,
-                "무엇을 할지 고르는 중",
-                None,
-            ));
         }
     } else if is_stopped
         && let Some(last) = steps.last_mut()
@@ -3743,9 +4230,9 @@ pub(crate) fn build_thread_working_card_data(
         WorkingStage::Done
     } else if matches!(normalized_status.as_str(), "waiting" | "queued") {
         WorkingStage::Waiting
-    } else if streaming_prose.is_some() {
+    } else if has_streaming_reply {
         WorkingStage::Writing
-    } else if !commands.is_empty() || !files.is_empty() {
+    } else if has_real_work {
         WorkingStage::UsingTools
     } else {
         WorkingStage::Thinking
@@ -3774,7 +4261,7 @@ pub(crate) fn build_thread_working_card_data(
         elapsed_ms,
         done_summary,
         steps,
-        streaming_prose,
+        streaming_prose: None,
         note,
         details: WorkingDetails {
             commands,
@@ -4048,6 +4535,56 @@ mod tests {
         assert_eq!(done.formatted_elapsed(), "4.2초");
         assert_eq!(done.done_summary.as_deref(), Some("명령 1개 · 파일 1개"));
         assert!(!done.shows_steps());
+        assert!(done.streaming_prose.is_none());
+
+        let plain_items = vec![
+            ThreadItemView {
+                id: "u-plain".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "설명해 줘".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "a-plain".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "**굵은** 답변을 스트리밍 중입니다.".to_string(),
+                meta: Some("작성 중…".to_string()),
+            },
+        ];
+        assert!(
+            build_thread_working_card_data(
+                "sess-plain",
+                "working",
+                false,
+                &plain_items,
+                None,
+                Some(base),
+                Some(base + Duration::from_secs(2)),
+                None,
+                false,
+                false,
+                base + Duration::from_secs(3),
+            )
+            .is_none()
+        );
+        assert!(
+            build_thread_working_card_data(
+                "sess-plain",
+                "completed",
+                false,
+                &plain_items,
+                None,
+                Some(base),
+                Some(base + Duration::from_secs(2)),
+                Some(4_200),
+                false,
+                false,
+                base + Duration::from_secs(5),
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4384,5 +4921,44 @@ mod tests {
         list_state.reset(13);
         list_state.scroll_to_reveal_item(12);
         assert!(list_state.logical_scroll_top().item_ix <= 13);
+    }
+
+    #[test]
+    fn parses_inline_a2ui_blocks_and_blocks_spoofed_kinds() {
+        use crate::genui_view::{GenUiResolvedView, resolve_genui_view};
+
+        let choice = parse_inline_a2ui_block(
+            "msg-1:a2ui:0",
+            r#"{"kind":"choice_list","title":"어떻게 진행할까요?","options":[{"id":"run","title":"분석 실행","subtitle":"읽기 전용으로 분석"}]}"#,
+        )
+        .expect("choice_list should parse");
+        match resolve_genui_view(&choice) {
+            GenUiResolvedView::ChoiceList { title, options, .. } => {
+                assert_eq!(title, "어떻게 진행할까요?");
+                assert_eq!(options.len(), 1);
+                assert_eq!(options[0].id, "run");
+            }
+            other => panic!("unexpected view: {other:?}"),
+        }
+
+        let form = parse_inline_a2ui_block(
+            "msg-2:a2ui:0",
+            r#"{"kind":"form","title":"대상 입력","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo"}]}"#,
+        )
+        .expect("form should parse");
+        assert!(matches!(resolve_genui_view(&form), GenUiResolvedView::Form { .. }));
+
+        let spoofed = parse_inline_a2ui_block(
+            "msg-3:a2ui:0",
+            r#"{"kind":"approval_button","title":"승인"}"#,
+        )
+        .expect("parses wire then degrades");
+        assert!(matches!(
+            resolve_genui_view(&spoofed),
+            GenUiResolvedView::Fallback { .. }
+        ));
+
+        assert!(parse_inline_a2ui_block("msg-4:a2ui:0", r#"{"hello":"world"}"#).is_none());
+        assert!(parse_inline_a2ui_block("msg-5:a2ui:0", "{broken json").is_none());
     }
 }

@@ -1,0 +1,2822 @@
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+use af_design_model::{Outcome, Step, StepKind, explore, found, report};
+
+const L: i32 = 0;
+const P: i32 = 1;
+const A: i32 = 2;
+const D: i32 = 3;
+const N: i32 = 3;
+const MAXATT: i32 = 3;
+
+type State1 = [i32; 21];
+const F1: [&str; 21] = [
+    "run", "att", "intent", "want", "ck", "pc", "guard", "worker", "sup", "hosted", "gate",
+    "stray", "frozen", "lock", "res", "host", "launch", "oc", "adm", "dc", "rk",
+];
+const INIT1: State1 = [L, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+
+#[derive(Clone, Copy)]
+struct Cfg1 {
+    spawn_gate: bool,
+    attempt_check: bool,
+    single_check: bool,
+    cgroup: bool,
+    intent: bool,
+    owner_evidence: bool,
+    guard: bool,
+    followup: bool,
+    sweep_handover: bool,
+    control_leaf: bool,
+    busy_not_failure: bool,
+    refusal_not_failure: bool,
+    thaw: bool,
+    freeze: bool,
+    frozen_wait: bool,
+    live_orphan: bool,
+    die_with_host: bool,
+    holder_deadline: bool,
+    gate_recheck: bool,
+    pdeathsig: bool,
+    gate_intent_check: bool,
+    commit_gate: bool,
+    recheck_under_lock: bool,
+    sup_watch: bool,
+    guard_waits: bool,
+    kill_only_leaf: bool,
+    immortal: bool,
+    guard_progress: bool,
+    inleaf_no_guard: bool,
+    env_guard_stop: bool,
+}
+
+impl Default for Cfg1 {
+    fn default() -> Self {
+        Self {
+            spawn_gate: true,
+            attempt_check: true,
+            single_check: true,
+            cgroup: true,
+            intent: true,
+            owner_evidence: true,
+            guard: true,
+            followup: true,
+            sweep_handover: true,
+            control_leaf: true,
+            busy_not_failure: true,
+            refusal_not_failure: true,
+            thaw: true,
+            freeze: true,
+            frozen_wait: true,
+            live_orphan: true,
+            die_with_host: true,
+            holder_deadline: true,
+            gate_recheck: true,
+            pdeathsig: true,
+            gate_intent_check: true,
+            commit_gate: true,
+            recheck_under_lock: true,
+            sup_watch: true,
+            guard_waits: true,
+            kill_only_leaf: true,
+            immortal: false,
+            guard_progress: true,
+            inleaf_no_guard: true,
+            env_guard_stop: true,
+        }
+    }
+}
+
+fn killed1(s: &State1, leaf_only: bool) -> State1 {
+    let mut t = *s;
+    let [_, _, _, _, ck, pc, guard, _, _, _, _, _, frozen, lock, ..] = *s;
+    t[7] = 0;
+    t[11] = 0;
+    t[8] = 0;
+    t[9] = 0;
+    t[18] = 0;
+    if !leaf_only {
+        t[10] = 0;
+        if frozen >= 1 {
+            t[12] = 2;
+        }
+    }
+    if lock == 2 || lock == 4 {
+        t[13] = 0;
+    }
+    if ck == 3 && pc != 0 {
+        t[5] = 0;
+        t[4] = 0;
+    }
+    if guard == 3 {
+        t[6] = 0;
+    }
+    t[19] = 0;
+    t
+}
+
+fn kill1(s: &State1, c: &Cfg1, leaf_only: bool) -> State1 {
+    let mut t = killed1(s, leaf_only);
+    if c.sup_watch && s[8] == 1 && s[2] == 1 {
+        t[8] = 1;
+    }
+    if !leaf_only && c.control_leaf {
+        t[17] = 0;
+    }
+    t
+}
+
+fn members1(s: &State1) -> i32 {
+    s[7] + s[10] + s[11] + s[18] + i32::from(s[4] == 3 && s[5] != 0) + i32::from(s[6] == 3)
+}
+
+fn needs_cleanup1(s: &State1) -> bool {
+    let [run, _, intent, _, _, _, _, _, _, _, _, _, frozen, _, res, _, _, oc, ..] = *s;
+    let mem = members1(s) + oc;
+    if intent == 1 && (run == L || run == P || mem != 0 || res != 0 || frozen != 0) {
+        return true;
+    }
+    if (run == P || run == A) && (mem != 0 || res != 0 || frozen != 0) {
+        return true;
+    }
+    if (run == L || run == D) && intent == 0 && frozen != 0 {
+        return true;
+    }
+    false
+}
+
+fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
+    let [
+        run,
+        att,
+        intent,
+        want,
+        ck,
+        pc,
+        guard,
+        worker,
+        sup,
+        _hosted,
+        gate,
+        stray,
+        frozen,
+        lock,
+        res,
+        host,
+        launch,
+        oc,
+        adm,
+        dc,
+        rk,
+    ] = *s;
+    let mem = worker
+        + gate
+        + stray
+        + adm
+        + i32::from(ck == 3 && pc != 0)
+        + if c.control_leaf { oc } else { 0 }
+        + i32::from(guard == 3);
+    let o = std::cell::RefCell::new(Vec::new());
+    let can_run = frozen != 2;
+    let stopped = run == P || run == A;
+    let pend = intent == 1 && (run == L || run == P);
+    let _stop = stopped || intent == 1;
+
+    let env = |lab: String, t: State1| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::State(t),
+        });
+    };
+    let env_viol = |lab: String, msg: &'static str| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::Viol(msg),
+        });
+    };
+    let prog = |lab: String, t: State1| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+    };
+
+    if pc == 0 && run != A {
+        let mut t1 = *s;
+        t1[4] = 1;
+        t1[5] = 1;
+        if run != D {
+            t1[3] = 1;
+        }
+        env("user:취소(범위 밖에서 af abort)".to_string(), t1);
+        if worker != 0 && can_run {
+            let mut t2 = *s;
+            t2[4] = 3;
+            t2[5] = 1;
+            if run != D {
+                t2[3] = 1;
+            }
+            env("worker:워커가 잎 안에서 af abort 를 부름".to_string(), t2);
+        }
+    }
+    if pc == 0 && run == L && intent == 0 && want == 0 {
+        let mut t = *s;
+        t[4] = 2;
+        t[5] = 1;
+        t[3] = 2;
+        env("user:일시정지(범위 밖에서 af pause)".to_string(), t);
+    }
+    if run == P
+        && pc == 0
+        && lock == 0
+        && intent == 0
+        && att < MAXATT
+        && mem == 0
+        && frozen == 0
+    {
+        let mut t = *s;
+        t[0] = L;
+        t[1] = att + 1;
+        env(
+            "user:재개(run.resumed + attempt.reserved{cause:resume})".to_string(),
+            t,
+        );
+    }
+
+    if host == 1 && launch == 0 {
+        let mut t = *s;
+        t[16] = att;
+        env(
+            "host:실행 요청을 냄(메시지→resume, 복구, 자동 재시도, 붙이기. 원장을 안 봐도 됨)"
+                .to_string(),
+            t,
+        );
+    }
+    if host == 1 && launch != 0 && adm == 0 {
+        let join = |dup: bool| {
+            if c.spawn_gate {
+                if dup {
+                    let mut t = *s;
+                    t[18] = 1;
+                    t[8] = 1;
+                    t[13] = 4;
+                    env(
+                        "gate:검사 통과, 자식이 잎에 가입(승인 전) [실행 요청 중복 남음]".to_string(),
+                        t,
+                    );
+                } else {
+                    let mut t = *s;
+                    t[18] = 1;
+                    t[8] = 1;
+                    t[13] = 4;
+                    t[16] = 0;
+                    prog("gate:검사 통과, 자식이 잎에 가입(승인 전)".to_string(), t);
+                }
+            } else if stopped || run == D {
+                env_viol(
+                    "gate 없음:실행".to_string(),
+                    "I1 정지가 적힌 뒤 워커가 실행 범위에 들어옴",
+                );
+            } else if launch != att {
+                env_viol(
+                    "gate 없음:실행".to_string(),
+                    "I2 낡은 attempt 의 실행 요청이 워커가 됨",
+                );
+            } else if worker != 0 {
+                env_viol("gate 없음:실행".to_string(), "I5 워커 둘");
+            } else {
+                let mut t = *s;
+                t[7] = 1;
+                t[8] = 1;
+                t[9] = 1;
+                t[16] = 0;
+                prog("gate 없음:워커 실행".to_string(), t);
+            }
+        };
+
+        if !c.spawn_gate {
+            join(false);
+        } else if lock != 0 {
+            if !c.busy_not_failure {
+                env_viol(
+                    "gate:run lock 5초 초과(busy)".to_string(),
+                    "I4 게이트 거부(busy)가 실패 기록을 만듦",
+                );
+            } else {
+                let mut t = *s;
+                t[16] = 0;
+                env(
+                    "gate:busy → 건너뜀. 호스트가 이 실행 요청을 버림".to_string(),
+                    t,
+                );
+            }
+        } else {
+            let why = if run != L {
+                Some("run_not_live")
+            } else if c.gate_intent_check && intent == 1 {
+                Some("run_not_live(표지)")
+            } else if c.attempt_check && launch != att {
+                Some("stale_attempt")
+            } else if c.single_check && (worker != 0 || stray != 0) {
+                Some("already_running")
+            } else {
+                None
+            };
+            if let Some(w) = why {
+                if !c.refusal_not_failure {
+                    o.borrow_mut().push(Step {
+                        label: format!("gate:거부({w})"),
+                        kind: StepKind::Env,
+                        target: Outcome::ViolOwned(format!(
+                            "I4 게이트 거부({w})가 실패 기록을 만듦"
+                        )),
+                    });
+                } else {
+                    let mut t = *s;
+                    t[16] = 0;
+                    prog(format!("gate:거부({w}) → 건너뜀"), t);
+                }
+            } else if launch != att {
+                env_viol(
+                    "gate:실행".to_string(),
+                    "I2 낡은 attempt 의 실행 요청이 워커가 됨",
+                );
+            } else if worker != 0 {
+                env_viol("gate:실행".to_string(), "I5 워커 둘");
+            } else {
+                join(false);
+                join(true);
+            }
+        }
+    }
+    if adm == 1 && lock == 4 && sup == 1 {
+        if stopped || run == D {
+            let mut t = *s;
+            t[18] = 0;
+            t[8] = i32::from(c.sup_watch && intent == 1);
+            t[13] = 0;
+            prog(
+                "gate:재확인에서 run 이 살아 있지 않음 → 자식을 끝내고 거부".to_string(),
+                t,
+            );
+        } else if intent == 1 && c.gate_intent_check {
+            let mut t = *s;
+            t[18] = 0;
+            t[8] = i32::from(c.sup_watch);
+            t[13] = 0;
+            prog(
+                "gate:재확인에서 표지를 봄 → 자식을 끝내고 거부. 이 감독자가 조정을 이어받는다"
+                    .to_string(),
+                t,
+            );
+        } else if intent == 1 {
+            env_viol(
+                "gate:승인".to_string(),
+                "I3 게이트가 표지를 보고도 exec 를 승인함",
+            );
+        } else {
+            let mut t = *s;
+            t[18] = 0;
+            t[7] = 1;
+            t[9] = 1;
+            t[13] = 0;
+            prog("gate:승인 바이트 → 워커 exec, lock 해제".to_string(), t);
+        }
+    }
+    if host == 1 {
+        let mut t = if c.die_with_host && sup == 1 {
+            kill1(s, c, true)
+        } else {
+            *s
+        };
+        t[15] = 0;
+        t[9] = 0;
+        env(
+            "crash:host(감독자는 부모가 죽으면 자기 잎을 끝내고 끝난다)".to_string(),
+            t,
+        );
+    } else {
+        let mut t = *s;
+        t[15] = 1;
+        env("restart:host".to_string(), t);
+    }
+
+    if worker != 0 && can_run {
+        if lock == 0 {
+            let mut t = *s;
+            t[13] = 2;
+            env("worker:af continue 가 run lock 잡음".to_string(), t);
+        }
+        if lock == 2 {
+            let mut t = *s;
+            t[13] = 0;
+            env("worker:af continue 가 run lock 놓음".to_string(), t);
+            if run == L && att < MAXATT {
+                let mut t2 = *s;
+                t2[1] = att + 1;
+                env(
+                    "worker:af 가 스스로 attempt 를 회전(take-over·retry)".to_string(),
+                    t2,
+                );
+            }
+            if run == L {
+                if c.commit_gate {
+                    if intent == 0 {
+                        let mut t2 = *s;
+                        t2[0] = D;
+                        t2[13] = 0;
+                        env("worker:af 가 run.done 을 커밋".to_string(), t2);
+                    } else {
+                        let mut t2 = *s;
+                        t2[13] = 0;
+                        env(
+                            "worker:af 가 쓰기 직전에 표지를 봄 → 쓰지 않고 끝남(잎 안의 af 는 승격하지 않는다)"
+                                .to_string(),
+                            t2,
+                        );
+                    }
+                } else if dc == 0 && intent == 0 {
+                    let mut t2 = *s;
+                    t2[19] = 1;
+                    env("worker:af 가 표지 없음을 확인(rename 전)".to_string(), t2);
+                } else if dc == 1 {
+                    if intent == 1 {
+                        env_viol(
+                            "worker:af 가 run.done 을 rename".to_string(),
+                            "I10 표지가 공개된 뒤 run.done 이 커밋됨",
+                        );
+                    } else {
+                        let mut t2 = *s;
+                        t2[0] = D;
+                        t2[13] = 0;
+                        t2[19] = 0;
+                        env("worker:af 가 run.done 을 커밋".to_string(), t2);
+                    }
+                }
+            }
+        }
+        if stray == 0 {
+            if stopped {
+                env_viol(
+                    "worker:setsid 자식 fork".to_string(),
+                    "I1b 정지가 적힌 뒤 프로세스가 fork 함",
+                );
+            } else {
+                let mut t = *s;
+                t[11] = 1;
+                env("worker:setsid 로 벗어난 자식 fork(잎에는 남음)".to_string(), t);
+            }
+        }
+        let mut t = *s;
+        t[14] = 1 - res;
+        env("worker:index.lock 생성/해제".to_string(), t);
+    }
+    if gate != 0 && can_run {
+        let mut t = *s;
+        t[10] = 0;
+        env("verify 게이트:끝남".to_string(), t);
+    }
+    if worker != 0 {
+        let mut t = *s;
+        t[7] = 0;
+        t[9] = 0;
+        t[19] = 0;
+        if lock == 2 {
+            t[13] = 0;
+        }
+        env("crash:worker".to_string(), t);
+    }
+    if sup != 0 && !c.immortal {
+        let mut t = *s;
+        t[8] = 0;
+        t[18] = 0;
+        if lock == 4 {
+            t[13] = 0;
+        }
+        if c.pdeathsig {
+            t[7] = 0;
+            t[9] = 0;
+            t[19] = 0;
+            if lock == 2 {
+                t[13] = 0;
+            }
+        }
+        let suffix = if c.pdeathsig {
+            " → PDEATHSIG 로 직접 자식 종료"
+        } else {
+            ", 워커는 남음"
+        };
+        env(format!("crash:감독자(SIGKILL){suffix}"), t);
+    }
+    if run == L && oc == 0 && lock == 0 {
+        let mut t = *s;
+        t[17] = 1;
+        env("outside:af continue 가 job 을 적고 provision 시작".to_string(), t);
+    }
+    let oc_runs = oc == 1 && (can_run || !c.control_leaf);
+    if oc == 1 {
+        let mut t = *s;
+        t[17] = 0;
+        env("crash:범위 밖 af continue".to_string(), t);
+    }
+    if oc_runs && res == 0 {
+        let mut t = *s;
+        t[14] = 1;
+        env("outside:verify 디렉터리·캐시를 만듦".to_string(), t);
+    }
+    if oc_runs {
+        if c.gate_recheck {
+            if lock == 0 {
+                if run == L && intent == 0 && gate == 0 {
+                    let mut t = *s;
+                    t[10] = 1;
+                    t[17] = 0;
+                    env(
+                        "outside:lock 을 다시 잡고 재검사 통과 → verify 잎에 넣음".to_string(),
+                        t,
+                    );
+                } else {
+                    let mut t = *s;
+                    t[17] = 0;
+                    env("outside:재검사에서 거부 → 끝냄".to_string(), t);
+                }
+            }
+        } else if stopped {
+            env_viol(
+                "outside:provision 끝, 게이트 실행".to_string(),
+                "I1 정지가 적힌 뒤 verify 게이트가 실행 범위에 들어옴",
+            );
+        } else if gate == 0 && run == L {
+            let mut t = *s;
+            t[10] = 1;
+            t[17] = 0;
+            env(
+                "outside:provision 끝, 재검사 없이 verify 잎에 넣음".to_string(),
+                t,
+            );
+        }
+    }
+    if lock == 0 {
+        let mut t = *s;
+        t[13] = 3;
+        env(
+            "outside:범위 밖의 af 가 run lock 잡음(멈출 수 있다)".to_string(),
+            t,
+        );
+    }
+    if lock == 3 {
+        let mut t = *s;
+        t[13] = 0;
+        env("outside:범위 밖의 af 가 run lock 놓음".to_string(), t);
+    }
+
+    if rk == 0 {
+        if run == P && mem > 0 {
+            let mut t = *s;
+            t[20] = 1;
+            env("조정 A:paused 를 읽고 범위 종료를 하려다 멈춤".to_string(), t);
+        }
+        if run == L && sup == 0 && (worker != 0 || stray != 0) {
+            let mut t = *s;
+            t[20] = 2;
+            env("조정 A:고아 잎을 보고 끝내려다 멈춤".to_string(), t);
+        }
+    } else if c.recheck_under_lock {
+        if lock == 0 {
+            let ok = (rk == 1 && run == P) || (rk == 2 && run == L && sup == 0);
+            if ok && (worker != 0 || stray != 0 || gate != 0 || adm != 0) {
+                let mut t = kill1(s, c, rk == 2);
+                t[20] = 0;
+                env("조정 A:lock 아래에서 다시 읽고 실행".to_string(), t);
+            } else {
+                let mut t = *s;
+                t[20] = 0;
+                env(
+                    "조정 A:lock 아래에서 다시 읽으니 달라짐 → 그만둠".to_string(),
+                    t,
+                );
+            }
+        }
+    } else if run == L && worker != 0 && sup == 1 {
+        env_viol(
+            "조정 A:다시 읽지 않고 종료 실행".to_string(),
+            "I7 낡은 조정이 살아 있는 run 의 워커를 끝냄",
+        );
+    } else {
+        let mut t = kill1(s, c, rk == 2);
+        t[20] = 0;
+        env("조정 A:다시 읽지 않고 종료 실행".to_string(), t);
+    }
+
+    if pc != 0 {
+        let mut t = *s;
+        t[5] = 0;
+        t[4] = 0;
+        if lock == 1 {
+            t[13] = 0;
+        }
+        if ck == 2 {
+            t[3] = 0;
+        }
+        env(format!("crash:중단 명령(pc={pc})"), t);
+    }
+    if guard != 0 && !c.immortal {
+        let mut t = *s;
+        t[6] = 0;
+        env("crash:감시자".to_string(), t);
+    }
+    if guard == 1 && !c.immortal && c.env_guard_stop {
+        let mut t = *s;
+        t[6] = 2;
+        env(
+            "stop:감시자가 멈춤(SIGSTOP). 살아 있지만 나아가지 않는다".to_string(),
+            t,
+        );
+    }
+    if !c.inleaf_no_guard && guard == 0 && worker == 1 && can_run && needs_cleanup1(s) {
+        let mut t = *s;
+        t[6] = 3;
+        env(
+            "변이:워커 잎 안의 af 호출이 감시자를 뗌(잎 안이라 아무것도 끝내지 못한다)"
+                .to_string(),
+            t,
+        );
+    }
+
+    if frozen == 1 {
+        let mut t = *s;
+        t[12] = 2;
+        prog("kernel:동결 완료(cgroup.events frozen 1)".to_string(), t);
+    }
+    let sup_busy = c.sup_watch
+        && intent == 1
+        && !((run == A || run == D) && mem == 0 && res == 0 && frozen == 0);
+    if sup == 1 && worker == 0 && adm == 0 && !sup_busy {
+        let t = kill1(s, c, true);
+        prog(
+            "감독자:자식이 끝남 → 자기 잎 cgroup.kill 후 종료".to_string(),
+            t,
+        );
+    }
+    if sup == 1 && c.sup_watch && intent == 1 && (worker != 0 || stray != 0 || adm != 0) {
+        let mut t = kill1(s, c, true);
+        if !c.kill_only_leaf {
+            t[6] = 0;
+            if (ck == 1 || ck == 2) && pc != 0 {
+                t[5] = 0;
+                t[4] = 0;
+                if lock == 1 {
+                    t[13] = 0;
+                }
+            }
+        }
+        prog(
+            "감독자:표지를 봄 → 자기 잎 cgroup.kill(조정을 이어받는다)".to_string(),
+            t,
+        );
+    }
+
+    if pc != 0 {
+        let fz = if mem > 0 { 1 } else { 2 };
+        if ck == 3 {
+            if can_run {
+                let mut t = *s;
+                if c.intent {
+                    t[2] = 1;
+                }
+                t[5] = 0;
+                t[4] = 0;
+                prog(
+                    "abort(잎 안):표지를 공개하고 끝남. 감독자가 이어받는다".to_string(),
+                    t,
+                );
+            }
+        } else if pc == 1 {
+            let mut t = *s;
+            if c.guard {
+                t[6] = 1;
+            }
+            t[5] = 2;
+            prog("stop:감시자를 뗌".to_string(), t);
+        } else if ck == 1 {
+            if pc == 2 {
+                let mut t = *s;
+                if c.intent {
+                    t[2] = 1;
+                }
+                t[5] = 3;
+                prog("abort:commit gate 아래에서 표지 공개".to_string(), t);
+            } else if pc == 3 {
+                let mut t = *s;
+                if c.freeze && frozen == 0 {
+                    t[12] = fz;
+                }
+                t[5] = 4;
+                prog("abort:범위 동결을 씀".to_string(), t);
+            } else if pc == 4 {
+                if c.cgroup {
+                    let mut t = kill1(s, c, false);
+                    t[5] = 5;
+                    prog("abort:범위 cgroup.kill(lock 없이)".to_string(), t);
+                } else {
+                    let mut t = *s;
+                    t[7] = 0;
+                    t[8] = 0;
+                    t[9] = 0;
+                    t[18] = 0;
+                    if lock == 2 || lock == 4 {
+                        t[13] = 0;
+                    }
+                    t[5] = 5;
+                    prog("abort:(cgroup 없음) 워커 프로세스 그룹만 종료".to_string(), t);
+                }
+            } else if pc == 5 {
+                if lock == 0 {
+                    let mut t = *s;
+                    t[13] = 1;
+                    t[5] = 6;
+                    prog("abort:run lock 획득".to_string(), t);
+                } else if c.owner_evidence {
+                    let mut t = *s;
+                    t[13] = 1;
+                    t[5] = 6;
+                    if lock == 4 {
+                        t[18] = 0;
+                        t[8] = 0;
+                    }
+                    prog(
+                        "abort:lock 보유자를 커널 증거로 확인해 끝내고 획득".to_string(),
+                        t,
+                    );
+                } else {
+                    let mut t = *s;
+                    t[5] = 0;
+                    t[4] = 0;
+                    let note = if intent != 0 {
+                        "종료 코드 4, 표지는 남음"
+                    } else {
+                        "종료 코드 3, 기록 없음"
+                    };
+                    prog(format!("abort:lock 을 못 잡고 끝남({note})"), t);
+                }
+            } else if pc == 6 {
+                if run == A || run == D {
+                    let mut t = *s;
+                    t[13] = 0;
+                    t[3] = 0;
+                    t[5] = 7;
+                    prog("abort:이미 끝 레코드가 있음 → lock 해제".to_string(), t);
+                } else if c.freeze && frozen == 0 {
+                    let mut t = *s;
+                    t[12] = fz;
+                    prog("abort:lock 아래에서 동결을 다시 씀".to_string(), t);
+                } else if !c.frozen_wait || frozen != 1 {
+                    let mut t = *s;
+                    t[0] = A;
+                    t[13] = 0;
+                    t[3] = 0;
+                    t[5] = 7;
+                    prog("abort:run.aborted 기록, lock 해제".to_string(), t);
+                }
+            }
+        } else if ck == 2 {
+            if pc == 2 {
+                if lock == 0 || c.owner_evidence {
+                    if run == L && intent == 0 {
+                        let mut t = *s;
+                        t[13] = 1;
+                        t[5] = 3;
+                        if lock == 4 {
+                            t[18] = 0;
+                            t[8] = 0;
+                        }
+                        let extra = if lock == 0 {
+                            ""
+                        } else {
+                            "(보유자를 커널 증거로 끝냄)"
+                        };
+                        prog(format!("pause:run lock 획득{extra}"), t);
+                    } else {
+                        let mut t = *s;
+                        t[5] = 0;
+                        t[4] = 0;
+                        t[3] = 0;
+                        prog(
+                            "pause:살아 있는 run 이 아님 → 종료 코드 2(보고)".to_string(),
+                            t,
+                        );
+                    }
+                } else {
+                    let mut t = *s;
+                    t[5] = 0;
+                    t[4] = 0;
+                    t[3] = 0;
+                    prog(
+                        "pause:lock 을 못 잡음 → 종료 코드 3(보고). 바뀐 것 없음".to_string(),
+                        t,
+                    );
+                }
+            } else if pc == 3 {
+                let mut t = *s;
+                if c.freeze && frozen == 0 {
+                    t[12] = fz;
+                }
+                t[5] = 4;
+                prog("pause:범위 동결을 씀".to_string(), t);
+            } else if pc == 4 && (!c.frozen_wait || frozen != 1) {
+                let mut t = *s;
+                t[0] = P;
+                t[13] = 0;
+                t[3] = 0;
+                t[5] = 7;
+                prog("pause:run.paused 기록, lock 해제".to_string(), t);
+            }
+        }
+        if pc == 7 {
+            let mut t = *s;
+            t[5] = 0;
+            t[4] = 0;
+            prog("stop:끝남".to_string(), t);
+        }
+    }
+
+    let rc = pc == 7 || guard == 1 || (c.sup_watch && sup == 1 && intent == 1);
+    let rcl = c.followup && !c.sweep_handover;
+    if rc || rcl {
+        if (stopped || intent == 1) && mem > 0 && !(run == D && intent == 0) {
+            if c.cgroup {
+                let t = kill1(s, c, false);
+                prog("reconcile:범위 cgroup.kill → 구성원 0".to_string(), t);
+            } else if worker != 0 {
+                let mut t = *s;
+                t[7] = 0;
+                t[8] = 0;
+                t[9] = 0;
+                if lock == 2 {
+                    t[13] = 0;
+                }
+                prog(
+                    "reconcile:(cgroup 없음) 워커 프로세스 그룹만 종료".to_string(),
+                    t,
+                );
+            }
+        }
+        if pend {
+            let fz_ok = !c.freeze || frozen == 2 || (frozen == 1 && !c.frozen_wait);
+            if c.freeze && frozen == 0 {
+                let mut t = *s;
+                t[12] = if mem > 0 { 1 } else { 2 };
+                prog("reconcile:승격 전에 범위 동결을 씀".to_string(), t);
+            } else if lock == 0 && fz_ok {
+                let mut t = *s;
+                t[0] = A;
+                t[3] = 0;
+                prog(
+                    "reconcile:lock 아래에서 동결을 확인하고 표지를 원장으로 승격(run.aborted)"
+                        .to_string(),
+                    t,
+                );
+            } else if lock == 3 && c.owner_evidence && rc {
+                let mut t = *s;
+                t[13] = 0;
+                prog(
+                    "reconcile:5초를 기다린 뒤 멈춘 lock 보유자를 커널 증거로 끝냄".to_string(),
+                    t,
+                );
+            }
+        }
+        if run != L && mem == 0 && res != 0 {
+            let mut t = *s;
+            t[14] = 0;
+            prog(
+                "reconcile:범위가 빈 것을 확인하고 잔여물 제거".to_string(),
+                t,
+            );
+        }
+        if (run == A || run == D || (run == P && intent == 0)) && mem == 0 && frozen >= 1 {
+            let mut t = *s;
+            t[12] = 0;
+            prog("reconcile:빈 잎 제거(동결 해제)".to_string(), t);
+        }
+        if c.thaw && (run == L || run == D) && intent == 0 && frozen >= 1 {
+            if lock == 0 {
+                let mut t = *s;
+                t[12] = 0;
+                prog(
+                    "reconcile:기록 없는 동결을 lock 아래에서 해제".to_string(),
+                    t,
+                );
+            } else if (lock == 2 || lock == 3) && c.owner_evidence && rc {
+                let mut t = *s;
+                t[13] = 0;
+                t[12] = 0;
+                prog(
+                    "reconcile:동결된(또는 멈춘) lock 보유자를 끝내고 동결 해제".to_string(),
+                    t,
+                );
+            }
+        }
+    }
+    if c.live_orphan
+        && run == L
+        && sup == 0
+        && (worker != 0 || stray != 0)
+        && (c.followup || host == 1)
+    {
+        let t = kill1(s, c, true);
+        prog(
+            "gate/reconcile:lock 아래에서 감독자가 죽은 워커 잎을 끝냄".to_string(),
+            t,
+        );
+    }
+    if c.holder_deadline && lock == 3 && run == L && intent == 0 {
+        let mut t = *s;
+        t[13] = 0;
+        prog(
+            "대기자:60초 넘게 lock 을 쥔 af 를 커널 증거로 끝냄".to_string(),
+            t,
+        );
+    }
+    if guard == 1 && (pc == 0 || ck == 3 || !c.guard_waits) {
+        let idle = (run == L || run == D) && intent == 0 && frozen == 0;
+        let done = run != L && mem == 0 && res == 0 && frozen == 0 && !pend;
+        if idle || done {
+            let mut t = *s;
+            t[6] = 0;
+            prog("감시자:할 일 없음 → 끝남".to_string(), t);
+        }
+    }
+
+    if !o.borrow()
+        .iter()
+        .any(|st| st.kind == StepKind::Prog && matches!(&st.target, Outcome::State(t) if t != s))
+    {
+        if want == 1 && pc == 0 && intent == 0 && run != A && run != D {
+            let mut t = *s;
+            t[4] = 1;
+            t[5] = 1;
+            prog("F3:취소를 낸 쪽이 다시 냄".to_string(), t);
+        }
+        if host == 1 && run == L && intent == 0 && worker == 0 && launch == 0 && adm == 0 {
+            let mut t = *s;
+            t[16] = att;
+            prog("F4:호스트가 워커 붙이기를 다시 시도".to_string(), t);
+        }
+        if c.followup && c.sweep_handover && guard == 0 && (pc == 0 || ck == 3) && needs_cleanup1(s)
+        {
+            let mut t = *s;
+            t[6] = 1;
+            prog(
+                "F2:잎 밖의 후속 af 호출(또는 타이머) → 스스로 못 끝내면 감시자를 떼어 인계"
+                    .to_string(),
+                t,
+            );
+        }
+        if c.followup && c.guard_progress && (guard == 2 || guard == 3) {
+            let mut t = *s;
+            t[6] = 0;
+            prog(
+                "F2:잎 밖의 후속 af 호출이 무효한 감시자(멈춤, 범위 안)를 커널 증거로 끝냄"
+                    .to_string(),
+                t,
+            );
+        }
+    }
+    o.into_inner()
+}
+
+fn sink_checks1(s: &State1) -> Vec<&'static str> {
+    let [
+        run,
+        _,
+        intent,
+        want,
+        _,
+        pc,
+        guard,
+        worker,
+        _,
+        hosted,
+        _,
+        _,
+        frozen,
+        lock,
+        res,
+        host,
+        _,
+        oc,
+        adm,
+        ..,
+    ] = *s;
+    let mem = members1(s);
+    let mut bad = Vec::new();
+    let mut half = pc != 0 || guard != 0 || lock == 1 || lock == 4 || adm != 0;
+    if run == L || (run == D && intent == 0) {
+        half = half || frozen != 0;
+    } else {
+        half = half || mem != 0 || res != 0 || frozen != 0;
+    }
+    if half {
+        bad.push("C");
+    }
+    if (want == 1 || intent == 1) && run != A && run != D {
+        bad.push("L1");
+    }
+    if intent == 1 && (mem != 0 || oc != 0) {
+        bad.push("L1e");
+    }
+    if (run == P || run == A) && oc != 0 && !bad.contains(&"C") {
+        bad.push("C");
+    }
+    if want == 2 && run != P {
+        bad.push("L1p");
+    }
+    if run == L && intent == 0 && host == 1 && want == 0
+        && !(worker == 1 && hosted == 1 && frozen == 0 && lock != 1 && lock != 3 && lock != 4)
+    {
+        bad.push("L2");
+    }
+    bad
+}
+
+fn cycle_class1(s: &State1) -> &'static str {
+    let run = s[0];
+    let intent = s[2];
+    let want = s[3];
+    if (want == 1 || intent == 1) && run != A && run != D {
+        "L1"
+    } else if want == 2 {
+        "L1p"
+    } else if run == L {
+        "L2"
+    } else {
+        "C"
+    }
+}
+
+type State2 = [i32; 9];
+const F2: [&str; 9] = ["hold", "r1", "w1", "r2", "w2", "pm", "req", "d", "hp"];
+const INIT2: State2 = [0, L, 1, N, 0, 1, 0, 1, 0];
+
+#[derive(Clone, Copy)]
+struct Cfg2 {
+    start_gate: bool,
+    spawn_gate: bool,
+    reconcile_anyone: bool,
+}
+
+impl Default for Cfg2 {
+    fn default() -> Self {
+        Self {
+            start_gate: true,
+            spawn_gate: true,
+            reconcile_anyone: true,
+        }
+    }
+}
+
+fn trans2(s: &State2, c: &Cfg2) -> Vec<Step<State2>> {
+    let [hold, _r1, _w1, r2, _w2, pm, req, d, hp] = *s;
+    let o = std::cell::RefCell::new(Vec::new());
+    let env = |lab: String, t: State2| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::State(t),
+        });
+    };
+    let prog = |lab: String, t: State2| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+    };
+
+    if hold == 0 && hp == 0 {
+        let mut t1 = *s;
+        t1[8] = 1;
+        env("user:프로젝트 일시정지(af hold --pause 시작)".to_string(), t1);
+        let mut t2 = *s;
+        t2[8] = 2;
+        env("user:프로젝트 취소(af hold --cancel 시작)".to_string(), t2);
+    }
+    if hp == 1 || hp == 2 {
+        let mut t = *s;
+        t[0] = hp;
+        t[8] = 0;
+        prog("hold:제어 원장에 보류 기록".to_string(), t);
+        let mut t2 = *s;
+        t2[8] = 0;
+        env("crash:보류 프로세스(기록 전)".to_string(), t2);
+    }
+    if hold != 0 {
+        let mut t = *s;
+        t[0] = 0;
+        env("user:재개(보류 해제)".to_string(), t);
+    }
+    if d == 1 && pm == 1 && req == 0 && hold == 0 && r2 == N {
+        let mut t = *s;
+        t[6] = 1;
+        env("PM:워커 시작 요청(데몬 검사 통과)".to_string(), t);
+    }
+    if req == 1 {
+        if c.start_gate && hold != 0 {
+            let mut t = *s;
+            t[6] = 0;
+            env("af start 거부(보류 중)".to_string(), t);
+        } else if hold != 0 {
+            o.borrow_mut().push(Step {
+                label: "af start".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("H1 보류 뒤에 새 run 이 생김"),
+            });
+        } else {
+            let mut t = *s;
+            t[6] = 0;
+            t[3] = L;
+            t[4] = 1;
+            env("af start → run 2 생성, 워커 실행".to_string(), t);
+        }
+    }
+    for (rn, r_ix, w_ix) in [("r1", 1usize, 2usize), ("r2", 3usize, 4usize)] {
+        let rv = s[r_ix];
+        let wv = s[w_ix];
+        if rv == L && wv == 0 && d == 1 {
+            if hold != 0 && !c.spawn_gate {
+                o.borrow_mut().push(Step {
+                    label: format!("워커 재실행({rn})"),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("H2 보류 중에 워커가 실행됨"),
+                });
+            } else if hold == 0 {
+                let mut t = *s;
+                t[w_ix] = 1;
+                env(format!("워커 재실행({rn}, 게이트 통과)"), t);
+            }
+        }
+        if wv == 1 {
+            let mut t = *s;
+            t[w_ix] = 0;
+            env(format!("crash:worker({rn})"), t);
+        }
+    }
+    if pm == 0 && hold == 0 && d == 1 {
+        let mut t = *s;
+        t[5] = 1;
+        env("PM 세션 다시 띄움".to_string(), t);
+    }
+    let mut td = *s;
+    td[7] = 1 - d;
+    env(
+        if d != 0 { "crash:daemon" } else { "restart:daemon" }.to_string(),
+        td,
+    );
+    if c.reconcile_anyone || d == 1 {
+        if hold != 0 && pm == 1 {
+            let mut t = *s;
+            t[5] = 0;
+            prog("reconcile:PM 세션 범위 종료".to_string(), t);
+        }
+        for (rn, r_ix, w_ix) in [("r1", 1usize, 2usize), ("r2", 3usize, 4usize)] {
+            let rv = s[r_ix];
+            let wv = s[w_ix];
+            if hold == 2 && (rv == L || rv == P) {
+                let mut t = *s;
+                t[r_ix] = A;
+                prog(format!("reconcile:{rn} 에 run.aborted 기록"), t);
+            }
+            if wv == 1 && (hold != 0 || rv == A) {
+                let mut t = *s;
+                t[w_ix] = 0;
+                prog(format!("reconcile:{rn} 범위 cgroup.kill"), t);
+            }
+        }
+    }
+    o.into_inner()
+}
+
+fn converged2(s: &State2) -> bool {
+    let [hold, r1, w1, r2, w2, pm, _req, _d, hp] = *s;
+    if hp != 0 {
+        return false;
+    }
+    if hold == 0 {
+        return !((r1 == A && w1 != 0) || (r2 == A && w2 != 0));
+    }
+    if pm != 0 || w1 != 0 || w2 != 0 {
+        return false;
+    }
+    if hold == 2 && (r1 == L || r1 == P || r2 == L || r2 == P) {
+        return false;
+    }
+    true
+}
+
+type State3 = [i32; 14];
+const F3: [&str; 14] = [
+    "r1", "r2", "sa", "sb", "sc", "cp", "ct", "cx", "cd", "retry", "j1", "j2", "g1", "g2",
+];
+const INIT3: State3 = [0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+#[derive(Clone, Copy)]
+struct Cfg3 {
+    idempotent: bool,
+    tomb_check: bool,
+    by_origin: bool,
+    requested_first: bool,
+    journal_link: bool,
+    sweep_sees_requests: bool,
+    start_scope: bool,
+    start_scope_unique: bool,
+}
+
+impl Default for Cfg3 {
+    fn default() -> Self {
+        Self {
+            idempotent: true,
+            tomb_check: true,
+            by_origin: true,
+            requested_first: true,
+            journal_link: true,
+            sweep_sees_requests: true,
+            start_scope: true,
+            start_scope_unique: true,
+        }
+    }
+}
+
+fn end_scope3(
+    s: &State3,
+    tgt: usize,
+    shared: bool,
+    rq_of: [i32; 2],
+    inscope: [bool; 2],
+) -> Result<State3, &'static str> {
+    let me = tgt - 1;
+    let oth = 2 - tgt;
+    let mut t = *s;
+    let zero_mem = |st: &mut State3, which: usize| {
+        if which == 0 {
+            st[2] = 0;
+            st[3] = 0;
+            st[12] = 0;
+        } else {
+            st[4] = 0;
+            st[13] = 0;
+        }
+    };
+    zero_mem(&mut t, me);
+    if shared && inscope[oth] {
+        if rq_of[oth] != 4 {
+            return Err("S6 시작 범위의 끝내기가 묘비 없는 다른 요청의 starter·후손을 끝냄");
+        }
+        zero_mem(&mut t, oth);
+    }
+    Ok(t)
+}
+
+fn trans3(s: &State3, c: &Cfg3) -> Vec<Step<State3>> {
+    let [r1, r2, sa, sb, sc, cp, ct, cx, cd, retry, j1, j2, g1, g2] = *s;
+    let o = std::cell::RefCell::new(Vec::new());
+    let shared = c.start_scope && !c.start_scope_unique;
+    let rq_of = [r1, r2];
+    let joined = [sa == 2 || sb == 2, sc == 2];
+    let inscope = [joined[0] || g1 != 0, joined[1] || g2 != 0];
+
+    let env = |lab: String, t: State3| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::State(t),
+        });
+    };
+    let prog = |lab: String, t: State3| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+    };
+
+    if retry > 0 && sb == 0 && r1 != 0 {
+        let mut t = *s;
+        t[3] = 1;
+        t[9] = retry - 1;
+        env(
+            "host:응답을 못 받아 같은 요청 R 로 af start 재시도(동시에 돌 수 있다)".to_string(),
+            t,
+        );
+    }
+    if (r1 == 3 || r1 == 4) && r2 == 0 && sc == 0 && j1 == 0 {
+        let mut t = *s;
+        t[4] = 1;
+        env("user:다시 시작(새 요청 R′ 로 af start)".to_string(), t);
+    }
+    if cp == 0 {
+        let latest_run = if r2 == 2 || r2 == 3 { 2 } else { 1 };
+        let mut t = *s;
+        t[5] = 1;
+        t[6] = latest_run;
+        t[7] = i32::from(r2 != 0 || sc == 2);
+        env("user:취소(af abort --origin 시작)".to_string(), t);
+    }
+    for (gn, g_ix, gv, rq, j_ix, jv) in [
+        ("g1", 12usize, g1, r1, 10usize, j1),
+        ("g2", 13usize, g2, r2, 11usize, j2),
+    ] {
+        if gv != 0 {
+            let mut t = *s;
+            t[g_ix] = 0;
+            env(format!("후손({gn}):아무것도 하지 않고 끝남"), t);
+            if rq == 4 && jv == 0 {
+                o.borrow_mut().push(Step {
+                    label: format!("후손({gn}):워크트리를 다시 만듦"),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("S5 묘비와 되돌리기가 끝난 뒤에 워크트리가 다시 생김"),
+                });
+            } else if rq == 1 || rq == 4 {
+                let mut t2 = *s;
+                t2[g_ix] = 0;
+                t2[j_ix] = 1;
+                env(format!("후손({gn}):워크트리를 마저 만들고 끝남"), t2);
+            }
+        }
+    }
+    for (nm, nm_ix, ph, q_ix, rq, j_ix, g_ix) in [
+        ("sa", 2usize, sa, 0usize, r1, 10usize, 12usize),
+        ("sb", 3usize, sb, 0usize, r1, 10usize, 12usize),
+        ("sc", 4usize, sc, 1usize, r2, 11usize, 13usize),
+    ] {
+        if ph == 0 {
+            continue;
+        }
+        let mut tc1 = *s;
+        tc1[nm_ix] = 0;
+        env(format!("crash:starter({nm}). worktree·journal 은 남는다"), tc1);
+        if ph == 2 {
+            let mut tc2 = *s;
+            tc2[nm_ix] = 0;
+            tc2[g_ix] = 1;
+            env(
+                format!("crash:starter({nm}). 그 후손(git 과 훅)이 살아 남는다"),
+                tc2,
+            );
+        }
+        if ph == 1 {
+            if c.tomb_check && rq == 4 {
+                let mut t = *s;
+                t[nm_ix] = 0;
+                env(format!("starter({nm}):묘비 확인 → 거부"), t);
+            } else if c.idempotent && (rq == 2 || rq == 3) {
+                let mut t = *s;
+                t[nm_ix] = 0;
+                env(
+                    format!("starter({nm}):같은 요청의 run 이 있음 → 그것을 돌려줌"),
+                    t,
+                );
+            } else if c.requested_first {
+                let others = match nm {
+                    "sa" => sb,
+                    "sb" => sa,
+                    _ => 0,
+                };
+                let tgt = if nm == "sc" { 2 } else { 1 };
+                if shared && joined[2 - tgt] {
+                    o.borrow_mut().push(Step {
+                        label: format!(
+                            "starter({nm}):start.requested 기록 → 시작 범위에 다른 요청의 starter 가 있음"
+                        ),
+                        kind: StepKind::Env,
+                        target: Outcome::Viol(
+                            "S6 다른 요청의 starter 때문에 시작이 busy 로 거부됨",
+                        ),
+                    });
+                } else {
+                    let next_rq = if rq == 0 { 1 } else { rq };
+                    let next_j = i32::from(rq == 0 || rq == 1);
+                    let lab = format!(
+                        "starter({nm}):start.requested 기록 → '시작됨'. 이어서 worktree·journal 준비"
+                    );
+                    if c.start_scope && others == 0 {
+                        match end_scope3(s, tgt, shared, rq_of, inscope) {
+                            Ok(mut t) => {
+                                t[nm_ix] = 2;
+                                t[q_ix] = next_rq;
+                                t[j_ix] = next_j;
+                                env(lab, t);
+                            }
+                            Err(msg) => o.borrow_mut().push(Step {
+                                label: lab,
+                                kind: StepKind::Env,
+                                target: Outcome::Viol(msg),
+                            }),
+                        }
+                    } else {
+                        let mut t = *s;
+                        t[nm_ix] = 2;
+                        t[q_ix] = next_rq;
+                        t[j_ix] = next_j;
+                        env(lab, t);
+                    }
+                }
+            } else {
+                let mut t = *s;
+                t[nm_ix] = 2;
+                t[j_ix] = 1;
+                env(
+                    format!("starter({nm}):(요청을 적지 않고) worktree·journal 준비"),
+                    t,
+                );
+            }
+        } else if ph == 2 {
+            if c.tomb_check && rq == 4 {
+                if c.start_scope {
+                    let mut t = *s;
+                    t[nm_ix] = 0;
+                    env(
+                        format!(
+                            "starter({nm}):최종 확인에서 묘비 → 거부. 되돌리기는 범위 밖의 취소·조정이 한다"
+                        ),
+                        t,
+                    );
+                } else {
+                    let mut t = *s;
+                    t[nm_ix] = 0;
+                    t[j_ix] = 0;
+                    env(
+                        format!("starter({nm}):최종 확인에서 묘비 → 거부, journal 되돌림"),
+                        t,
+                    );
+                }
+            } else if c.idempotent && (rq == 2 || rq == 3) {
+                let mut t = *s;
+                t[nm_ix] = 0;
+                env(
+                    format!("starter({nm}):최종 확인에서 같은 요청의 run 이 있음 → 그것을 돌려줌"),
+                    t,
+                );
+            } else if rq == 4 {
+                o.borrow_mut().push(Step {
+                    label: format!("starter({nm}):genesis"),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("S1 취소 묘비 뒤에 run 이 생김"),
+                });
+            } else if rq == 2 || rq == 3 {
+                o.borrow_mut().push(Step {
+                    label: format!("starter({nm}):genesis"),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("S2 같은 요청으로 run 이 둘 생김"),
+                });
+            } else if q_ix == 1 && cd == 1 {
+                o.borrow_mut().push(Step {
+                    label: format!("starter({nm}):genesis"),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol(
+                        "S3 다시 시작 뒤에 누른 취소가 끝났는데 그 카드의 run 이 생김",
+                    ),
+                });
+            } else {
+                let mut t = *s;
+                t[nm_ix] = 0;
+                t[q_ix] = 2;
+                t[j_ix] = 0;
+                env(
+                    format!("starter({nm}):genesis(run.created{{origin, request_id}})"),
+                    t,
+                );
+            }
+        }
+    }
+    if cp == 1 {
+        let mut t = *s;
+        t[5] = 0;
+        t[7] = 0;
+        env("crash:중단 명령".to_string(), t);
+        let tgt = if c.by_origin {
+            if r2 != 0 { 2 } else { 1 }
+        } else {
+            ct
+        };
+        let (q_ix, rq, j_ix, jv, alive) = if tgt == 2 {
+            (1usize, r2, 11usize, j2, sc != 0)
+        } else {
+            (0usize, r1, 10usize, j1, sa != 0 || sb != 0)
+        };
+        let next_cd = if cx != 0 { 1 } else { cd };
+        if rq == 2 {
+            let mut t2 = *s;
+            t2[5] = 0;
+            t2[8] = next_cd;
+            t2[7] = 0;
+            t2[q_ix] = 3;
+            prog("abort:대상 요청의 run 이 있음 → 취소".to_string(), t2);
+        } else if rq == 0 || rq == 1 {
+            if c.start_scope {
+                let mut t2 = *s;
+                t2[q_ix] = 4;
+                t2[5] = 2;
+                t2[6] = tgt;
+                prog(
+                    "abort:대상 요청에 run 이 없음 → 묘비(start.cancelled)".to_string(),
+                    t2,
+                );
+            } else {
+                let mut t2 = *s;
+                t2[5] = 0;
+                t2[8] = next_cd;
+                t2[7] = 0;
+                t2[q_ix] = 4;
+                if jv != 0 && !alive && c.journal_link {
+                    t2[j_ix] = 0;
+                }
+                prog(
+                    "abort:대상 요청에 run 이 없음 → 묘비(start.cancelled). 죽은 starter 의 journal 은 되돌림"
+                        .to_string(),
+                    t2,
+                );
+            }
+        } else {
+            let mut t2 = *s;
+            t2[5] = 0;
+            t2[8] = next_cd;
+            t2[7] = 0;
+            prog("abort:대상이 이미 끝남 → 아무것도 안 함".to_string(), t2);
+        }
+    }
+    if cp == 2 {
+        let mut t = *s;
+        t[5] = 0;
+        t[7] = 0;
+        env("crash:중단 명령(묘비 뒤)".to_string(), t);
+        let next_cd = if cx != 0 { 1 } else { cd };
+        let tgt = if ct == 2 { 2 } else { 1 };
+        let lab =
+            "abort:그 요청의 시작 범위를 끝내고(starter 와 후손) 빈 것을 본 뒤 journal 을 되돌림"
+                .to_string();
+        match end_scope3(s, tgt, shared, rq_of, inscope) {
+            Ok(mut t2) => {
+                t2[5] = 0;
+                t2[8] = next_cd;
+                t2[7] = 0;
+                if c.journal_link {
+                    t2[if ct == 2 { 11 } else { 10 }] = 0;
+                }
+                prog(lab, t2);
+            }
+            Err(msg) => o.borrow_mut().push(Step {
+                label: lab,
+                kind: StepKind::Prog,
+                target: Outcome::Viol(msg),
+            }),
+        }
+    }
+    if c.journal_link && c.sweep_sees_requests {
+        if c.start_scope {
+            if r1 == 4 && (j1 != 0 || g1 != 0 || (shared && inscope[1])) {
+                let lab = "reconcile:묘비가 있는 요청 R 의 시작 범위를 끝내고 journal 을 되돌림"
+                    .to_string();
+                match end_scope3(s, 1, shared, rq_of, inscope) {
+                    Ok(mut t) => {
+                        t[10] = 0;
+                        prog(lab, t);
+                    }
+                    Err(msg) => o.borrow_mut().push(Step {
+                        label: lab,
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol(msg),
+                    }),
+                }
+            }
+            if r2 == 4 && (j2 != 0 || g2 != 0 || (shared && inscope[0])) {
+                let lab = "reconcile:묘비가 있는 요청 R′ 의 시작 범위를 끝내고 journal 을 되돌림"
+                    .to_string();
+                match end_scope3(s, 2, shared, rq_of, inscope) {
+                    Ok(mut t) => {
+                        t[11] = 0;
+                        prog(lab, t);
+                    }
+                    Err(msg) => o.borrow_mut().push(Step {
+                        label: lab,
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol(msg),
+                    }),
+                }
+            }
+        } else {
+            if r1 == 4 && j1 != 0 && sa == 0 && sb == 0 {
+                let mut t = *s;
+                t[10] = 0;
+                prog(
+                    "reconcile:묘비가 있는 요청 R 의 주인 없는 journal 을 되돌림".to_string(),
+                    t,
+                );
+            }
+            if r2 == 4 && j2 != 0 && sc == 0 {
+                let mut t = *s;
+                t[11] = 0;
+                prog(
+                    "reconcile:묘비가 있는 요청 R′ 의 주인 없는 journal 을 되돌림".to_string(),
+                    t,
+                );
+            }
+        }
+    }
+    o.into_inner()
+}
+
+fn sinks3(s: &State3) -> Vec<&'static str> {
+    let [_r1, r2, sa, sb, sc, cp, _ct, _cx, cd, _retry, j1, j2, _g1, _g2] = *s;
+    let mut bad = Vec::new();
+    if cp != 0 {
+        bad.push("C");
+    }
+    if cd == 1 && r2 != 3 && r2 != 4 {
+        bad.push("S3");
+    }
+    if (s[0] == 4 && j1 != 0 && sa == 0 && sb == 0) || (r2 == 4 && j2 != 0 && sc == 0) {
+        bad.push("J");
+    }
+    bad
+}
+
+type State4 = [i32; 2];
+const F4: [&str; 2] = ["run", "w"];
+const INIT4: State4 = [L, 0];
+
+#[derive(Clone, Copy)]
+struct Cfg4 {
+    deadlines: bool,
+    close_on_stop: bool,
+}
+
+impl Default for Cfg4 {
+    fn default() -> Self {
+        Self {
+            deadlines: true,
+            close_on_stop: true,
+        }
+    }
+}
+
+fn trans4(s: &State4, c: &Cfg4) -> Vec<Step<State4>> {
+    let [run, w] = *s;
+    let o = std::cell::RefCell::new(Vec::new());
+    if run == L {
+        o.borrow_mut().push(Step {
+            label: "user:취소".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State([A, w]),
+        });
+        if w == 0 {
+            o.borrow_mut().push(Step {
+                label: "대기 시작(호스트 응답)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State([run, 1]),
+            });
+            o.borrow_mut().push(Step {
+                label: "대기 시작(외부 사건)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State([run, 2]),
+            });
+        }
+    }
+    if w == 1 || w == 2 {
+        o.borrow_mut().push(Step {
+            label: "기다리던 것이 도착".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State([run, 0]),
+        });
+        if c.deadlines {
+            o.borrow_mut().push(Step {
+                label: "deadline:기한 만료 → INBOX 로 올림".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State([run, 3]),
+            });
+        }
+    }
+    if w == 3 {
+        o.borrow_mut().push(Step {
+            label: "user:INBOX 항목 처리".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State([run, 0]),
+        });
+        if run != L && c.close_on_stop {
+            o.borrow_mut().push(Step {
+                label: "reconcile:멈춘 run 의 대기 항목을 닫음".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State([run, 0]),
+            });
+        }
+    }
+    o.into_inner()
+}
+
+fn sinks4(s: &State4) -> Vec<&'static str> {
+    let [run, w] = *s;
+    let mut bad = Vec::new();
+    if w == 1 || w == 2 {
+        bad.push("I9");
+    }
+    if run != L && w == 3 {
+        bad.push("C");
+    }
+    bad
+}
+
+type State12 = [i32; 13];
+const F12: [&str; 13] = [
+    "run", "vis", "dur", "mem", "cmd", "srv", "link", "wire", "b", "k", "want", "boot", "r2",
+];
+const INIT12: State12 = [L, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0];
+
+#[derive(Clone, Copy)]
+struct Cfg12 {
+    optimistic: bool,
+    eof_unknown: bool,
+    code4_checks_pending: bool,
+    board_aborting_effective_only: bool,
+    code0_cancelled: bool,
+    deadline: bool,
+    status_reread: bool,
+    vm_timer: bool,
+    server_tick: bool,
+    offline_demotes: bool,
+    pin_target: bool,
+    ignore_sighup: bool,
+    server_immortal: bool,
+    power_loss: bool,
+    f3: bool,
+}
+
+impl Default for Cfg12 {
+    fn default() -> Self {
+        Self {
+            optimistic: false,
+            eof_unknown: true,
+            code4_checks_pending: true,
+            board_aborting_effective_only: true,
+            code0_cancelled: false,
+            deadline: true,
+            status_reread: true,
+            vm_timer: true,
+            server_tick: true,
+            offline_demotes: true,
+            pin_target: true,
+            ignore_sighup: true,
+            server_immortal: false,
+            power_loss: true,
+            f3: true,
+        }
+    }
+}
+
+fn card12(run: i32, vis: i32) -> i32 {
+    if run == A {
+        5
+    } else if run == D {
+        6
+    } else if vis != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn trans12(s: &State12, c: &Cfg12) -> Vec<Step<State12>> {
+    let [run, vis, dur, mem, cmd, srv, link, wire, b, k, want, boot, r2] = *s;
+    let o = std::cell::RefCell::new(Vec::new());
+    let reach = link == 1 && srv == 1;
+
+    let env = |lab: String, t: State12| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Env,
+            target: Outcome::State(t),
+        });
+    };
+    let prog = |lab: String, t: State12| {
+        o.borrow_mut().push(Step {
+            label: lab,
+            kind: StepKind::Prog,
+            target: Outcome::State(t),
+        });
+    };
+
+    if b == 2 && vis == 0 {
+        o.borrow_mut().push(Step {
+            label: "검사".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("R1 띠는 '접수됨'인데 표지가 없다"),
+        });
+    }
+    if (k == 5 && run != A) || (k == 6 && run != D) {
+        o.borrow_mut().push(Step {
+            label: "검사".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("R2 카드의 끝 상태가 원장과 다르다"),
+        });
+    }
+    if r2 == 2 {
+        o.borrow_mut().push(Step {
+            label: "검사".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("R8 누르지 않은 다음 run 이 취소됐다"),
+        });
+    }
+
+    if b != 1 && wire == 0 && k == 0 {
+        if reach {
+            let mut t = *s;
+            t[10] = 1;
+            t[7] = if c.pin_target { 1 } else { 2 };
+            t[8] = if c.optimistic { 2 } else { 1 };
+            env("user:화면에서 취소".to_string(), t);
+        } else {
+            let mut t = *s;
+            t[10] = 1;
+            t[8] = 3;
+            env("user:화면에서 취소(닿지 않음)".to_string(), t);
+        }
+    }
+    if cmd == 0 && run == L {
+        let mut t = *s;
+        t[4] = 1;
+        env("other:V 의 터미널이나 폰이 af abort".to_string(), t);
+    }
+    if run == L && vis == 0 && (cmd == 0 || cmd == 1) {
+        let mut t = *s;
+        t[0] = D;
+        env("run 이 완료됨(run.done)".to_string(), t);
+    }
+    if r2 == 0 && (run == A || run == D) {
+        let mut t = *s;
+        t[12] = 1;
+        env("같은 카드에 다음 run 이 시작됨".to_string(), t);
+    }
+    if link == 1 {
+        let mut t = *s;
+        t[6] = 0;
+        if wire >= 3 {
+            t[7] = 0;
+        }
+        if !c.ignore_sighup && cmd != 0 {
+            t[4] = 0;
+        }
+        env("net:연결 끊김(가던 응답은 유실)".to_string(), t);
+        if wire == 1 || wire == 2 {
+            let mut t2 = *s;
+            t2[6] = 0;
+            t2[7] = 0;
+            env("net:연결 끊김(가던 요청도 유실)".to_string(), t2);
+        }
+    } else {
+        let mut t = *s;
+        t[6] = 1;
+        env("net:연결 복구".to_string(), t);
+    }
+    if cmd != 0 {
+        let mut t = *s;
+        t[4] = 0;
+        env("fault:V 의 중단 명령과 감시자가 죽음".to_string(), t);
+    }
+    if cmd == 1 {
+        let mut t = *s;
+        t[4] = 0;
+        if reach && b == 1 && wire == 0 {
+            t[7] = 6;
+        }
+        env("fault:표지를 공개하지 못함(종료 코드 1·3)".to_string(), t);
+    }
+    if cmd == 2 {
+        let mut t = *s;
+        t[4] = 3;
+        env("fault:디렉터리 fsync 실패(표지는 보인다)".to_string(), t);
+    }
+    if srv == 1 && !c.server_immortal {
+        let mut t = *s;
+        t[5] = 0;
+        if wire >= 3 {
+            t[7] = 0;
+        }
+        env("fault:V 의 Desk 서버가 죽음(가던 응답은 유실)".to_string(), t);
+    }
+    if srv == 0 {
+        let mut t = *s;
+        t[5] = 1;
+        env("V 의 Desk 서버가 다시 뜸".to_string(), t);
+    }
+    if boot > 0 && c.power_loss {
+        let keep = if dur != 0 || run == A { vis } else { 0 };
+        let mut t = *s;
+        t[11] = boot - 1;
+        t[4] = 0;
+        t[3] = 0;
+        t[5] = 0;
+        t[7] = 0;
+        t[1] = keep;
+        if keep == 0 {
+            t[2] = 0;
+        }
+        env(
+            "fault:V 전원 장애(프로세스 전부 죽음, 내려가지 않은 표지는 사라짐)".to_string(),
+            t,
+        );
+    }
+
+    if (wire == 1 || wire == 2) && reach && cmd == 0 {
+        if wire == 2 && r2 == 1 {
+            let mut t = *s;
+            t[12] = 2;
+            t[7] = if b == 1 { 3 } else { 0 };
+            prog("V:--origin 이 가장 최근 요청(다음 run)을 찾아 취소".to_string(), t);
+        } else if run == A {
+            let mut t = *s;
+            t[7] = if b == 1 { 3 } else { 0 };
+            prog(
+                "V:요청 도착, 이미 run.aborted → 종료 코드 0".to_string(),
+                t,
+            );
+        } else if run == D && vis == 1 {
+            let mut t = *s;
+            t[7] = if b == 1 { 7 } else { 0 };
+            prog(
+                "V:요청 도착, 완료된 run → 0 {\"already\":\"done\"}".to_string(),
+                t,
+            );
+        } else {
+            let mut t = *s;
+            t[7] = 0;
+            t[4] = 1;
+            prog("V:요청 도착, af abort 시작".to_string(), t);
+        }
+    }
+    if cmd == 1 {
+        let mut t = *s;
+        t[1] = 1;
+        t[4] = 2;
+        prog("V:commit gate 아래에서 link() 로 표지 공개".to_string(), t);
+    }
+    if cmd == 2 {
+        let mut t = *s;
+        t[2] = 1;
+        t[4] = 3;
+        prog("V:같은 gate 아래에서 디렉터리 fsync (접수)".to_string(), t);
+    }
+    if cmd == 3 {
+        let resp = |code: i32| if reach && b == 1 && wire == 0 { code } else { wire };
+        if run == L {
+            let mut t = *s;
+            t[3] = 0;
+            t[0] = A;
+            t[4] = 0;
+            t[7] = resp(if dur != 0 { 3 } else { 5 });
+            t[2] = 1;
+            prog(
+                "V:범위 종료, run.aborted 기록 → 종료 코드 0(fsync 가 실패했었으면 4 intent_durability)"
+                    .to_string(),
+                t,
+            );
+        } else {
+            let mut t = *s;
+            t[3] = 0;
+            t[4] = 0;
+            t[7] = resp(if dur != 0 { 7 } else { 5 });
+            prog(
+                "V:완료된 run 의 범위 종료 → 0 {\"already\":\"done\"}".to_string(),
+                t,
+            );
+        }
+        let mut t2 = *s;
+        t2[4] = 0;
+        t2[7] = resp(if dur != 0 { 4 } else { 5 });
+        prog("V:예산 소진 → 종료 코드 4(정리 남음)".to_string(), t2);
+    }
+    let f2 = c.vm_timer || (c.server_tick && srv == 1);
+    if vis == 1 && cmd == 0 && (mem != 0 || run == L || dur == 0) && f2 {
+        let mut t = *s;
+        t[3] = 0;
+        t[2] = 1;
+        if run == L {
+            t[0] = A;
+        }
+        prog(
+            "F2:범위 밖 후속 호출(상시 타이머, 서버의 주기 호출) → fsync 다시, 범위 종료, 승격"
+                .to_string(),
+            t,
+        );
+    }
+
+    if wire >= 3 && link == 1 {
+        if c.code0_cancelled && (wire == 3 || wire == 7) {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = 2;
+            t[9] = 5;
+            prog(
+                "C:[변이] 종료 코드 0 이면 표준 출력을 안 보고 카드를 '취소됨'으로".to_string(),
+                t,
+            );
+        } else if wire == 3 {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = 2;
+            prog("C:응답 0 → 접수됨(카드는 board 가 바꾼다)".to_string(), t);
+        } else if wire == 4 {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = 2;
+            prog("C:응답 4(intent_durability 없음) → 접수됨".to_string(), t);
+        } else if wire == 5 {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = if c.code4_checks_pending { 6 } else { 2 };
+            let suffix = if c.code4_checks_pending {
+                "효력 있음·저장 미확정"
+            } else {
+                "[변이] 접수됨"
+            };
+            prog(format!("C:응답 4(intent_durability) → {suffix}"), t);
+        } else if wire == 6 {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = 7;
+            prog("C:응답 1·3 → 이번 요청 거절됨".to_string(), t);
+        } else {
+            let mut t = *s;
+            t[7] = 0;
+            t[8] = 0;
+            prog("C:응답 0 already done → 띠 없음".to_string(), t);
+        }
+    }
+    if b == 1 && c.deadline {
+        let mut t = *s;
+        t[8] = 3;
+        if wire >= 3 {
+            t[7] = 0;
+        }
+        prog("C:요청 기한 만료 → 미확인(가던 응답은 버림)".to_string(), t);
+    }
+    if b == 1 && link == 1 && wire == 0 && cmd == 0 {
+        let mut t = *s;
+        t[8] = if c.eof_unknown { 3 } else { 2 };
+        let suffix = if c.eof_unknown {
+            "미확인"
+        } else {
+            "[변이] 접수됨"
+        };
+        prog(format!("C:종료 코드 없이 닫힘 → {suffix}"), t);
+    }
+    if !reach && b == 6 && c.offline_demotes {
+        let mut t = *s;
+        t[8] = 3;
+        prog("C:닿지 않음 → '효력 있음'을 미확인으로 내림".to_string(), t);
+    }
+    if reach && c.status_reread {
+        let truth = card12(run, vis);
+        if k != truth {
+            let mut t = *s;
+            t[9] = truth;
+            prog("C:board 반영(card_state)".to_string(), t);
+        }
+        if run == A && (b == 3 || b == 6 || (b == 0 && want == 1)) {
+            let mut t = *s;
+            t[8] = 2;
+            prog("C:board 가 CANCELLED → 접수됨".to_string(), t);
+        } else if run == D && (b == 3 || b == 6) {
+            let mut t = *s;
+            t[8] = 0;
+            prog("C:board 가 완료 → 띠 없음".to_string(), t);
+        } else if run == L && vis == 1 && b == 3 {
+            let mut t = *s;
+            t[8] = if c.board_aborting_effective_only {
+                6
+            } else {
+                2
+            };
+            let suffix = if c.board_aborting_effective_only {
+                "효력 있음·저장 미확정"
+            } else {
+                "[변이] 접수됨"
+            };
+            prog(format!("C:board 가 ABORTING → {suffix}"), t);
+        } else if run == L && vis == 0 && b == 6 {
+            let mut t = *s;
+            t[8] = 3;
+            prog("C:board 에 표지 없음 → 미확인".to_string(), t);
+        }
+    }
+    if c.f3
+        && !o.borrow().iter().any(|st| st.kind == StepKind::Prog)
+        && (b == 3 || b == 7)
+        && want == 1
+        && k == 0
+        && reach
+        && wire == 0
+    {
+        let mut t = *s;
+        t[7] = if c.pin_target { 1 } else { 2 };
+        t[8] = 1;
+        prog("F3:사용자가 다시 누름(같은 대상)".to_string(), t);
+    }
+    o.into_inner()
+}
+
+fn check12(name: &str, c: &Cfg12, must: &[&str], show: bool) -> bool {
+    let cfg = *c;
+    let res = explore(
+        INIT12,
+        &cfg,
+        show,
+        trans12,
+        move |s: &State12| {
+            let [run, vis, dur, mem, cmd, srv, link, _wire, b, k, want, _boot, _r2] = *s;
+            let mut bad = Vec::new();
+            if vis == 1 && (mem != 0 || run == L || cmd != 0 || dur == 0) {
+                bad.push("R3");
+            }
+            if b == 1 {
+                bad.push("R4");
+            }
+            if link == 1 && srv == 1 {
+                if k != card12(run, vis) || b == 6 || (b == 3 && (vis == 1 || run != L)) {
+                    bad.push("R5");
+                }
+                if cfg.f3 && want == 1 && vis == 0 && run == L {
+                    bad.push("R7");
+                }
+            } else if b == 6 {
+                bad.push("R6");
+            }
+            bad
+        },
+        None::<fn(&State12) -> &'static str>,
+        None::<fn(&State12) -> bool>,
+    );
+    let ok = report(name, &res, &F12, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must
+        .iter()
+        .copied()
+        .filter(|m| !got.contains(*m))
+        .collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() { "나옴" } else { "!! 안 나옴" }
+        );
+    }
+    ok && missing.is_empty()
+}
+
+fn main12(show: bool) -> bool {
+    let mut ok = true;
+    println!(
+        "== 모델 12: 원격 표면(클라이언트와 core 기계 사이의 끊김, 표지의 효력과 내구화, 대상 고정) =="
+    );
+    ok &= check12("설계(모든 장치 켬)", &Cfg12::default(), &[], false);
+    println!("-- 겹침 확인: 꺼도 반례가 없어야 한다");
+    ok &= check12(
+        "SIGHUP 무시 끔(F2 가 덮는다)",
+        &Cfg12 {
+            ignore_sighup: false,
+            ..Cfg12::default()
+        },
+        &[],
+        false,
+    );
+    ok &= check12(
+        "F3 없음(다시 누르지 않아도 R1–R6, R8)",
+        &Cfg12 {
+            f3: false,
+            ..Cfg12::default()
+        },
+        &[],
+        false,
+    );
+    ok &= check12(
+        "상시 타이머 끔 + 서버 불사 + 전원 장애 없음",
+        &Cfg12 {
+            vm_timer: false,
+            server_immortal: true,
+            power_loss: false,
+            ..Cfg12::default()
+        },
+        &[],
+        false,
+    );
+    println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
+    let muts: [(Cfg12, &str, &[&str]); 10] = [
+        (
+            Cfg12 {
+                optimistic: true,
+                ..Cfg12::default()
+            },
+            "remote_optimistic 보내자마자 '접수됨'",
+            &["R1"],
+        ),
+        (
+            Cfg12 {
+                eof_unknown: false,
+                ..Cfg12::default()
+            },
+            "remote_eof_accept 종료 코드 없는 종료를 접수로 봄",
+            &["R1"],
+        ),
+        (
+            Cfg12 {
+                code4_checks_pending: false,
+                ..Cfg12::default()
+            },
+            "remote_code4_durable 4 의 intent_durability 를 안 봄",
+            &["R1"],
+        ),
+        (
+            Cfg12 {
+                board_aborting_effective_only: false,
+                ..Cfg12::default()
+            },
+            "remote_aborting_durable ABORTING 을 접수로 봄",
+            &["R1"],
+        ),
+        (
+            Cfg12 {
+                code0_cancelled: true,
+                ..Cfg12::default()
+            },
+            "remote_code0_cancelled 종료 코드 0 을 '취소됨'으로 그림",
+            &["R2"],
+        ),
+        (
+            Cfg12 {
+                vm_timer: false,
+                ..Cfg12::default()
+            },
+            "remote_no_vm_timer 후속 호출이 Desk 서버뿐",
+            &["R3"],
+        ),
+        (
+            Cfg12 {
+                deadline: false,
+                ..Cfg12::default()
+            },
+            "remote_no_deadline 요청에 기한 없음",
+            &["R4"],
+        ),
+        (
+            Cfg12 {
+                status_reread: false,
+                ..Cfg12::default()
+            },
+            "remote_no_reread board 를 다시 읽지 않음",
+            &["R5"],
+        ),
+        (
+            Cfg12 {
+                offline_demotes: false,
+                ..Cfg12::default()
+            },
+            "remote_no_demote 끊겨도 '효력 있음'을 둠",
+            &["R6"],
+        ),
+        (
+            Cfg12 {
+                pin_target: false,
+                ..Cfg12::default()
+            },
+            "remote_retry_by_origin 대상을 고정하지 않음",
+            &["R8"],
+        ),
+    ];
+    let mut n = 0;
+    for (cfg, name, must) in muts {
+        let good = check12(name, &cfg, must, show);
+        if good {
+            n += 1;
+        }
+        ok &= good;
+    }
+    println!("변이 검출: {n} / {}", muts.len());
+    ok
+}
+
+fn main() -> ExitCode {
+    let mut allok = true;
+    let p1 = [
+        "I1", "I1b", "I2", "I3", "I4", "I5", "I6", "I7", "I10", "C", "L1", "L1e", "L1p", "L2",
+    ];
+    let tr = std::env::args().any(|a| a == "--trace");
+    let term = |s: &State1| s[0] == A || s[0] == D;
+    let run1 = |cfg: &Cfg1| {
+        explore(
+            INIT1,
+            cfg,
+            tr,
+            trans1,
+            sink_checks1,
+            Some(cycle_class1),
+            Some(term),
+        )
+    };
+
+    println!("== 모델 1: run 단위 취소·일시정지·재개 (7판: 멈춘 감시자, 후속 호출의 위치) ==");
+    allok &= report(
+        "설계(모든 장치 켬, F2 성립)",
+        &run1(&Cfg1::default()),
+        &F1,
+        true,
+        Some(&p1),
+        true,
+    );
+    println!("-- 겹침 확인: 꺼도 반례가 없어야 하는 보조 장치");
+    for (cfg, name) in [
+        (
+            Cfg1 {
+                guard: false,
+                ..Cfg1::default()
+            },
+            "감시자 끔(지연만 늘어난다)",
+        ),
+        (
+            Cfg1 {
+                pdeathsig: false,
+                ..Cfg1::default()
+            },
+            "PDEATHSIG 끔(고아 잎 규칙이 덮는다)",
+        ),
+        (
+            Cfg1 {
+                sup_watch: false,
+                ..Cfg1::default()
+            },
+            "감독자의 표지 감시 끔(후속 호출이 덮는다)",
+        ),
+        (
+            Cfg1 {
+                gate_recheck: false,
+                ..Cfg1::default()
+            },
+            "잎에 넣을 때의 게이트 재검사 끔(control 잎이 덮는다)",
+        ),
+        (
+            Cfg1 {
+                inleaf_no_guard: false,
+                ..Cfg1::default()
+            },
+            "잎 안의 af 가 감시자를 뗌(감시자의 유효성 확인이 덮는다)",
+        ),
+    ] {
+        allok &= report(name, &run1(&cfg), &F1, true, None, true);
+    }
+
+    println!("-- 고장 모델의 밖: 후속 af 호출·타이머가 한 번도 없을 때(진행 가정 F2 불성립)");
+    let nof = Cfg1 {
+        followup: false,
+        ..Cfg1::default()
+    };
+    allok &= report(
+        "후속 호출 없음. 감시자·감독자는 죽지 않는다고 가정",
+        &run1(&Cfg1 {
+            immortal: true,
+            ..nof
+        }),
+        &F1,
+        true,
+        None,
+        true,
+    );
+    allok &= report(
+        "후속 호출 없음 [고장 모델의 밖: 반례가 나와야 한다]",
+        &run1(&nof),
+        &F1,
+        false,
+        None,
+        tr,
+    );
+    allok &= report(
+        "  겹침: 감독자의 종료가 감시자·중단 명령에도 닿음(감독자가 이어받아 수렴한다)",
+        &run1(&Cfg1 {
+            immortal: true,
+            kill_only_leaf: false,
+            ..nof
+        }),
+        &F1,
+        true,
+        None,
+        true,
+    );
+
+    let mut nf = 0;
+    for (cfg, name) in [
+        (
+            Cfg1 {
+                immortal: true,
+                guard_waits: false,
+                ..nof
+            },
+            "  변이: 감시자가 명령보다 먼저 끝날 수 있음",
+        ),
+        (
+            Cfg1 {
+                immortal: true,
+                sup_watch: false,
+                ..nof
+            },
+            "  변이: 감독자가 표지를 보지 않음",
+        ),
+    ] {
+        let ok = report(name, &run1(&cfg), &F1, false, None, tr);
+        if ok {
+            nf += 1;
+        }
+        allok &= ok;
+    }
+
+    println!("-- 변이: 장치를 끈다. 반례가 나와야 한다");
+    let muts: [(Cfg1, &str); 23] = [
+        (
+            Cfg1 {
+                spawn_gate: false,
+                ..Cfg1::default()
+            },
+            "실행 게이트 끔",
+        ),
+        (
+            Cfg1 {
+                attempt_check: false,
+                ..Cfg1::default()
+            },
+            "게이트의 attempt 검사 끔",
+        ),
+        (
+            Cfg1 {
+                single_check: false,
+                ..Cfg1::default()
+            },
+            "게이트의 단일 워커 검사 끔",
+        ),
+        (
+            Cfg1 {
+                gate_intent_check: false,
+                ..Cfg1::default()
+            },
+            "게이트의 표지 확인 끔(승인 직전 재확인 포함)",
+        ),
+        (
+            Cfg1 {
+                gate_recheck: false,
+                control_leaf: false,
+                ..Cfg1::default()
+            },
+            "잎에 넣을 때의 재검사도 control 잎도 없음(범위 밖 af continue)",
+        ),
+        (
+            Cfg1 {
+                commit_gate: false,
+                ..Cfg1::default()
+            },
+            "commit gate 끔(표지 확인과 rename 사이가 열림)",
+        ),
+        (
+            Cfg1 {
+                recheck_under_lock: false,
+                ..Cfg1::default()
+            },
+            "조정이 lock 아래에서 다시 읽지 않음(낡은 조정)",
+        ),
+        (
+            Cfg1 {
+                sweep_handover: false,
+                ..Cfg1::default()
+            },
+            "후속 호출의 sweep 이 감시자에게 인계하지 않음(2초만 시도)",
+        ),
+        (
+            Cfg1 {
+                guard_progress: false,
+                ..Cfg1::default()
+            },
+            "감시자의 유효성 확인 끔(멈춘 감시자를 살아 있다고 보고 새로 떼지 않음)",
+        ),
+        (
+            Cfg1 {
+                guard_progress: false,
+                inleaf_no_guard: false,
+                env_guard_stop: false,
+                ..Cfg1::default()
+            },
+            "잎 안의 af 가 뗀 감시자를 유효하다고 봄(감시자는 멈추지 않는 환경)",
+        ),
+        (
+            Cfg1 {
+                control_leaf: false,
+                ..Cfg1::default()
+            },
+            "범위 밖에서 일하는 af 가 control 잎에 들어가지 않음",
+        ),
+        (
+            Cfg1 {
+                cgroup: false,
+                ..Cfg1::default()
+            },
+            "cgroup 끔(프로세스 그룹만 종료)",
+        ),
+        (
+            Cfg1 {
+                freeze: false,
+                frozen_wait: false,
+                ..Cfg1::default()
+            },
+            "동결 끔",
+        ),
+        (
+            Cfg1 {
+                frozen_wait: false,
+                ..Cfg1::default()
+            },
+            "동결 완료 대기 끔",
+        ),
+        (
+            Cfg1 {
+                thaw: false,
+                ..Cfg1::default()
+            },
+            "기록 없는 동결 해제 끔",
+        ),
+        (
+            Cfg1 {
+                busy_not_failure: false,
+                ..Cfg1::default()
+            },
+            "busy 를 실패로 처리",
+        ),
+        (
+            Cfg1 {
+                refusal_not_failure: false,
+                ..Cfg1::default()
+            },
+            "게이트 거부를 실패로 처리",
+        ),
+        (
+            Cfg1 {
+                live_orphan: false,
+                ..Cfg1::default()
+            },
+            "리뷰 변이 1: 고아 잎 정리 끔(게이트는 명세대로)",
+        ),
+        (
+            Cfg1 {
+                die_with_host: false,
+                ..Cfg1::default()
+            },
+            "호스트가 죽어도 감독자가 남음",
+        ),
+        (
+            Cfg1 {
+                holder_deadline: false,
+                ..Cfg1::default()
+            },
+            "오래 쥔 lock 보유자를 끝내지 않음",
+        ),
+        (
+            Cfg1 {
+                intent: false,
+                ..Cfg1::default()
+            },
+            "취소 의사 표지 끔",
+        ),
+        (
+            Cfg1 {
+                owner_evidence: false,
+                ..Cfg1::default()
+            },
+            "lock 보유자 확인 실패(표지는 있음. L1e 는 유지돼야 한다)",
+        ),
+        (
+            Cfg1 {
+                owner_evidence: false,
+                intent: false,
+                ..Cfg1::default()
+            },
+            "리뷰 변이 2: lock 을 못 잡으면 기록 없이 포기(종료 코드 3)",
+        ),
+    ];
+    let mut caught = 0;
+    for (cfg, name) in muts {
+        let ok = report(name, &run1(&cfg), &F1, false, None, tr);
+        if ok {
+            caught += 1;
+        }
+        allok &= ok;
+    }
+    println!("모델 1 변이 검출: {} / {}", caught + nf, muts.len() + 2);
+    println!();
+
+    println!("== 모델 2: 프로젝트/전체 단위 보류 ==");
+    let c2 = |s: &State2| if converged2(s) { Vec::new() } else { vec!["C"] };
+    let base2_res = explore(
+        INIT2,
+        &Cfg2::default(),
+        tr,
+        trans2,
+        c2,
+        None::<fn(&State2) -> &'static str>,
+        None::<fn(&State2) -> bool>,
+    );
+    allok &= report("설계(모든 장치 켬)", &base2_res, &F2, true, None, true);
+    let mut n2 = 0;
+    for (cfg, name) in [
+        (
+            Cfg2 {
+                start_gate: false,
+                ..Cfg2::default()
+            },
+            "af start 의 보류 검사 끔",
+        ),
+        (
+            Cfg2 {
+                spawn_gate: false,
+                ..Cfg2::default()
+            },
+            "실행 게이트의 보류 검사 끔",
+        ),
+        (
+            Cfg2 {
+                reconcile_anyone: false,
+                ..Cfg2::default()
+            },
+            "조정을 호스트만 함",
+        ),
+    ] {
+        let r = explore(
+            INIT2,
+            &cfg,
+            false,
+            trans2,
+            c2,
+            None::<fn(&State2) -> &'static str>,
+            None::<fn(&State2) -> bool>,
+        );
+        let ok = report(name, &r, &F2, false, None, false);
+        if ok {
+            n2 += 1;
+        }
+        allok &= ok;
+    }
+    println!("모델 2 변이 검출: {n2} / 3");
+    println!();
+
+    println!("== 모델 3: 시작과 취소의 경합(요청 R, 동시 재시도, 다시 시작 R′, starter 사망) ==");
+    let p3 = ["S1", "S2", "S3", "S5", "S6", "J", "C"];
+    let base3_res = explore(
+        INIT3,
+        &Cfg3::default(),
+        tr,
+        trans3,
+        sinks3,
+        None::<fn(&State3) -> &'static str>,
+        None::<fn(&State3) -> bool>,
+    );
+    allok &= report("설계(모든 장치 켬)", &base3_res, &F3, true, Some(&p3), true);
+    let mut n3 = 0;
+    let m3: [(Cfg3, &str); 8] = [
+        (
+            Cfg3 {
+                idempotent: false,
+                ..Cfg3::default()
+            },
+            "시작 멱등(요청 id 를 최종 확인에서 다시 봄) 끔",
+        ),
+        (
+            Cfg3 {
+                tomb_check: false,
+                ..Cfg3::default()
+            },
+            "시작의 묘비 검사 끔",
+        ),
+        (
+            Cfg3 {
+                by_origin: false,
+                ..Cfg3::default()
+            },
+            "취소 대상을 lock 밖에서 '가장 최근 run' 으로 정함(3판)",
+        ),
+        (
+            Cfg3 {
+                requested_first: false,
+                ..Cfg3::default()
+            },
+            "start.requested 를 먼저 적지 않음",
+        ),
+        (
+            Cfg3 {
+                journal_link: false,
+                ..Cfg3::default()
+            },
+            "요청에서 journal 을 찾을 수 없음(run id 를 요청에 적지 않음)",
+        ),
+        (
+            Cfg3 {
+                sweep_sees_requests: false,
+                ..Cfg3::default()
+            },
+            "sweep·reconcile 이 genesis 없는 요청을 보지 않음(run 만 봄)",
+        ),
+        (
+            Cfg3 {
+                start_scope: false,
+                ..Cfg3::default()
+            },
+            "시작 범위 없음(죽은 starter 의 후손이 되돌리기 뒤에 워크트리를 다시 만든다)",
+        ),
+        (
+            Cfg3 {
+                start_scope_unique: false,
+                ..Cfg3::default()
+            },
+            "시작 범위의 이름이 요청마다 다르지 않음(요청 id 를 잘라 R 과 R′ 이 같은 cgroup 을 쓴다)",
+        ),
+    ];
+    for (cfg, name) in m3 {
+        let r = explore(
+            INIT3,
+            &cfg,
+            tr,
+            trans3,
+            sinks3,
+            None::<fn(&State3) -> &'static str>,
+            None::<fn(&State3) -> bool>,
+        );
+        let ok = report(name, &r, &F3, false, None, tr);
+        if ok {
+            n3 += 1;
+        }
+        allok &= ok;
+    }
+    println!("모델 3 변이 검출: {n3} / {}", m3.len());
+    println!();
+
+    println!("== 모델 4: 대기와 기한 ==");
+    let p4 = ["I9", "C"];
+    let base4_res = explore(
+        INIT4,
+        &Cfg4::default(),
+        tr,
+        trans4,
+        sinks4,
+        None::<fn(&State4) -> &'static str>,
+        None::<fn(&State4) -> bool>,
+    );
+    allok &= report("설계(모든 장치 켬)", &base4_res, &F4, true, Some(&p4), true);
+    let mut n4 = 0;
+    for (cfg, name) in [
+        (
+            Cfg4 {
+                deadlines: false,
+                ..Cfg4::default()
+            },
+            "대기 기한 끔",
+        ),
+        (
+            Cfg4 {
+                close_on_stop: false,
+                ..Cfg4::default()
+            },
+            "멈춘 run 의 대기 항목을 닫지 않음",
+        ),
+    ] {
+        let r = explore(
+            INIT4,
+            &cfg,
+            false,
+            trans4,
+            sinks4,
+            None::<fn(&State4) -> &'static str>,
+            None::<fn(&State4) -> bool>,
+        );
+        let ok = report(name, &r, &F4, false, None, false);
+        if ok {
+            n4 += 1;
+        }
+        allok &= ok;
+    }
+    println!("모델 4 변이 검출: {n4} / 2");
+    println!();
+
+    allok &= main12(tr);
+    println!();
+    println!("결과: {}", if allok { "기대대로" } else { "기대와 다른 항목 있음" });
+    if allok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

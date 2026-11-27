@@ -352,6 +352,8 @@ const PatchBotBodySchema = z
     execTier: ExecTierSchema.optional(),
     bindingId: z.string().trim().min(1).max(128).nullable().optional(),
     avatarSeed: z.string().trim().min(1).max(64).optional(),
+    agentHarness: z.string().trim().min(1).max(64).nullable().optional(),
+    model: z.string().trim().min(1).max(160).nullable().optional(),
     state: z.enum(["active", "paused"]).optional(),
     capabilities: z.array(CapabilityInputSchema).optional(),
     guards: z.array(GuardInputSchema).optional(),
@@ -759,10 +761,10 @@ function readBotProviderPreference(
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as { harness?: unknown; model?: unknown };
-    return {
-      harness: typeof parsed.harness === "string" ? parsed.harness : null,
-      model: typeof parsed.model === "string" ? parsed.model : null,
-    };
+    const harness = typeof parsed.harness === "string" && parsed.harness.trim().length > 0 ? parsed.harness.trim() : null;
+    const model = typeof parsed.model === "string" && parsed.model.trim().length > 0 ? parsed.model.trim() : null;
+    if (!harness && !model) return null;
+    return { harness, model };
   } catch {
     return null;
   }
@@ -5466,6 +5468,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           if (!latest) {
             throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
           }
+          if (patch.agentHarness !== undefined || patch.model !== undefined) {
+            const prevPref = readBotProviderPreference(db, botId);
+            const nextHarness =
+              patch.agentHarness !== undefined ? patch.agentHarness : (prevPref?.harness ?? null);
+            const nextModel = patch.model !== undefined ? patch.model : (prevPref?.model ?? null);
+            if (!nextHarness && !nextModel) {
+              if (hasTable(db, "desk_flags")) {
+                db.prepare("DELETE FROM desk_flags WHERE key = ?").run(`bot_pref:${botId}`);
+              }
+            } else {
+              writeBotDeskFlagValue(
+                db,
+                `bot_pref:${botId}`,
+                JSON.stringify({
+                  harness: nextHarness,
+                  model: nextModel,
+                }),
+              );
+            }
+          }
           if (epochBumped && hasTable(db, "bot_runs")) {
             db.prepare(
               "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ? WHERE bot_id = ? AND state = 'NEEDS_YOU' AND policy_epoch < ?",
@@ -5517,7 +5539,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           });
         }
 
-        return c.json({ bot: updated });
+        const providerPreference = readBotProviderPreference(db, botId);
+        return c.json({
+          bot: {
+            ...updated,
+            providerPreference,
+          },
+        });
       } catch (err) {
         if (err instanceof BotStoreError) {
           return c.json(

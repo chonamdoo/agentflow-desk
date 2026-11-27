@@ -1807,6 +1807,8 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
         .start_session(&StartSessionRequest {
             project_id: Some("proj-1".to_string()),
             provider: Some("fake".to_string()),
+            model: None,
+            effort: None,
             account_id: None,
             purpose: Some("Add P3 modal".to_string()),
             title: Some("P3 Modal".to_string()),
@@ -1825,6 +1827,8 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
         .start_session(&StartSessionRequest {
             project_id: Some("proj-1".to_string()),
             provider: Some("auto".to_string()),
+            model: None,
+            effort: None,
             account_id: None,
             purpose: Some("conflict-trigger".to_string()),
             title: None,

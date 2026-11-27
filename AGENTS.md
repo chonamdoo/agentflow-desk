@@ -16,4 +16,4 @@
    - 유료 모델 호출 시험을 쓰지 않는다.
    - `CONTRACTS.md`와 다르게 구현해야 할 것 같으면 멈추고 묻는다.
 4. **멈추고 묻는 조건**은 IMPLEMENTER-GUIDE §5를 따른다. 묻는 글에는 세 가지를 쓴다: 하려던 것, 막는 것(명령과 출력), 고를 수 있는 길과 각각의 영향.
-5. 중단 절차를 바꿔야 할 것 같으면 코드보다 먼저 `design/model/abort_model.py`를 고치고 다시 돌려 반례가 없는 것을 본다.
+5. 중단 절차를 바꿔야 할 것 같으면 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 다시 돌려(`cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`) 반례가 없는 것을 본다.

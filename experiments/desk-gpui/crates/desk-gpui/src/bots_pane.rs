@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
-    BotCapability, BotChannelBinding, BotChannelBindingMode, BotResponseStreamCleaner,
-    BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus, GenUiBlock, HostMode,
-    QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
-    SessionLiveness, UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
-    extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
+    BotCapability, BotChannelBinding, BotChannelBindingMode, BotProviderBinding,
+    BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
+    ExternalConnectorStatus, GenUiBlock, HostMode, QuietRunAction, QuietRunWatcher,
+    RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness, UntrustedWebSnippet,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness,
+    read_firing,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
@@ -36,6 +37,10 @@ use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
 use crate::icons::{IconName, icon_svg};
+use crate::model_picker::{
+    ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
+    render_model_picker_popover, render_model_picker_trigger,
+};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
     context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
@@ -297,6 +302,7 @@ pub struct BotsPaneCallbacks {
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_update_bot_model: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
     pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -1179,6 +1185,11 @@ pub struct BotsPane {
     remote_destination: Option<String>,
     host_mode: HostMode,
     connected: bool,
+    picker_providers: Vec<PickerProvider>,
+    model_picker_open: bool,
+    model_picker_tab_provider: Option<String>,
+    bot_model_pref_by_bot: HashMap<String, ModelSelection>,
+    optimistic_bot_models: HashMap<String, ModelSelection>,
     callbacks: BotsPaneCallbacks,
 }
 
@@ -1250,6 +1261,11 @@ impl BotsPane {
             remote_destination: None,
             host_mode: HostMode::Normal,
             connected: true,
+            picker_providers: Vec::new(),
+            model_picker_open: false,
+            model_picker_tab_provider: None,
+            bot_model_pref_by_bot: HashMap::new(),
+            optimistic_bot_models: HashMap::new(),
             callbacks,
         }
     }
@@ -1686,6 +1702,111 @@ impl BotsPane {
         self.workflows_by_bot.insert(bot_id.to_string(), workflows);
         self.workflow_runs_by_bot
             .insert(bot_id.to_string(), workflow_runs);
+        cx.notify();
+    }
+
+    pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
+        if self.picker_providers != providers {
+            self.picker_providers = providers;
+            cx.notify();
+        }
+    }
+
+    pub fn set_bot_model_preference(
+        &mut self,
+        bot_id: &str,
+        pref: Option<BotProviderPreference>,
+        binding: Option<BotProviderBinding>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_harness = pref
+            .as_ref()
+            .and_then(|p| p.harness.as_deref())
+            .or_else(|| binding.as_ref().and_then(|b| b.harness.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let resolved_model = pref
+            .as_ref()
+            .and_then(|p| p.model.as_deref())
+            .or_else(|| binding.as_ref().and_then(|b| b.model.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(provider) = resolved_harness {
+            let sel = ModelSelection {
+                provider,
+                model: resolved_model,
+                effort: None,
+            };
+            self.bot_model_pref_by_bot
+                .insert(bot_id.to_string(), sel.clone());
+            if self.optimistic_bot_models.get(bot_id) == Some(&sel) {
+                self.optimistic_bot_models.remove(bot_id);
+            }
+        } else {
+            self.bot_model_pref_by_bot.remove(bot_id);
+        }
+        cx.notify();
+    }
+
+    fn effective_bot_model_selection(&self, bot_id: &str) -> Option<ModelSelection> {
+        self.optimistic_bot_models
+            .get(bot_id)
+            .or_else(|| self.bot_model_pref_by_bot.get(bot_id))
+            .cloned()
+            .or_else(|| {
+                self.picker_providers.first().map(|p| ModelSelection {
+                    provider: p.id.clone(),
+                    model: p
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or_else(|| p.models.first())
+                        .map(|m| m.id.clone()),
+                    effort: None,
+                })
+            })
+    }
+
+    fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+        } else {
+            self.model_picker_open = true;
+            if let Some(sel) = self.effective_bot_model_selection(bot_id) {
+                self.model_picker_tab_provider = Some(sel.provider);
+            } else if let Some(first) = self.picker_providers.first() {
+                self.model_picker_tab_provider = Some(first.id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_model_picker(&mut self, cx: &mut Context<Self>) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+            cx.notify();
+        }
+    }
+
+    fn switch_model_picker_tab(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        self.model_picker_tab_provider = Some(provider_id);
+        cx.notify();
+    }
+
+    fn select_bot_model(&mut self, bot_id: &str, next: ModelSelection, cx: &mut Context<Self>) {
+        let normalized = normalize_selection(&self.picker_providers, &next, false).unwrap_or(next);
+        self.optimistic_bot_models
+            .insert(bot_id.to_string(), normalized.clone());
+        self.model_picker_tab_provider = Some(normalized.provider.clone());
+        self.model_picker_open = false;
+        (self.callbacks.on_update_bot_model)(
+            bot_id.to_string(),
+            normalized.provider,
+            normalized.model,
+        );
         cx.notify();
     }
 
@@ -2758,6 +2879,11 @@ impl BotsPane {
         }
         if ks.key.as_str() == "escape" {
             if self.composer.is_composing() {
+                return;
+            }
+            if self.model_picker_open {
+                self.close_model_picker(cx);
+                cx.stop_propagation();
                 return;
             }
             if self.context_menu.take().is_some() {
@@ -5186,43 +5312,116 @@ impl BotsPane {
                     .pt(px(6.0))
                     .pb(px(12.0))
                     .child(left_hints)
-                    .child(if self.is_active_bot_working_turn(bot) {
-                        let stop_bot_id = bot.bot_id.clone();
-                        render_composer_stop_button(
-                            "bots-run-submit-btn",
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.stop_bot_working_turn(&stop_bot_id, cx);
-                            }),
-                        )
-                        .flex_shrink_0()
-                    } else {
+                    .child(
                         div()
-                            .id("bots-run-submit-btn")
-                            .size(px(32.0))
-                            .rounded(px(radius::MD))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .bg(submit_bg)
-                            .hover(|s| s.shadow(palette.lift_2()))
-                            .active(|s| s.shadow(palette.lift_1()))
-                            .shadow(palette.lift_1())
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_submit(cx);
-                            }))
-                            .child(icon_svg(
-                                if self.busy {
-                                    IconName::ArrowUp
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                15.0,
-                                Hsla::from(submit_fg),
-                            ))
-                    }),
+                            .gap(px(8.0))
+                            .when(!self.picker_providers.is_empty(), |d| {
+                                let bot_id_for_sel = bot.bot_id.clone();
+                                let current_sel = self.effective_bot_model_selection(&bot_id_for_sel);
+                                let label = format_picker_trigger_label(
+                                    &self.picker_providers,
+                                    current_sel.as_ref(),
+                                    false,
+                                );
+                                let pane_for_toggle = cx.entity().clone();
+                                let pane_for_close = cx.entity().clone();
+                                let pane_for_tab = cx.entity().clone();
+                                let pane_for_pick = cx.entity().clone();
+                                let bid_toggle = bot.bot_id.clone();
+                                let bid_pick = bot.bot_id.clone();
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .when(self.model_picker_open, |wrap| {
+                                            wrap.on_mouse_down_out(move |_, _, app| {
+                                                pane_for_close.update(app, |this, cx| {
+                                                    this.close_model_picker(cx);
+                                                });
+                                            })
+                                        })
+                                        .child(render_model_picker_trigger(
+                                            "bots-model-picker-btn",
+                                            label,
+                                            self.model_picker_open,
+                                            disabled,
+                                            palette,
+                                            move |_, _, cx| {
+                                                let bid = bid_toggle.clone();
+                                                pane_for_toggle.update(cx, |this, cx| {
+                                                    this.toggle_model_picker(&bid, cx);
+                                                });
+                                            },
+                                        ))
+                                        .when(self.model_picker_open, |wrap| {
+                                            wrap.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(36.0))
+                                                    .right_0()
+                                                    .child(render_model_picker_popover(
+                                                        "bots-model-popover",
+                                                        &self.picker_providers,
+                                                        current_sel.as_ref(),
+                                                        self.model_picker_tab_provider.as_deref(),
+                                                        false,
+                                                        false,
+                                                        palette,
+                                                        Arc::new(move |pid, _, app| {
+                                                            pane_for_tab.update(app, |this, cx| {
+                                                                this.switch_model_picker_tab(pid, cx);
+                                                            });
+                                                        }),
+                                                        Arc::new(move |sel, _, app| {
+                                                            let bid = bid_pick.clone();
+                                                            pane_for_pick.update(app, |this, cx| {
+                                                                this.select_bot_model(&bid, sel, cx);
+                                                            });
+                                                        }),
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(if self.is_active_bot_working_turn(bot) {
+                                let stop_bot_id = bot.bot_id.clone();
+                                render_composer_stop_button(
+                                    "bots-run-submit-btn",
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.stop_bot_working_turn(&stop_bot_id, cx);
+                                    }),
+                                )
+                                .flex_shrink_0()
+                            } else {
+                                div()
+                                    .id("bots-run-submit-btn")
+                                    .size(px(32.0))
+                                    .rounded(px(radius::MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(submit_bg)
+                                    .hover(|s| s.shadow(palette.lift_2()))
+                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .shadow(palette.lift_1())
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_submit(cx);
+                                    }))
+                                    .child(icon_svg(
+                                        if self.busy {
+                                            IconName::ArrowUp
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        15.0,
+                                        Hsla::from(submit_fg),
+                                    ))
+                            }),
+                    ),
             );
 
         div()
@@ -8507,10 +8706,9 @@ fn build_bot_working_card_data(
         0
     };
 
-    let streaming_prose = streaming_msg
+    let has_streaming_reply = streaming_msg
         .map(|m| clean_bot_response(&m.content))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .is_some_and(|s| !s.trim().is_empty());
 
     let mut steps = Vec::new();
     let mut commands = Vec::new();
@@ -8572,13 +8770,14 @@ fn build_bot_working_card_data(
         turn_outcome.unwrap_or(WorkingVisualState::Done)
     };
 
-    if is_active && steps.is_empty() {
-        steps.push(WorkingStep::running(
-            WorkingStepKind::Thinking,
-            "무엇을 할지 고르는 중",
-            None,
-        ));
-    } else if visual_state == WorkingVisualState::Stopped
+    let has_real_work = !browser_steps.is_empty() || !commands.is_empty();
+    if (is_active && has_streaming_reply && !has_real_work && !is_late)
+        || (visual_state == WorkingVisualState::Done && !has_real_work)
+    {
+        return None;
+    }
+
+    if visual_state == WorkingVisualState::Stopped
         && let Some(last) = steps.last_mut()
     {
         last.status = crate::working_card::WorkingStepStatus::Skipped;
@@ -8590,7 +8789,7 @@ fn build_bot_working_card_data(
         || running_run.is_some_and(|r| r.state.trim().eq_ignore_ascii_case("QUEUED"))
     {
         WorkingStage::Waiting
-    } else if streaming_prose.is_some() {
+    } else if has_streaming_reply {
         WorkingStage::Writing
     } else if !browser_steps.is_empty() || running_run.is_some() {
         WorkingStage::UsingTools
@@ -8630,7 +8829,7 @@ fn build_bot_working_card_data(
         elapsed_ms,
         done_summary,
         steps,
-        streaming_prose,
+        streaming_prose: None,
         note,
         details: WorkingDetails {
             commands,
@@ -9522,9 +9721,30 @@ mod tests {
             error_detail: None,
         };
 
+        assert!(
+            build_bot_working_card_data(
+                &bot,
+                &[],
+                &streaming_msgs,
+                &[],
+                SessionLiveness::Active,
+                Some(&active_turn),
+                9_000,
+                palette,
+            )
+            .is_none()
+        );
+
+        let running_run = vec![BotRunItemView {
+            run_id: "r-1".to_string(),
+            state: "RUNNING".to_string(),
+            prompt: "릴리스 노트 작성".to_string(),
+            summary: Some("릴리스 초안 도구 실행".to_string()),
+            created_at: 1_000,
+        }];
         let writing = build_bot_working_card_data(
             &bot,
-            &[],
+            &running_run,
             &streaming_msgs,
             &[],
             SessionLiveness::Active,
@@ -9532,13 +9752,14 @@ mod tests {
             9_000,
             palette,
         )
-        .expect("active streaming turn should build working card");
+        .expect("active streaming turn with real work should build working card");
         assert!(!writing.header.is_plain());
         assert_eq!(writing.stage, WorkingStage::Writing);
         assert_eq!(writing.visual_state, WorkingVisualState::Active);
         assert_eq!(writing.elapsed_ms, 8_000);
         assert_eq!(writing.formatted_elapsed(), "8초");
-        assert!(writing.shows_streaming_prose());
+        assert!(!writing.shows_streaming_prose());
+        assert!(writing.streaming_prose.is_none());
 
         let late = build_bot_working_card_data(
             &bot,
@@ -9564,9 +9785,23 @@ mod tests {
             streaming_message_id: None,
             error_detail: None,
         };
-        let done = build_bot_working_card_data(
+        assert!(
+            build_bot_working_card_data(
+                &bot,
+                &[],
+                &[],
+                &[],
+                SessionLiveness::Idle,
+                Some(&done_turn),
+                6_000,
+                palette,
+            )
+            .is_none()
+        );
+
+        let done_with_work = build_bot_working_card_data(
             &bot,
-            &[],
+            &running_run,
             &[],
             &[],
             SessionLiveness::Idle,
@@ -9574,11 +9809,11 @@ mod tests {
             6_000,
             palette,
         )
-        .expect("completed turn should collapse in place");
-        assert_eq!(done.visual_state, WorkingVisualState::Done);
-        assert_eq!(done.stage, WorkingStage::Done);
-        assert_eq!(done.formatted_elapsed(), "4.2초");
-        assert!(!done.shows_steps());
+        .expect("completed turn with real work should collapse in place");
+        assert_eq!(done_with_work.visual_state, WorkingVisualState::Done);
+        assert_eq!(done_with_work.stage, WorkingStage::Done);
+        assert_eq!(done_with_work.formatted_elapsed(), "4.2초");
+        assert!(!done_with_work.shows_steps());
     }
 
     #[test]

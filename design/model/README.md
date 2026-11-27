@@ -1,18 +1,18 @@
 # 중단 프로토콜 모델 (7판)
 
-- `abort_model.py`: 표준 라이브러리만 쓰는 Python 전수 탐색기다. 네트워크와 모델 호출이 없다.
-- `output.txt`: `abort_model.py`(모델 1–4 + #135 모델 12)의 출력이다.
-- `qa_lease_model.py`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다. `abort_model.py`의 탐색기(`explore`, `found`, `report`)를 빌려 쓴다.
-- `qa_output.txt`: `qa_lease_model.py`의 출력이다.
+- `src/bin/abort_model.rs`: 외부 의존성 없는 Rust 전수 탐색기다(`src/lib.rs`의 `explore`/`found`/`report`). 네트워크와 모델 호출이 없다.
+- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12)의 출력이다.
+- `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
+- `qa_output.txt`: `qa_lease_model`의 출력이다.
 
 ## 실행
 
 ```sh
-python3 -I abort_model.py > /tmp/out.txt; echo "rc=$?"      # 20분 안팎. rc=0
-diff /tmp/out.txt output.txt && echo SAME                    # SAME
-python3 -I abort_model.py --trace | less                     # 변이마다 가장 짧은 반례 경로를 본다
-python3 -I qa_lease_model.py > /tmp/qa.txt; echo "rc=$?"     # 몇 초. rc=0
-diff /tmp/qa.txt qa_output.txt && echo SAME                  # SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model > /tmp/out.txt; echo "rc=$?"
+diff /tmp/out.txt design/model/output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model -- --trace | less
+cargo run --release --manifest-path design/model/Cargo.toml --bin qa_lease_model > /tmp/qa.txt; echo "rc=$?"
+diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 ```
 
 ## 무엇을 보는가
@@ -55,13 +55,13 @@ diff /tmp/qa.txt qa_output.txt && echo SAME                  # SAME
 - 설계의 절차(`SPEC/CONTRACTS.md` §5, §6)를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다. 대응표는 `SPEC/M0.md` §2에 있다.
 - 새 장치를 넣으면 그것을 끄는 변이도 넣는다. 변이에서 반례가 안 나오면 그 장치를 모델이 보지 않는 것이다.
 
-## 게이트 모델 (`gates_model.py`, 6판. 7판에서 넓혔다)
+## 게이트 모델 (`src/bin/gates_model.rs`, 6판. 7판에서 넓혔다)
 
-M1–M3의 설계에서 따진 것과, 7판에서 M0에 더한 두 가지(표지의 내구성, 잎의 재사용)를 닫는 모델이다. `abort_model.py`의 탐색기(`explore`, `report`)를 빌려 쓴다.
+M1–M3의 설계에서 따진 것과, 7판에서 M0에 더한 두 가지(표지의 내구성, 잎의 재사용)를 닫는 모델이다.
 
 ```sh
-python3 -I gates_model.py > /tmp/gates.txt; echo "rc=$?"     # 몇 초. rc=0
-diff /tmp/gates.txt gates_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin gates_model > /tmp/gates.txt; echo "rc=$?"
+diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 ```
 
 | 모델 | 다루는 것 | 상태 | 성질 | 변이 |
@@ -74,15 +74,15 @@ diff /tmp/gates.txt gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(세 파일을 합쳐 91개: `abort_model.py` 48 + `gates_model.py` 34 + `qa_lease_model.py` 9). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(세 바이너리를 합쳐 91개: `abort_model` 48 + `gates_model` 34 + `qa_lease_model` 9). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
-## QA 임대 모델 (`qa_lease_model.py`, #135)
+## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
-모바일 QA 작업 하나(요청·플랫폼·attempt)의 임대·노드 저널·결과 보고·취소를 검증하는 모델이다(`SPEC/CONTRACTS.md` §27). `af`의 원장·중단 상태가 아니므로 `abort_model.py`와 분리하고 탐색기(`explore`, `found`, `report`)만 빌려 쓴다.
+모바일 QA 작업 하나(요청·플랫폼·attempt)의 임대·노드 저널·결과 보고·취소를 검증하는 모델이다(`SPEC/CONTRACTS.md` §27). `af`의 원장·중단 상태가 아니므로 `abort_model`과 분리하고 탐색기(`explore`, `found`, `report`)만 공유한다.
 
 ```sh
-python3 -I qa_lease_model.py > /tmp/qa.txt; echo "rc=$?"     # 몇 초. rc=0
-diff /tmp/qa.txt qa_output.txt && echo SAME                  # SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin qa_lease_model > /tmp/qa.txt; echo "rc=$?"
+diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 ```
 
 | 모델 | 다루는 것 | 상태 | 성질 | 변이 |

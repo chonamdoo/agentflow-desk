@@ -713,6 +713,18 @@ pub struct BotPatchRequest {
     pub capabilities: Option<Vec<BotCapabilityInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_seed: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub agent_harness: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub model: Option<Option<String>>,
 }
 
 impl BotPatchRequest {
@@ -728,6 +740,8 @@ impl BotPatchRequest {
             && self.state.is_none()
             && self.capabilities.is_none()
             && self.avatar_seed.is_none()
+            && self.agent_harness.is_none()
+            && self.model.is_none()
     }
 }
 
@@ -1914,6 +1928,23 @@ mod tests {
         let val = serde_json::to_value(&patch).expect("serialize patch");
         assert_eq!(val["capabilities"][0]["capability"], "browser.read");
         assert_eq!(val["capabilities"][1]["capability"], "browser.interact");
+
+        let model_patch = BotPatchRequest {
+            agent_harness: Some(Some("claude".to_string())),
+            model: Some(Some("opus".to_string())),
+            ..Default::default()
+        };
+        assert!(!model_patch.is_empty());
+        let model_val = serde_json::to_value(&model_patch).expect("serialize model patch");
+        assert_eq!(model_val["agentHarness"], "claude");
+        assert_eq!(model_val["model"], "opus");
+
+        let reset_model_patch = BotPatchRequest {
+            model: Some(None),
+            ..Default::default()
+        };
+        let reset_val = serde_json::to_value(&reset_model_patch).expect("serialize reset patch");
+        assert_eq!(reset_val, serde_json::json!({ "model": null }));
 
         let wall: BotBrowserWallEvent = serde_json::from_str(
             r#"{

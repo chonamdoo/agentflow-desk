@@ -180,7 +180,7 @@ pub use search::{
 };
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
-    MessageAttachment, StartSessionOutcome, StartSessionRequest, WorkSummary,
+    MessageAttachment, StartSessionOutcome, StartSessionRequest, UpdateSessionRequest, WorkSummary,
     WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
