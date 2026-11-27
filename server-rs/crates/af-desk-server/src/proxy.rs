@@ -28,7 +28,6 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
     "te",
     "trailer",
     "transfer-encoding",
-    "upgrade",
 ];
 
 #[derive(Debug, Clone)]
@@ -207,8 +206,9 @@ pub async fn forward_request(
         }
         if lower == "content-length"
             || (override_auth && lower == "authorization")
-            || HOP_BY_HOP_HEADERS.contains(&lower.as_str())
-            || dynamic_hop_headers.contains(&lower)
+            || (lower != "upgrade"
+                && (HOP_BY_HOP_HEADERS.contains(&lower.as_str())
+                    || dynamic_hop_headers.contains(&lower)))
         {
             continue;
         }
@@ -299,7 +299,7 @@ pub async fn forward_request(
         omit_csp,
     );
     let rebuilt = Response::from_parts(res_parts, res_body);
-    let response = if omit_csp {
+    let response = if omit_csp || opts.skip_csp {
         rebuilt
     } else {
         with_csp_header(rebuilt, opts.csp_host)

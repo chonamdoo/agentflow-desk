@@ -2333,8 +2333,16 @@ async fn sse_downstream_abort_closes_upstream_within_500ms() {
 
 #[tokio::test]
 async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie() {
-    let seen_cookie = Arc::new(Mutex::new(None::<String>));
-    let seen_cookie_srv = Arc::clone(&seen_cookie);
+    #[derive(Clone, Debug)]
+    struct ReqSnap {
+        path: String,
+        upgrade: Option<String>,
+        auth: Option<String>,
+        cookie: Option<String>,
+    }
+
+    let seen_reqs = Arc::new(Mutex::new(Vec::<ReqSnap>::new()));
+    let seen_reqs_srv = Arc::clone(&seen_reqs);
 
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -2349,7 +2357,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
                 _ = &mut up_rx => break,
                 accepted = upstream_listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break; };
-                    let seen_cookie_conn = Arc::clone(&seen_cookie_srv);
+                    let seen_reqs_conn = Arc::clone(&seen_reqs_srv);
                     join.spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
@@ -2364,14 +2372,40 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
                             }
                         }
                         let head_text = String::from_utf8_lossy(&buf);
-                        let cookie_hdr = head_text.lines().find_map(|line| {
-                            let (name, val) = line.split_once(':')?;
-                            name.trim().eq_ignore_ascii_case("cookie").then(|| val.trim().to_string())
-                        });
-                        *seen_cookie_conn.lock().await = cookie_hdr;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nSet-Cookie: codeden_session_{upstream_port}=; Max-Age=0; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                        );
+                        let mut lines = head_text.lines();
+                        let path = lines
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        let find_hdr = |target: &str| -> Option<String> {
+                            head_text.lines().find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case(target)
+                                    .then(|| val.trim().to_string())
+                            })
+                        };
+                        let snap = ReqSnap {
+                            path: path.clone(),
+                            upgrade: find_hdr("upgrade"),
+                            auth: find_hdr("authorization"),
+                            cookie: find_hdr("cookie"),
+                        };
+                        seen_reqs_conn.lock().await.push(snap.clone());
+                        let resp = if path == "/api/remote-image" {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nSet-Cookie: codeden_session_{upstream_port}=; Max-Age=0; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            )
+                        } else if path == "/api/sessions" && snap.upgrade.is_some() {
+                            let body = "{\"error\":{\"code\":\"mobile_scope\"}}";
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nno-csp".to_string()
+                        };
                         let _ = stream.write_all(resp.as_bytes()).await;
                         let _ = stream.flush().await;
                     });
@@ -2385,6 +2419,24 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
     cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
     let server = spawn_server(cfg, None).await.expect("spawn server");
     let port = server.port();
+
+    let no_csp_res = send_http(
+        port,
+        Method::GET,
+        "/api/no-csp",
+        &[
+            ("upgrade", "h2c"),
+            (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_csp_res.status, 200);
+    assert!(
+        no_csp_res.headers.get("content-security-policy").is_none(),
+        "unexpected synthesized CSP on Upgrade: h2c response: {:?}",
+        no_csp_res.headers.get("content-security-policy")
+    );
 
     let res = send_http(
         port,
@@ -2417,11 +2469,34 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
         set_cookie_vals.contains(&format!("codeden_session_{port}=; Max-Age=0; Path=/").as_str()),
         "missing translated session cookie in {set_cookie_vals:?}"
     );
-    let upstream_cookie = seen_cookie.lock().await.clone().expect("upstream cookie");
+
+    let cds_upgrade_res = send_http(
+        port,
+        Method::GET,
+        "/api/sessions",
+        &[
+            ("upgrade", "h2c"),
+            (AUTHORIZATION.as_str(), "Bearer cds_mobile_token"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cds_upgrade_res.status, 403);
+
+    let snaps = seen_reqs.lock().await;
+    assert_eq!(snaps.len(), 3);
+    assert_eq!(snaps[0].path, "/api/no-csp");
+    assert_eq!(snaps[0].upgrade.as_deref(), Some("h2c"));
+    assert_eq!(snaps[1].path, "/api/remote-image");
+    assert_eq!(snaps[1].upgrade.as_deref(), Some("h2c"));
     assert_eq!(
-        upstream_cookie,
-        format!("codeden_token_{upstream_port}={TEST_TOKEN}; codeden_session_{upstream_port}=abc")
+        snaps[1].cookie.as_deref(),
+        Some(format!("codeden_token_{upstream_port}={TEST_TOKEN}; codeden_session_{upstream_port}=abc").as_str())
     );
+    assert_eq!(snaps[2].path, "/api/sessions");
+    assert_eq!(snaps[2].upgrade.as_deref(), Some("h2c"));
+    assert_eq!(snaps[2].auth.as_deref(), Some("Bearer cds_mobile_token"));
+    drop(snaps);
 
     server.shutdown().await;
     let _ = up_tx.send(());
