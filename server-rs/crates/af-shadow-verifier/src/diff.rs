@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
 use crate::diff::redact::{
-    format_json_doc_preview, format_raw_number_preview_str, redact_json_key_for_display,
+    format_json_doc_preview, format_raw_number_preview_str, path_has_sensitive_segment,
+    redact_json_key_for_display, redact_json_path_for_display, redacted_marker,
 };
 use crate::diff::timestamp::is_iso_timestamp_str;
 
@@ -175,8 +176,12 @@ fn format_child_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn format_display_child_path(parent_display: &str, key: &str) -> String {
-    format_child_path(parent_display, &redact_json_key_for_display(key))
+fn format_display_child_path(raw_parent: &str, parent_display: &str, key: &str) -> String {
+    if path_has_sensitive_segment(raw_parent) {
+        format_child_path(parent_display, &redacted_marker(key))
+    } else {
+        format_child_path(parent_display, &redact_json_key_for_display(key))
+    }
 }
 
 fn satisfies_volatile_rule_doc(doc: &JsonDoc, rule: VolatileFieldRule) -> bool {
@@ -741,7 +746,7 @@ pub(crate) fn diff_json_doc_recursive(
             }
             for key in keys {
                 let child_raw = format_child_path(raw_path, key);
-                let child_display = format_display_child_path(display_path, key);
+                let child_display = format_display_child_path(raw_path, display_path, key);
                 let child_rel = ws_rel_path.map(|r| format_child_path(r, key));
                 match (a.get(key), b.get(key)) {
                     (Some(va), Some(vb)) => diff_json_doc_recursive(
@@ -802,7 +807,7 @@ pub(crate) fn diff_json_doc_recursive(
 
 pub(crate) fn check_volatile_invariants(ctx: &mut DiffContext<'_>) {
     for vol_path in ctx.volatile.keys() {
-        let display_vol_path = redact_json_key_for_display(vol_path);
+        let display_vol_path = redact_json_path_for_display(vol_path);
         if is_forbidden_volatile_path(vol_path) {
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,

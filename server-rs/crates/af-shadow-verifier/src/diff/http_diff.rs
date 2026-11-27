@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
 use crate::diff::redact::{
     format_bytes_preview, format_json_doc_preview, redact_header_preview,
-    redact_json_key_for_display,
+    redact_json_path_for_display,
 };
 use crate::diff::{
     DiffContext, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
@@ -327,7 +327,7 @@ pub fn compare_http_responses_with_options(
         if is_head {
             for vol_path in volatile.keys() {
                 if is_forbidden_volatile_path(vol_path) {
-                    let display_vol_path = redact_json_key_for_display(vol_path);
+                    let display_vol_path = redact_json_path_for_display(vol_path);
                     ctx.mismatches.push(make_mismatch(
                         case_id,
                         "forbidden_volatile_rule",
@@ -1087,5 +1087,37 @@ mod tests {
         assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
         assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
         assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+
+        let sub_a = json_snapshot(200, r#"{"token":{"SECRET_SUBKEY":1}}"#);
+        let sub_b = json_snapshot(200, r#"{"token":{"SECRET_SUBKEY":2}}"#);
+        let sub_empty = json_snapshot(200, r#"{"token":{}}"#);
+        for (id, leg, cand) in [
+            ("http-sens-sub-diff", &sub_a, &sub_b),
+            ("http-sens-sub-missing", &sub_a, &sub_empty),
+            ("http-sens-sub-extra", &sub_empty, &sub_a),
+        ] {
+            let m = compare_http_responses(id, leg, cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(!m[0].path.contains("SECRET_SUBKEY"));
+            assert!(!m[0].legacy.contains("SECRET_SUBKEY"));
+            assert!(!m[0].candidate.contains("SECRET_SUBKEY"));
+            assert!(m[0].path.contains("[REDACTED sha256:"));
+        }
+
+        let esc_key_a = json_snapshot(
+            200,
+            r#"{"https://x\u003ftoken\u003dESC_S3CRET":1,"s":"\ud800""#,
+        );
+        let esc_val_a = json_snapshot(
+            200,
+            r#"{"u":"https://x\u003ftoken\u003dVAL_S3CRET","s":"\ud800""#,
+        );
+        let ok_plain = json_snapshot(200, "ok");
+        let esc_key_m = compare_http_responses("http-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
+        assert_eq!(esc_key_m.len(), 1);
+        assert!(!esc_key_m[0].legacy.contains("ESC_S3CRET"));
+        let esc_val_m = compare_http_responses("http-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
+        assert_eq!(esc_val_m.len(), 1);
+        assert!(!esc_val_m[0].legacy.contains("VAL_S3CRET"));
     }
 }

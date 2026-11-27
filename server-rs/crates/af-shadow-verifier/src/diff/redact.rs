@@ -70,7 +70,7 @@ fn is_sensitive_query_param(decoded_key: &str) -> bool {
         || lower.contains("ticket")
 }
 
-fn path_has_sensitive_segment(path: &str) -> bool {
+pub(crate) fn path_has_sensitive_segment(path: &str) -> bool {
     path.split(['.', '[', ']'])
         .map(|seg| seg.trim_matches('"').trim())
         .any(|seg| !seg.is_empty() && seg != "$" && is_sensitive_json_key(seg))
@@ -506,13 +506,21 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     i
 }
 
-fn maybe_redact_nested_json(decoded: &str, depth: usize) -> Option<String> {
-    if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':') {
-        let inner = redact_json_like_secrets_with_depth(decoded, depth + 1);
-        (inner != decoded).then_some(inner)
-    } else {
-        None
+fn maybe_redact_decoded_string(decoded: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return Some(redacted_marker(decoded));
     }
+    let lower = decoded.to_ascii_lowercase();
+    if lower.contains("bearer ") || lower.contains("codeden_token_") {
+        return Some(redacted_marker(decoded));
+    }
+    let step1 = if decoded.contains('"') && decoded.contains(':') {
+        redact_json_like_secrets_with_depth(decoded, depth + 1)
+    } else {
+        decoded.to_string()
+    };
+    let step2 = redact_embedded_queries_with_depth(&step1, is_json_string_query_boundary, depth + 1);
+    (step2 != decoded).then_some(step2)
 }
 
 fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
@@ -529,7 +537,7 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
         if bytes[i] == b'"' {
             let (str_end, closed, decoded) = scan_json_like_quoted_or_eof(text, i);
             if !closed {
-                if let Some(inner) = maybe_redact_nested_json(&decoded, depth) {
+                if let Some(inner) = maybe_redact_decoded_string(&decoded, depth) {
                     out.push('"');
                     push_json_escaped_inner(&inner, &mut out);
                     break;
@@ -539,7 +547,7 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
             }
             let colon_pos = skip_json_ws(bytes, str_end);
             if bytes.get(colon_pos) == Some(&b':') {
-                let rewritten_key = maybe_redact_nested_json(&decoded, depth);
+                let rewritten_key = maybe_redact_decoded_string(&decoded, depth);
                 if is_sensitive_json_key(decoded.trim()) {
                     let val_start = skip_json_ws(bytes, colon_pos + 1);
                     let val_end = consume_json_like_value(text, val_start);
@@ -564,7 +572,7 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
                 i = str_end;
                 continue;
             }
-            let rewritten_inner = maybe_redact_nested_json(&decoded, depth);
+            let rewritten_inner = maybe_redact_decoded_string(&decoded, depth);
             let q = str_end - 1;
             let (next_end, next_closed, _) = scan_json_like_quoted_or_eof(text, q);
             if next_closed && bytes.get(skip_json_ws(bytes, next_end)) == Some(&b':') {
@@ -696,6 +704,102 @@ pub(crate) fn serialize_json_doc(doc: &JsonDoc) -> String {
 
 pub(crate) fn redact_json_key_for_display(key: &str) -> String {
     redact_text_secrets_untruncated(key, is_json_string_query_boundary)
+}
+
+pub(crate) fn redact_json_path_for_display(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    let mut under_sensitive = false;
+    if bytes.first() == Some(&b'$') {
+        out.push('$');
+        i = 1;
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            i += 1;
+            let seg_start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            let seg = &path[seg_start..i];
+            if seg.is_empty() {
+                out.push('.');
+            } else if under_sensitive {
+                out.push('[');
+                push_json_escaped_str(&redacted_marker(seg), &mut out);
+                out.push(']');
+            } else {
+                out.push('.');
+                out.push_str(&redact_json_key_for_display(seg));
+                if is_sensitive_json_key(seg.trim()) {
+                    under_sensitive = true;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                let (end_quote, closed, seg) = scan_json_like_quoted_or_eof(path, i + 1);
+                if closed && bytes.get(end_quote) == Some(&b']') {
+                    let inner = if under_sensitive {
+                        redacted_marker(&seg)
+                    } else {
+                        redact_json_key_for_display(&seg)
+                    };
+                    if !under_sensitive && is_sensitive_json_key(seg.trim()) {
+                        under_sensitive = true;
+                    }
+                    out.push('[');
+                    push_json_escaped_str(&inner, &mut out);
+                    out.push(']');
+                    i = end_quote + 1;
+                    continue;
+                }
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            let raw_bracket = &path[start..i];
+            let inner_opt = raw_bracket
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'));
+            if let Some(inner) = inner_opt
+                && !inner.is_empty()
+                && (inner == "*" || inner.bytes().all(|b| b.is_ascii_digit()))
+            {
+                out.push_str(raw_bracket);
+            } else if under_sensitive {
+                out.push('[');
+                push_json_escaped_str(&redacted_marker(raw_bracket), &mut out);
+                out.push(']');
+            } else {
+                out.push_str(&redact_json_key_for_display(raw_bracket));
+            }
+            continue;
+        }
+        let seg_start = i;
+        while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+            i += 1;
+        }
+        let seg = &path[seg_start..i];
+        if under_sensitive {
+            out.push('[');
+            push_json_escaped_str(&redacted_marker(seg), &mut out);
+            out.push(']');
+        } else {
+            out.push_str(&redact_json_key_for_display(seg));
+            if is_sensitive_json_key(seg.trim()) {
+                under_sensitive = true;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn redact_json_doc(doc: &JsonDoc) -> JsonDoc {
@@ -1182,6 +1286,25 @@ mod tests {
         assert!(nonsens_vals.contains(&&JsonDoc::String("first".to_string())));
         assert!(nonsens_vals.contains(&&JsonDoc::String("second".to_string())));
         assert!(colliding_nonsens_map.keys().any(|k| k.ends_with("#2")));
+
+        for escaped_input in [
+            r#"{"https://x\u003ftoken\u003dESC_S3CRET":1,"s":"\ud800""#,
+            r#"{"u":"https://x\u003ftoken\u003dVAL_S3CRET","s":"\ud800""#,
+            r#"{"u":"Bearer\u0020ESC_BEARER","s":"\ud800""#,
+        ] {
+            let out = format_bytes_preview(escaped_input.as_bytes());
+            assert!(!out.contains("ESC_S3CRET"), "leaked in {out}");
+            assert!(!out.contains("VAL_S3CRET"), "leaked in {out}");
+            assert!(!out.contains("ESC_BEARER"), "leaked in {out}");
+            assert!(out.contains("[REDACTED sha256:"), "missing redaction in {out}");
+        }
+
+        let token_path = redact_json_path_for_display("$.error.token.CHILD_S3CRET");
+        assert!(!token_path.contains("CHILD_S3CRET"));
+        assert!(token_path.starts_with("$.error.token["));
+        let key_url_path = redact_json_path_for_display(r#"$.error["https://x?key=CASSETTE_S3CRET"].ts"#);
+        assert!(!key_url_path.contains("CASSETTE_S3CRET"));
+        assert!(key_url_path.ends_with("].ts"));
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));

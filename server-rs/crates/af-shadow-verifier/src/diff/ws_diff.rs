@@ -697,5 +697,49 @@ mod tests {
         assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
         assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
         assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+
+        let sub_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":{"SECRET_SUBKEY":1}}"#.to_string(),
+        }];
+        let sub_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":{"SECRET_SUBKEY":2}}"#.to_string(),
+        }];
+        let sub_empty = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":{}}"#.to_string(),
+        }];
+        for (id, leg, cand) in [
+            ("ws-sens-sub-diff", &sub_a, &sub_b),
+            ("ws-sens-sub-missing", &sub_a, &sub_empty),
+            ("ws-sens-sub-extra", &sub_empty, &sub_a),
+        ] {
+            let m = compare_ws_transcripts(id, leg, cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(!m[0].path.contains("SECRET_SUBKEY"));
+            assert!(!m[0].legacy.contains("SECRET_SUBKEY"));
+            assert!(!m[0].candidate.contains("SECRET_SUBKEY"));
+            assert!(m[0].path.contains("[REDACTED sha256:"));
+        }
+
+        let esc_key_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"https://x\u003ftoken\u003dESC_S3CRET":1,"s":"\ud800""#.to_string(),
+        }];
+        let esc_val_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"u":"https://x\u003ftoken\u003dVAL_S3CRET","s":"\ud800""#.to_string(),
+        }];
+        let ok_plain = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: "ok".to_string(),
+        }];
+        let esc_key_m = compare_ws_transcripts("ws-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
+        assert_eq!(esc_key_m.len(), 1);
+        assert!(!esc_key_m[0].legacy.contains("ESC_S3CRET"));
+        let esc_val_m = compare_ws_transcripts("ws-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
+        assert_eq!(esc_val_m.len(), 1);
+        assert!(!esc_val_m[0].legacy.contains("VAL_S3CRET"));
     }
 }

@@ -5,6 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::diff::redact::redact_json_path_for_display;
+
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +163,7 @@ fn validate_volatile_rules(
         if is_forbidden_volatile_path(path) {
             return Err(CassetteError::ForbiddenVolatilePath {
                 case_id: case_id.to_string(),
-                path: path.clone(),
+                path: redact_json_path_for_display(path),
             });
         }
     }
@@ -373,6 +375,28 @@ mod tests {
                 matches!(err, CassetteError::ForbiddenVolatilePath { .. }),
                 "expected rejection for {path}"
             );
+        }
+
+        let secret_paths = [
+            (r#"$.error["https://x?token=CASSETTE_S3CRET"].ts"#, "CASSETTE_S3CRET", false),
+            (r#"$.error["https://x?key=CASSETTE_S3CRET"].ts"#, "CASSETTE_S3CRET", true),
+            ("$.error.token.CHILD_S3CRET", "CHILD_S3CRET", false),
+        ];
+        for (path, secret, expect_trailing_ts) in secret_paths {
+            let escaped = serde_json::to_string(path).unwrap();
+            let jsonl = format!(
+                r#"{{"id":"err-secret","method":"GET","path":"/api/host/status","volatile":{{{escaped}:"non_empty_string"}}}}"#
+            );
+            let err = parse_cassette_jsonl(&jsonl).unwrap_err();
+            let rendered = err.to_string();
+            assert!(!rendered.contains(secret), "leaked {secret} in {rendered}");
+            assert!(
+                rendered.contains("[REDACTED sha256:"),
+                "missing redaction in {rendered}"
+            );
+            if expect_trailing_ts {
+                assert!(rendered.contains("].ts"), "missing .ts in {rendered}");
+            }
         }
     }
 }
