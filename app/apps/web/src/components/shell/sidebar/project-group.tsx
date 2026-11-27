@@ -1,12 +1,14 @@
 import { isSideChatSession, type Project, type Session } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { GripVertical, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, GripVertical, Plus } from "lucide-react";
 import { type CSSProperties, useState } from "react";
+import { StatusDot } from "@/components/common/status-dot";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useLayoutStore } from "@/stores/layout";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
@@ -14,6 +16,169 @@ import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
+const INITIAL_VISIBLE_TASKS = 5;
+
+type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
+
+type SidebarTaskItem =
+  | {
+      kind: "session";
+      id: string;
+      sessionId: string;
+      projectId: string;
+      title: string;
+      tooltip: string;
+      tone: SidebarTaskTone;
+      priority: number;
+      updatedAtMs: number;
+      href: string;
+    }
+  | {
+      kind: "card";
+      id: string;
+      projectId: string;
+      title: string;
+      tooltip: string;
+      tone: SidebarTaskTone;
+      priority: number;
+      updatedAtMs: number;
+      href: string;
+    };
+
+const SESSION_STATUS_PRIORITY: Record<Session["status"], number> = {
+  waiting: 0,
+  interrupted: 0,
+  running: 1,
+  starting: 1,
+  failed: 2,
+  queued: 3,
+  created: 3,
+  completed: 4,
+  idle: 4,
+  stopped: 4,
+};
+
+function sessionTaskTone(status: Session["status"]): SidebarTaskTone {
+  const tone = statusTone[status];
+  if (tone === "waiting") return "needs";
+  return tone;
+}
+
+function cardTaskMeta(cardState: string): { tone: SidebarTaskTone; priority: number } {
+  switch (cardState) {
+    case "NEEDS_YOU":
+      return { tone: "needs", priority: 0 };
+    case "WORKING":
+    case "PR_OPEN":
+      return { tone: "running", priority: 1 };
+    case "BLOCKED":
+    case "FAILED":
+      return { tone: "failed", priority: 2 };
+    case "READY_TO_MERGE":
+    case "MERGED":
+    case "DONE":
+      return { tone: "done", priority: 4 };
+    default:
+      return { tone: "idle", priority: 4 };
+  }
+}
+
+function parseTimestampMs(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function buildChildTasks(
+  projectId: string,
+  agents: readonly Session[],
+  afCards: ReadonlyArray<{
+    key: string;
+    origin?: string | null;
+    title?: string | null;
+    run?: string | null;
+    card_state: string;
+  }>,
+): SidebarTaskItem[] {
+  const attachedRuns = new Set<string>();
+  const items: SidebarTaskItem[] = [];
+
+  for (const session of agents) {
+    if (session.af_run) attachedRuns.add(session.af_run);
+    const title = session.title?.trim() || session.purpose;
+    items.push({
+      kind: "session",
+      id: session.id,
+      sessionId: session.id,
+      projectId,
+      title,
+      tooltip: session.progress?.text ?? title,
+      tone: sessionTaskTone(session.status),
+      priority: SESSION_STATUS_PRIORITY[session.status],
+      updatedAtMs: parseTimestampMs(session.updatedAt),
+      href: `/sessions/${session.id}`,
+    });
+  }
+
+  for (const card of afCards) {
+    if (card.run && attachedRuns.has(card.run)) continue;
+    const meta = cardTaskMeta(card.card_state);
+    const title = card.title?.trim() || card.origin?.trim() || card.key;
+    items.push({
+      kind: "card",
+      id: card.key,
+      projectId,
+      title,
+      tooltip: title,
+      tone: meta.tone,
+      priority: meta.priority,
+      updatedAtMs: 0,
+      href: `/projects/${projectId}`,
+    });
+  }
+
+  return items.sort((a, b) => a.priority - b.priority || b.updatedAtMs - a.updatedAtMs);
+}
+
+function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+  const active = useIsActive(task.href, true);
+  const settled = task.tone === "done" || task.tone === "idle";
+  const rowClassName = cn(rowBase, "h-7 gap-2 px-2 text-xs", active && rowActive);
+
+  if (task.kind === "session") {
+    return (
+      <Link
+        to="/sessions/$sessionId"
+        params={{ sessionId: task.sessionId }}
+        title={task.tooltip}
+        data-testid={`sidebar-project-task-${task.id}`}
+        data-active={active ? "true" : undefined}
+        className={rowClassName}
+      >
+        <StatusDot tone={task.tone} />
+        <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
+          {task.title}
+        </span>
+      </Link>
+    );
+  }
+
+  return (
+    <Link
+      to="/projects/$projectId"
+      params={{ projectId: task.projectId }}
+      search={{ tab: "work" }}
+      title={task.tooltip}
+      data-testid={`sidebar-project-task-${task.id}`}
+      data-active={active ? "true" : undefined}
+      className={rowClassName}
+    >
+      <StatusDot tone={task.tone} />
+      <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
+        {task.title}
+      </span>
+    </Link>
+  );
+}
 
 export function ProjectTile({ project, className }: { project: Project; className?: string }) {
   const hue = (project.slug.split("").reduce((h, c) => h + c.charCodeAt(0), 0) * 29) % 360;
@@ -56,6 +221,10 @@ export function ProjectGroup({
   const active = useIsActive(`/projects/${project.id}`, false);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
+  const [showAllTasks, setShowAllTasks] = useState(false);
+  const storedExpanded = useLayoutStore((s) => s.expandedProjects[project.id]);
+  const toggleProject = useLayoutStore((s) => s.toggleProject);
+  const collapsed = storedExpanded === false;
 
   const afState = useSnapshotData((s) => s.af, undefined);
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
@@ -81,6 +250,10 @@ export function ProjectGroup({
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
+  const childTasks = buildChildTasks(project.id, agents, afCards);
+  const hasChildTasks = childTasks.length > 0;
+  const hiddenTaskCount = Math.max(0, childTasks.length - INITIAL_VISIBLE_TASKS);
+  const visibleTasks = showAllTasks ? childTasks : childTasks.slice(0, INITIAL_VISIBLE_TASKS);
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
   const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
@@ -154,6 +327,23 @@ export function ProjectGroup({
           <GripVertical className="size-3" />
         </button>
       )}
+      {hasChildTasks && (
+        <button
+          type="button"
+          data-testid={`sidebar-project-toggle-${project.id}`}
+          aria-expanded={!collapsed}
+          aria-label={`${project.name} ${collapsed ? "작업 펼치기" : "작업 접기"}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleProject(project.id, collapsed);
+          }}
+          className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+        >
+          {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+        </button>
+      )}
       <Link
         to="/projects/$projectId"
         params={{ projectId: project.id }}
@@ -177,6 +367,7 @@ export function ProjectGroup({
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            toggleProject(project.id, true);
             void navigate({ to: "/projects/$projectId/new", params: { projectId: project.id } });
           }}
           className="flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
@@ -205,6 +396,26 @@ export function ProjectGroup({
         </RowMenu>
       ) : (
         head
+      )}
+      {hasChildTasks && !collapsed && (
+        <div
+          data-testid={`sidebar-project-tasks-${project.id}`}
+          className="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-line pl-2"
+        >
+          {visibleTasks.map((task) => (
+            <ChildTaskRow key={task.id} task={task} />
+          ))}
+          {hiddenTaskCount > 0 && (
+            <button
+              type="button"
+              data-testid={`sidebar-project-tasks-more-${project.id}`}
+              onClick={() => setShowAllTasks((prev) => !prev)}
+              className="flex h-6 w-full items-center rounded-sm px-2 text-left text-3xs font-medium text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))]/75 hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+            >
+              {showAllTasks ? "접기" : `더 보기 (+${hiddenTaskCount})`}
+            </button>
+          )}
+        </div>
       )}
       {automationsEnabled && <ProjectAutomations projectId={project.id} />}
       {!afProject && (
