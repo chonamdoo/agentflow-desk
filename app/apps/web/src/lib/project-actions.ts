@@ -119,20 +119,44 @@ export function useProjectActions() {
         }
       },
       /**
-       * Archive a project: it leaves the list here once the server has archived it (the
-       * `project.archived` event says the same). Adding its folder again restores it.
+       * Remove a project from AgentFlow without deleting local folder files: `af`-registered
+       * projects go through `POST /api/af/project-remove`, legacy projects through
+       * `DELETE /api/projects/:id`. Adding its folder again restores it.
        */
-      archive: async (project: Project) => {
-        if (queryClient.getQueryData<Snapshot>(snapshotKey)?.af) return false;
+      archive: async (project: Project, opts?: { isAfProject?: boolean }) => {
+        const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+        const isAfProject =
+          opts?.isAfProject ?? Boolean(snapshot?.af?.projects.some((p) => p.id === project.id));
         try {
-          await client.archiveProject(project.id);
+          if (isAfProject) {
+            await client.afOp("project-remove", { id: project.id });
+          } else {
+            await client.archiveProject(project.id);
+          }
         } catch (error) {
-          toast.error(`Couldn't archive ${project.name}`, { description: message(error) });
+          toast.error(`${project.name} 프로젝트를 삭제하지 못했습니다`, {
+            description: message(error),
+          });
           return false;
         }
-        setProjects((list) => list.filter((p) => p.id !== project.id));
-        toast.success(`${project.name} archived`, {
-          description: "Add its folder again to bring it back.",
+        queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+          if (!s) return s;
+          return {
+            ...s,
+            projects: s.projects.filter((p) => p.id !== project.id),
+            ...(s.af
+              ? {
+                  af: {
+                    ...s.af,
+                    projects: s.af.projects.filter((p) => p.id !== project.id),
+                  },
+                }
+              : {}),
+          };
+        });
+        await queryClient.invalidateQueries({ queryKey: snapshotKey });
+        toast.success(`${project.name} 프로젝트가 목록에서 제거되었습니다`, {
+          description: "로컬 폴더 파일은 삭제되지 않았으며, 같은 폴더를 다시 추가할 수 있습니다.",
         });
         return true;
       },

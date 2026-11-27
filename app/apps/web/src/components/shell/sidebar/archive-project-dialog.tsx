@@ -16,22 +16,22 @@ import { showsProject } from "@/lib/project-pages";
 import { canStop } from "@/lib/session-availability";
 
 /**
- * Confirms archiving a project (§13), opened from its row menu. A project with sessions that
- * are working or about to (`ACTIVE_SESSION_STATUSES`: created, queued, starting, running or
- * waiting) can't be archived: they would carry on, or start, out of sight, so they are stopped
- * first. The server refuses the same (`project_has_active_sessions`) and its answer is shown
- * when it knows of one this list doesn't have. After archiving, a page of the project gives
- * way to the home page.
+ * Confirms removing a project from AgentFlow, opened from its row menu or hover delete button.
+ * Legacy projects with active sessions must stop them first; registered projects delegate to
+ * `POST /api/af/project-remove`. After removal, any page belonging to the project navigates to `/`.
  */
 export function ArchiveProjectDialog({
   project,
   sessions,
+  isAfProject = false,
   open,
   onOpenChange,
 }: {
   project: Project;
   /** The project's sessions, as the sidebar has them. */
   sessions: Session[];
+  /** Whether this project is registered in the AgentFlow core project registry. */
+  isAfProject?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -43,11 +43,12 @@ export function ArchiveProjectDialog({
   const working = active.length;
   // Stop is offered for a running or waiting session only; one that hasn't started is archived.
   const notStarted = active.some((s) => !canStop(s));
+  const blockedByActiveSessions = !isAfProject && working > 0;
 
   async function archive() {
     setBusy(true);
     const onProject = showsProject(pathname, project.id, sessions);
-    const done = await actions.archive(project);
+    const done = await actions.archive(project, { isAfProject });
     setBusy(false);
     if (!done) return;
     onOpenChange(false);
@@ -56,36 +57,36 @@ export function ArchiveProjectDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent data-testid={`archive-project-dialog-${project.id}`}>
         <AlertDialogHeader>
-          <AlertDialogTitle>Archive {project.name}?</AlertDialogTitle>
+          <AlertDialogTitle>{project.name} 프로젝트를 삭제할까요?</AlertDialogTitle>
           <AlertDialogDescription>
-            It leaves the project list, and its automations and factory stop. Its sessions'
-            worktrees are removed, except any with uncommitted changes. Nothing in{" "}
-            <span className="font-mono break-all">{project.path}</span> changes. To bring the
-            project back, add the same folder again.
+            AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다. (
+            <span className="font-mono break-all">{project.path}</span>) 같은 폴더를 다시 추가하면
+            언제든 다시 연결할 수 있습니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        {working > 0 && (
+        {blockedByActiveSessions && (
           <p className="text-sm text-status-waiting" role="status">
             {working === 1
-              ? "1 session is still working or waiting to start. Stop it first."
-              : `${working} sessions are still working or waiting to start. Stop them first.`}
-            {notStarted && " A session that hasn't started yet has no Stop: archive it instead."}
+              ? "진행 중이거나 대기 중인 대화가 1개 있습니다. 먼저 중지해 주세요."
+              : `진행 중이거나 대기 중인 대화가 ${working}개 있습니다. 먼저 중지해 주세요.`}
+            {notStarted && " 아직 시작되지 않은 대화는 먼저 삭제해 주세요."}
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel disabled={busy}>취소</AlertDialogCancel>
           <AlertDialogAction
             variant="destructive"
-            disabled={busy || working > 0}
+            data-testid={`archive-project-confirm-${project.id}`}
+            disabled={busy || blockedByActiveSessions}
             onClick={(event) => {
               // Stay open until the server has answered; a failure keeps the dialog.
               event.preventDefault();
               void archive();
             }}
           >
-            Archive project
+            프로젝트 삭제
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

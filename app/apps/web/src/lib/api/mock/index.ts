@@ -551,6 +551,23 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     },
     async afOp(op, body) {
       const result = { code: 0, stdout: "", stderr: "", timedOut: false };
+      if (op === "project-remove") {
+        const { id } = body as { id: string };
+        world.snapshot = {
+          ...world.snapshot,
+          generatedAt: new Date().toISOString(),
+          projects: world.snapshot.projects.filter((entry) => entry.id !== id),
+          ...(world.snapshot.af
+            ? {
+                af: {
+                  ...world.snapshot.af,
+                  projects: world.snapshot.af.projects.filter((entry) => entry.id !== id),
+                },
+              }
+            : {}),
+        };
+        return result;
+      }
       if (op !== "project-add") return result;
       const { path } = body as { path: string };
       const existing =

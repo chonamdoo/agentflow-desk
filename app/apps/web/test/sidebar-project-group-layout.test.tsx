@@ -6,7 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGroup } from "@/components/shell/sidebar/project-group";
@@ -24,15 +24,19 @@ function renderAtPath(ui: ReactElement, client: CodeDenClient, initialPath: stri
     routeTree: createRootRoute({ component: () => ui }),
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
-  return render(
-    <ClientProvider client={client}>
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <RouterProvider router={router} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    </ClientProvider>,
-  );
+  return {
+    ...render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    ),
+    router,
+    queryClient,
+  };
 }
 
 function makeAgentSession(
@@ -364,5 +368,236 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(within(taskList).getAllByRole("link")).toHaveLength(5);
     expect(moreBtn.textContent).toBe("더 보기 (+2)");
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+  });
+
+  it("deletes an individual child task via 2-click inline confirm, calls archive API, and navigates away when active", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const projectTemplate = baseSnap.projects[0] as Project;
+    const sessionTemplate = (baseSnap.sessions.find((s) => s.role === "agent") ??
+      baseSnap.sessions[0]) as Session;
+
+    const project: Project = {
+      ...projectTemplate,
+      id: "proj-del-task",
+      name: "Payments",
+      slug: "payments",
+      archivedAt: null,
+      pinned: false,
+    };
+
+    const activeSession = makeAgentSession(sessionTemplate, {
+      id: "sess-del-active",
+      projectId: project.id,
+      title: "정산 API 점검",
+      status: "running",
+      updatedAt: "2026-11-27T06:00:00Z",
+    });
+    const otherSession = makeAgentSession(sessionTemplate, {
+      id: "sess-del-other",
+      projectId: project.id,
+      title: "영수증 템플릿 정리",
+      status: "completed",
+      updatedAt: "2026-11-27T05:00:00Z",
+    });
+
+    let currentSessions: Session[] = [activeSession, otherSession];
+    const archiveSession = vi.fn(async (sessionId: string) => {
+      const archivedAt = "2026-11-27T07:00:00Z";
+      currentSessions = currentSessions.map((s) => (s.id === sessionId ? { ...s, archivedAt } : s));
+      const updated = currentSessions.find((s) => s.id === sessionId) ?? activeSession;
+      return {
+        session: updated,
+        worktree: { status: "none" as const, message: null },
+      };
+    });
+
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        sessions: currentSessions,
+        inbox: [],
+        af: undefined,
+      }),
+      archiveSession,
+    };
+
+    const { container, router } = renderAtPath(
+      <ProjectGroup
+        project={project}
+        sessions={currentSessions}
+        position={{ index: 0, count: 1 }}
+      />,
+      client,
+      "/sessions/sess-del-active",
+    );
+
+    const deleteBtn = await screen.findByTestId("sidebar-project-task-delete-sess-del-active");
+    expect(deleteBtn.getAttribute("data-confirming")).toBeNull();
+
+    // 1st click arms inline confirmation without calling archive API.
+    fireEvent.click(deleteBtn);
+    const armedBtn = screen.getByTestId("sidebar-project-task-delete-sess-del-active");
+    expect(armedBtn.getAttribute("data-confirming")).toBe("true");
+    expect(armedBtn.textContent).toBe("삭제?");
+    expect(archiveSession).not.toHaveBeenCalled();
+
+    // Cancel disarms confirmation without calling archive API.
+    fireEvent.click(screen.getByTestId("sidebar-project-task-delete-cancel-sess-del-active"));
+    expect(
+      screen
+        .getByTestId("sidebar-project-task-delete-sess-del-active")
+        .getAttribute("data-confirming"),
+    ).toBeNull();
+    expect(archiveSession).not.toHaveBeenCalled();
+
+    // Re-arm and confirm on 2nd click -> calls POST /api/sessions/:id/archive and navigates to project page.
+    fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
+    fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
+
+    await waitFor(() => {
+      expect(archiveSession).toHaveBeenCalledWith("sess-del-active", { force: false });
+    });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${project.id}`);
+    });
+    expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+  });
+
+  it("deletes an af-registered project via project-remove confirmation dialog and navigates to /", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const template = baseSnap.projects[0] as Project;
+    const project: Project = {
+      ...template,
+      id: "proj-af-remove",
+      name: "Core Engine",
+      slug: "core-engine",
+      path: "/repos/core-engine",
+      archivedAt: null,
+      pinned: false,
+    };
+
+    let removed = false;
+    const afOp = vi.fn(async (op: string, body?: unknown) => {
+      if (op === "project-remove" && (body as { id?: string })?.id === project.id) {
+        removed = true;
+      }
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    });
+    const archiveProject = vi.fn(async () => undefined);
+
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: removed ? [] : [project],
+        sessions: [],
+        inbox: [],
+        af: {
+          hold: null,
+          projects: removed
+            ? []
+            : [
+                {
+                  id: project.id,
+                  path: project.path,
+                  cards: [],
+                  runs: [],
+                },
+              ],
+          cards: [],
+          runs: [],
+        },
+      }),
+      afOp,
+      archiveProject,
+    };
+
+    const { router } = renderAtPath(
+      <ProjectGroup project={project} sessions={[]} position={{ index: 0, count: 1 }} />,
+      client,
+      `/projects/${project.id}`,
+    );
+
+    const deleteTrigger = await screen.findByTestId(`sidebar-project-delete-${project.id}`);
+    fireEvent.click(deleteTrigger);
+
+    const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    expect(dialog.textContent).toContain(
+      "AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다",
+    );
+    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+
+    fireEvent.click(within(dialog).getByTestId(`archive-project-confirm-${project.id}`));
+
+    await waitFor(() => {
+      expect(afOp).toHaveBeenCalledWith("project-remove", { id: project.id });
+    });
+    expect(archiveProject).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId(`archive-project-dialog-${project.id}`)).toBeNull();
+    });
+  });
+
+  it("deletes a legacy (non-af) project via archiveProject endpoint and navigates to /", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const template = baseSnap.projects[0] as Project;
+    const project: Project = {
+      ...template,
+      id: "proj-legacy-remove",
+      name: "Legacy Portal",
+      slug: "legacy-portal",
+      path: "/repos/legacy-portal",
+      archivedAt: null,
+      pinned: false,
+    };
+
+    let removed = false;
+    const afOp = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
+    const archiveProject = vi.fn(async (id: string) => {
+      if (id === project.id) removed = true;
+    });
+
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: removed ? [] : [project],
+        sessions: [],
+        inbox: [],
+        af: undefined,
+      }),
+      afOp,
+      archiveProject,
+    };
+
+    const { router } = renderAtPath(
+      <ProjectGroup project={project} sessions={[]} position={{ index: 0, count: 1 }} />,
+      client,
+      `/projects/${project.id}`,
+    );
+
+    fireEvent.click(await screen.findByTestId(`sidebar-project-delete-${project.id}`));
+    const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    expect(dialog.textContent).toContain(
+      "AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다",
+    );
+
+    fireEvent.click(within(dialog).getByTestId(`archive-project-confirm-${project.id}`));
+
+    await waitFor(() => {
+      expect(archiveProject).toHaveBeenCalledWith(project.id);
+    });
+    expect(afOp).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+    });
   });
 });

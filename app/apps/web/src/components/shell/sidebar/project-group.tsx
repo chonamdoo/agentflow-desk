@@ -1,12 +1,15 @@
-import { isSideChatSession, type Project, type Session } from "@codeden/contracts";
+import { isSideChatSession, type Project, type Session, type Snapshot } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, GripVertical, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2, X } from "lucide-react";
 import { type CSSProperties, useState } from "react";
+import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
+import { useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
@@ -140,25 +143,126 @@ function buildChildTasks(
 }
 
 function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const active = useIsActive(task.href, true);
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(rowBase, "h-7 gap-2 px-2 text-xs", active && rowActive);
 
   if (task.kind === "session") {
+    const { sessionId, projectId } = task;
+    async function handleDelete() {
+      if (deleting) return;
+      setDeleting(true);
+      try {
+        await client.archiveSession(sessionId, { force: false });
+        const archivedAt = new Date().toISOString();
+        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+          s
+            ? {
+                ...s,
+                sessions: s.sessions.map((item) =>
+                  item.id === sessionId ? { ...item, archivedAt } : item,
+                ),
+              }
+            : s,
+        );
+        await queryClient.invalidateQueries({ queryKey: snapshotKey });
+        setConfirming(false);
+        toast.success("대화가 삭제되었습니다");
+        if (active) {
+          void navigate({ to: "/projects/$projectId", params: { projectId } });
+        }
+      } catch (error) {
+        toast.error("대화를 삭제하지 못했습니다", {
+          description: error instanceof Error ? error.message : String(error),
+        });
+        setConfirming(false);
+      } finally {
+        setDeleting(false);
+      }
+    }
+
     return (
-      <Link
-        to="/sessions/$sessionId"
-        params={{ sessionId: task.sessionId }}
-        title={task.tooltip}
-        data-testid={`sidebar-project-task-${task.id}`}
-        data-active={active ? "true" : undefined}
-        className={rowClassName}
-      >
-        <StatusDot tone={task.tone} />
-        <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
-          {task.title}
-        </span>
-      </Link>
+      <div className={cn(rowBase, "group/task h-7 gap-1 pr-1 pl-2 text-xs", active && rowActive)}>
+        <Link
+          to="/sessions/$sessionId"
+          params={{ sessionId: task.sessionId }}
+          title={task.tooltip}
+          data-testid={`sidebar-project-task-${task.id}`}
+          data-active={active ? "true" : undefined}
+          className="flex min-w-0 flex-1 items-center gap-2 outline-none"
+        >
+          <StatusDot tone={task.tone} />
+          <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
+            {task.title}
+          </span>
+        </Link>
+        {confirming ? (
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+              data-confirming="true"
+              disabled={deleting}
+              aria-label={`${task.title} 삭제 확인`}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setConfirming(false);
+                }
+              }}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void handleDelete();
+              }}
+              className="flex h-5 shrink-0 items-center rounded-sm bg-destructive px-1.5 text-3xs font-semibold text-destructive-foreground transition-colors hover:bg-destructive/90 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none disabled:opacity-50"
+            >
+              삭제?
+            </button>
+            <button
+              type="button"
+              data-testid={`sidebar-project-task-delete-cancel-${task.sessionId}`}
+              disabled={deleting}
+              aria-label={`${task.title} 삭제 취소`}
+              title="취소"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setConfirming(false);
+                }
+              }}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setConfirming(false);
+              }}
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none disabled:opacity-50"
+            >
+              <X className="size-3" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+            aria-label={`${task.title} 삭제`}
+            title="대화 삭제"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setConfirming(true);
+            }}
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
+          >
+            <Trash2 className="size-3" />
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -242,11 +346,9 @@ export function ProjectGroup({
   );
 
   const afCards = afProject?.cards ?? [];
-  const entries = useProjectMenu(
-    project,
-    position,
-    afProject ? undefined : () => setArchiving(true),
-  );
+  const entries = useProjectMenu(project, position, () => setArchiving(true), {
+    fixedOrder: !drag,
+  });
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
@@ -374,7 +476,23 @@ export function ProjectGroup({
         >
           <Plus className="size-3.5" />
         </button>
-        {drag && <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />}
+        <button
+          type="button"
+          data-testid={`sidebar-project-delete-${project.id}`}
+          title="프로젝트 삭제"
+          aria-label={`${project.name} 삭제`}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setArchiving(true);
+          }}
+          className="flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+        >
+          <Trash2 className="size-3.5" />
+        </button>
+        {entries.length > 0 && (
+          <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
+        )}
       </div>
     </div>
   );
@@ -390,7 +508,7 @@ export function ProjectGroup({
           "relative z-10 rounded-md bg-sidebar shadow-md ring-1 ring-sidebar-border",
       )}
     >
-      {drag ? (
+      {entries.length > 0 ? (
         <RowMenu menu={menu} entries={entries}>
           {head}
         </RowMenu>
@@ -418,14 +536,13 @@ export function ProjectGroup({
         </div>
       )}
       {automationsEnabled && <ProjectAutomations projectId={project.id} />}
-      {!afProject && (
-        <ArchiveProjectDialog
-          project={project}
-          sessions={sessions}
-          open={archiving}
-          onOpenChange={setArchiving}
-        />
-      )}
+      <ArchiveProjectDialog
+        project={project}
+        sessions={sessions}
+        isAfProject={Boolean(afProject)}
+        open={archiving}
+        onOpenChange={setArchiving}
+      />
     </div>
   );
 }
