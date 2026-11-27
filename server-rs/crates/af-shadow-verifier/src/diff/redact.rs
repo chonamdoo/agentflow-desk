@@ -506,6 +506,15 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     i
 }
 
+fn maybe_redact_nested_json(decoded: &str, depth: usize) -> Option<String> {
+    if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':') {
+        let inner = redact_json_like_secrets_with_depth(decoded, depth + 1);
+        (inner != decoded).then_some(inner)
+    } else {
+        None
+    }
+}
+
 fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
     if depth >= MAX_QUERY_REDACT_DEPTH {
         return redacted_marker(text);
@@ -520,45 +529,42 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
         if bytes[i] == b'"' {
             let (str_end, closed, decoded) = scan_json_like_quoted_or_eof(text, i);
             if !closed {
-                if depth < MAX_QUERY_REDACT_DEPTH
-                    && decoded.contains('"')
-                    && decoded.contains(':')
-                {
-                    let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
-                    if inner != decoded {
-                        out.push('"');
-                        push_json_escaped_inner(&inner, &mut out);
-                        break;
-                    }
+                if let Some(inner) = maybe_redact_nested_json(&decoded, depth) {
+                    out.push('"');
+                    push_json_escaped_inner(&inner, &mut out);
+                    break;
                 }
                 out.push_str(&text[i..]);
                 break;
             }
             let colon_pos = skip_json_ws(bytes, str_end);
             if bytes.get(colon_pos) == Some(&b':') {
+                let rewritten_key = maybe_redact_nested_json(&decoded, depth);
                 if is_sensitive_json_key(decoded.trim()) {
                     let val_start = skip_json_ws(bytes, colon_pos + 1);
                     let val_end = consume_json_like_value(text, val_start);
                     if val_end > val_start {
-                        out.push_str(&text[i..val_start]);
+                        if let Some(inner) = rewritten_key {
+                            push_json_escaped_str(&inner, &mut out);
+                            out.push_str(&text[str_end..val_start]);
+                        } else {
+                            out.push_str(&text[i..val_start]);
+                        }
                         let val_slice = &text[val_start..val_end];
                         let _ = write!(out, "\"{}\"", redacted_marker(val_slice));
                         i = val_end;
                         continue;
                     }
                 }
-                out.push_str(&text[i..str_end]);
+                if let Some(inner) = rewritten_key {
+                    push_json_escaped_str(&inner, &mut out);
+                } else {
+                    out.push_str(&text[i..str_end]);
+                }
                 i = str_end;
                 continue;
             }
-            let rewritten_inner =
-                if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':')
-                {
-                    let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
-                    (inner != decoded).then_some(inner)
-                } else {
-                    None
-                };
+            let rewritten_inner = maybe_redact_nested_json(&decoded, depth);
             let q = str_end - 1;
             let (next_end, next_closed, _) = scan_json_like_quoted_or_eof(text, q);
             if next_closed && bytes.get(skip_json_ws(bytes, next_end)) == Some(&b':') {
@@ -693,11 +699,12 @@ pub(crate) fn redact_json_doc(doc: &JsonDoc) -> JsonDoc {
         JsonDoc::Object(map) => {
             let mut out = std::collections::BTreeMap::new();
             for (k, v) in map {
+                let safe_key = redact_text_secrets_untruncated(k, is_json_string_query_boundary);
                 if is_sensitive_json_key(k) {
                     let serialized = serialize_json_doc(v);
-                    out.insert(k.clone(), JsonDoc::String(redacted_marker(&serialized)));
+                    out.insert(safe_key, JsonDoc::String(redacted_marker(&serialized)));
                 } else {
-                    out.insert(k.clone(), redact_json_doc(v));
+                    out.insert(safe_key, redact_json_doc(v));
                 }
             }
             JsonDoc::Object(out)
@@ -1108,6 +1115,8 @@ mod tests {
             (r#"x" {\"token\":\"A\"} a," token":"B""#, &["\\\"A\\\"", "\"B\""][..]),
             (r#"x"{\"token\":\"A\"}" secret":"LEAK""#, &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..]),
             (r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#, &["S3C_A", "S3C_B"][..]),
+            (r#"{"{\"code\":\"KEY_S3CRET\"}":1,"s":"\ud800"}"#, &["KEY_S3CRET"][..]),
+            (r#"{"{\"token\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"},"s":"\ud800"}"#, &["KEY_S3CRET", "INNER_S3CRET"][..]),
         ];
         for (input, forbidden) in cases {
             let out = format_bytes_preview(input.as_bytes());
@@ -1119,6 +1128,15 @@ mod tests {
                 "missing redaction marker in {out} from {input}"
             );
         }
+        let valid_key_doc = crate::diff::parse_json_doc(
+            br#"{"{\"code\":\"KEY_S3CRET\"}":1,"{\"token\":\"TOK_KEY\"}":{"secret":"INNER_S3CRET"}}"#,
+        )
+        .unwrap();
+        let valid_key_preview = format_json_doc_preview("$", &valid_key_doc);
+        assert!(!valid_key_preview.contains("KEY_S3CRET"));
+        assert!(!valid_key_preview.contains("TOK_KEY"));
+        assert!(!valid_key_preview.contains("INNER_S3CRET"));
+        assert_eq!(valid_key_preview.matches("[REDACTED sha256:").count(), 3);
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));

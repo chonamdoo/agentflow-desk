@@ -594,5 +594,48 @@ mod tests {
                 mismatches[0].legacy
             );
         }
+
+        let rej_key_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"{\"code\":\"KEY_S3CRET\"}":1,"{\"token\":\"TOK_KEY\"}":{"secret":"INNER_S3CRET"},"s":"\ud800"}"#
+                .to_string(),
+        }];
+        let rej_key_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: "ok".to_string(),
+        }];
+        let rej_key_mismatches = compare_ws_transcripts(
+            "ws-rejected-json-key",
+            &rej_key_a,
+            &rej_key_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(rej_key_mismatches.len(), 1);
+        for leak in ["KEY_S3CRET", "TOK_KEY", "INNER_S3CRET"] {
+            assert!(!rej_key_mismatches[0].legacy.contains(leak));
+        }
+        assert!(rej_key_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let valid_key_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"{\"code\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"}}"#.to_string(),
+        }];
+        let valid_key_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: "null".to_string(),
+        }];
+        let valid_key_mismatches = compare_ws_transcripts(
+            "ws-valid-json-key",
+            &valid_key_a,
+            &valid_key_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(valid_key_mismatches.len(), 1);
+        assert!(!valid_key_mismatches[0].legacy.contains("KEY_S3CRET"));
+        assert!(!valid_key_mismatches[0].legacy.contains("INNER_S3CRET"));
+        assert_eq!(
+            valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
+            2
+        );
     }
 }

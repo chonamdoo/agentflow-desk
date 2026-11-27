@@ -1008,5 +1008,38 @@ mod tests {
                 mismatches[0].legacy
             );
         }
+
+        let rej_key_a = json_snapshot(
+            200,
+            r#"{"{\"code\":\"KEY_S3CRET\"}":1,"{\"token\":\"TOK_KEY\"}":{"secret":"INNER_S3CRET"},"s":"\ud800"}"#,
+        );
+        let rej_key_b = json_snapshot(200, "ok");
+        let rej_key_mismatches = compare_http_responses(
+            "http-rejected-json-key",
+            &rej_key_a,
+            &rej_key_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(rej_key_mismatches.len(), 1);
+        for leak in ["KEY_S3CRET", "TOK_KEY", "INNER_S3CRET"] {
+            assert!(!rej_key_mismatches[0].legacy.contains(leak));
+        }
+        assert!(rej_key_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let valid_key_a = json_snapshot(200, r#"{"{\"code\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"}}"#);
+        let valid_key_b = json_snapshot(200, "null");
+        let valid_key_mismatches = compare_http_responses(
+            "http-valid-json-key",
+            &valid_key_a,
+            &valid_key_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(valid_key_mismatches.len(), 1);
+        assert!(!valid_key_mismatches[0].legacy.contains("KEY_S3CRET"));
+        assert!(!valid_key_mismatches[0].legacy.contains("INNER_S3CRET"));
+        assert_eq!(
+            valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
+            2
+        );
     }
 }
