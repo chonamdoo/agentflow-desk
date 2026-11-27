@@ -17,13 +17,13 @@ use crate::auth::{
     AuthConfig, AuthDecision, authorize_request, decode_hono_path, has_upgrade_header,
     with_csp_header,
 };
-use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_request_body_limit};
+use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, finish_early_response, has_expect_100_continue,
-    read_http1_body_with_discard, read_http1_head, write_buffered_response,
-    write_streamed_response,
+    BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, finish_early_response,
+    maybe_send_expect_100_continue, read_http1_body_with_discard, read_http1_head,
+    write_buffered_response, write_streamed_response,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
@@ -389,9 +389,19 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
         let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
             ATTACHMENT_API_BODY_LIMIT_BYTES
+        } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/")
+        {
+            resolve_api_body_limit(&head.parts.method, &auth_parts.resolved_path)
         } else {
-            resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path)
+            ATTACHMENT_API_BODY_LIMIT_BYTES
         };
+        if !is_ws_upgrade
+            && maybe_send_expect_100_continue(&mut stream, &head.parts)
+                .await
+                .is_err()
+        {
+            break;
+        }
         let boot_hold_immediate_len = match head.framing {
             BodyFraming::Empty => Some(0),
             BodyFraming::ContentLength(len) if len <= max_body_bytes => Some(len),
@@ -406,14 +416,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             )
             && let Some(cl_len) = boot_hold_immediate_len
         {
-            if cl_len > 0
-                && head.parts.version == Version::HTTP_11
-                && has_expect_100_continue(&head.parts.headers)
-                && buf.is_empty()
-            {
-                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-                let _ = stream.flush().await;
-            }
             let (drained_body, keep_alive, needs_early_finish) = if cl_len == 0 {
                 (Vec::new(), head.keep_alive, false)
             } else if buf.len() >= cl_len {

@@ -556,7 +556,11 @@ fn is_redacted_sha_marker(seg: &str) -> bool {
         && seg[17..29].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (String, bool) {
+fn redact_decoded_path_segments_collecting(
+    path: &str,
+    preserve_leading_slash: bool,
+    grants: &mut Vec<String>,
+) -> (String, bool) {
     let body = if preserve_leading_slash {
         path.strip_prefix('/').unwrap_or(path)
     } else {
@@ -577,6 +581,7 @@ fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (St
             {
                 out_segments.push(seg.to_string());
             } else {
+                grants.push(seg.to_string());
                 let digest = sha256_hex(seg.as_bytes());
                 out_segments.push(format!("[REDACTED sha256:{}]", &digest[..12]));
                 changed = true;
@@ -628,58 +633,110 @@ fn resolve_whatwg_dot_segments(norm_path: &str, preserve_leading: bool) -> Strin
     }
 }
 
-struct PathPassResult {
-    step1: String,
-    step1_changed: bool,
-    step2_changed: bool,
-    output: String,
-}
-
-fn run_path_pass(norm_path: &str, preserve_leading: bool) -> PathPassResult {
-    let (step1, step1_changed) = redact_decoded_path_segments(norm_path, preserve_leading);
+fn run_path_pass(
+    norm_path: &str,
+    preserve_leading: bool,
+    grants: &mut Vec<String>,
+) -> (String, bool) {
+    let (step1, step1_changed) =
+        redact_decoded_path_segments_collecting(norm_path, preserve_leading, grants);
     let resolved = resolve_whatwg_dot_segments(&step1, preserve_leading);
     let resolved_decoded = crate::auth::decode_hono_path(&resolved);
-    let (step2, step2_changed) = redact_decoded_path_segments(&resolved_decoded, preserve_leading);
-    let output = if step2_changed {
-        step2
+    let (step2, step2_changed) =
+        redact_decoded_path_segments_collecting(&resolved_decoded, preserve_leading, grants);
+    if step2_changed {
+        (step2, true)
     } else if step1_changed {
         if resolved.contains("[REDACTED sha256:") {
-            resolved
+            (resolved, true)
         } else {
-            step1.clone()
+            (step1, true)
         }
     } else {
-        norm_path.to_string()
+        (norm_path.to_string(), false)
+    }
+}
+
+fn seg_matches_grants(seg: &str, grants: &[String]) -> bool {
+    let mut cur = seg.to_string();
+    for _ in 0..=MAX_QUERY_REDACT_DEPTH {
+        if grants.iter().any(|g| g == &cur) {
+            return true;
+        }
+        let next = crate::auth::percent_decode_strict(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
+}
+
+fn mask_matching_grants(path: &str, preserve_leading: bool, grants: &[String]) -> String {
+    let body = if preserve_leading {
+        path.strip_prefix('/').unwrap_or(path)
+    } else {
+        path
     };
-    PathPassResult {
-        step1,
-        step1_changed,
-        step2_changed,
-        output,
+    let mut masked_any = false;
+    let out_segments: Vec<String> = body
+        .split('/')
+        .map(|seg| {
+            if !seg.is_empty() && !is_redacted_sha_marker(seg) && seg_matches_grants(seg, grants) {
+                masked_any = true;
+                let digest = sha256_hex(seg.as_bytes());
+                format!("[REDACTED sha256:{}]", &digest[..12])
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    if !masked_any {
+        return path.to_string();
+    }
+    if preserve_leading {
+        format!("/{}", out_segments.join("/"))
+    } else {
+        out_segments.join("/")
     }
 }
 
 fn redact_path_segments(path: &str) -> String {
     let preserve_leading = path.starts_with(['/', '\\']);
     let lit_norm = strip_whatwg_url_ascii_tabs_newlines(path).replace('\\', "/");
-    let pass_a = run_path_pass(&lit_norm, preserve_leading);
-    let a_changed = pass_a.step1_changed || pass_a.step2_changed;
-    let b_input = if !pass_a.step2_changed
-        && (pass_a.step1.contains("%5c") || pass_a.step1.contains("%5C"))
-    {
-        &pass_a.step1
+    let mut pass_a_grants = Vec::new();
+    let (out, a_changed) = run_path_pass(&lit_norm, preserve_leading, &mut pass_a_grants);
+
+    let mut raw_probe = lit_norm;
+    let mut dec_out = String::new();
+    let mut dec_changed = false;
+    let mut dec_grants = Vec::new();
+    for _ in 0..MAX_QUERY_REDACT_DEPTH {
+        let next =
+            strip_whatwg_url_ascii_tabs_newlines(&crate::auth::percent_decode_strict(&raw_probe))
+                .replace('\\', "/");
+        if next == raw_probe {
+            break;
+        }
+        raw_probe = next;
+        let (layer_out, layer_changed) =
+            run_path_pass(&raw_probe, preserve_leading, &mut dec_grants);
+        if layer_changed {
+            dec_out = layer_out;
+            dec_changed = true;
+        }
+    }
+
+    if !a_changed {
+        if dec_changed {
+            dec_out
+        } else {
+            path.to_string()
+        }
+    } else if dec_changed && !dec_grants.is_empty() {
+        mask_matching_grants(&out, preserve_leading, &dec_grants)
     } else {
-        &pass_a.output
-    };
-    let pass_b_norm = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::decode_hono_path(b_input))
-        .replace('\\', "/");
-    let pass_b = run_path_pass(&pass_b_norm, preserve_leading);
-    if pass_b.step1_changed || pass_b.step2_changed {
-        pass_b.output
-    } else if a_changed {
-        pass_a.output
-    } else {
-        path.to_string()
+        out
     }
 }
 

@@ -6693,15 +6693,29 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     );
     assert!(bd_body.is_empty(), "expected empty body: {bd_body:?}");
 
+    let triple_slash_api = send_raw_http(
+        port,
+        format!(
+            "GET http:///api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (tsa_head, _) = triple_slash_api.split_once("\r\n\r\n").expect("head+body");
+    assert!(
+        tsa_head.starts_with("HTTP/1.1 404"),
+        "expected 404 on GET http:///api/health (authority=api, path=/health), got: {tsa_head}"
+    );
+
     let triple_slash = send_raw_http(
         port,
-        format!("GET http:///api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        format!("GET http:///x/api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
     )
     .await;
     let (ts_head, ts_body) = triple_slash.split_once("\r\n\r\n").expect("head+body");
     assert!(
         ts_head.starts_with("HTTP/1.1 200"),
-        "expected 200 on GET http:///api/health, got: {ts_head}"
+        "expected 200 on GET http:///x/api/health, got: {ts_head}"
     );
     let ts_json: Value = serde_json::from_str(ts_body).expect("parse health json");
     assert_eq!(ts_json["ok"], true);
@@ -6776,5 +6790,142 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
     );
     drop(exp_stream);
 
+    let mut exp_zero_stream = TcpStream::connect(("127.0.0.1", bh_port))
+        .await
+        .expect("connect boot-hold zero expect");
+    let exp_zero_req = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nExpect: 100-continue\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    exp_zero_stream
+        .write_all(exp_zero_req.as_bytes())
+        .await
+        .expect("write expect zero");
+    exp_zero_stream.flush().await.expect("flush expect zero");
+    let mut exp_zero_resp = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        exp_zero_stream.read_to_end(&mut exp_zero_resp),
+    )
+    .await
+    .expect("read expect zero timeout");
+    let exp_zero_text = String::from_utf8_lossy(&exp_zero_resp);
+    assert!(
+        exp_zero_text.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 409"),
+        "expected 100 Continue then 409 on CL:0 boot-hold POST, got: {exp_zero_text}"
+    );
+    drop(exp_zero_stream);
+
+    let pct_api_413_raw = format!(
+        "POST /%61pi/af/start HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized_hex}\r\n{oversized_chunk}\r\n0\r\n\r\n"
+    );
+    let pct_api_413 = send_raw_http(bh_port, pct_api_413_raw.as_bytes()).await;
+    let (pa_head, _) = pct_api_413
+        .split_once("\r\n\r\n")
+        .expect("pct api 413 head");
+    assert!(
+        pa_head.starts_with("HTTP/1.1 413"),
+        "expected 413 on >1 MiB chunked POST /%61pi/af/start, got: {pa_head}"
+    );
+
     bh_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn round49_shadow_pass_b_options_star_and_pipelined_chunked_get() {
+    for raw_path in [
+        "/api/remote-image/./g1/remote-image%5Cfoo/../grant-2",
+        "/api/remote-image/./g1/remote-image%255Cfoo/../grant-2",
+    ] {
+        let uri: http::Uri = raw_path.parse().expect("parse dot slash grant uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(
+            !redacted.contains("g1") && !redacted.contains("grant-2"),
+            "leaked grant in {raw_path} -> {redacted}"
+        );
+    }
+    let grant_real: http::Uri = "/api/remote-image/foo%5Cbar/../grant-real"
+        .parse()
+        .expect("parse grant-real");
+    let grant_real_redacted = redact_uri_path(&grant_real);
+    assert!(
+        !grant_real_redacted.contains("grant-real")
+            && grant_real_redacted.contains("[REDACTED sha256:"),
+        "expected grant-real redacted, got: {grant_real_redacted}"
+    );
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn normal server");
+    let port = server.port();
+
+    let options_star = send_raw_http(port, b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let (opt_head, opt_body) = options_star.split_once("\r\n\r\n").expect("opt head+body");
+    assert!(
+        opt_head.starts_with("HTTP/1.1 400"),
+        "expected empty 400 on OPTIONS *, got: {opt_head}"
+    );
+    assert!(opt_body.is_empty(), "expected empty body: {opt_body:?}");
+
+    let abs_ok = send_raw_http(
+        port,
+        b"GET http://localhost/api/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(
+        abs_ok.starts_with("HTTP/1.1 200"),
+        "expected 200 on GET http://localhost/api/health, got: {abs_ok}"
+    );
+
+    let pipelined = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let pipe_resp = send_raw_http(port, pipelined.as_bytes()).await;
+    assert_eq!(
+        pipe_resp.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OK responses on pipelined chunked GET, got:\n{pipe_resp}"
+    );
+
+    let mut native_cg_expect = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect native chunked get expect");
+    let ncg_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    native_cg_expect
+        .write_all(ncg_req.as_bytes())
+        .await
+        .expect("write native cg expect");
+    native_cg_expect
+        .flush()
+        .await
+        .expect("flush native cg expect");
+    let mut ncg_buf = Vec::new();
+    let mut ncg_tmp = [0u8; 2048];
+    let ncg_wait = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = native_cg_expect.read(&mut ncg_tmp).await.expect("read ncg");
+            if n == 0 {
+                break;
+            }
+            ncg_buf.extend_from_slice(&ncg_tmp[..n]);
+            let s = String::from_utf8_lossy(&ncg_buf);
+            if s.contains("\"ok\":true") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        ncg_wait.is_ok(),
+        "timed out waiting for 100 + 200 on native chunked GET"
+    );
+    let ncg_text = String::from_utf8_lossy(&ncg_buf);
+    assert!(
+        ncg_text.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"),
+        "expected 100 Continue then 200 on native chunked GET, got: {ncg_text}"
+    );
+    drop(native_cg_expect);
+
+    server.shutdown().await;
 }

@@ -233,10 +233,11 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
         }));
     }
     let uri_to_parse: std::borrow::Cow<'_, str> = if is_abs_form
-        && let Some((_, after_scheme)) = uri_str.split_once("://")
+        && let Some((scheme, after_scheme)) = uri_str.split_once("://")
         && after_scheme.starts_with('/')
     {
-        std::borrow::Cow::Owned(format!("/{}", after_scheme.trim_start_matches('/')))
+        let trimmed = after_scheme.trim_start_matches('/');
+        std::borrow::Cow::Owned(format!("{scheme}://{trimmed}"))
     } else {
         std::borrow::Cow::Borrowed(&uri_str)
     };
@@ -268,7 +269,7 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
                 if trimmed.is_empty() {
                     return Err(hono_empty_err(StatusCode::BAD_REQUEST));
                 }
-                match validate_hono_build_url_host(trimmed, &uri_str) {
+                match validate_hono_build_url_host(trimmed, &uri_str, &uri) {
                     HostBuildResult::Ok => {}
                     HostBuildResult::RequestError400 => {
                         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
@@ -589,8 +590,11 @@ fn is_valid_abs_form_url(uri_str: &str) -> bool {
     }
 }
 
-fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
+fn validate_hono_build_url_host(host: &str, uri_str: &str, uri: &http::Uri) -> HostBuildResult {
     if is_hono_fast_valid_host(host) {
+        if uri.scheme().is_none() && !uri_str.is_empty() && !uri_str.starts_with('/') {
+            return HostBuildResult::RequestError400;
+        }
         if is_hono_fast_valid_request_url(uri_str) && !has_hono_dot_segment(uri_str) {
             return HostBuildResult::Ok;
         }
@@ -781,11 +785,53 @@ fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
     }
 }
 
-pub(crate) fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+fn has_expect_100_continue(headers: &HeaderMap) -> bool {
     headers.get_all(EXPECT).iter().any(|val| {
         val.to_str()
             .is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue"))
     })
+}
+
+pub(crate) async fn maybe_send_expect_100_continue<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    parts: &Parts,
+) -> std::io::Result<()> {
+    if parts.version == Version::HTTP_11 && has_expect_100_continue(&parts.headers) {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
+    }
+    Ok(())
+}
+
+fn try_consume_buffered_chunked(buf: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Ok(httparse::Status::Complete((idx, size))) = httparse::parse_chunk_size(&buf[pos..])
+        else {
+            return false;
+        };
+        pos += idx;
+        if size == 0 {
+            let mut trailer_headers = [httparse::EMPTY_HEADER; 64];
+            let Ok(httparse::Status::Complete((t_len, _))) =
+                httparse::parse_headers(&buf[pos..], &mut trailer_headers)
+            else {
+                return false;
+            };
+            buf.drain(..pos + t_len);
+            return true;
+        }
+        let Ok(chunk_size) = usize::try_from(size) else {
+            return false;
+        };
+        let Some(next_pos) = pos.checked_add(chunk_size).and_then(|p| p.checked_add(2)) else {
+            return false;
+        };
+        if buf.len() < next_pos || &buf[pos + chunk_size..next_pos] != b"\r\n" {
+            return false;
+        }
+        pos = next_pos;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -835,7 +881,8 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
             return Ok((Bytes::new(), len > 0));
         }
         if framing == BodyFraming::Chunked && ctx.immediate_chunked_get_head {
-            return Ok((Bytes::new(), true));
+            let discarded = !try_consume_buffered_chunked(buf);
+            return Ok((Bytes::new(), discarded));
         }
     }
 
@@ -847,15 +894,6 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
             ctx.csp_host,
             ctx.skip_csp,
         ));
-    }
-
-    if framing != BodyFraming::Empty
-        && parts.version == Version::HTTP_11
-        && has_expect_100_continue(&parts.headers)
-        && buf.is_empty()
-    {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-        let _ = stream.flush().await;
     }
 
     let is_proxied_chunked_get = ignore_get_head_body_limit && framing == BodyFraming::Chunked;
