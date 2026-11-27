@@ -359,9 +359,10 @@ fn unauthorized_response(
 ) -> Response<Full<Bytes>> {
     if parts
         .headers
-        .get(ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"))
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|accept| accept.contains("text/html"))
     {
         return html_response(
             StatusCode::UNAUTHORIZED,

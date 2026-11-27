@@ -2911,9 +2911,14 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
     assert_eq!(rewrite_host_for_upstream("127.0.0.1:4100", 4100, 4200), "127.0.0.1:4200");
     assert_eq!(rewrite_host_for_upstream("LOCALHOST:4100", 4100, 4200), "LOCALHOST:4200");
     assert_eq!(rewrite_host_for_upstream("[::1]:4100", 4100, 4200), "[::1]:4200");
+    assert_eq!(rewrite_host_for_upstream("10.0.2.2:4100", 4100, 4200), "10.0.2.2:4200");
     assert_eq!(rewrite_host_for_upstream("example.com:4100", 4100, 4200), "example.com:4100");
     assert_eq!(rewrite_host_for_upstream("127.0.0.1:41000", 4100, 4200), "127.0.0.1:41000");
     assert_eq!(rewrite_host_for_upstream("localhost", 4100, 4200), "localhost");
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://10.0.2.2:4100", 4100, 4200),
+        "http://10.0.2.2:4200"
+    );
 
     assert_eq!(
         rewrite_csp_host(
@@ -2924,8 +2929,15 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
         "connect-src 'self' ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:3001"
     );
 
-    let seen_hosts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-    let seen_hosts_srv = Arc::clone(&seen_hosts);
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SeenReq {
+        path: String,
+        host: Option<String>,
+        origin: Option<String>,
+    }
+
+    let seen_reqs = Arc::new(Mutex::new(Vec::<SeenReq>::new()));
+    let seen_reqs_srv = Arc::clone(&seen_reqs);
 
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -2940,7 +2952,7 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
                 _ = &mut up_rx => break,
                 accepted = upstream_listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break; };
-                    let hosts_conn = Arc::clone(&seen_hosts_srv);
+                    let reqs_conn = Arc::clone(&seen_reqs_srv);
                     join.spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
@@ -2955,16 +2967,43 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
                             }
                         }
                         let head_text = String::from_utf8_lossy(&buf);
-                        let is_ws = head_text.lines().next().is_some_and(|l| l.starts_with("GET /ws"));
-                        let host_hdr = head_text.lines().find_map(|line| {
-                            let (name, val) = line.split_once(':')?;
-                            name.trim().eq_ignore_ascii_case("host").then(|| val.trim().to_string())
+                        let req_path = head_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        let find_hdr = |target: &str| -> Option<String> {
+                            head_text.lines().find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case(target)
+                                    .then(|| val.trim().to_string())
+                            })
+                        };
+                        let host_hdr = find_hdr("host");
+                        let origin_hdr = find_hdr("origin");
+                        reqs_conn.lock().await.push(SeenReq {
+                            path: req_path.clone(),
+                            host: host_hdr.clone(),
+                            origin: origin_hdr,
                         });
-                        hosts_conn.lock().await.push(host_hdr.clone());
-                        if is_ws {
+                        if req_path == "/ws?reject_csp=1" {
+                            let resp = format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: connect-src 'self' ws://127.0.0.1:{upstream_port}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        } else if req_path.starts_with("/ws") {
                             let _ = stream
                                 .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
                                 .await;
+                            let _ = stream.flush().await;
+                        } else if req_path == "/api/prefix-test" {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Security-Policy: connect-src 'self' ws://127.0.0.1:{upstream_port} ws://127.0.0.1:{upstream_port}0\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
                             let _ = stream.flush().await;
                         } else {
                             let csp_authority = host_hdr.unwrap_or_else(|| format!("127.0.0.1:{upstream_port}"));
@@ -2981,24 +3020,54 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
         join.abort_all();
     });
 
-    let mut cfg = test_config(0, HostMode::Normal);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind test server");
+    let port = listener.local_addr().expect("local addr").port();
+    let mut cfg = test_config(port, HostMode::Normal);
     cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
-    let server = spawn_server(cfg, None).await.expect("spawn server");
-    let port = server.port();
+    cfg.allowed_origins = vec![format!("http://10.0.2.2:{port}")];
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("build server state"),
+    );
+    let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        let mut rx = srv_shutdown_rx.clone();
+        loop {
+            tokio::select! {
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, addr)) = accepted else { break; };
+                    let conn_state = Arc::clone(&srv_state);
+                    let conn_rx = srv_shutdown_rx.clone();
+                    join.spawn(async move {
+                        handle_connection(stream, addr.ip(), conn_state, conn_rx).await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
 
-    let send_with_host = |host_hdr: String| async move {
+    let send_raw = |raw: String| async move {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
-        let req = format!(
-            "GET /api/custom HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
-        );
-        s.write_all(req.as_bytes()).await.expect("write");
+        s.write_all(raw.as_bytes()).await.expect("write");
         s.flush().await.expect("flush");
         let mut buf = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
         String::from_utf8_lossy(&buf).into_owned()
     };
 
-    let localhost_resp = send_with_host(format!("localhost:{port}")).await;
+    let localhost_resp = send_raw(format!(
+        "GET /api/custom HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
     assert!(localhost_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(
         localhost_resp.contains(&format!("ws://localhost:{port}")),
@@ -3006,39 +3075,119 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
     );
     assert!(!localhost_resp.contains(&format!("ws://localhost:{upstream_port}")));
 
-    let ipv6_resp = send_with_host(format!("[::1]:{port}")).await;
+    let ipv6_resp = send_raw(format!(
+        "GET /api/custom HTTP/1.1\r\nHost: [::1]:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
     assert!(ipv6_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(
         ipv6_resp.contains(&format!("ws://[::1]:{port}")),
         "expected back-translated [::1] CSP in: {ipv6_resp}"
     );
 
-    let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
-    let ws_req = format!(
-        "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    let emu_resp = send_raw(format!(
+        "GET /api/custom HTTP/1.1\r\nHost: 10.0.2.2:{port}\r\nOrigin: http://10.0.2.2:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(emu_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        emu_resp.contains(&format!("ws://10.0.2.2:{port}")),
+        "expected back-translated 10.0.2.2 CSP in: {emu_resp}"
     );
-    ws.write_all(ws_req.as_bytes()).await.expect("write ws");
-    ws.flush().await.expect("flush ws");
-    let mut ws_buf = [0u8; 256];
-    let n = tokio::time::timeout(Duration::from_secs(2), ws.read(&mut ws_buf))
-        .await
-        .expect("ws timeout")
-        .expect("ws read");
-    assert!(String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101"));
-    drop(ws);
 
-    let recorded = seen_hosts.lock().await;
+    let prefix_resp = send_raw(format!(
+        "GET /api/prefix-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(prefix_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        prefix_resp.contains(&format!(
+            "connect-src 'self' ws://127.0.0.1:{port} ws://127.0.0.1:{upstream_port}0"
+        )),
+        "expected boundary-safe CSP port rewrite in: {prefix_resp}"
+    );
+
+    let ws_reject_resp = send_raw(format!(
+        "GET /ws?reject_csp=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    ))
+    .await;
+    assert!(ws_reject_resp.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(
+        ws_reject_resp.contains(&format!("ws://127.0.0.1:{port}")),
+        "expected non-101 WS CSP rewrite in: {ws_reject_resp}"
+    );
+    assert!(!ws_reject_resp.contains(&format!("ws://127.0.0.1:{upstream_port}")));
+
+    for ws_host in [
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        format!("10.0.2.2:{port}"),
+    ] {
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
+        let ws_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {ws_host}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        ws.write_all(ws_req.as_bytes()).await.expect("write ws");
+        ws.flush().await.expect("flush ws");
+        let mut ws_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), ws.read(&mut ws_buf))
+            .await
+            .expect("ws timeout")
+            .expect("ws read");
+        assert!(String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101"));
+    }
+
+    let recorded = seen_reqs.lock().await;
     assert_eq!(
         *recorded,
         vec![
-            Some(format!("localhost:{upstream_port}")),
-            Some(format!("[::1]:{upstream_port}")),
-            Some(format!("localhost:{upstream_port}")),
+            SeenReq {
+                path: "/api/custom".to_string(),
+                host: Some(format!("localhost:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/api/custom".to_string(),
+                host: Some(format!("[::1]:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/api/custom".to_string(),
+                host: Some(format!("10.0.2.2:{upstream_port}")),
+                origin: Some(format!("http://10.0.2.2:{upstream_port}")),
+            },
+            SeenReq {
+                path: "/api/prefix-test".to_string(),
+                host: Some(format!("127.0.0.1:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/ws?reject_csp=1".to_string(),
+                host: Some(format!("127.0.0.1:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/ws".to_string(),
+                host: Some(format!("localhost:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/ws".to_string(),
+                host: Some(format!("[::1]:{upstream_port}")),
+                origin: None,
+            },
+            SeenReq {
+                path: "/ws".to_string(),
+                host: Some(format!("10.0.2.2:{upstream_port}")),
+                origin: None,
+            },
         ]
     );
     drop(recorded);
 
-    server.shutdown().await;
+    let _ = srv_shutdown_tx.send(true);
+    let _ = srv_task.await;
+    state.release_lock();
     let _ = up_tx.send(());
     let _ = upstream_task.await;
 }
@@ -3107,18 +3256,47 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
         .expect("spawn server");
     let port = server.port();
 
-    let mut s = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .expect("connect raw");
-    let req = format!(
-        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nAuthorization: Bearer extra\r\nConnection: close\r\n\r\n"
+    let send_raw = |raw: String| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect raw");
+        s.write_all(raw.as_bytes()).await.expect("write raw");
+        s.flush().await.expect("flush raw");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let dup_auth_with_cookie = send_raw(format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nAuthorization: Bearer extra\r\nCookie: codeden_token_{port}={TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let (auth_head, auth_body) = dup_auth_with_cookie
+        .split_once("\r\n\r\n")
+        .expect("split 401 response");
+    assert!(
+        auth_head.starts_with("HTTP/1.1 401 "),
+        "expected 401 on duplicate Authorization + valid Cookie: {auth_head}"
     );
-    s.write_all(req.as_bytes()).await.expect("write raw");
-    s.flush().await.expect("flush raw");
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
-    let resp = String::from_utf8_lossy(&buf);
-    assert!(resp.starts_with("HTTP/1.1 401 "), "expected 401 on duplicate Authorization: {resp}");
+    let auth_json: Value = serde_json::from_str(auth_body).expect("parse 401 json");
+    assert_eq!(auth_json["error"]["code"], json!("unauthorized"));
+
+    let multi_accept_401 = send_raw(format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let (acc_head, acc_body) = multi_accept_401
+        .split_once("\r\n\r\n")
+        .expect("split multi-accept 401 response");
+    assert!(
+        acc_head.starts_with("HTTP/1.1 401 "),
+        "expected 401 on multi-accept: {acc_head}"
+    );
+    assert!(
+        acc_head.to_ascii_lowercase().contains("content-type: text/html"),
+        "expected HTML lock page content-type in: {acc_head}"
+    );
+    assert!(acc_body.contains("AgentFlow is locked"));
 
     server.shutdown().await;
 }
