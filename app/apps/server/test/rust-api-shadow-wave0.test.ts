@@ -271,66 +271,66 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
     let failingTs: RunningServer | undefined;
     try {
-      const resume502Cassette = writeCassetteLines(join(bootHoldDir, "resume-502.jsonl"), [
-        {
-          kind: "http",
-          id: "boot-hold-host-resume-502",
-          method: "POST",
-          path: "/api/host/resume",
-          headers: {},
-          auth: "bearer",
-          body: null,
-          volatile: {},
-        },
-      ]);
-
-      for (const [idx, scenario] of [
-        {
-          cmd: "echo 'hostctl resume boom' >&2; exit 7",
-          expectedMessage:
-            "Failed to invoke host resume helper: Command failed: /bin/sh -c echo 'hostctl resume boom' >&2; exit 7\nhostctl resume boom\n",
-        },
-        {
-          cmd: "exit 7",
-          expectedMessage:
-            "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n",
-        },
-      ].entries()) {
-        failingTs = await startServer({
-          port: 0,
-          dataDir: join(bootHoldDir, `ts-fail-${idx}`),
-          token: TOKEN,
-          runner: false,
-          secrets: "memory",
-          checkSetupOnStart: false,
-          afdeskFlags: { headlessHost: true },
-          host: {
-            modeFile,
-            resumeHelper: async () => {
-              await execFileAsync("/bin/sh", ["-c", scenario.cmd], { encoding: "utf8" });
-            },
+      if (process.platform !== "win32") {
+        const resume502Cassette = writeCassetteLines(join(bootHoldDir, "resume-502.jsonl"), [
+          {
+            kind: "http",
+            id: "boot-hold-host-resume-502",
+            method: "POST",
+            path: "/api/host/resume",
+            headers: {},
+            auth: "bearer",
+            body: null,
+            volatile: {},
           },
-        });
-        const failingRust = await spawnRustCandidate({
-          version: CODEDEN_VERSION,
-          tokenFile,
-          hostModeFile: modeFile,
-          headlessHost: true,
-          resumeCmd: scenario.cmd,
-          handles: processHandles,
-        });
-        await assertResume502ByteParity({
-          legacyUrl: failingTs.url,
-          candidateUrl: failingRust.url,
-          cassettePath: resume502Cassette,
-          tokenFile,
-          expectedMessage: scenario.expectedMessage,
-        });
-        await failingRust.stop();
-        await failingTs.close({ stopRunner: false });
-        failingTs = undefined;
+        ]);
+        for (const [idx, scenario] of [
+          {
+            cmd: "echo 'hostctl resume boom' >&2; exit 7",
+            expectedMessage:
+              "Failed to invoke host resume helper: Command failed: /bin/sh -c echo 'hostctl resume boom' >&2; exit 7\nhostctl resume boom\n",
+          },
+          {
+            cmd: "exit 7",
+            expectedMessage:
+              "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n",
+          },
+        ].entries()) {
+          failingTs = await startServer({
+            port: 0,
+            dataDir: join(bootHoldDir, `ts-fail-${idx}`),
+            token: TOKEN,
+            runner: false,
+            secrets: "memory",
+            checkSetupOnStart: false,
+            afdeskFlags: { headlessHost: true },
+            host: {
+              modeFile,
+              resumeHelper: async () => {
+                await execFileAsync("/bin/sh", ["-c", scenario.cmd], { encoding: "utf8" });
+              },
+            },
+          });
+          const failingRust = await spawnRustCandidate({
+            version: CODEDEN_VERSION,
+            tokenFile,
+            hostModeFile: modeFile,
+            headlessHost: true,
+            resumeCmd: scenario.cmd,
+            handles: processHandles,
+          });
+          await assertResume502ByteParity({
+            legacyUrl: failingTs.url,
+            candidateUrl: failingRust.url,
+            cassettePath: resume502Cassette,
+            tokenFile,
+            expectedMessage: scenario.expectedMessage,
+          });
+          await failingRust.stop();
+          await failingTs.close({ stopRunner: false });
+          failingTs = undefined;
+        }
       }
-
       const standaloneRust = await spawnRustCandidate({
         version: CODEDEN_VERSION,
         tokenFile,
@@ -350,38 +350,36 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         },
       });
       await standaloneRust.stop();
-
-      const tsBootHoldChild = await spawnTsBootHoldChild({
-        dataDir: join(bootHoldDir, "ts-ok"),
-        tokenFile,
-        modeFile,
-        handles: processHandles,
-      });
-      const rust = await spawnRustCandidate({
-        version: CODEDEN_VERSION,
-        tokenFile,
-        hostModeFile: modeFile,
-        headlessHost: true,
-        resumeCmd: "true",
-        handles: processHandles,
-      });
-
-      const { exitCode, report } = await runShadowVerifier({
-        legacyUrl: tsBootHoldChild.url,
-        candidateUrl: rust.url,
-        cassettePath: BOOTHOLD_CASSETTE_PATH,
-        tokenFile,
-      });
-
-      expect(exitCode).toBe(0);
-      expect(report.ok).toBe(true);
-      expect(report.total).toBe(30);
-      expect(report.matched).toBe(30);
-      expect(report.mismatched).toBe(0);
-      expect(report.mismatches).toEqual([]);
-
-      await expect(tsBootHoldChild.waitForExit()).resolves.toEqual({ code: 0, signal: null });
-      await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+      if (process.platform !== "win32") {
+        const tsBootHoldChild = await spawnTsBootHoldChild({
+          dataDir: join(bootHoldDir, "ts-ok"),
+          tokenFile,
+          modeFile,
+          handles: processHandles,
+        });
+        const rust = await spawnRustCandidate({
+          version: CODEDEN_VERSION,
+          tokenFile,
+          hostModeFile: modeFile,
+          headlessHost: true,
+          resumeCmd: "true",
+          handles: processHandles,
+        });
+        const { exitCode, report } = await runShadowVerifier({
+          legacyUrl: tsBootHoldChild.url,
+          candidateUrl: rust.url,
+          cassettePath: BOOTHOLD_CASSETTE_PATH,
+          tokenFile,
+        });
+        expect(exitCode).toBe(0);
+        expect(report.ok).toBe(true);
+        expect(report.total).toBe(30);
+        expect(report.matched).toBe(30);
+        expect(report.mismatched).toBe(0);
+        expect(report.mismatches).toEqual([]);
+        await expect(tsBootHoldChild.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+        await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+      }
       await assertStranglerHostResumeParity({
         bootHoldDir,
         tokenFile,
