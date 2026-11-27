@@ -8,4 +8,4 @@
 {"id":"host-status-evil-host","method":"GET","path":"/api/host/status","headers":{"host":"evil.example"},"auth":"bearer","body":null,"volatile":{}}
 {"id":"host-resume-normal","method":"POST","path":"/api/host/resume","headers":{},"auth":"bearer","body":null,"volatile":{}}
 {"id":"bots-status-proxy","method":"GET","path":"/api/bots/status","headers":{},"auth":"bearer","body":null,"volatile":{}}
-{"id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{}}
+{"id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{"$[3].afInboxVersion.revision":"number_non_negative"}}
