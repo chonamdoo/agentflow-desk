@@ -872,4 +872,26 @@ describe("WorkingCard", () => {
     });
     expect(screen.queryByRole("button", { name: /Latest/i })).toBeNull();
   });
+
+  it("renders failed steps with failed indicator and never a green checkmark", () => {
+    render(
+      <WorkingCard
+        stage="running_command"
+        status="failed"
+        elapsedMs={3_000}
+        steps={[
+          { id: "s-ok", label: "파일 읽음", status: "done", icon: "file" },
+          { id: "s-fail", label: "명령 실패", status: "failed", icon: "command" },
+        ]}
+        testId="wk-step-fail"
+      />,
+    );
+    const card = screen.getByTestId("wk-step-fail");
+    const stepRows = card.querySelectorAll(".wk-step");
+    expect(stepRows).toHaveLength(2);
+    expect(stepRows[0]?.querySelector(".ok")).not.toBeNull();
+    expect(stepRows[1]?.hasAttribute("data-fail")).toBe(true);
+    expect(stepRows[1]?.querySelector(".ok")).toBeNull();
+    expect(stepRows[1]?.querySelector(".fail")).not.toBeNull();
+  });
 });

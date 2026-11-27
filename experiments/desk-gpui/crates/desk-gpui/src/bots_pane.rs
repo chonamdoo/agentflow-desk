@@ -1149,6 +1149,7 @@ pub struct BotsPane {
     auto_fill: StarterAutoFillState,
     runs_scroll: ScrollHandle,
     pending_scroll_to_bottom: bool,
+    follow_submitted_scroll_bot_id: Option<String>,
     inspector_scroll: ScrollHandle,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
@@ -1219,6 +1220,7 @@ impl BotsPane {
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
             pending_scroll_to_bottom: false,
+            follow_submitted_scroll_bot_id: None,
             inspector_scroll: ScrollHandle::new(),
             composer_bounds: None,
             composer_caret_pos: None,
@@ -1300,6 +1302,8 @@ impl BotsPane {
             self.selected_run_id = None;
             self.selected_node_id = None;
             self.context_menu = None;
+            self.pending_scroll_to_bottom = false;
+            self.follow_submitted_scroll_bot_id = None;
             self.text_selection.borrow_mut().clear();
         }
         self.sync_liveness_watchers(cx);
@@ -1310,6 +1314,16 @@ impl BotsPane {
     fn scroll_chat_to_bottom(&self) {
         let max_y = self.runs_scroll.max_offset().height;
         self.runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
+    }
+
+    fn request_scroll_to_bottom_if_following(&mut self, bot_id: &str) {
+        if self.selected_bot_id.as_deref() == Some(bot_id)
+            && (self.pending_scroll_to_bottom
+                || self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id))
+        {
+            self.pending_scroll_to_bottom = true;
+            self.scroll_chat_to_bottom();
+        }
     }
 
     pub fn set_runs(&mut self, bot_id: &str, runs: Vec<BotRunItemView>, cx: &mut Context<Self>) {
@@ -1325,9 +1339,7 @@ impl BotsPane {
                 self.selected_run_id = None;
             }
             self.sync_auto_fill();
-            if self.pending_scroll_to_bottom {
-                self.scroll_chat_to_bottom();
-            }
+            self.request_scroll_to_bottom_if_following(bot_id);
         }
         cx.notify();
     }
@@ -1345,9 +1357,7 @@ impl BotsPane {
         self.messages_by_bot.insert(bot_id.to_string(), messages);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
-            if self.pending_scroll_to_bottom {
-                self.scroll_chat_to_bottom();
-            }
+            self.request_scroll_to_bottom_if_following(bot_id);
         }
         cx.notify();
     }
@@ -1416,9 +1426,7 @@ impl BotsPane {
                 work_titles: Vec::new(),
             });
         }
-        if self.selected_bot_id.as_deref() == Some(bot_id) && self.pending_scroll_to_bottom {
-            self.scroll_chat_to_bottom();
-        }
+        self.request_scroll_to_bottom_if_following(bot_id);
         cx.notify();
     }
 
@@ -1478,9 +1486,10 @@ impl BotsPane {
         self.sync_liveness_poll_timer(cx);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
-            if self.pending_scroll_to_bottom {
-                self.scroll_chat_to_bottom();
-            }
+            self.request_scroll_to_bottom_if_following(bot_id);
+        }
+        if self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id) {
+            self.follow_submitted_scroll_bot_id = None;
         }
         cx.notify();
     }
@@ -1491,6 +1500,8 @@ impl BotsPane {
         self.selected_node_id = None;
         self.diagnostics_open = false;
         self.context_menu = None;
+        self.pending_scroll_to_bottom = false;
+        self.follow_submitted_scroll_bot_id = None;
         self.text_selection.borrow_mut().clear();
         self.sync_auto_fill();
         cx.notify();
@@ -2234,6 +2245,8 @@ impl BotsPane {
         self.selected_bot_id = Some(target_bot_id.clone());
         self.selected_run_id = None;
         self.selected_node_id = None;
+        self.pending_scroll_to_bottom = false;
+        self.follow_submitted_scroll_bot_id = None;
         self.text_selection.borrow_mut().clear();
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
@@ -2446,12 +2459,16 @@ impl BotsPane {
         }
         self.sync_liveness_poll_timer(cx);
         self.pending_scroll_to_bottom = true;
+        self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
         self.scroll_chat_to_bottom();
         (self.callbacks.on_run_prompt)(bot_id, outgoing);
         cx.notify();
     }
 
     fn stop_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id) {
+            self.follow_submitted_scroll_bot_id = None;
+        }
         let now = self.now_ms();
         if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));

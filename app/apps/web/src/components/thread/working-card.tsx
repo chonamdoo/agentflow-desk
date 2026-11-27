@@ -688,6 +688,7 @@ export function WorkingCard({
               className="wk-step"
               data-run={step.status === "running" ? "" : undefined}
               data-skip={step.status === "skipped" ? "" : undefined}
+              data-fail={step.status === "failed" ? "" : undefined}
             >
               <span className="g">
                 <StepIcon step={step} />
@@ -697,6 +698,18 @@ export function WorkingCard({
               {step.status === "done" ? (
                 <span className="ok">
                   <CheckIcon />
+                </span>
+              ) : step.status === "failed" ? (
+                <span
+                  className="fail"
+                  style={{
+                    color: "var(--failed)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    ["--od-icon-size" as string]: "14px",
+                  }}
+                >
+                  <NoteGlyph kind="bad" />
                 </span>
               ) : null}
             </div>

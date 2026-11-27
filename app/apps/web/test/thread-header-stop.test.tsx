@@ -56,4 +56,12 @@ describe("thread header ⋯ menu (#116)", () => {
       expect(labels.some((l) => /Stop session/.test(l))).toBe(true);
     },
   );
+
+  it("does not render a top-header Stop turn button even while running", () => {
+    renderWithClient(<ThreadHeader session={agent("running")} running />, createMockClient(), {
+      withRouter: true,
+    });
+    expect(screen.queryByRole("button", { name: /^Stop$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /답변 멈추기/ })).toBeNull();
+  });
 });

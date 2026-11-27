@@ -1,5 +1,4 @@
 import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   Archive,
@@ -17,12 +16,10 @@ import {
   PanelRight,
   RotateCcw,
   ScanSearch,
-  Square,
   SquareTerminal,
   Workflow,
   X,
 } from "lucide-react";
-import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { ReadOnlyBadge, RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
@@ -37,7 +34,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SessionCostChip } from "@/components/usage/session-cost";
-import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { statusLabel } from "@/lib/format";
@@ -114,16 +110,11 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
  * twice.
  */
 export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
-  const client = useClient();
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
   const { sheetPanels, phone } = useViewport();
   const { t } = useI18n();
   const panelOpen = sheetPanels ? layout.rightSheetOpen : layout.rightOpen;
-  const stop = useMutation({
-    mutationFn: () => client.interrupt(session.id),
-    onSuccess: () => toast(t("thread.turnStopped")),
-  });
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).
@@ -207,17 +198,6 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
         {everyday && <EverydayPromoteMenu session={session} />}
-        {running && (
-          <Button
-            size="xs"
-            variant="outline"
-            className="mr-1 gap-1.5"
-            onClick={() => stop.mutate()}
-            disabled={stop.isPending}
-          >
-            <Square className="size-2.5 fill-current" /> {t("thread.stop")}
-          </Button>
-        )}
         {!everyday && (
           <Tooltip>
             <TooltipTrigger asChild>
