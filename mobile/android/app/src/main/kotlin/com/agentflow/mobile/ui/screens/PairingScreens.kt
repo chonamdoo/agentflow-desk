@@ -60,7 +60,9 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
@@ -380,16 +382,25 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
             tone = NoticeTone.WARN,
         )
         if (code != null) {
+            SectionLabel("데스크톱에 표시된 코드")
             DsCard {
-                Text("데스크톱에 표시된 코드", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                Text(
-                    code,
-                    style = MaterialTheme.typography.displaySmall.copy(
-                        fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 34.sp,
-                    ),
-                    color = tokens.fg,
-                )
-                Text("두 화면의 코드가 같아야 합니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        code,
+                        style = MaterialTheme.typography.displaySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 30.sp,
+                            letterSpacing = 4.sp,
+                        ),
+                        color = tokens.fg,
+                    )
+                    Text("두 화면의 코드가 같아야 합니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
+                }
             }
             PrimaryActionButton("코드가 같습니다", actions.onCodesMatch, Modifier.fillMaxWidth())
         } else {
@@ -583,17 +594,45 @@ private fun PairedHeader(
     devices: com.agentflow.mobile.domain.mvi.Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        StatusPill("연결됨", StatusTone.DONE)
-        ScreenTitle(host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다")
-        host?.let {
-            val registered = (devices as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value?.devices?.firstOrNull { it.isCurrent }?.biometricKeyRegistered
-            val biometric = when (registered) {
-                true -> " · 지문 인증 등록됨"
-                false -> " · 지문 인증 미등록"
-                null -> ""
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScreenTitle("연결됨")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(tokens.s1, cardShape)
+                .background(tokens.done.copy(alpha = 0.08f), cardShape)
+                .innerTopHighlight(
+                    highlightColor = tokens.hl,
+                    shape = cardShape,
+                    borderColor = tokens.done.copy(alpha = 0.38f),
+                )
+                .padding(15.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(24.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.fg,
+                )
+                host?.let {
+                    val registered = (devices as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value?.devices?.firstOrNull { d -> d.isCurrent }?.biometricKeyRegistered
+                    val biometric = when (registered) {
+                        true -> " · 지문 인증 등록됨"
+                        false -> " · 지문 인증 미등록"
+                        null -> ""
+                    }
+                    Text(
+                        "권한 ${PrimaryUiLabels.mobileScopeLabelKo(it.scope)}$biometric",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                }
             }
-            Text("권한 ${PrimaryUiLabels.mobileScopeLabelKo(it.scope)}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         }
     }
 }

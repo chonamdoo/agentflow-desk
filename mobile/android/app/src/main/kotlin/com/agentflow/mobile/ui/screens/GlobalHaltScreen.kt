@@ -1,15 +1,23 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -20,7 +28,9 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.StatusTone
@@ -48,6 +58,55 @@ fun GlobalHaltScreen(
             item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 멈춤 상태를 보내고 확인할 수 있습니다.") }
             return@ScreenList
         }
+        if (active) {
+            item {
+                val activeShape = RoundedCornerShape(AgentFlowRadius.lg)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(activeShape)
+                        .background(tokens.s1, activeShape)
+                        .background(tokens.failed.copy(alpha = 0.10f), activeShape)
+                        .innerTopHighlight(
+                            highlightColor = tokens.hl,
+                            shape = activeShape,
+                            borderColor = tokens.failed.copy(alpha = 0.46f),
+                        )
+                        .padding(15.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            DsIcons.Warning,
+                            contentDescription = null,
+                            tint = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            "눌린 채 고정",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                            ),
+                            color = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                        )
+                    }
+                    Text(
+                        "전체 봇 멈춤 작동 중",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                    )
+                    Text(
+                        "전 봇 턴과 브로커 토큰, 루틴 디스패치가 중단됐습니다. 대기 승인과 티켓은 전량 폐기됐습니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                }
+            }
+        }
         item {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -57,10 +116,18 @@ fun GlobalHaltScreen(
                 BotAvatar(
                     seed = "agentflow-halt",
                     state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
-                    size = 96.dp,
+                    size = 84.dp,
                     ground = tokens.bg,
                 )
-                if (active) StatusPill("멈춤 고정됨", StatusTone.FAILED) else StatusPill("정상", tokens.fg3)
+                if (active) {
+                    Text(
+                        "캐릭터의 빈 눈이 정지 상태를 그대로 말합니다.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                } else {
+                    StatusPill("정상", tokens.fg3)
+                }
             }
         }
         item {
@@ -130,6 +197,14 @@ fun GlobalHaltScreen(
                     )
                 }
                 item { SecondaryActionButton("1단계로 돌아가기", onResetRelease, Modifier.fillMaxWidth()) }
+            }
+            item {
+                NoticeBox(
+                    title = "안전 경계",
+                    body = "전체 봇 멈춤은 실행 중인 원장을 직접 고치지 않습니다. 개별 코딩 작업 중단은 데스크톱이나 터미널에서 수행합니다.",
+                    icon = DsIcons.Info,
+                    tone = NoticeTone.DANGER,
+                )
             }
         }
     }

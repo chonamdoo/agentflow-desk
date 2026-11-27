@@ -8,12 +8,19 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -123,8 +130,8 @@ fun BotBrowserActivityCard(
     }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Server-authored Authority surface (`s2` + 1px inner top highlight + solid 20% fg hairline, r-xl)
-        val authorityShape = RoundedCornerShape(AgentFlowRadius.xl)
+        // Server-authored Authority surface (`s2` + 1px inner top highlight + solid 20% fg hairline, r-lg)
+        val authorityShape = RoundedCornerShape(AgentFlowRadius.lg)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -300,8 +307,10 @@ fun BotBrowserActivityCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("브라우저 화면 미리보기", style = MaterialTheme.typography.titleLarge, color = tokens.fg)
@@ -416,6 +425,7 @@ private fun BotBrowserWallCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .height(IntrinsicSize.Min)
             .clip(shape)
             .background(tokens.s1, shape)
             .innerTopHighlight(
@@ -426,7 +436,8 @@ private fun BotBrowserWallCard(
     ) {
         Box(
             modifier = Modifier
-                .size(width = 4.dp, height = 180.dp)
+                .width(3.dp)
+                .fillMaxHeight()
                 .background(tokens.needs),
         )
         Column(

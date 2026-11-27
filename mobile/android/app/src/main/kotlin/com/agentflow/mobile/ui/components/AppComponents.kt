@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
@@ -20,12 +21,17 @@ import com.agentflow.mobile.core.model.BotIdentity
 fun ScreenList(
     modifier: Modifier = Modifier,
     spacing: Dp = 12.dp,
+    bottomPadding: Dp = 48.dp,
+    applyImePadding: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     LazyColumn(
-        modifier = modifier.fillMaxSize().background(tokens.bg),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 28.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .background(tokens.bg)
+            .let { if (applyImePadding) it.imePadding() else it },
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(spacing),
         content = content,
     )

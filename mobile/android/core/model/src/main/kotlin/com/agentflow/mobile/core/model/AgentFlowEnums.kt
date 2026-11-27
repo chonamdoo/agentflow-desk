@@ -153,8 +153,8 @@ enum class WaitingKind(
     NONE("none", "없음", StatusTone.IDLE),
     HUMAN("human", "사람", StatusTone.NEEDS),
     PROVIDER_BACKOFF("provider_backoff", "프로바이더 한도", StatusTone.RUNNING),
-    CI("ci", "CI", StatusTone.IDLE),
-    CONTROLLER("controller", "컨트롤러", StatusTone.HUMAN);
+    CI("ci", "CI", StatusTone.RUNNING),
+    CONTROLLER("controller", "컨트롤러", StatusTone.REFUSAL);
 
     companion object {
         fun fromWire(raw: String?): WaitingKind {

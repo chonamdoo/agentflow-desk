@@ -43,6 +43,13 @@ object AgentFlowRadius {
     val pill = 999.dp
 }
 
+object AgentFlowDuration {
+    const val dur1Ms = 120
+    const val dur2Ms = 180
+    const val dur3Ms = 260
+    const val dur4Ms = 420
+}
+
 object AgentFlowMotion {
     const val SPRING_DAMPING_RATIO = 0.75f
     const val SPRING_STIFFNESS = 420f
@@ -187,8 +194,8 @@ val AgentFlowLightColors = AgentFlowColors(
     fg4 = Color(0xFF848890),
     hl = Color(0xE6FFFFFF),
     hl2 = Color(0xFFFFFFFF),
-    line = Color(0x17161621),
-    line2 = Color(0x2B12181E),
+    line = Color(0x1713161D),
+    line2 = Color(0x2B13161D),
     ember = Color(0xFFDA7000),
     emberInk = Color(0xFFFFFBF3),
     running = Color(0xFF006DBD),

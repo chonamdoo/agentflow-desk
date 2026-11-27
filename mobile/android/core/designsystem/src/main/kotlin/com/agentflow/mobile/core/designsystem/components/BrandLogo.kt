@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -20,6 +21,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSilhouette
+
+private const val LOGO_TILE_SQUIRCLE_PATH =
+    "M512 0C204.8 0 102.4 0 51.2 51.2 0 102.4 0 204.8 0 512s0 409.6 51.2 460.8C102.4 1024 204.8 1024 512 1024s409.6 0 460.8-51.2C1024 921.6 1024 819.2 1024 512s0-409.6-51.2-460.8C921.6 0 819.2 0 512 0Z"
 
 private const val LOGO_A_PATH =
     "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z"
@@ -34,24 +38,36 @@ fun BrandLogo(
     val tokens = AgentFlowTokens.colors
     val markColor = tint ?: if (withTileBackground) tokens.tileFg else tokens.ember
     val tileBg = tokens.tileBg
+    val opticalSmall = !withTileBackground && size <= 22.dp
+    val tilePath = remember { PathParser().parsePathString(LOGO_TILE_SQUIRCLE_PATH).toPath() }
     val monogramPath = remember { PathParser().parsePathString(LOGO_A_PATH).toPath() }
     Canvas(modifier = modifier.size(size)) {
         val scale = this.size.minDimension / 1024f
-        if (withTileBackground) {
-            drawRoundRect(
-                color = tileBg,
-                cornerRadius = CornerRadius(220f * scale, 220f * scale),
-                size = this.size,
-            )
-        }
         withTransform({ scale(scale, scale, pivot = Offset.Zero) }) {
+            if (withTileBackground) {
+                drawPath(path = tilePath, color = tileBg)
+            }
             drawPath(path = monogramPath, color = markColor)
-            drawRoundRect(
-                color = markColor,
-                topLeft = Offset(372f, 588f),
-                size = Size(280f, 90f),
-                cornerRadius = CornerRadius(45f, 45f),
-            )
+            if (opticalSmall) {
+                drawPath(
+                    path = monogramPath,
+                    color = markColor,
+                    style = Stroke(width = 36f, join = StrokeJoin.Round),
+                )
+                drawRoundRect(
+                    color = markColor,
+                    topLeft = Offset(358f, 574f),
+                    size = Size(308f, 118f),
+                    cornerRadius = CornerRadius(59f, 59f),
+                )
+            } else {
+                drawRoundRect(
+                    color = markColor,
+                    topLeft = Offset(372f, 588f),
+                    size = Size(280f, 90f),
+                    cornerRadius = CornerRadius(45f, 45f),
+                )
+            }
         }
     }
 }

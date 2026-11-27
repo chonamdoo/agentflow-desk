@@ -192,7 +192,7 @@ fun BriefingScreen(
                             Text(it, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                         }
                         Text(
-                            "참고 요약 — 실제 상태는 각 작업 카드에서 확인하세요.",
+                            "에이전트 보고(미검증) — 상태가 아니라 요약입니다.",
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.fg4,
                         )
@@ -313,16 +313,17 @@ private fun QuickInstructionComposer(
         }
         val sendBg = if (canSend) tokens.action else tokens.s2
         val sendFg = if (canSend) tokens.actionInk else tokens.fg4
+        val sendShape = RoundedCornerShape(AgentFlowRadius.pill)
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(inputShape)
-                .background(sendBg, inputShape)
+                .clip(sendShape)
+                .background(sendBg, sendShape)
                 .then(
                     if (canSend) {
                         Modifier.clickable(role = Role.Button, onClickLabel = "보내기", onClick = onSend)
                     } else {
-                        Modifier.border(1.dp, tokens.line, inputShape)
+                        Modifier.border(1.dp, tokens.line, sendShape)
                     },
                 ),
             contentAlignment = Alignment.Center,

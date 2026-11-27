@@ -1,6 +1,7 @@
 package com.agentflow.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -307,7 +308,10 @@ fun AgentFlowAppShell(
         NavDisplay(
             backStack = backStack,
             onBack = { pop() },
-            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
             entryProvider = entryProvider {
                 entry<AppDestination.Home> {
                     BriefingScreen(

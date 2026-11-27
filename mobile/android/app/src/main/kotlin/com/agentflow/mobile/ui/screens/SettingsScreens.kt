@@ -15,8 +15,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -100,33 +101,49 @@ fun SettingsScreen(
     }
     var confirmSignOut by rememberSaveable { mutableStateOf(false) }
 
-    ScreenList(modifier = modifier, spacing = 4.dp) {
+    ScreenList(modifier = modifier, spacing = 12.dp) {
         item { BackHeader(onBack = onBack, label = "뒤로") }
         item { ScreenTitle("설정") }
         item { SectionLabel("이 기기") }
         item {
-            SettingsRow(
-                title = "알림",
-                subtitle = "승인이 필요할 때만 보냅니다",
-                trailing = {
-                    DsSwitch(prefs.notificationsEnabled, { on ->
-                        if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
-                    })
-                },
-            )
-        }
-        item {
-            SettingsRow(
-                title = "지문 인증",
-                subtitle = "결제·영구 삭제 승인과 전체 봇 멈춤 해제에 필수",
-                trailing = {
-                    when (keyRegistered) {
-                        true -> StatusPill("등록됨", StatusTone.DONE)
-                        false -> StatusPill("미등록", StatusTone.NEEDS)
-                        null -> StatusPill("확인 중", tokens.fg3)
-                    }
-                },
-            )
+            DsCard(contentPadding = 0) {
+                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                    SettingsRow(
+                        title = "알림",
+                        subtitle = "승인이 필요할 때만 보냅니다",
+                        trailing = {
+                            DsSwitch(prefs.notificationsEnabled, { on ->
+                                if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
+                            })
+                        },
+                    )
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(
+                        title = "지문 인증",
+                        subtitle = "결제·영구 삭제 승인과 전체 봇 멈춤 해제에 필수",
+                        trailing = {
+                            when (keyRegistered) {
+                                true -> StatusPill("등록됨", StatusTone.DONE)
+                                false -> StatusPill("미등록", StatusTone.NEEDS)
+                                null -> StatusPill("확인 중", tokens.fg3)
+                            }
+                        },
+                    )
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(
+                        title = "음성 읽기",
+                        subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
+                        trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
+                    )
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(
+                        title = "조용한 시간",
+                        subtitle = DevicePrefs.QUIET_RANGE_LABEL,
+                        subtitleMono = true,
+                        trailing = { DsSwitch(prefs.quietHours, onQuietHours) },
+                    )
+                }
+            }
         }
         if (keyRegistered == false) {
             item {
@@ -137,47 +154,34 @@ fun SettingsScreen(
                 }
             }
         }
-        item {
-            SettingsRow(
-                title = "음성 읽기",
-                subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
-                trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
-            )
-        }
-        item {
-            SettingsRow(
-                title = "조용한 시간",
-                subtitle = DevicePrefs.QUIET_RANGE_LABEL,
-                subtitleMono = true,
-                trailing = { DsSwitch(prefs.quietHours, onQuietHours) },
-            )
-        }
         item { SectionLabel("연결") }
         if (host == null) {
             item { NoticeBox("연결된 호스트가 없습니다", "기기를 연결하면 승인과 검토를 할 수 있습니다.") }
             item { PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth()) }
         } else {
             item {
-                SettingsRow(
-                    title = "호스트",
-                    subtitle = host.baseUrl.substringAfter("://"),
-                    subtitleMono = true,
-                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
-                )
-            }
-            item {
-                SettingsRow(
-                    title = "권한 범위",
-                    subtitle = PrimaryUiLabels.mobileScopeLabelKo(host.scope),
-                    onClick = onOpenScope,
-                )
-            }
-            item {
-                SettingsRow(
-                    title = "연결 해제",
-                    subtitle = "이 기기와 데스크톱 연결을 끊습니다",
-                    onClick = { confirmSignOut = true },
-                )
+                DsCard(contentPadding = 0) {
+                    Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                        SettingsRow(
+                            title = "호스트",
+                            subtitle = host.baseUrl.substringAfter("://"),
+                            subtitleMono = true,
+                            trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
+                        )
+                        HorizontalDivider(color = tokens.line)
+                        SettingsRow(
+                            title = "권한 범위",
+                            subtitle = PrimaryUiLabels.mobileScopeLabelKo(host.scope),
+                            onClick = onOpenScope,
+                        )
+                        HorizontalDivider(color = tokens.line)
+                        SettingsRow(
+                            title = "연결 해제",
+                            subtitle = "이 기기와 데스크톱 연결을 끊습니다",
+                            onClick = { confirmSignOut = true },
+                        )
+                    }
+                }
             }
         }
         if (host != null) {
@@ -214,29 +218,53 @@ fun SettingsScreen(
             }
         }
         item { SectionLabel("읽기 전용 화면") }
-        item { SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage) }
-        item { SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents) }
+        item {
+            DsCard(contentPadding = 0) {
+                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                    SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage)
+                    HorizontalDivider(color = tokens.line)
+                    SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents)
+                }
+            }
+        }
         item { SectionLabel("데스크톱에서만") }
         item {
-            SettingsRow(
-                title = "확인 기준",
-                subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY,
-                locked = true,
+            val desktopLocked = listOf(
+                Triple("확인 기준", PrimaryUiLabels.APPROVAL_MODES_SUMMARY, DsIcons.Shield),
+                Triple("프로바이더와 모델", null, DsIcons.TabBots),
+                Triple("이미지 생성", null, DsIcons.Palette),
+                Triple("네트워크 접근", null, DsIcons.QrGrid),
+                Triple("에이전트 구성", null, DsIcons.Controller),
+                Triple("단축키", null, DsIcons.Keyboard),
             )
-        }
-        listOf("프로바이더와 모델", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키").forEach { label ->
-            item { SettingsRow(title = label, locked = true) }
+            DsCard(contentPadding = 0) {
+                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                    desktopLocked.forEachIndexed { idx, (label, subtitle, icon) ->
+                        if (idx > 0) HorizontalDivider(color = tokens.line)
+                        SettingsRow(title = label, subtitle = subtitle, leading = icon, locked = true)
+                    }
+                }
+            }
         }
         item {
             Text(
-                "데스크톱 동작을 바꾸는 설정이라 모바일에서는 잠가 둡니다.",
+                "이 여섯은 기기를 바꾸는 설정이라 모바일에서 잠급니다. 목록에서 아예 빼지 않는 이유는, 없으면 사용자가 앱이 고장 났다고 읽기 때문입니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg3,
             )
         }
         item { SectionLabel("정보") }
-        item { KeyValueRow("앱", "AgentFlow Mobile") }
-        serverVersion?.let { item { KeyValueRow("서버", it) } }
+        item {
+            DsCard {
+                KeyValueRow("앱", "AgentFlow Mobile")
+                serverVersion?.let { KeyValueRow("서버", it) }
+                Text(
+                    "계정도 원격 수집도 없습니다. MIT 라이선스.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
+        }
         item {
             CollapsibleDiagnosticsCard(
                 title = "문제 해결 정보",
@@ -363,6 +391,12 @@ fun UsageScreen(
                 }
                 items(u.budgets.size) { index ->
                     val b = u.budgets[index]
+                    val budgetFraction = if (b.limitUsd > 0.0) (b.spentUsd / b.limitUsd).toFloat() else 0f
+                    val budgetColor = when (b.level) {
+                        BudgetLevel.OK -> tokens.done
+                        BudgetLevel.WARNING -> tokens.needs
+                        BudgetLevel.EXCEEDED -> tokens.failed
+                    }
                     DsCard {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(b.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
@@ -376,12 +410,21 @@ fun UsageScreen(
                             )
                         }
                         Text(b.periodLabel, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                        ProgressBar(fraction = budgetFraction, color = budgetColor)
                         Text(
                             "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}",
                             style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                             color = tokens.fg2,
                         )
                     }
+                }
+                item {
+                    NoticeBox(
+                        title = "모바일에서는 읽기만 합니다",
+                        body = "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다.",
+                        icon = DsIcons.Lock,
+                        tone = NoticeTone.DANGER,
+                    )
                 }
             }
         }
@@ -462,12 +505,18 @@ fun IncidentsScreen(
                 item { SectionLabel("민감 · 비공개") }
                 if (o.privateDrafts.isEmpty()) item { NoticeBox("비공개 초안이 없습니다", "", emphasized = false) }
                 items(o.privateDrafts.size) { IncidentCard(o.privateDrafts[it]) }
+                item { SectionLabel("미관측 / 환경 오류") }
                 item {
-                    Text(
-                        "미관측 ${o.unobservedCount} · 환경 전용 ${o.envOnlyCount}",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg3,
-                    )
+                    DsCard {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("미관측(unobserved)", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                            Text("${o.unobservedCount}건", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("환경 오류(env_only)", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                            Text("${o.envOnlyCount}건", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
+                        }
+                    }
                 }
             }
         }

@@ -15,11 +15,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -438,7 +441,13 @@ fun BotThreadScreen(
             shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).imePadding(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ScreenTitle(sheetForm.title.ifBlank { "정보 입력" })
@@ -519,7 +528,11 @@ private fun BotThreadMessageList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    ScreenList(modifier = modifier) {
+    ScreenList(
+        modifier = modifier,
+        bottomPadding = 24.dp,
+        applyImePadding = false,
+    ) {
         item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
         if (bot == null) {
             item(key = "missing-bot", contentType = "notice") {
@@ -1010,7 +1023,7 @@ private fun InlineGenUiSubmitBar(
             .fillMaxWidth()
             .background(tokens.s1)
             .border(1.dp, tokens.line)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -1118,7 +1131,7 @@ private fun BotChatComposerSlot(
     val tokens = AgentFlowTokens.colors
     val canSend = composer.input.isNotBlank() && !composer.isSending
     val inputShape = RoundedCornerShape(AgentFlowRadius.xl)
-    val buttonShape = RoundedCornerShape(AgentFlowRadius.lg)
+    val buttonShape = RoundedCornerShape(AgentFlowRadius.pill)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val sendScaleState = animateFloatAsState(
@@ -1126,7 +1139,7 @@ private fun BotChatComposerSlot(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "chat-send-scale",
     )
-    Column(modifier = Modifier.fillMaxWidth().background(tokens.s1)) {
+    Column(modifier = Modifier.fillMaxWidth().background(tokens.s1).navigationBarsPadding()) {
         HorizontalDivider(thickness = 1.dp, color = tokens.line)
         composer.errorMessage?.let { error ->
             Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp)) {
@@ -1136,18 +1149,18 @@ private fun BotChatComposerSlot(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 48.dp)
                     .clip(inputShape)
                     .background(tokens.sunk, inputShape)
                     .border(1.dp, tokens.line2, inputShape)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (composer.input.isEmpty()) {
@@ -1177,7 +1190,7 @@ private fun BotChatComposerSlot(
                         scaleX = scale
                         scaleY = scale
                     }
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(buttonShape)
                     .background(sendBg, buttonShape)
                     .then(

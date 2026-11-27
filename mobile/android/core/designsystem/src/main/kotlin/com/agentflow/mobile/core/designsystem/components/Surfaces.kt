@@ -24,6 +24,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.SnackbarData
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -95,7 +97,12 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             text = text,
-            style = MaterialTheme.typography.displaySmall.copy(fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.ExtraBold),
+            style = MaterialTheme.typography.displaySmall.copy(
+                fontSize = 27.sp,
+                lineHeight = 33.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.75).sp,
+            ),
             color = tokens.fg,
         )
         if (subtitle != null) {
@@ -149,8 +156,11 @@ fun TextAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = AgentFlowTokens.colors.fg3,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+        ),
+        color = AgentFlowTokens.colors.fg4,
         modifier = modifier.padding(top = 8.dp),
     )
 }
@@ -321,7 +331,11 @@ fun NoticeBox(
 @Composable
 fun KeyValueRow(label: String, value: String, modifier: Modifier = Modifier, labelWidth: Int = 92) {
     val tokens = AgentFlowTokens.colors
-    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
         Text(
             label,
             style = MaterialTheme.typography.bodyMedium,
@@ -427,8 +441,9 @@ fun DsSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: B
         onCheckedChange = onCheckedChange,
         enabled = enabled,
         colors = SwitchDefaults.colors(
-            checkedThumbColor = tokens.actionInk,
-            checkedTrackColor = tokens.action,
+            checkedThumbColor = tokens.emberInk,
+            checkedTrackColor = tokens.ember,
+            checkedBorderColor = tokens.ember,
             uncheckedThumbColor = tokens.fg,
             uncheckedTrackColor = tokens.s3,
             uncheckedBorderColor = tokens.line2,
@@ -552,9 +567,15 @@ fun AgentFlowTabBar(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(modifier = modifier) {
+    Column(modifier = modifier.background(tokens.s1)) {
         HorizontalDivider(thickness = 1.dp, color = tokens.line)
-        NavigationBar(containerColor = tokens.s1, contentColor = tokens.fg) {
+        NavigationBar(
+            modifier = Modifier.padding(bottom = 4.dp),
+            containerColor = tokens.s1,
+            contentColor = tokens.fg,
+            tonalElevation = 0.dp,
+            windowInsets = NavigationBarDefaults.windowInsets,
+        ) {
             tabs.forEachIndexed { index, tab ->
                 NavigationBarItem(
                     selected = index == selectedIndex,
@@ -570,17 +591,27 @@ fun AgentFlowTabBar(
                                         Text(
                                             text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
                                             style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                     }
                                 },
                             ) {
-                                Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                                Icon(tab.icon, contentDescription = null, modifier = Modifier.size(23.dp))
                             }
                         } else {
-                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(23.dp))
                         }
                     },
-                    label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
+                    label = {
+                        Text(
+                            tab.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = tokens.fg,
                         selectedTextColor = tokens.fg,

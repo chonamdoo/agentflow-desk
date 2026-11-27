@@ -6,11 +6,13 @@ import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.WaitingKind
 import kotlin.math.pow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -91,6 +93,14 @@ class AgentFlowDesignTokensTest {
 
         assertEquals(Color(0xFF0B0D12), AgentFlowDarkColors.tileBg)
         assertEquals(Color(0xFFF5A93C), AgentFlowDarkColors.tileFg)
+        assertEquals(Color(0x1713161D), AgentFlowLightColors.line)
+        assertEquals(Color(0x2B13161D), AgentFlowLightColors.line2)
+        assertEquals(120, AgentFlowDuration.dur1Ms)
+        assertEquals(180, AgentFlowDuration.dur2Ms)
+        assertEquals(260, AgentFlowDuration.dur3Ms)
+        assertEquals(420, AgentFlowDuration.dur4Ms)
+        assertEquals(StatusTone.RUNNING, WaitingKind.CI.tone)
+        assertEquals(StatusTone.REFUSAL, WaitingKind.CONTROLLER.tone)
     }
 
     @Test

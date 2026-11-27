@@ -120,7 +120,7 @@ fun waitingKindIcon(kind: WaitingKind): ImageVector? = when (kind) {
     WaitingKind.PROVIDER_BACKOFF -> DsIcons.Gauge
     WaitingKind.CI -> DsIcons.Hourglass
     WaitingKind.CONTROLLER -> DsIcons.Controller
-    WaitingKind.NONE -> null
+    WaitingKind.NONE -> DsIcons.GlyphIdle
 }
 
 /** waiting.kind chip. [trailing] carries the resume clock for provider_backoff. */
