@@ -94,6 +94,19 @@ impl DiffPane {
         self.error_message = None;
     }
 
+    pub fn clear_session(&mut self) {
+        self.session_id = None;
+        self.displayed_session_id = None;
+        self.files.clear();
+        self.rows.clear();
+        self.turns.clear();
+        self.line_count = 0;
+        self.selected_file_index = 0;
+        self.selected_turn_id = None;
+        self.loading = false;
+        self.error_message = None;
+    }
+
     pub fn apply_result(&mut self, sid: String, result: DiffResult) {
         let rows = flatten_diff(&result);
         let mut first_row_by_file = vec![0usize; result.files.len()];

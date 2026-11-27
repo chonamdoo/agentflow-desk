@@ -143,6 +143,77 @@ pub fn toggle_project_overflow(expanded_overflow: &mut BTreeSet<String>, project
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmedSidebarDelete {
+    Project(String),
+    ProjectTask {
+        project_id: String,
+        session_id: String,
+    },
+}
+
+pub fn arm_or_confirm_project_delete(
+    armed: &mut Option<ArmedSidebarDelete>,
+    project_id: &str,
+) -> bool {
+    if matches!(armed.as_ref(), Some(ArmedSidebarDelete::Project(id)) if id == project_id) {
+        *armed = None;
+        true
+    } else {
+        *armed = Some(ArmedSidebarDelete::Project(project_id.to_string()));
+        false
+    }
+}
+
+pub fn arm_or_confirm_task_delete(
+    armed: &mut Option<ArmedSidebarDelete>,
+    project_id: &str,
+    session_id: &str,
+) -> bool {
+    if matches!(
+        armed.as_ref(),
+        Some(ArmedSidebarDelete::ProjectTask {
+            project_id: armed_pid,
+            session_id: armed_sid,
+        }) if armed_pid == project_id && armed_sid == session_id
+    ) {
+        *armed = None;
+        true
+    } else {
+        *armed = Some(ArmedSidebarDelete::ProjectTask {
+            project_id: project_id.to_string(),
+            session_id: session_id.to_string(),
+        });
+        false
+    }
+}
+
+pub fn clear_armed_delete(armed: &mut Option<ArmedSidebarDelete>) -> bool {
+    armed.take().is_some()
+}
+
+pub fn prune_armed_delete(
+    armed: &mut Option<ArmedSidebarDelete>,
+    projects: &[ProjectSidebarItem],
+) {
+    let keep = match armed.as_ref() {
+        None => return,
+        Some(ArmedSidebarDelete::Project(pid)) => projects.iter().any(|p| p.id == *pid),
+        Some(ArmedSidebarDelete::ProjectTask {
+            project_id,
+            session_id,
+        }) => projects.iter().any(|p| {
+            p.id == *project_id
+                && p.tasks
+                    .iter()
+                    .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
+        }),
+    };
+    if !keep {
+        *armed = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotSidebarItem {
     pub bot_id: String,
     pub title: String,
@@ -256,6 +327,7 @@ pub type SessionSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NewSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ProjectSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type ProjectTaskSelectHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type BotSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NavClickHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -266,6 +338,9 @@ pub struct SidebarCallbacks {
     pub on_select_project: ProjectSelectHandler,
     pub on_select_project_task: ProjectTaskSelectHandler,
     pub on_new_task_for_project: ProjectSelectHandler,
+    pub on_delete_project: ProjectSelectHandler,
+    pub on_delete_project_task: ProjectTaskDeleteHandler,
+    pub on_discard_draft: ProjectSelectHandler,
     pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
     pub on_add_bot: NavClickHandler,
@@ -286,6 +361,7 @@ pub struct TaskListPane {
     pub projects: Vec<ProjectSidebarItem>,
     pub collapsed_projects: BTreeSet<String>,
     pub expanded_overflow_projects: BTreeSet<String>,
+    pub armed_delete: Option<ArmedSidebarDelete>,
     pub bots: Vec<BotSidebarItem>,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
@@ -316,6 +392,7 @@ impl TaskListPane {
             projects: Vec::new(),
             collapsed_projects: BTreeSet::new(),
             expanded_overflow_projects: BTreeSet::new(),
+            armed_delete: None,
             bots: Vec::new(),
             runs: Vec::new(),
             sessions: Vec::new(),
@@ -335,6 +412,38 @@ impl TaskListPane {
             sidebar_scroll: ScrollHandle::new(),
             callbacks,
         }
+    }
+
+    pub fn cancel_armed_delete(&mut self, cx: &mut Context<Self>) {
+        if clear_armed_delete(&mut self.armed_delete) {
+            cx.notify();
+        }
+    }
+
+    pub fn prune_armed_delete_for_projects(&mut self) {
+        prune_armed_delete(&mut self.armed_delete, &self.projects);
+    }
+
+    fn handle_project_delete_click(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if arm_or_confirm_project_delete(&mut self.armed_delete, project_id) {
+            (self.callbacks.on_delete_project)(project_id.to_string());
+        }
+        cx.notify();
+    }
+
+    fn handle_task_delete_click(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if arm_or_confirm_task_delete(&mut self.armed_delete, project_id, session_id) {
+            (self.callbacks.on_delete_project_task)(
+                project_id.to_string(),
+                session_id.to_string(),
+            );
+        }
+        cx.notify();
     }
 
     pub fn toggle_project_collapse(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -522,6 +631,15 @@ impl TaskListPane {
             }
         }
 
+        if !self.filter_focused
+            && ks.key == "escape"
+            && clear_armed_delete(&mut self.armed_delete)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         let count = self.entry_count();
         if count == 0 {
             return;
@@ -564,6 +682,7 @@ impl TaskListPane {
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focused = false;
+        clear_armed_delete(&mut self.armed_delete);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1334,6 +1453,7 @@ impl Render for TaskListPane {
         } else {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
+            let armed_delete_snapshot = self.armed_delete.clone();
             let projects_snapshot = self.projects.clone();
             for (ix, project) in projects_snapshot.iter().enumerate() {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
@@ -1350,10 +1470,15 @@ impl Render for TaskListPane {
                             active_draft_pid.as_deref(),
                         )
                     });
+                let project_delete_armed = matches!(
+                    &armed_delete_snapshot,
+                    Some(ArmedSidebarDelete::Project(id)) if id == &project.id
+                );
                 let live_badge = project_live_status_badge(project);
                 let pid = project.id.clone();
                 let pid_for_toggle = project.id.clone();
                 let pid_for_new_task = project.id.clone();
+                let pid_for_delete = project.id.clone();
                 let on_project = self.callbacks.on_select_project.clone();
                 let on_new_task = self.callbacks.on_new_task_for_project.clone();
 
@@ -1361,6 +1486,7 @@ impl Render for TaskListPane {
                     ("sidebar-project", ix),
                     ("sidebar-project-toggle", ix),
                     ("sidebar-project-new-task", ix),
+                    ("sidebar-project-delete", ix),
                     IconName::Folder,
                     None,
                     project.name.clone(),
@@ -1368,19 +1494,85 @@ impl Render for TaskListPane {
                     has_visible_active_child,
                     is_collapsed,
                     !project.tasks.is_empty(),
+                    project_delete_armed,
                     live_badge,
                     palette,
-                    move || on_project(pid.clone()),
+                    cx.listener(move |this, _, _, cx| {
+                        this.cancel_armed_delete(cx);
+                        on_project(pid.clone());
+                    }),
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        this.cancel_armed_delete(cx);
                         this.toggle_project_collapse(&pid_for_toggle, cx);
                     }),
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        this.cancel_armed_delete(cx);
                         this.expand_project(&pid_for_new_task, cx);
                         on_new_task(pid_for_new_task.clone());
                     }),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.handle_project_delete_click(&pid_for_delete, cx);
+                    }),
                 ));
+
+                if project_delete_armed {
+                    flat_nav = flat_nav.child(
+                        div()
+                            .id(("sidebar-project-delete-note", ix))
+                            .w_full()
+                            .flex_shrink_0()
+                            .mt(px(2.0))
+                            .mb(px(2.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::SM))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.5))
+                                    .text_color(danger_fg)
+                                    .child(
+                                        "목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("sidebar-project-delete-cancel", ix))
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_armed_delete(cx);
+                                    }))
+                                    .child("취소"),
+                            ),
+                    );
+                }
 
                 if !is_collapsed && !project.tasks.is_empty() {
                     let mut child_stack = div()
@@ -1401,9 +1593,19 @@ impl Render for TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
+                        let task_delete_armed = task.session_id.as_deref().is_some_and(|sid| {
+                            matches!(
+                                &armed_delete_snapshot,
+                                Some(ArmedSidebarDelete::ProjectTask {
+                                    project_id,
+                                    session_id,
+                                }) if project_id == &task.project_id && session_id == sid
+                            )
+                        });
                         child_stack = child_stack.child(render_sidebar_project_task_row(
                             task,
                             task_active,
+                            task_delete_armed,
                             palette,
                             cx,
                         ));
@@ -1756,6 +1958,7 @@ fn render_flat_entity_row(
     id: (&'static str, usize),
     toggle_id: (&'static str, usize),
     new_task_id: (&'static str, usize),
+    delete_id: (&'static str, usize),
     icon: IconName,
     icon_tint: Option<gpui::Rgba>,
     label: String,
@@ -1763,13 +1966,16 @@ fn render_flat_entity_row(
     child_active: bool,
     collapsed: bool,
     has_tasks: bool,
+    delete_armed: bool,
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
-    on_click: impl Fn() + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_toggle_collapse: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_new_task: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_delete: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let row_highlighted = active && !child_active;
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let icon_color = icon_tint.unwrap_or_else(|| {
         if active {
             rgb(palette.fg)
@@ -1793,13 +1999,13 @@ fn render_flat_entity_row(
         .w_full()
         .flex_shrink_0()
         .pl(px(6.0))
-        .pr(px(8.0))
+        .pr(px(6.0))
         .py(px(7.0))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .cursor_pointer()
         .bg(if row_highlighted {
             palette.sidebar_active_bg()
@@ -1815,7 +2021,7 @@ fn render_flat_entity_row(
             rgba(0x00000000)
         })
         .when(row_highlighted, |d| d.shadow(palette.lift_1()))
-        .on_click(move |_, _, _| on_click())
+        .on_click(on_click)
         .child(
             div()
                 .flex_1()
@@ -1863,7 +2069,9 @@ fn render_flat_entity_row(
                 ),
         );
 
-    if let Some(pill) = badge {
+    if !delete_armed
+        && let Some(pill) = badge
+    {
         let (fg, bg, border) = palette.badge_colors(pill.tone);
         row = row.child(
             div()
@@ -1882,13 +2090,33 @@ fn render_flat_entity_row(
         );
     }
 
-    row.child(
+    let delete_btn = if delete_armed {
         div()
-            .id(new_task_id)
+            .id(delete_id)
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .bg(danger_bg)
+            .border_1()
+            .border_color(danger_border)
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(danger_fg)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(on_delete)
+            .child("삭제?")
+    } else {
+        div()
+            .id(delete_id)
             .size(px(22.0))
             .flex_shrink_0()
             .rounded(px(6.0))
-            .hover(|s| s.bg(rgb(palette.s3)))
+            .hover(|s| s.bg(danger_bg))
             .active(|s| s.bg(rgb(palette.s2)))
             .flex()
             .items_center()
@@ -1897,28 +2125,63 @@ fn render_flat_entity_row(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click(on_new_task)
+            .on_click(on_delete)
             .child(icon_svg(
-                IconName::Plus,
+                IconName::Trash,
                 12.0,
-                Hsla::from(rgb(palette.fg3)),
-            )),
+                Hsla::from(rgb(palette.fg4)),
+            ))
+    };
+
+    row.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(new_task_id)
+                    .size(px(22.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .active(|s| s.bg(rgb(palette.s2)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(on_new_task)
+                    .child(icon_svg(
+                        IconName::Plus,
+                        12.0,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
+            )
+            .child(delete_btn),
     )
 }
 
 fn render_sidebar_project_task_row(
     task: &ProjectTaskSidebarItem,
     active: bool,
+    delete_armed: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let spec = project_task_status_spec(task);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let dot_hex = if task.is_draft {
         palette.ember
     } else {
         palette.tone_hex(spec.tone)
     };
     let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
+    let delete_id =
+        SharedString::from(format!("sidebar-task-delete-{}-{}", task.project_id, task.id));
     let task_pid = task.project_id.clone();
     let task_sid = task.session_id.clone();
     let task_is_draft = task.is_draft;
@@ -1930,11 +2193,12 @@ fn render_sidebar_project_task_row(
         .flex_shrink_0()
         .rounded(px(radius::SM))
         .py(px(5.0))
-        .px(px(8.0))
+        .pl(px(8.0))
+        .pr(px(5.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .cursor_pointer()
         .bg(if active {
             palette.sidebar_active_bg()
@@ -1955,6 +2219,7 @@ fn render_sidebar_project_task_row(
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
+            clear_armed_delete(&mut this.armed_delete);
             this.active_selection = SidebarSelection::Project(task_pid.clone());
             if task_is_draft {
                 this.active_session_id = None;
@@ -2003,9 +2268,17 @@ fn render_sidebar_project_task_row(
                 ),
         );
 
-    if let Some((tag_label, tag_tone)) = project_task_status_tag(task) {
+    let mut trailing = div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0();
+
+    if !delete_armed
+        && let Some((tag_label, tag_tone)) = project_task_status_tag(task)
+    {
         let (fg, bg, border) = palette.badge_colors(tag_tone);
-        row = row.child(
+        trailing = trailing.child(
             div()
                 .flex_shrink_0()
                 .px(px(5.0))
@@ -2022,6 +2295,89 @@ fn render_sidebar_project_task_row(
         );
     }
 
+    if task.is_draft {
+        let discard_pid = task.project_id.clone();
+        trailing = trailing.child(
+            div()
+                .id(delete_id)
+                .size(px(18.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .hover(|s| s.bg(danger_bg))
+                .active(|s| s.bg(rgb(palette.s2)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    clear_armed_delete(&mut this.armed_delete);
+                    (this.callbacks.on_discard_draft)(discard_pid.clone());
+                    cx.notify();
+                }))
+                .child(icon_svg(
+                    IconName::Close,
+                    10.5,
+                    Hsla::from(rgb(palette.fg4)),
+                )),
+        );
+    } else if let Some(sid) = task.session_id.clone() {
+        let del_pid = task.project_id.clone();
+        let del_btn = if delete_armed {
+            div()
+                .id(delete_id)
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(danger_fg)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_task_delete_click(&del_pid, &sid, cx);
+                }))
+                .child("삭제?")
+        } else {
+            div()
+                .id(delete_id)
+                .size(px(18.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .hover(|s| s.bg(danger_bg))
+                .active(|s| s.bg(rgb(palette.s2)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_task_delete_click(&del_pid, &sid, cx);
+                }))
+                .child(icon_svg(
+                    IconName::Trash,
+                    10.5,
+                    Hsla::from(rgb(palette.fg4)),
+                ))
+        };
+        trailing = trailing.child(del_btn);
+    }
+
+    row = row.child(trailing);
     row
 }
 
@@ -2583,5 +2939,88 @@ mod tests {
             Some("sess-2"),
             None
         ));
+    }
+
+    #[test]
+    fn arms_confirms_switches_and_cancels_two_click_sidebar_deletes() {
+        let mut armed = None;
+
+        assert!(!arm_or_confirm_project_delete(&mut armed, "proj-a"));
+        assert_eq!(armed, Some(ArmedSidebarDelete::Project("proj-a".into())));
+
+        assert!(!arm_or_confirm_project_delete(&mut armed, "proj-b"));
+        assert_eq!(armed, Some(ArmedSidebarDelete::Project("proj-b".into())));
+
+        assert!(arm_or_confirm_project_delete(&mut armed, "proj-b"));
+        assert_eq!(armed, None);
+
+        assert!(!arm_or_confirm_task_delete(&mut armed, "proj-a", "sess-1"));
+        assert_eq!(
+            armed,
+            Some(ArmedSidebarDelete::ProjectTask {
+                project_id: "proj-a".into(),
+                session_id: "sess-1".into(),
+            })
+        );
+
+        assert!(!arm_or_confirm_task_delete(&mut armed, "proj-a", "sess-2"));
+        assert_eq!(
+            armed,
+            Some(ArmedSidebarDelete::ProjectTask {
+                project_id: "proj-a".into(),
+                session_id: "sess-2".into(),
+            })
+        );
+
+        assert!(arm_or_confirm_task_delete(&mut armed, "proj-a", "sess-2"));
+        assert_eq!(armed, None);
+
+        assert!(!arm_or_confirm_project_delete(&mut armed, "proj-a"));
+        assert!(clear_armed_delete(&mut armed));
+        assert!(!clear_armed_delete(&mut armed));
+    }
+
+    #[test]
+    fn prunes_stale_armed_delete_when_project_or_session_disappears() {
+        let projects = vec![ProjectSidebarItem {
+            id: "proj-a".into(),
+            name: "Alpha".into(),
+            branch: Some("main".into()),
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            held: false,
+            tasks: vec![ProjectTaskSidebarItem {
+                id: "sess-1".into(),
+                project_id: "proj-a".into(),
+                session_id: Some("sess-1".into()),
+                title: "대화 1".into(),
+                status_key: "idle".into(),
+                is_card_state: false,
+                is_draft: false,
+            }],
+        }];
+
+        let mut armed = Some(ArmedSidebarDelete::Project("proj-a".into()));
+        prune_armed_delete(&mut armed, &projects);
+        assert!(armed.is_some());
+
+        armed = Some(ArmedSidebarDelete::Project("proj-removed".into()));
+        prune_armed_delete(&mut armed, &projects);
+        assert_eq!(armed, None);
+
+        armed = Some(ArmedSidebarDelete::ProjectTask {
+            project_id: "proj-a".into(),
+            session_id: "sess-1".into(),
+        });
+        prune_armed_delete(&mut armed, &projects);
+        assert!(armed.is_some());
+
+        armed = Some(ArmedSidebarDelete::ProjectTask {
+            project_id: "proj-a".into(),
+            session_id: "sess-removed".into(),
+        });
+        prune_armed_delete(&mut armed, &projects);
+        assert_eq!(armed, None);
     }
 }

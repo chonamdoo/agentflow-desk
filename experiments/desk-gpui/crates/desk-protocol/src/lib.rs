@@ -54,8 +54,9 @@ pub use a2ui::{
 };
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfKitSummary, AfOperationResult, AfProjectRef,
-    AfProjectRegistration, CloneProjectResponse, ProjectAddFailure, V1RegistrationDiagnostic,
-    parse_af_abort_outcome, parse_v1_registration_refusal,
+    AfProjectRegistration, AfProjectRemoveOutcome, CloneProjectResponse, ProjectAddFailure,
+    V1RegistrationDiagnostic, classify_project_remove_op, parse_af_abort_outcome,
+    parse_v1_registration_refusal, validate_project_id,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,

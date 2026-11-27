@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, ApprovalDecider, ApprovalDecision,
+    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, AfProjectRemoveOutcome,
+    ApprovalDecider, ApprovalDecision,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
@@ -28,7 +29,8 @@ use desk_protocol::{
     StartSessionRequest, ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse,
     UpdateProviderAccountRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
     WalkthroughGraph, WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, parse_af_abort_outcome,
+    WorkflowRunRecord, WorkflowRunStepsResponse, classify_project_remove_op,
+    parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -145,6 +147,21 @@ pub enum BackendMsg {
     OpenAddProjectModal,
     CloseAddProjectModal,
     AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
+    DiscardProjectDraft(String),
+    RequestArchiveSession {
+        project_id: String,
+        session_id: String,
+    },
+    SessionArchived {
+        project_id: String,
+        session_id: String,
+        result: Result<(), String>,
+    },
+    RequestRemoveProject(String),
+    ProjectRemoved {
+        project_id: String,
+        result: Result<(), String>,
+    },
     OpenAddBotModal,
     CloseAddBotModal,
     BotCreated(Result<Box<BotSummary>, String>),
@@ -980,6 +997,59 @@ impl BackendController {
                 Err(failure) => Err(failure),
             };
             let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+        });
+    }
+
+    pub fn archive_session(&self, project_id: String, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
+                project_id,
+                session_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.archive_session(&session_id, false).await {
+                Ok(_) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(err) => Err(format_archive_session_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionArchived {
+                    project_id,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn remove_project(&self, project_id: String, is_af_managed: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ProjectRemoved {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match execute_remove_project(&client, &project_id, is_af_managed).await {
+                Ok(()) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(())
+                }
+                Err(msg) => Err(msg),
+            };
+            let _ = tx
+                .send(BackendMsg::ProjectRemoved { project_id, result })
+                .await;
         });
     }
 
@@ -2769,6 +2839,95 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     let span = exp_ms.saturating_sub(half);
     let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
     Duration::from_millis(jittered.min(max_ms))
+}
+
+fn format_archive_session_error(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("af_run_not_ended") {
+                return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
+                    .to_string();
+            }
+            if lower.contains("not_archivable") {
+                return "이 대화는 삭제할 수 없습니다.".to_string();
+            }
+            format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
+        }
+        _ => "대화를 삭제하지 못했습니다.".to_string(),
+    }
+}
+
+fn format_project_delete_error(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("project_busy") || lower.contains("active run") {
+                return "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
+                    .to_string();
+            }
+            format!("프로젝트를 삭제하지 못했습니다 (HTTP {status}).")
+        }
+        DeskError::InvalidConfig(_) => "올바른 프로젝트 ID가 아닙니다.".to_string(),
+        _ => "프로젝트를 삭제하지 못했습니다.".to_string(),
+    }
+}
+
+async fn execute_remove_project(
+    client: &DeskClient,
+    project_id: &str,
+    is_af_managed: bool,
+) -> Result<(), String> {
+    if is_af_managed {
+        match client.remove_af_project(project_id).await {
+            Ok(op) => match classify_project_remove_op(&op) {
+                AfProjectRemoveOutcome::Removed => Ok(()),
+                AfProjectRemoveOutcome::Busy(msg) => Err(msg),
+                AfProjectRemoveOutcome::NotRegistered => client
+                    .delete_project(project_id)
+                    .await
+                    .map_err(|err| format_project_delete_error(&err)),
+                AfProjectRemoveOutcome::Failed(msg) => Err(msg),
+            },
+            Err(DeskError::HttpStatus {
+                status: 404 | 405 | 501 | 503,
+                ..
+            }) => client
+                .delete_project(project_id)
+                .await
+                .map_err(|err| format_project_delete_error(&err)),
+            Err(err) => Err(format_project_delete_error(&err)),
+        }
+    } else {
+        match client.delete_project(project_id).await {
+            Ok(()) => Ok(()),
+            Err(DeskError::HttpStatus {
+                status: 409,
+                ref message,
+            }) if message.to_ascii_lowercase().contains("af_project_managed") => {
+                match client.remove_af_project(project_id).await {
+                    Ok(op) => match classify_project_remove_op(&op) {
+                        AfProjectRemoveOutcome::Removed => Ok(()),
+                        AfProjectRemoveOutcome::Busy(msg)
+                        | AfProjectRemoveOutcome::Failed(msg) => Err(msg),
+                        AfProjectRemoveOutcome::NotRegistered => {
+                            Err("프로젝트를 찾을 수 없습니다.".to_string())
+                        }
+                    },
+                    Err(err) => Err(format_project_delete_error(&err)),
+                }
+            }
+            Err(err) => Err(format_project_delete_error(&err)),
+        }
+    }
 }
 
 async fn refresh_snapshot_and_emit(
@@ -4642,5 +4801,113 @@ Idle: 2
             "title": "Run `ls -la ~/.claude/skills`"
         });
         assert_eq!(classify_approval_request_badge(&cancelled_val, true), "취소됨");
+    }
+
+    #[test]
+    fn formats_session_archive_errors_in_plain_korean_without_jargon() {
+        let running_err = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"af_run_not_ended","message":"Cannot archive af session"}}"#
+                .to_string(),
+        };
+        let running_msg = format_archive_session_error(&running_err);
+        assert!(running_msg.contains("진행 중인 작업"));
+        assert!(!running_msg.contains("af_"));
+        assert!(!running_msg.contains("af "));
+
+        let non_archivable = DeskError::HttpStatus {
+            status: 400,
+            message: r#"{"error":{"code":"not_archivable"}}"#.to_string(),
+        };
+        assert_eq!(
+            format_archive_session_error(&non_archivable),
+            "이 대화는 삭제할 수 없습니다."
+        );
+
+        let revoked = format_archive_session_error(&DeskError::SessionRevoked);
+        assert!(revoked.contains("세션이 만료"));
+    }
+
+    #[tokio::test]
+    async fn execute_remove_project_uses_sanctioned_af_verb_and_clean_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "POST /api/af/project-remove HTTP/1.1",
+                    200u16,
+                    serde_json::json!({ "code": 0, "stdout": "", "stderr": "", "timedOut": false })
+                        .to_string(),
+                ),
+                (
+                    "POST /api/af/project-remove HTTP/1.1",
+                    200u16,
+                    serde_json::json!({ "code": 2, "stdout": "", "stderr": "af: project_busy", "timedOut": false })
+                        .to_string(),
+                ),
+                (
+                    "POST /api/af/project-remove HTTP/1.1",
+                    200u16,
+                    serde_json::json!({ "code": 2, "stdout": "", "stderr": "af: unknown project", "timedOut": false })
+                        .to_string(),
+                ),
+                (
+                    "DELETE /api/projects/proj-fallback HTTP/1.1",
+                    200u16,
+                    serde_json::json!({ "ok": true }).to_string(),
+                ),
+                (
+                    "DELETE /api/projects/proj-legacy HTTP/1.1",
+                    200u16,
+                    serde_json::json!({ "ok": true }).to_string(),
+                ),
+            ];
+            for (expected_head, status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with(expected_head),
+                    "expected {expected_head}, got: {req}"
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://{addr}"), "test-token").unwrap(),
+        )
+        .unwrap();
+
+        execute_remove_project(&client, "proj-af", true)
+            .await
+            .expect("af project remove succeeds");
+
+        let busy_err = execute_remove_project(&client, "proj-busy", true)
+            .await
+            .expect_err("busy af project refuses without legacy fallback");
+        assert!(busy_err.contains("진행 중인 작업"));
+        assert!(!busy_err.contains("af:"));
+
+        execute_remove_project(&client, "proj-fallback", true)
+            .await
+            .expect("not-registered af project falls back cleanly to DELETE");
+
+        execute_remove_project(&client, "proj-legacy", false)
+            .await
+            .expect("legacy project uses DELETE directly");
+
+        server.await.unwrap();
     }
 }

@@ -474,6 +474,80 @@ struct ProjectAddBody<'a> {
 }
 
 #[derive(Serialize)]
+struct ProjectRemoveBody<'a> {
+    id: &'a str,
+}
+
+/// Classified outcome of a `POST /api/af/project-remove` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfProjectRemoveOutcome {
+    Removed,
+    NotRegistered,
+    Busy(String),
+    Failed(String),
+}
+
+/// Validates and trims a project identifier against the server's `SafeIdSchema`.
+pub fn validate_project_id(raw: &str) -> Result<String, DeskError> {
+    if raw.contains('\0') {
+        return Err(DeskError::InvalidConfig(
+            "project id must not contain NUL bytes".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || !bytes[0].is_ascii_alphanumeric() {
+        return Err(DeskError::InvalidConfig(
+            "project id must start with an ASCII alphanumeric character and be 1..=128 bytes"
+                .to_string(),
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(DeskError::InvalidConfig(
+            "project id contains disallowed characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Classifies a `POST /api/af/project-remove` response into a structured outcome with plain Korean errors.
+pub fn classify_project_remove_op(op: &AfOperationResult) -> AfProjectRemoveOutcome {
+    if op.timed_out {
+        return AfProjectRemoveOutcome::Failed(
+            "프로젝트 삭제 요청 시간이 초과되었습니다.".to_string(),
+        );
+    }
+    if op.code == 0 {
+        return AfProjectRemoveOutcome::Removed;
+    }
+    let lower_combined = format!("{}\n{}", op.stderr, op.stdout).to_ascii_lowercase();
+    if lower_combined.contains("project_busy")
+        || lower_combined.contains("active run")
+        || lower_combined.contains("unfinished run")
+    {
+        return AfProjectRemoveOutcome::Busy(
+            "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
+                .to_string(),
+        );
+    }
+    if lower_combined.contains("not found")
+        || lower_combined.contains("unknown project")
+        || lower_combined.contains("not registered")
+        || lower_combined.contains("no such project")
+        || lower_combined.contains("project_not_found")
+    {
+        return AfProjectRemoveOutcome::NotRegistered;
+    }
+    AfProjectRemoveOutcome::Failed(format!(
+        "프로젝트를 삭제하지 못했습니다 (종료 코드 {}).",
+        op.code
+    ))
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallRemoveV1Body<'a> {
     path: &'a str,
@@ -917,6 +991,23 @@ impl DeskClient {
         classify_install_v1_cleanup_op(op, &clean_path)
     }
 
+    /// Removes an `af`-managed project via `POST /api/af/project-remove`.
+    pub async fn remove_af_project(
+        &self,
+        project_id: &str,
+    ) -> Result<AfOperationResult, DeskError> {
+        let clean_id = validate_project_id(project_id)?;
+        let endpoint = self.config().http_url("api/af/project-remove")?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .json(&ProjectRemoveBody { id: &clean_id })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Sends a pinned abort request (`POST /api/af/abort-run` or `POST /api/af/abort`).
     pub async fn post_af_abort(
         &self,
@@ -1317,6 +1408,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(project_id.as_deref(), Some("legacy-1"));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn validates_project_ids_and_classifies_project_remove_outcomes() {
+        assert!(validate_project_id("").is_err());
+        assert!(validate_project_id("   ").is_err());
+        assert!(validate_project_id("--all").is_err());
+        assert!(validate_project_id("proj/bad").is_err());
+        assert!(validate_project_id("proj\0bad").is_err());
+        assert_eq!(validate_project_id("  proj-1_a.2  ").unwrap(), "proj-1_a.2");
+
+        assert_eq!(
+            classify_project_remove_op(&op(0, "", false)),
+            AfProjectRemoveOutcome::Removed
+        );
+
+        let mut busy = op(2, "", false);
+        busy.stderr = "af: project_busy: active run exists".to_string();
+        match classify_project_remove_op(&busy) {
+            AfProjectRemoveOutcome::Busy(msg) => {
+                assert!(msg.contains("진행 중인 작업"));
+                assert!(!msg.contains("af:"));
+            }
+            other => panic!("expected Busy, got {other:?}"),
+        }
+
+        let mut missing = op(2, "", false);
+        missing.stderr = "af: unknown project: proj-missing".to_string();
+        assert_eq!(
+            classify_project_remove_op(&missing),
+            AfProjectRemoveOutcome::NotRegistered
+        );
+
+        match classify_project_remove_op(&op(0, "", true)) {
+            AfProjectRemoveOutcome::Failed(msg) => assert!(msg.contains("시간이 초과")),
+            other => panic!("expected Failed on timeout, got {other:?}"),
+        }
+
+        match classify_project_remove_op(&op(3, "", false)) {
+            AfProjectRemoveOutcome::Failed(msg) => {
+                assert!(msg.contains("종료 코드 3"));
+                assert!(!msg.contains("af "));
+            }
+            other => panic!("expected Failed on exit 3, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_af_project_posts_exact_id_schema() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(
+                req_text.starts_with("POST /api/af/project-remove HTTP/1.1"),
+                "unexpected request: {req_text}"
+            );
+            let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(body_json, serde_json::json!({ "id": "proj-42" }));
+
+            let resp_body = serde_json::json!({
+                "code": 0,
+                "stdout": "",
+                "stderr": "",
+                "timedOut": false
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(client.remove_af_project("--all").await.is_err());
+
+        let result = client.remove_af_project("proj-42").await.unwrap();
+        assert_eq!(classify_project_remove_op(&result), AfProjectRemoveOutcome::Removed);
 
         server.await.unwrap();
     }

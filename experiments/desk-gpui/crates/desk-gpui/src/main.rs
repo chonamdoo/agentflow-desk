@@ -169,6 +169,7 @@ struct ProjectOverview {
     id: String,
     name: String,
     branch: Option<String>,
+    is_af_managed: bool,
     held: bool,
     working_count: usize,
     merge_ready_count: usize,
@@ -258,6 +259,9 @@ struct DeskApp {
     project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
     active_project_id: Option<String>,
+    armed_project_header_delete: Option<String>,
+    pending_removing_project_id: Option<String>,
+    action_notice: Option<(String, bool)>,
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     settings_diagnostics_open: bool,
@@ -330,6 +334,9 @@ impl DeskApp {
         let task_project_task_slot = pending_project_task_slot.clone();
         let task_project_new_task_tx = backend.ui_tx.clone();
         let task_project_new_task_slot = pending_new_task_project_slot.clone();
+        let task_delete_project_tx = backend.ui_tx.clone();
+        let task_delete_project_task_tx = backend.ui_tx.clone();
+        let task_discard_draft_tx = backend.ui_tx.clone();
         let task_add_project_tx = backend.ui_tx.clone();
         let task_bot_tx = backend.ui_tx.clone();
         let task_add_bot_tx = backend.ui_tx.clone();
@@ -363,6 +370,20 @@ impl DeskApp {
                     on_new_task_for_project: Arc::new(move |pid| {
                         *task_project_new_task_slot.lock().expect("new_task_proj") = Some(pid);
                         let _ = task_project_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
+                    }),
+                    on_delete_project: Arc::new(move |pid| {
+                        let _ = task_delete_project_tx.try_send(BackendMsg::RequestRemoveProject(pid));
+                    }),
+                    on_delete_project_task: Arc::new(move |pid, sid| {
+                        let _ = task_delete_project_task_tx.try_send(
+                            BackendMsg::RequestArchiveSession {
+                                project_id: pid,
+                                session_id: sid,
+                            },
+                        );
+                    }),
+                    on_discard_draft: Arc::new(move |pid| {
+                        let _ = task_discard_draft_tx.try_send(BackendMsg::DiscardProjectDraft(pid));
                     }),
                     on_add_project: Arc::new(move || {
                         let _ = task_add_project_tx.try_send(BackendMsg::OpenAddProjectModal);
@@ -1058,6 +1079,9 @@ impl DeskApp {
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
             active_project_id: None,
+            armed_project_header_delete: None,
+            pending_removing_project_id: None,
+            action_notice: None,
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             settings_diagnostics_open: false,
@@ -1552,6 +1576,7 @@ impl DeskApp {
             pane.projects = sidebar_projects;
             pane.active_session_id = active_sid;
             pane.active_draft_project_id = active_draft_pid;
+            pane.prune_armed_delete_for_projects();
             cx.notify();
         });
     }
@@ -1566,6 +1591,30 @@ impl DeskApp {
                 pane.pending_approvals = matching;
                 cx.notify();
             }
+        });
+    }
+
+    fn clear_active_session_surfaces(
+        &mut self,
+        session_slot: &Arc<Mutex<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_session_id = None;
+        *session_slot.lock().expect("sid") = None;
+        self.diff_file_count = 0;
+        self.diff_manual_override = None;
+        if !self.bench_enabled {
+            self.show_diff_pane = false;
+        }
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.begin_new_task_draft(None);
+            pane.new_task_draft = false;
+            pane.session_status = "idle".to_string();
+            cx.notify();
+        });
+        self.diff_pane.update(cx, |pane, cx| {
+            pane.clear_session();
+            cx.notify();
         });
     }
 
@@ -1894,6 +1943,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectProject(project_id) => {
+                self.armed_project_header_delete = None;
                 let pending_task = self
                     .pending_project_task_slot
                     .lock()
@@ -1989,17 +2039,20 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::NavigateHome => {
+                self.armed_project_header_delete = None;
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::NavigateConfirm => {
+                self.armed_project_header_delete = None;
                 self.center_mode = CenterMode::Confirm;
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::NavigateSettings => {
+                self.armed_project_header_delete = None;
                 self.center_mode = CenterMode::Settings;
                 self.backend.refresh_mcp_marketplace();
                 self.backend.refresh_connectors();
@@ -2010,6 +2063,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::NavigateConnections => {
+                self.armed_project_header_delete = None;
                 self.center_mode = CenterMode::Connections;
                 self.backend.refresh_connectors();
                 self.sync_sidebar_selection(cx);
@@ -3218,6 +3272,143 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::DiscardProjectDraft(project_id) => {
+                if self.new_task_draft_mode
+                    && self.active_draft_project_id().as_deref() == Some(project_id.as_str())
+                {
+                    self.new_task_draft_mode = false;
+                    *self.draft_project_slot.lock().expect("draft_project") = None;
+                    *self.draft_text_slot.lock().expect("draft_text") = None;
+                    if let Some(next_sid) = next_session_for_project(&self.projects, &project_id, None)
+                    {
+                        self.active_session_id = Some(next_sid.clone());
+                        *session_slot.lock().expect("sid") = Some(next_sid.clone());
+                        self.load_session_surfaces(&next_sid, cx);
+                    } else {
+                        self.clear_active_session_surfaces(session_slot, cx);
+                    }
+                    self.sync_sidebar_projects(cx);
+                    self.sync_thread_pending_approvals(cx);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+            }
+            BackendMsg::RequestArchiveSession {
+                project_id,
+                session_id,
+            } => {
+                self.action_notice = None;
+                self.backend.archive_session(project_id, session_id);
+                cx.notify();
+            }
+            BackendMsg::SessionArchived {
+                project_id,
+                session_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    for project in &mut self.projects {
+                        if project.id == project_id {
+                            project
+                                .tasks
+                                .retain(|t| t.session_id.as_deref() != Some(session_id.as_str()));
+                            if project.primary_session_id.as_deref() == Some(session_id.as_str()) {
+                                project.primary_session_id =
+                                    project.tasks.iter().find_map(|t| t.session_id.clone());
+                            }
+                        }
+                    }
+                    if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        if let Some(next_sid) = next_session_for_project(
+                            &self.projects,
+                            &project_id,
+                            Some(&session_id),
+                        ) {
+                            self.active_session_id = Some(next_sid.clone());
+                            *session_slot.lock().expect("sid") = Some(next_sid.clone());
+                            self.load_session_surfaces(&next_sid, cx);
+                        } else {
+                            self.clear_active_session_surfaces(session_slot, cx);
+                        }
+                    }
+                    self.sync_sidebar_projects(cx);
+                    self.sync_thread_pending_approvals(cx);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.action_notice = Some((err, true));
+                    cx.notify();
+                }
+            },
+            BackendMsg::RequestRemoveProject(project_id) => {
+                self.armed_project_header_delete = None;
+                self.action_notice = None;
+                self.pending_removing_project_id = Some(project_id.clone());
+                let is_af_managed = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .is_none_or(|p| p.is_af_managed);
+                self.backend.remove_project(project_id, is_af_managed);
+                cx.notify();
+            }
+            BackendMsg::ProjectRemoved { project_id, result } => {
+                let was_pending_remove =
+                    self.pending_removing_project_id.as_deref() == Some(project_id.as_str());
+                if was_pending_remove {
+                    self.pending_removing_project_id = None;
+                }
+                match result {
+                    Ok(()) => {
+                        let was_active_project = self.active_project_id.as_deref()
+                            == Some(project_id.as_str())
+                            || self.active_draft_project_id().as_deref()
+                                == Some(project_id.as_str())
+                            || (was_pending_remove && self.center_mode == CenterMode::Project);
+                        let active_session_in_project = self
+                            .active_session_id
+                            .as_deref()
+                            .is_some_and(|sid| {
+                                self.projects.iter().any(|p| {
+                                    p.id == project_id
+                                        && (p.primary_session_id.as_deref() == Some(sid)
+                                            || p.tasks
+                                                .iter()
+                                                .any(|t| t.session_id.as_deref() == Some(sid)))
+                                })
+                            });
+                        self.projects.retain(|p| p.id != project_id);
+                        self.task_pane.update(cx, |pane, _| {
+                            pane.collapsed_projects.remove(&project_id);
+                            pane.expanded_overflow_projects.remove(&project_id);
+                        });
+                        if self.armed_project_header_delete.as_deref() == Some(project_id.as_str())
+                        {
+                            self.armed_project_header_delete = None;
+                        }
+                        if was_active_project {
+                            self.active_project_id = None;
+                            self.new_task_draft_mode = false;
+                            *self.draft_project_slot.lock().expect("draft_project") = None;
+                            *self.draft_text_slot.lock().expect("draft_text") = None;
+                            self.center_mode = CenterMode::Home;
+                            self.last_workspace_mode = CenterMode::Home;
+                        }
+                        if was_active_project || active_session_in_project {
+                            self.clear_active_session_surfaces(session_slot, cx);
+                        }
+                        self.sync_sidebar_projects(cx);
+                        self.sync_thread_pending_approvals(cx);
+                        self.sync_sidebar_selection(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.action_notice = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            }
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
                 self.center_mode = CenterMode::Settings;
@@ -3293,6 +3484,9 @@ impl DeskApp {
                 }
             }
             for s in &snap.sessions {
+                if s.archived_at.is_some() {
+                    continue;
+                }
                 let raw_title = s
                     .title
                     .clone()
@@ -3478,6 +3672,7 @@ impl DeskApp {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     branch: p.default_branch.clone(),
+                    is_af_managed: af_proj.is_some(),
                     held,
                     working_count,
                     merge_ready_count,
@@ -3524,12 +3719,46 @@ impl DeskApp {
         });
 
         self.projects = project_overviews;
-        if self
+        let active_project_missing = self
             .active_project_id
             .as_ref()
-            .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
+            .is_some_and(|id| !self.projects.iter().any(|p| &p.id == id));
+        if active_project_missing {
+            if self.center_mode == CenterMode::Project {
+                self.active_project_id = None;
+                self.armed_project_header_delete = None;
+                self.new_task_draft_mode = false;
+                *self.draft_project_slot.lock().expect("draft_project") = None;
+                *self.draft_text_slot.lock().expect("draft_text") = None;
+                self.center_mode = CenterMode::Home;
+                self.last_workspace_mode = CenterMode::Home;
+            } else {
+                self.active_project_id = None;
+            }
+        } else if self.active_project_id.is_none()
+            && self.center_mode == CenterMode::Project
+            && self.pending_removing_project_id.is_none()
         {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
+        }
+
+        if let Some(active_sid) = self.active_session_id.clone()
+            && !sessions.iter().any(|s| s.id == active_sid)
+        {
+            let next_sid = if self.center_mode == CenterMode::Project {
+                self.active_project_id
+                    .as_deref()
+                    .and_then(|pid| next_session_for_project(&self.projects, pid, Some(&active_sid)))
+            } else {
+                None
+            };
+            if let Some(sid) = next_sid {
+                self.active_session_id = Some(sid.clone());
+                *session_slot.lock().expect("sid") = Some(sid.clone());
+                self.load_session_surfaces(&sid, cx);
+            } else {
+                self.clear_active_session_surfaces(session_slot, cx);
+            }
         }
 
         let sidebar_projects = self.build_sidebar_projects();
@@ -3537,15 +3766,14 @@ impl DeskApp {
 
         if self.active_session_id.is_none()
             && !self.new_task_draft_mode
+            && !self.initial_session_loaded
             && let Some(first_session) = sessions.first()
         {
             let sid = first_session.id.clone();
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
-            if !self.initial_session_loaded {
-                self.initial_session_loaded = true;
-                self.load_session_surfaces(&sid, cx);
-            }
+            self.initial_session_loaded = true;
+            self.load_session_surfaces(&sid, cx);
             if !self.pty_bootstrap_done {
                 self.bootstrap_terminal_tabs(Some(&sid), cx);
             }
@@ -3563,6 +3791,7 @@ impl DeskApp {
             pane.error_message = last_error;
             pane.active_session_id = self.active_session_id.clone();
             pane.active_draft_project_id = active_draft_pid;
+            pane.prune_armed_delete_for_projects();
             pane.clamp_selection();
             cx.notify();
         });
@@ -4826,6 +5055,10 @@ impl DeskApp {
         let qa_active = self.project_tab == ProjectTab::Qa;
         let can_start = self.surface_state.can_start_work();
         let (action_bg, action_fg) = primary_action_style(palette, can_start);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let project_delete_armed = project
+            .as_ref()
+            .is_some_and(|p| self.armed_project_header_delete.as_deref() == Some(p.id.as_str()));
 
         let tab_bar = div()
             .w_full()
@@ -5025,7 +5258,60 @@ impl DeskApp {
                             }))
                             .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
                             .child("새 작업"),
-                    ),
+                    )
+                    .when_some(project.as_ref().map(|p| p.id.clone()), |d, pid_for_del| {
+                        d.child(
+                            div()
+                                .id("project-header-delete-btn")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(radius::SM))
+                                .bg(if project_delete_armed {
+                                    danger_bg
+                                } else {
+                                    rgb(palette.surface_elevated)
+                                })
+                                .hover(|s| s.bg(danger_bg))
+                                .border_1()
+                                .border_color(if project_delete_armed {
+                                    danger_border
+                                } else {
+                                    rgba(palette.border_subtle)
+                                })
+                                .text_color(if project_delete_armed {
+                                    danger_fg
+                                } else {
+                                    rgb(palette.text_secondary)
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.armed_project_header_delete.as_deref()
+                                        == Some(pid_for_del.as_str())
+                                    {
+                                        this.armed_project_header_delete = None;
+                                    } else {
+                                        this.armed_project_header_delete =
+                                            Some(pid_for_del.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon_svg(
+                                    IconName::Trash,
+                                    11.5,
+                                    Hsla::from(if project_delete_armed {
+                                        danger_fg
+                                    } else {
+                                        rgb(palette.text_secondary)
+                                    }),
+                                ))
+                                .child("프로젝트 삭제"),
+                        )
+                    }),
             );
 
         let content = match self.project_tab {
@@ -5328,6 +5614,85 @@ impl DeskApp {
             .flex_col()
             .overflow_hidden()
             .child(tab_bar);
+
+        if project_delete_armed
+            && let Some(armed_project) = self.active_project().cloned()
+        {
+            let confirm_pid = armed_project.id.clone();
+            col = col.child(
+                div()
+                    .id("project-header-delete-confirm-bar")
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(danger_fg)
+                            .child(format!(
+                                "'{}' 프로젝트를 삭제할까요? 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다.",
+                                armed_project.name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("project-header-delete-cancel")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.armed_project_header_delete = None;
+                                        cx.notify();
+                                    }))
+                                    .child("취소"),
+                            )
+                            .child(
+                                div()
+                                    .id("project-header-delete-confirm")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(danger_fg)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.armed_project_header_delete = None;
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::RequestRemoveProject(confirm_pid.clone()),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("삭제 확인"),
+                            ),
+                    ),
+            );
+        }
 
         if let Some(dest) = self.connection_mode.remote_destination() {
             col = col.child(render_vm_runtime_notice(
@@ -6654,6 +7019,63 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
+        if let Some((notice_text, is_error)) = self.action_notice.clone() {
+            let (fg, bg, border) = if is_error {
+                let (r_fg, r_bg, r_border) = danger_pill_colors(palette);
+                (Hsla::from(r_fg), r_bg, r_border)
+            } else {
+                palette.badge_colors(StatusTone::Done)
+            };
+            workspace_col = workspace_col.child(
+                div()
+                    .id("action-notice-banner")
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon_svg(IconName::Alert, 13.5, fg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(11.5))
+                                    .text_color(fg)
+                                    .child(notice_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("action-notice-dismiss")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .text_size(px(11.0))
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.action_notice = None;
+                                cx.notify();
+                            }))
+                            .child("닫기"),
+                    ),
+            );
+        }
+
         let active_abort_banners: Vec<_> = self
             .surface_state
             .active_banners()
@@ -7259,6 +7681,27 @@ fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
     }
 }
 
+fn next_session_for_project(
+    projects: &[ProjectOverview],
+    project_id: &str,
+    excluded_session_id: Option<&str>,
+) -> Option<String> {
+    let project = projects.iter().find(|p| p.id == project_id)?;
+    if let Some(primary) = project.primary_session_id.as_deref()
+        && excluded_session_id != Some(primary)
+    {
+        return Some(primary.to_string());
+    }
+    project.tasks.iter().find_map(|t| {
+        let sid = t.session_id.as_deref()?;
+        if excluded_session_id == Some(sid) {
+            None
+        } else {
+            Some(sid.to_string())
+        }
+    })
+}
+
 fn build_sidebar_project_items(
     projects: &[ProjectOverview],
     active_draft_project_id: Option<&str>,
@@ -7515,6 +7958,7 @@ mod tests {
                 id: "p-alpha".to_string(),
                 name: "Alpha".to_string(),
                 branch: None,
+                is_af_managed: false,
                 held: false,
                 working_count: 0,
                 merge_ready_count: 0,
@@ -7526,6 +7970,7 @@ mod tests {
                 id: "p-beta".to_string(),
                 name: "Beta".to_string(),
                 branch: None,
+                is_af_managed: false,
                 held: false,
                 working_count: 0,
                 merge_ready_count: 0,
@@ -7570,6 +8015,7 @@ mod tests {
             id: "p-alpha".to_string(),
             name: "Alpha".to_string(),
             branch: Some("main".to_string()),
+            is_af_managed: true,
             held: false,
             working_count: 1,
             merge_ready_count: 0,
@@ -7654,6 +8100,67 @@ mod tests {
         assert!(items[0].tasks[0].is_draft);
         assert_eq!(items[0].tasks[0].title, "새 작업");
         assert_eq!(items[0].tasks[1].session_id.as_deref(), Some("s-needs"));
+    }
+
+    #[test]
+    fn picks_next_remaining_session_in_same_project_after_archive() {
+        let make_task = |id: &str, sid: Option<&str>| ProjectTaskItem {
+            id: id.to_string(),
+            session_id: sid.map(str::to_string),
+            project_id: "p-alpha".to_string(),
+            project_name: "Alpha".to_string(),
+            title: id.to_string(),
+            origin: "앱 대화".to_string(),
+            status_key: "idle".to_string(),
+            is_card_state: false,
+            branch_or_worktree: None,
+            af_run: None,
+            af_request_id: None,
+        };
+        let projects = vec![
+            ProjectOverview {
+                id: "p-alpha".to_string(),
+                name: "Alpha".to_string(),
+                branch: Some("main".to_string()),
+                is_af_managed: true,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: Some("s-1".to_string()),
+                tasks: vec![
+                    make_task("s-1", Some("s-1")),
+                    make_task("card-no-sess", None),
+                    make_task("s-2", Some("s-2")),
+                ],
+            },
+            ProjectOverview {
+                id: "p-empty".to_string(),
+                name: "Empty".to_string(),
+                branch: None,
+                is_af_managed: false,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: vec![make_task("s-only", Some("s-only"))],
+            },
+        ];
+
+        assert_eq!(
+            next_session_for_project(&projects, "p-alpha", None).as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(
+            next_session_for_project(&projects, "p-alpha", Some("s-1")).as_deref(),
+            Some("s-2")
+        );
+        assert_eq!(
+            next_session_for_project(&projects, "p-empty", Some("s-only")),
+            None
+        );
+        assert_eq!(next_session_for_project(&projects, "p-missing", None), None);
     }
 
     #[test]

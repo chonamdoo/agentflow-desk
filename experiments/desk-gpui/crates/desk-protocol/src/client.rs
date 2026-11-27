@@ -473,6 +473,27 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Calls `DELETE /api/projects/:id` to remove a non-`af` project from the project list.
+    pub async fn delete_project(&self, project_id: &str) -> Result<(), DeskError> {
+        let clean_id = project_id.trim();
+        if clean_id.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
     /// Calls `GET /api/search/transcripts` with validated search filters.
     pub async fn search_transcripts(
         &self,
@@ -821,5 +842,78 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn archive_session_and_delete_project_wire_requests_match_contracts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(
+                req_text.starts_with("POST /api/sessions/sess-1/archive HTTP/1.1"),
+                "unexpected archive request: {req_text}"
+            );
+            let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(body_json, json!({ "force": false }));
+            let archive_resp = json!({
+                "session": {
+                    "id": "sess-1",
+                    "projectId": "proj-1",
+                    "purpose": "test",
+                    "status": "stopped",
+                    "archivedAt": "2026-11-27T07:50:00.000Z"
+                },
+                "worktree": {
+                    "status": "none",
+                    "message": null
+                }
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                archive_resp.len(),
+                archive_resp
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let mut buf2 = vec![0u8; 4096];
+            let n2 = stream2.read(&mut buf2).await.unwrap();
+            let req_text2 = String::from_utf8_lossy(&buf2[..n2]).into_owned();
+            assert!(
+                req_text2.starts_with("DELETE /api/projects/proj-legacy HTTP/1.1"),
+                "unexpected delete project request: {req_text2}"
+            );
+            let del_resp = json!({ "ok": true }).to_string();
+            let http_resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                del_resp.len(),
+                del_resp
+            );
+            stream2.write_all(http_resp2.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(client.archive_session("  ", false).await.is_err());
+        assert!(client.delete_project("  ").await.is_err());
+
+        let archived = client.archive_session("sess-1", false).await.unwrap();
+        assert_eq!(archived.session.id, "sess-1");
+        assert!(archived.session.archived_at.is_some());
+
+        client.delete_project("proj-legacy").await.unwrap();
+
+        server.await.unwrap();
     }
 }
