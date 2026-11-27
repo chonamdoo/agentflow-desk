@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
-use crate::routes_wave0::{AbortOnDrop, json_error_opts};
+use crate::routes_wave0::json_error_opts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,10 +47,13 @@ pub enum ProxyConfigError {
     UnsupportedScheme(String),
 }
 
+pub type PinnedUpstreamConn =
+    Pin<Box<hyper::client::conn::http1::Connection<TokioIo<TcpStream>, Full<Bytes>>>>;
+
 pub enum ProxyOutcome {
     Streamed {
         response: Response<Incoming>,
-        _conn_guard: AbortOnDrop<()>,
+        upstream_conn: Option<PinnedUpstreamConn>,
     },
     Buffered(Response<Full<Bytes>>),
 }
@@ -174,9 +178,7 @@ pub async fn forward_request(
             ));
         }
     };
-    let _conn_guard = AbortOnDrop::new(tokio::spawn(async move {
-        let _ = conn.await;
-    }));
+    let mut pinned_conn = Box::pin(conn);
 
     let (parts, body) = req.into_parts();
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
@@ -246,30 +248,44 @@ pub async fn forward_request(
         }
     };
 
-    let upstream_res =
-        match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, sender.send_request(outbound_req))
-            .await
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => {
-                return ProxyOutcome::Buffered(json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    "bad_gateway",
-                    &format!("Upstream request failed: {err}"),
-                    opts.csp_host,
-                    opts.skip_csp,
-                ));
+    let mut conn_done = false;
+    let send_res = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
+        let mut send_fut = std::pin::pin!(sender.send_request(outbound_req));
+        loop {
+            tokio::select! {
+                res = &mut send_fut => break res,
+                conn_res = &mut pinned_conn, if !conn_done => {
+                    conn_done = true;
+                    if let Err(err) = conn_res {
+                        break Err(err);
+                    }
+                }
             }
-            Err(_) => {
-                return ProxyOutcome::Buffered(json_error_opts(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gateway_timeout",
-                    "Upstream response timed out",
-                    opts.csp_host,
-                    opts.skip_csp,
-                ));
-            }
-        };
+        }
+    })
+    .await;
+
+    let upstream_res = match send_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return ProxyOutcome::Buffered(json_error_opts(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                &format!("Upstream request failed: {err}"),
+                opts.csp_host,
+                opts.skip_csp,
+            ));
+        }
+        Err(_) => {
+            return ProxyOutcome::Buffered(json_error_opts(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
+                "Upstream response timed out",
+                opts.csp_host,
+                opts.skip_csp,
+            ));
+        }
+    };
 
     let (mut res_parts, res_body) = upstream_res.into_parts();
     let omit_csp = opts.skip_csp || res_parts.status == StatusCode::SWITCHING_PROTOCOLS;
@@ -290,7 +306,7 @@ pub async fn forward_request(
     };
     ProxyOutcome::Streamed {
         response,
-        _conn_guard,
+        upstream_conn: if conn_done { None } else { Some(pinned_conn) },
     }
 }
 
@@ -302,66 +318,33 @@ pub async fn forward_websocket_upgrade(
     client_leftover: &[u8],
     opts: WsUpgradeOpts<'_>,
 ) {
-    let connect_addr = format!("{}:{}", upstream.host, upstream.port);
-    let mut upstream_stream =
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                let mut err_resp = json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    "bad_gateway",
-                    &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
-                    opts.csp_host,
-                    true,
-                );
-                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
-                let _ = crate::http1::write_buffered_response(
-                    &mut client_stream,
-                    err_resp,
-                    false,
-                    false,
-                    parts.version,
-                )
-                .await;
-                return;
-            }
-            Err(_) => {
-                let mut err_resp = json_error_opts(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gateway_timeout",
-                    "Timed out connecting to legacy upstream for WebSocket",
-                    opts.csp_host,
-                    true,
-                );
-                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
-                let _ = crate::http1::write_buffered_response(
-                    &mut client_stream,
-                    err_resp,
-                    false,
-                    false,
-                    parts.version,
-                )
-                .await;
-                return;
-            }
-        };
+    let Some(ws_host) = parts
+        .headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    else {
+        write_ws_error(
+            &mut client_stream,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Missing or invalid Host header",
+            &opts,
+            parts.version,
+        )
+        .await;
+        return;
+    };
 
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            let mut err_resp = json_error_opts(
+            write_ws_error(
+                &mut client_stream,
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 &format!("Invalid target URI: {err}"),
-                opts.csp_host,
-                true,
-            );
-            attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
-            let _ = crate::http1::write_buffered_response(
-                &mut client_stream,
-                err_resp,
-                false,
-                false,
+                &opts,
                 parts.version,
             )
             .await;
@@ -369,13 +352,37 @@ pub async fn forward_websocket_upgrade(
         }
     };
 
+    let connect_addr = format!("{}:{}", upstream.host, upstream.port);
+    let mut upstream_stream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                write_ws_error(
+                    &mut client_stream,
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
+                    &opts,
+                    parts.version,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                write_ws_error(
+                    &mut client_stream,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    "Timed out connecting to legacy upstream for WebSocket",
+                    &opts,
+                    parts.version,
+                )
+                .await;
+                return;
+            }
+        };
+
     let override_auth = opts.inject_bearer_token.is_some();
-    let ws_host = parts
-        .headers
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&upstream.authority);
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
@@ -556,6 +563,20 @@ fn attach_rust_set_cookie(resp: &mut Response<Full<Bytes>>, rust_set_cookie: Opt
     {
         resp.headers_mut().append(SET_COOKIE, val);
     }
+}
+
+async fn write_ws_error(
+    client_stream: &mut TcpStream,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    opts: &WsUpgradeOpts<'_>,
+    version: http::Version,
+) {
+    let mut err_resp = json_error_opts(status, code, message, opts.csp_host, true);
+    attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
+    let _ = crate::http1::write_buffered_response(client_stream, err_resp, false, false, version)
+        .await;
 }
 
 fn format_ws_response_head(

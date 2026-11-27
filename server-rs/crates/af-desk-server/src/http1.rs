@@ -10,7 +10,7 @@ use hyper::body::Incoming;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::proxy::parse_connection_headers;
+use crate::proxy::{PinnedUpstreamConn, parse_connection_headers};
 use crate::routes_wave0::json_error_opts;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -694,6 +694,7 @@ pub async fn write_buffered_response(
 pub async fn write_streamed_response(
     stream: &mut TcpStream,
     response: Response<Incoming>,
+    mut upstream_conn: Option<PinnedUpstreamConn>,
     is_head: bool,
     keep_alive: bool,
     req_version: Version,
@@ -756,7 +757,26 @@ pub async fn write_streamed_response(
         return Ok(out_keep_alive);
     }
 
-    while let Some(frame_res) = body.frame().await {
+    let mut conn_done = upstream_conn.is_none();
+    loop {
+        let frame_res = tokio::select! {
+            next_frame = body.frame() => match next_frame {
+                Some(res) => res,
+                None => break,
+            },
+            conn_res = async {
+                match upstream_conn.as_mut() {
+                    Some(conn) => conn.await,
+                    None => std::future::pending().await,
+                }
+            }, if !conn_done => {
+                conn_done = true;
+                if conn_res.is_err() {
+                    return Ok(false);
+                }
+                continue;
+            }
+        };
         let Ok(frame) = frame_res else {
             return Ok(false);
         };

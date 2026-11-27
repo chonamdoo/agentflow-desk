@@ -19,31 +19,7 @@ use crate::config::HostMode;
 
 const RESUME_WAIT_BUDGET: Duration = Duration::from_millis(14_500);
 const RESUME_KILL_BUDGET: Duration = Duration::from_millis(500);
-const MAX_RESUME_STDERR_BYTES: usize = 1024 * 1024;
-
-pub struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-
-impl<T> AbortOnDrop<T> {
-    pub fn new(handle: tokio::task::JoinHandle<T>) -> Self {
-        Self(Some(handle))
-    }
-
-    pub fn handle_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<T>> {
-        self.0.as_mut()
-    }
-
-    pub fn abort_now(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.abort_now();
-    }
-}
+const MAX_RESUME_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,19 +73,31 @@ pub type ResumeHandler = Arc<
         + Sync,
 >;
 
-async fn read_bounded_stderr(mut pipe: tokio::process::ChildStderr) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => return Ok(out),
-            Err(_) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > MAX_RESUME_STDERR_BYTES {
-                    return Err(());
-                }
-                out.extend_from_slice(&chunk[..n]);
+enum PipeOrWaitErr {
+    MaxBuffer(&'static str),
+    Wait(std::io::Error),
+}
+
+async fn read_pipe_step<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut Vec<u8>,
+    chunk: &mut [u8],
+    name: &'static str,
+) -> Result<(), &'static str> {
+    let Some(reader) = pipe.as_mut() else {
+        return std::future::pending().await;
+    };
+    match reader.read(chunk).await {
+        Ok(0) | Err(_) => {
+            *pipe = None;
+            Ok(())
+        }
+        Ok(n) => {
+            if buf.len().saturating_add(n) > MAX_RESUME_BUFFER_BYTES {
+                return Err(name);
             }
+            buf.extend_from_slice(&chunk[..n]);
+            Ok(())
         }
     }
 }
@@ -124,7 +112,7 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
 
             let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &cmd])
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
@@ -134,48 +122,59 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                     message: format!("Failed to invoke host resume helper: {err}"),
                 })?;
 
-            let mut stderr_handle = child
-                .stderr
-                .take()
-                .map(|pipe| AbortOnDrop::new(tokio::spawn(read_bounded_stderr(pipe))));
+            let mut stdout = child.stdout.take();
+            let mut stderr = child.stderr.take();
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let mut out_chunk = [0u8; 4096];
+            let mut err_chunk = [0u8; 4096];
+            let mut exit_status: Option<std::process::ExitStatus> = None;
 
-            let wait_res = tokio::time::timeout_at(wait_deadline, async {
-                let stderr_res = match stderr_handle.as_mut().and_then(AbortOnDrop::handle_mut) {
-                    Some(handle) => match handle.await {
-                        Ok(Ok(bytes)) => Ok(bytes),
-                        Ok(Err(())) => Err(()),
-                        Err(_) => Ok(Vec::new()),
-                    },
-                    None => Ok(Vec::new()),
-                };
-                if stderr_res.is_err() {
-                    return Err(());
-                }
-                let status = child.wait().await;
-                Ok((status, stderr_res.unwrap_or_default()))
-            })
-            .await;
-
-            let (status, err_bytes) = match wait_res {
-                Ok(Ok((Ok(status), bytes))) => (status, bytes),
-                Ok(Err(())) => {
-                    if let Some(mut handle) = stderr_handle.take() {
-                        handle.abort_now();
+            let wait_res: Result<Result<std::process::ExitStatus, PipeOrWaitErr>, _> =
+                tokio::time::timeout_at(wait_deadline, async {
+                    loop {
+                        if let Some(status) = exit_status
+                            && stdout.is_none()
+                            && stderr.is_none()
+                        {
+                            break Ok(status);
+                        }
+                        tokio::select! {
+                            res = read_pipe_step(&mut stdout, &mut stdout_buf, &mut out_chunk, "stdout"), if stdout.is_some() => {
+                                if let Err(name) = res {
+                                    break Err(PipeOrWaitErr::MaxBuffer(name));
+                                }
+                            }
+                            res = read_pipe_step(&mut stderr, &mut stderr_buf, &mut err_chunk, "stderr"), if stderr.is_some() => {
+                                if let Err(name) = res {
+                                    break Err(PipeOrWaitErr::MaxBuffer(name));
+                                }
+                            }
+                            res = child.wait(), if exit_status.is_none() => {
+                                match res {
+                                    Ok(status) => exit_status = Some(status),
+                                    Err(err) => break Err(PipeOrWaitErr::Wait(err)),
+                                }
+                            }
+                        }
                     }
+                })
+                .await;
+
+            let status = match wait_res {
+                Ok(Ok(status)) => status,
+                Ok(Err(PipeOrWaitErr::MaxBuffer(stream_name))) => {
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout_at(hard_deadline, child.wait()).await;
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
                         code: "host_resume_failed".to_string(),
-                        message:
-                            "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
-                                .to_string(),
+                        message: format!(
+                            "Failed to invoke host resume helper: {stream_name} maxBuffer length exceeded"
+                        ),
                     });
                 }
-                Ok(Ok((Err(err), _))) => {
-                    if let Some(mut handle) = stderr_handle.take() {
-                        handle.abort_now();
-                    }
+                Ok(Err(PipeOrWaitErr::Wait(err))) => {
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
                         code: "host_resume_failed".to_string(),
@@ -185,25 +184,24 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                 Err(_) => {
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout_at(hard_deadline, child.wait()).await;
-                    let err_bytes = match stderr_handle.as_mut().and_then(AbortOnDrop::handle_mut)
-                    {
-                        Some(handle) => match tokio::time::timeout_at(hard_deadline, handle).await {
-                            Ok(Ok(Ok(bytes))) => bytes,
-                            Ok(Ok(Err(()))) => {
-                                return Err(ResumeError {
-                                    status: StatusCode::BAD_GATEWAY,
-                                    code: "host_resume_failed".to_string(),
-                                    message: "Failed to invoke host resume helper: stderr maxBuffer length exceeded".to_string(),
-                                });
-                            }
-                            _ => Vec::new(),
-                        },
-                        None => Vec::new(),
-                    };
-                    if let Some(mut handle) = stderr_handle.take() {
-                        handle.abort_now();
+                    let drain_res = tokio::time::timeout_at(hard_deadline, async {
+                        while stderr.is_some() {
+                            read_pipe_step(&mut stderr, &mut stderr_buf, &mut err_chunk, "stderr")
+                                .await?;
+                        }
+                        Ok::<(), &'static str>(())
+                    })
+                    .await;
+                    if matches!(drain_res, Ok(Err(_))) {
+                        return Err(ResumeError {
+                            status: StatusCode::BAD_GATEWAY,
+                            code: "host_resume_failed".to_string(),
+                            message:
+                                "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
+                                    .to_string(),
+                        });
                     }
-                    let err_raw = String::from_utf8_lossy(&err_bytes);
+                    let err_raw = String::from_utf8_lossy(&stderr_buf);
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
                         code: "host_resume_failed".to_string(),
@@ -215,7 +213,7 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
             };
 
             if !status.success() {
-                let err_raw = String::from_utf8_lossy(&err_bytes);
+                let err_raw = String::from_utf8_lossy(&stderr_buf);
                 return Err(ResumeError {
                     status: StatusCode::BAD_GATEWAY,
                     code: "host_resume_failed".to_string(),

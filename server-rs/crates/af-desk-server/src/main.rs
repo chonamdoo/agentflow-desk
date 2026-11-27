@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use af_desk_server::config::Config;
-use af_desk_server::server::{ServerState, bind_listener, serve_until_ctrl_c};
+use af_desk_server::server::{ServerState, ShutdownSignals, bind_listener, serve_with_signals};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -58,6 +58,8 @@ async fn main() -> ExitCode {
         }
     };
 
+    let signals = ShutdownSignals::register();
+
     let ready = ReadyLine {
         ready: true,
         url: format!("http://{display_host}:{bound_port}"),
@@ -69,7 +71,7 @@ async fn main() -> ExitCode {
         let _ = stdout.flush();
     }
 
-    let serve_result = serve_until_ctrl_c(listener, Arc::clone(&state)).await;
+    let serve_result = serve_with_signals(listener, Arc::clone(&state), signals).await;
     state.release_lock();
     drop(state);
     if let Err(err) = serve_result {

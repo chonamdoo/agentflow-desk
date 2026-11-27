@@ -27,6 +27,7 @@ use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{Config, ConfigError, HostMode, resolve_lock_home};
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, interpret_kill_probe};
+use af_desk_server::proxy::{UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade};
 use af_desk_server::routes_wave0::{HostResumeResponse, ResumeHandler};
 use af_desk_server::server::spawn_server;
 
@@ -673,6 +674,27 @@ async fn auth_csp_redirect_and_security_match_ts() {
         Some("/?foo=bar+baz")
     );
 
+    let cds_with_query_token = send_http(
+        port,
+        Method::GET,
+        &format!("/?token={TEST_TOKEN}"),
+        &[(AUTHORIZATION.as_str(), "Bearer cds_expired")],
+        None,
+    )
+    .await;
+    assert_eq!(cds_with_query_token.status, 302);
+    assert_eq!(
+        cds_with_query_token.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    assert_eq!(
+        cds_with_query_token
+            .headers
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("codeden_token_{port}={TEST_TOKEN}; Path=/; HttpOnly; SameSite=Strict").as_str())
+    );
+
     let head_health = send_http(port, Method::HEAD, "/api/health", &[], None).await;
     assert_eq!(head_health.status, 200);
     assert!(!head_health.headers.contains_key(CONTENT_LENGTH));
@@ -811,6 +833,32 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     );
     quiet_fail_server.shutdown().await;
 
+    let mut early_close_cfg = test_config(0, HostMode::BootHold);
+    let early_cmd = "echo early >&2; exec 2>&-; sleep 0.12; exit 7";
+    early_close_cfg.resume_cmd = Some(early_cmd.to_string());
+    let early_server = spawn_server(early_close_cfg, None)
+        .await
+        .expect("spawn early-close resume server");
+    let early_res = send_http(
+        early_server.port(),
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(early_res.status, 502);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&early_res.body).expect("parse early-close 502"),
+        json!({
+            "error": {
+                "code": "host_resume_failed",
+                "message": format!("Failed to invoke host resume helper: Command failed: /bin/sh -c {early_cmd}\nearly\n")
+            }
+        })
+    );
+    early_server.shutdown().await;
+
     let mut overflow_cfg = test_config(0, HostMode::BootHold);
     overflow_cfg.resume_cmd = Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a' >&2".to_string());
     let overflow_server = spawn_server(overflow_cfg, None)
@@ -835,6 +883,32 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         })
     );
     overflow_server.shutdown().await;
+
+    let mut stdout_overflow_cfg = test_config(0, HostMode::BootHold);
+    stdout_overflow_cfg.resume_cmd = Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a'".to_string());
+    let stdout_overflow_server = spawn_server(stdout_overflow_cfg, None)
+        .await
+        .expect("spawn stdout overflow resume server");
+    let stdout_overflow_res = send_http(
+        stdout_overflow_server.port(),
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(stdout_overflow_res.status, 502);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout_overflow_res.body)
+            .expect("parse stdout overflow 502"),
+        json!({
+            "error": {
+                "code": "host_resume_failed",
+                "message": "Failed to invoke host resume helper: stdout maxBuffer length exceeded"
+            }
+        })
+    );
+    stdout_overflow_server.shutdown().await;
 
     let hook: ResumeHandler = Arc::new(|| {
         Box::pin(async {
@@ -869,15 +943,43 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     );
     tokio::time::timeout(Duration::from_secs(2), hooked_server.wait())
         .await
-        .expect("server shuts down cleanly after resume");
+        .expect("server shuts down cleanly after resume")
+        .expect("server exit ok");
 
-    let mut drop_cfg = test_config(0, HostMode::BootHold);
-    drop_cfg.resume_cmd = Some("sleep 0.15".to_string());
-    let drop_lock_home = drop_cfg.lock_home.clone();
-    let drop_server = spawn_server(drop_cfg, None)
-        .await
-        .expect("spawn disconnect resume server");
-    let drop_port = drop_server.port();
+    let token_path = temp_path("drop-tok", "txt");
+    write_token_file(&token_path, &format!("{TEST_TOKEN}\n"));
+    let mode_path = temp_path("drop-mode", "txt");
+    std::fs::write(&mode_path, "boot-hold\n").expect("write drop mode file");
+    let drop_lock_home = temp_path("drop-lock", "dir");
+    let bin = env!("CARGO_BIN_EXE_af-desk-server");
+    let mut drop_child = Command::new(bin)
+        .args([
+            "--port",
+            "0",
+            "--host",
+            "127.0.0.1",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--headless-host",
+            "--host-mode-file",
+            mode_path.to_str().unwrap(),
+            "--resume-cmd",
+            "sleep 0.15",
+            "--lock-home",
+            drop_lock_home.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn disconnect resume binary");
+    let drop_stdout = drop_child.stdout.take().expect("capture drop stdout");
+    let mut drop_reader = BufReader::new(drop_stdout);
+    let mut drop_ready = String::new();
+    drop_reader
+        .read_line(&mut drop_ready)
+        .expect("read drop ready line");
+    let drop_ready_json: Value = serde_json::from_str(drop_ready.trim()).expect("parse drop ready");
+    let drop_port = drop_ready_json["port"].as_u64().expect("drop port") as u16;
     let mut client = TcpStream::connect(("127.0.0.1", drop_port))
         .await
         .expect("connect resume client");
@@ -887,10 +989,11 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     client.write_all(raw_resume.as_bytes()).await.expect("write resume req");
     client.flush().await.expect("flush resume req");
     drop(client);
-    tokio::time::timeout(Duration::from_secs(2), drop_server.wait())
-        .await
-        .expect("server shuts down cleanly even when resume client disconnects early");
+    let drop_status = drop_child.wait().expect("wait drop binary");
+    assert_eq!(drop_status.code(), Some(0));
     assert!(!drop_lock_home.join("desk.server.lock").exists());
+    let _ = std::fs::remove_file(token_path);
+    let _ = std::fs::remove_file(mode_path);
     let _ = std::fs::remove_dir_all(&drop_lock_home);
 }
 
@@ -943,7 +1046,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                             });
                             if head.parts.uri.to_string().contains("reject=1") {
                                 let reject_resp = format!(
-                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 17\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: codeden_token_other=keep; Path=/\r\n\r\n{{\"rejected\":true}}"
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 17\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: codeden_token_other=keep; Path=/\r\n\r\n{{\"error\":\"nope\"}}\n"
                                 );
                                 let _ = stream.write_all(reject_resp.as_bytes()).await;
                                 let _ = stream.flush().await;
@@ -1277,13 +1380,19 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     ws_reject_stream.write_all(ws_reject_req.as_bytes()).await.expect("write ws reject");
     ws_reject_stream.flush().await.expect("flush ws reject");
     let mut reject_buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), ws_reject_stream.read_to_end(&mut reject_buf)).await;
-    let reject_text = String::from_utf8_lossy(&reject_buf);
-    assert!(reject_text.starts_with("HTTP/1.1 403"));
-    assert!(reject_text.contains(&format!("codeden_token_{port}={TEST_TOKEN}")));
-    assert!(reject_text.contains("codeden_token_other=keep; Path=/"));
-    assert!(!reject_text.contains("up-dup"));
-    assert!(reject_text.ends_with("{\"rejected\":true}"));
+    let read_res = tokio::time::timeout(Duration::from_secs(2), ws_reject_stream.read_to_end(&mut reject_buf)).await;
+    assert!(matches!(read_res, Ok(Ok(_))), "expected complete WS 403 read");
+    let header_end = reject_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("ws 403 header terminator");
+    let reject_head = std::str::from_utf8(&reject_buf[..header_end]).expect("utf8 403 headers");
+    let reject_body = &reject_buf[header_end + 4..];
+    assert!(reject_head.starts_with("HTTP/1.1 403"));
+    assert!(reject_head.contains(&format!("codeden_token_{port}={TEST_TOKEN}")));
+    assert!(reject_head.contains("codeden_token_other=keep; Path=/"));
+    assert!(!reject_head.contains("up-dup"));
+    assert_eq!(reject_body, b"{\"error\":\"nope\"}\n");
     drop(ws_reject_stream);
 
     let mut ws_ticket_stream = TcpStream::connect(("127.0.0.1", port))
@@ -1445,6 +1554,50 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(ws_502_res.starts_with("HTTP/1.1 502"));
     assert!(ws_502_res.contains(&format!("codeden_token_{dead_srv_port}={TEST_TOKEN}")));
     dead_server.shutdown().await;
+
+    let sink_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind sink");
+    let sink_addr = sink_listener.local_addr().expect("sink addr");
+    let (client_conn, server_conn) = tokio::join!(
+        TcpStream::connect(sink_addr),
+        sink_listener.accept(),
+    );
+    let mut client_read = client_conn.expect("connect sink");
+    let (server_write, _) = server_conn.expect("accept sink");
+    drop(sink_listener);
+    let target = UpstreamTarget::parse(&format!("http://127.0.0.1:{dead_port}"))
+        .expect("parse target");
+    let (parts, _) = Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .body(())
+        .unwrap()
+        .into_parts();
+    forward_websocket_upgrade(
+        &target,
+        &parts,
+        server_write,
+        &[],
+        &[],
+        WsUpgradeOpts {
+            rust_port: dead_srv_port,
+            csp_host: None,
+            strip_token: false,
+            inject_bearer_token: None,
+            rust_set_cookie: Some("codeden_token_x=abc; Path=/"),
+        },
+    )
+    .await;
+    let mut missing_host_buf = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_read.read_to_end(&mut missing_host_buf),
+    )
+    .await;
+    let missing_host_text = String::from_utf8_lossy(&missing_host_buf);
+    assert!(missing_host_text.starts_with("HTTP/1.1 400"));
+    assert!(missing_host_text.contains("codeden_token_x=abc; Path=/"));
 }
 
 fn expect_buf_contains(buf: &[u8], needle: &[u8]) -> bool {

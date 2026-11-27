@@ -97,7 +97,7 @@ impl ServerState {
 pub struct RunningServer {
     pub local_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
 }
 
 impl RunningServer {
@@ -114,8 +114,9 @@ impl RunningServer {
         }
     }
 
-    pub async fn wait(self) {
-        let _ = self.task.await;
+    pub async fn wait(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.task.await??;
+        Ok(())
     }
 
     pub async fn shutdown(mut self) {
@@ -140,10 +141,10 @@ pub async fn spawn_server(
         Arc::new(ServerState::from_config(config, local_addr.port(), resume_handler).await?);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let _ = serve_with_shutdown(listener, state, async {
+        serve_with_shutdown(listener, state, async {
             let _ = shutdown_rx.await;
         })
-        .await;
+        .await
     });
     Ok(RunningServer {
         local_addr,
@@ -152,35 +153,78 @@ pub async fn spawn_server(
     })
 }
 
+pub struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    pub fn register() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigterm: tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )
+                .ok(),
+                sigint: tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::interrupt(),
+                )
+                .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    pub async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            match (self.sigterm.as_mut(), self.sigint.as_mut()) {
+                (Some(term), Some(int)) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                }
+                (Some(term), None) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                }
+                (None, Some(int)) => {
+                    let _ = int.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
 pub async fn serve_until_ctrl_c(
     listener: TcpListener,
     state: Arc<ServerState>,
 ) -> Result<(), std::io::Error> {
-    serve_with_shutdown(listener, state, shutdown_signal()).await
+    serve_with_signals(listener, state, ShutdownSignals::register()).await
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+pub async fn serve_with_signals(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    mut signals: ShutdownSignals,
+) -> Result<(), std::io::Error> {
+    serve_with_shutdown(listener, state, signals.recv()).await
 }
 
 async fn serve_with_shutdown<F>(
@@ -445,11 +489,12 @@ async fn handle_connection(
             }
             ProxyOutcome::Streamed {
                 response,
-                _conn_guard,
+                upstream_conn,
             } => {
                 match write_streamed_response(
                     &mut stream,
                     response,
+                    upstream_conn,
                     is_head,
                     conn_keep_alive,
                     req_version,
@@ -546,10 +591,10 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                 }
                 ProxyOutcome::Streamed {
                     response,
-                    _conn_guard,
+                    upstream_conn,
                 } => ProxyOutcome::Streamed {
                     response: attach_cookie(response, set_cookie),
-                    _conn_guard,
+                    upstream_conn,
                 },
             }
         }

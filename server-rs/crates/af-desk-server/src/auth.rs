@@ -209,35 +209,8 @@ pub fn authorize_request(
     let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
 
     let bearer_header = extract_bearer_header(parts);
-    if let BearerHeader::Present(Some(bearer)) = bearer_header
-        && bearer.starts_with("cds_")
-    {
-        if has_upstream {
-            return AuthDecision::ProxyOnly {
-                strip_query_token: has_query_token,
-                resolved_path,
-            };
-        }
-        return AuthDecision::Respond(json_error_opts(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid token",
-            raw_host_header,
-            skip_csp,
-        ));
-    }
-
-    if PUBLIC_PATHS.contains(&decoded_path.as_str())
-        || PWA_FILES.contains(&decoded_path.as_str())
-        || AUTH_PATHS.contains(&decoded_path.as_str())
-    {
-        return AuthDecision::Allow {
-            set_cookie: None,
-            strip_query_token: false,
-            resolved_path,
-            decoded_path,
-        };
-    }
+    let is_cds_bearer =
+        matches!(bearer_header, BearerHeader::Present(Some(bearer)) if bearer.starts_with("cds_"));
 
     if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
         if has_upstream {
@@ -253,6 +226,33 @@ pub fn authorize_request(
             raw_host_header,
             skip_csp,
         ));
+    }
+
+    if PUBLIC_PATHS.contains(&decoded_path.as_str())
+        || PWA_FILES.contains(&decoded_path.as_str())
+        || AUTH_PATHS.contains(&decoded_path.as_str())
+    {
+        if is_cds_bearer {
+            if has_upstream {
+                return AuthDecision::ProxyOnly {
+                    strip_query_token: has_query_token,
+                    resolved_path,
+                };
+            }
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid token",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        return AuthDecision::Allow {
+            set_cookie: None,
+            strip_query_token: false,
+            resolved_path,
+            decoded_path,
+        };
     }
 
     if let Some(query_token) = extract_query_param(parts.uri.query(), "token") {
@@ -296,6 +296,22 @@ pub fn authorize_request(
             resolved_path,
             decoded_path,
         };
+    }
+
+    if is_cds_bearer {
+        if has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: false,
+                resolved_path,
+            };
+        }
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing or invalid token",
+            raw_host_header,
+            skip_csp,
+        ));
     }
 
     match bearer_header {
