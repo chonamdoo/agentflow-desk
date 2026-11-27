@@ -278,6 +278,27 @@ pub(crate) fn compare_response_headers(
     }
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn is_json_media_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
         return false;
@@ -288,7 +309,18 @@ fn is_json_media_type(content_type: Option<&str>) -> bool {
         .unwrap_or("")
         .trim_matches(|c: char| c.is_ascii_whitespace())
         .to_ascii_lowercase();
-    essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty()
+        || sub.is_empty()
+        || !ty.bytes().all(is_http_tchar)
+        || !sub.bytes().all(is_http_tchar)
+    {
+        return false;
+    }
+    ((ty == "application" || ty == "text") && sub == "json")
+        || (sub.len() > 5 && sub.ends_with("+json"))
 }
 
 pub fn compare_http_responses_with_options(
@@ -1341,5 +1373,47 @@ mod tests {
             )
             .is_empty()
         );
+
+        for (raw, leak) in [
+            (r#"{"token":S3"CRET"}"#, "CRET"),
+            (r#"{"token":abc"SECRET"#, "SECRET"),
+        ] {
+            let leg = HttpResponseSnapshot {
+                status: 200,
+                headers: BTreeMap::from([("content-type".to_string(), "text/plain".to_string())]),
+                body: raw.as_bytes().to_vec(),
+            };
+            let cand = HttpResponseSnapshot {
+                status: 200,
+                headers: leg.headers.clone(),
+                body: b"ok".to_vec(),
+            };
+            let m = compare_http_responses("http-prim-quote", &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(
+                !m[0].legacy.contains(leak),
+                "leaked {leak} in {}",
+                m[0].legacy
+            );
+            assert!(m[0].legacy.contains("[REDACTED sha256:"));
+        }
+
+        for bad_ct in ["text/plain, application/problem+json", "application/+json"] {
+            let leg = HttpResponseSnapshot {
+                status: 200,
+                headers: BTreeMap::from([("content-type".to_string(), bad_ct.to_string())]),
+                body: b"1".to_vec(),
+            };
+            let cand = HttpResponseSnapshot {
+                status: 200,
+                headers: leg.headers.clone(),
+                body: b"1.0".to_vec(),
+            };
+            let m = compare_http_responses("http-bad-json-ct", &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].kind, "body");
+            assert_eq!(m[0].legacy, "1");
+            assert_eq!(m[0].candidate, "1.0");
+        }
     }
 }

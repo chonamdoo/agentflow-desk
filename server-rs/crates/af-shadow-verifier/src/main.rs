@@ -82,12 +82,20 @@ where
     })
 }
 
+fn is_ecma_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}')
+}
+
+fn trim_ecma_whitespace(s: &str) -> &str {
+    s.trim_matches(is_ecma_whitespace)
+}
+
 fn validate_token_length(source: &str, token: &str) -> Result<String, String> {
-    let trimmed = token.trim_end_matches(&['\r', '\n'][..]);
+    let trimmed = trim_ecma_whitespace(token);
     if trimmed.is_empty() {
         return Err(format!("{source} is empty"));
     }
-    if trimmed.chars().count() < MIN_TOKEN_CHARS {
+    if trimmed.encode_utf16().count() < MIN_TOKEN_CHARS {
         return Err(format!(
             "{source} must be at least {MIN_TOKEN_CHARS} characters"
         ));
@@ -135,7 +143,7 @@ fn resolve_token(cli: &CliArgs) -> Result<Option<String>, String> {
         return Ok(Some(read_token_file(path)?));
     }
     if let Ok(env_tok) = env::var("AFDESK_TOKEN")
-        && !env_tok.trim_end_matches(&['\r', '\n'][..]).is_empty()
+        && !trim_ecma_whitespace(&env_tok).is_empty()
     {
         return Ok(Some(validate_token_length("AFDESK_TOKEN", &env_tok)?));
     }
@@ -288,6 +296,20 @@ mod tests {
             resolve_token(&cli).expect("resolve").as_deref(),
             Some(valid_token)
         );
+
+        let bom_path = dir.join(format!("af-sv-token-bom-{pid}.txt"));
+        fs::write(&bom_path, format!("\u{FEFF}{valid_token}\r\n")).expect("write");
+        #[cfg(unix)]
+        fs::set_permissions(&bom_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let bom_tok = read_token_file(&bom_path).expect("bom token");
+        assert_eq!(bom_tok, valid_token);
+        assert!(!bom_tok.contains('\u{FEFF}'));
+        let _ = fs::remove_file(&bom_path);
+
+        let sup_ok = "\u{10000}".repeat(16);
+        assert_eq!(validate_token_length("utf16-ok", &sup_ok).unwrap(), sup_ok);
+        let sup_short = "\u{10000}".repeat(15);
+        assert!(validate_token_length("utf16-short", &sup_short).is_err());
 
         let short_path = dir.join(format!("af-sv-token-short-{pid}.txt"));
         fs::write(&short_path, "too-short\n").expect("write");

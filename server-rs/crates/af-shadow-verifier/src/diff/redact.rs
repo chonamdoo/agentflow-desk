@@ -647,7 +647,7 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     let mut i = val_start;
     let mut trimmed_end = val_start;
     while let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
-        if matches!(ch, ',' | '}' | ']' | '"') {
+        if matches!(ch, ',' | '}' | ']') {
             break;
         }
         i += ch.len_utf8();
@@ -1633,6 +1633,15 @@ mod tests {
         let prim_trailing_ws = redact_sensitive_text(r#"{"id": true  , "ok": 1}"#);
         assert!(prim_trailing_ws.ends_with(r#"  , "ok": 1}"#));
         assert!(!prim_trailing_ws.contains("true"));
+
+        for (raw, leak) in [
+            (r#"{"token":S3"CRET"}"#, "CRET"),
+            (r#"{"token":abc"SECRET"#, "SECRET"),
+        ] {
+            let plain = format_bytes_preview(raw.as_bytes());
+            assert!(!plain.contains(leak), "leaked {leak} in {plain}");
+            assert!(plain.contains("[REDACTED sha256:"));
+        }
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));
