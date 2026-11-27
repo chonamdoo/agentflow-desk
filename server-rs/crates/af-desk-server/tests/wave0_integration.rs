@@ -647,6 +647,7 @@ fn config_startup_guards_and_token_file() {
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let no_lock_out = Command::new(bin)
+        .env_remove("AFDESK_HOME")
         .env_remove("AFDESK_LOCK_HOME")
         .env_remove("CODEDEN_HOME")
         .args([
@@ -694,7 +695,11 @@ fn desk_server_lock_fail_closed_eperm_and_inode_guard() {
     assert!(!reclaimed.lock_path().exists());
     assert!(!mutex_path.exists());
 
-    std::fs::write(reclaimed.lock_path(), "1\n").expect("write pid 1 lock");
+    std::fs::write(
+        reclaimed.lock_path(),
+        format!("{}\n", std::process::id()),
+    )
+    .expect("write live pid lock");
     assert!(DeskServerLock::acquire(&lock_home).is_err());
 
     let _ = std::fs::remove_dir_all(&lock_home);
@@ -2103,6 +2108,7 @@ async fn body_limits_dot_resolved_and_framing_guards() {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     let token_path = temp_path("cli-tok", "txt");
@@ -3994,6 +4000,14 @@ async fn proxy_preserves_chunked_request_framing() {
                 assert!(body.is_empty());
             }
         } else {
+            assert!(
+                lower.contains("content-length: 11"),
+                "GET req missing content-length: 11 in:\n{head}"
+            );
+            assert!(
+                !lower.contains("transfer-encoding:"),
+                "GET req unexpectedly had transfer-encoding in:\n{head}"
+            );
             assert_eq!(body, b"hello world");
         }
     }
@@ -4046,23 +4060,30 @@ async fn proxy_propagates_client_disconnect_during_header_wait_and_non_sse_strea
                     join.spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
-                        loop {
+                        let head_end = loop {
                             let Ok(n) = stream.read(&mut tmp).await else { return; };
                             if n == 0 {
                                 return;
                             }
                             buf.extend_from_slice(&tmp[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
                             }
-                        }
-                        let head_text = String::from_utf8_lossy(&buf);
+                        };
+                        let head_text = String::from_utf8_lossy(&buf[..head_end]).into_owned();
                         let path = head_text
                             .lines()
                             .next()
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("");
                         if path == "/api/stt" {
+                            while buf.len() < head_end + 2 {
+                                let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
                             if let Some(tx) = hdr_seen_cell.lock().await.take() {
                                 let _ = tx.send(());
                             }
@@ -4166,6 +4187,144 @@ async fn proxy_propagates_client_disconnect_during_header_wait_and_non_sse_strea
     );
 
     server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn strangler_resume_and_shutdown_complete_even_if_client_disconnects() {
+    let (resume_done_tx, resume_done_rx) = oneshot::channel::<()>();
+    let (shut_done_tx, shut_done_rx) = oneshot::channel::<()>();
+    let resume_done_cell = Arc::new(tokio::sync::Mutex::new(Some(resume_done_tx)));
+    let shut_done_cell = Arc::new(tokio::sync::Mutex::new(Some(shut_done_tx)));
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind disconnect resume upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let resume_done_cell = Arc::clone(&resume_done_cell);
+                    let shut_done_cell = Arc::clone(&shut_done_cell);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&buf);
+                        let path = head_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let body = b"{\"ok\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                        let _ = stream.flush().await;
+                        if path == "/api/host/resume" {
+                            if let Some(tx) = resume_done_cell.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                        } else if path == "/api/shutdown"
+                            && let Some(tx) = shut_done_cell.lock().await.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut resume_cfg = test_config(0, HostMode::BootHold);
+    resume_cfg.headless_host = true;
+    resume_cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let resume_server = spawn_server(resume_cfg, None)
+        .await
+        .expect("spawn disconnect resume server");
+    let resume_port = resume_server.port();
+
+    let mut resume_client = TcpStream::connect(("127.0.0.1", resume_port))
+        .await
+        .expect("connect resume client");
+    let resume_req = format!(
+        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{resume_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    resume_client
+        .write_all(resume_req.as_bytes())
+        .await
+        .expect("write resume req");
+    resume_client.flush().await.expect("flush resume req");
+    drop(resume_client);
+
+    tokio::time::timeout(Duration::from_secs(2), resume_done_rx)
+        .await
+        .expect("resume upstream did not finish")
+        .expect("resume_done_rx closed");
+    let mode_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while resume_server.current_host_mode() != HostMode::Normal
+        && tokio::time::Instant::now() < mode_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(resume_server.current_host_mode(), HostMode::Normal);
+    let resume_wait = tokio::time::timeout(Duration::from_secs(2), resume_server.wait())
+        .await
+        .expect("resume server did not exit after client disconnect");
+    assert!(matches!(resume_wait, Ok(())), "unexpected resume exit: {resume_wait:?}");
+
+    let mut shut_cfg = test_config(0, HostMode::BootHold);
+    shut_cfg.headless_host = true;
+    shut_cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let shut_server = spawn_server(shut_cfg, None)
+        .await
+        .expect("spawn disconnect shutdown server");
+    let shut_port = shut_server.port();
+
+    let mut shut_client = TcpStream::connect(("127.0.0.1", shut_port))
+        .await
+        .expect("connect shutdown client");
+    let shut_req = format!(
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{shut_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    shut_client
+        .write_all(shut_req.as_bytes())
+        .await
+        .expect("write shutdown req");
+    shut_client.flush().await.expect("flush shutdown req");
+    drop(shut_client);
+
+    tokio::time::timeout(Duration::from_secs(2), shut_done_rx)
+        .await
+        .expect("shutdown upstream did not finish")
+        .expect("shut_done_rx closed");
+    assert_eq!(shut_server.current_host_mode(), HostMode::BootHold);
+    let shut_wait = tokio::time::timeout(Duration::from_secs(2), shut_server.wait())
+        .await
+        .expect("shutdown server did not exit after client disconnect");
+    assert!(matches!(shut_wait, Ok(())), "unexpected shutdown exit: {shut_wait:?}");
+
     let _ = up_tx.send(());
     let _ = upstream_task.await;
 }

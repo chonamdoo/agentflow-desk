@@ -131,6 +131,7 @@ impl Drop for HomeMutexGuard {
     }
 }
 
+#[cfg(not(unix))]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -140,28 +141,49 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(not(unix))]
 fn mutex_lock_path(home_dir: &Path) -> PathBuf {
     let canonical = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
-    #[cfg(unix)]
-    let hash = {
-        use std::os::unix::ffi::OsStrExt;
-        fnv1a_64(canonical.as_os_str().as_bytes())
-    };
-    #[cfg(not(unix))]
     let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
     std::env::temp_dir().join(format!("afdesk-lock-mutex-{hash:016x}.lock"))
 }
 
+#[cfg(unix)]
+fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(home_dir).map_err(|err| {
+        if let Ok(meta) = fs::symlink_metadata(home_dir)
+            && meta.file_type().is_symlink()
+        {
+            return LockError::SymlinkRejected(home_dir.to_path_buf());
+        }
+        LockError::Io {
+            path: home_dir.to_path_buf(),
+            source: err,
+        }
+    })?;
+    let meta = file.metadata().map_err(|source| LockError::Io {
+        path: home_dir.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(LockError::AlreadyHeld(home_dir.to_path_buf()));
+    }
+    file.lock().map_err(|source| LockError::Io {
+        path: home_dir.to_path_buf(),
+        source,
+    })?;
+    Ok(HomeMutexGuard { file })
+}
+
+#[cfg(not(unix))]
 fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
     let mutex_path = mutex_lock_path(home_dir);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
     let file = options.open(&mutex_path).map_err(|err| {
         if let Ok(meta) = fs::symlink_metadata(&mutex_path)
             && meta.file_type().is_symlink()

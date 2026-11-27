@@ -467,6 +467,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 proxy_only: auth_parts.proxy_only,
                 csp_host,
                 skip_csp,
+                cancel_on_disconnect: !(is_resume_call || is_shutdown_call),
                 client_stream: &mut stream,
                 read_buf: &mut buf,
             },
@@ -542,7 +543,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 async fn wait_client_disconnect<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) {
     let mut probe = [0u8; 512];
     while buf.len() < MAX_HEADER_BYTES {
-        match stream.read(&mut probe).await {
+        let max_read = (MAX_HEADER_BYTES - buf.len()).min(probe.len());
+        match stream.read(&mut probe[..max_read]).await {
             Ok(0) | Err(_) => return,
             Ok(n) => buf.extend_from_slice(&probe[..n]),
         }
@@ -560,6 +562,7 @@ struct DispatchArgs<'a, S> {
     proxy_only: bool,
     csp_host: Option<&'a str>,
     skip_csp: bool,
+    cancel_on_disconnect: bool,
     client_stream: &'a mut S,
     read_buf: &'a mut Vec<u8>,
 }
@@ -578,6 +581,7 @@ async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
         proxy_only,
         csp_host,
         skip_csp,
+        cancel_on_disconnect,
         client_stream,
         read_buf,
     } = args;
@@ -613,6 +617,13 @@ async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
         Some(upstream) => {
             let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, body_bytes);
+            let cancel = async {
+                if cancel_on_disconnect {
+                    wait_client_disconnect(client_stream, read_buf).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let outcome = forward_request_with_cancel(
                 upstream,
                 reconstructed,
@@ -624,7 +635,7 @@ async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
                     dedup_set_cookie,
                     use_chunked,
                 },
-                wait_client_disconnect(client_stream, read_buf),
+                cancel,
             )
             .await;
             match outcome {
