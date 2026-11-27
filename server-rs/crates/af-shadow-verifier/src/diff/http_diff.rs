@@ -81,6 +81,24 @@ fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) 
         .replace(&format!("codeden_session_{p}="), "codeden_session_<port>=")
 }
 
+fn normalize_origin_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
+    let trimmed = raw.trim().to_string();
+    if !normalize {
+        return trimmed;
+    }
+    let Some(p) = port else {
+        return trimmed;
+    };
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        for host in ["127.0.0.1", "localhost", "[::1]", "10.0.2.2"] {
+            if rest.eq_ignore_ascii_case(&format!("{host}:{p}")) {
+                return format!("http://{host}:<port>");
+            }
+        }
+    }
+    trimmed
+}
+
 pub(crate) fn compare_header_value(
     case_id: &str,
     header_name: &str,
@@ -178,6 +196,20 @@ pub(crate) fn compare_response_headers(
         "set-cookie",
         legacy_cookie,
         candidate_cookie,
+        mismatches,
+    );
+
+    let legacy_acao = legacy_headers
+        .get("access-control-allow-origin")
+        .map(|s| normalize_origin_for_port(s, options.legacy_port, options.normalize_host_port));
+    let candidate_acao = candidate_headers
+        .get("access-control-allow-origin")
+        .map(|s| normalize_origin_for_port(s, options.candidate_port, options.normalize_host_port));
+    compare_header_value(
+        case_id,
+        "access-control-allow-origin",
+        legacy_acao,
+        candidate_acao,
         mismatches,
     );
 
@@ -520,5 +552,86 @@ mod tests {
         let missing = compare_http_responses("vol-missing", &both_missing, &both_missing, &volatile);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].kind, "volatile_missing");
+    }
+
+    #[test]
+    fn access_control_allow_origin_normalization_handles_loopback_ports_and_bounds() {
+        let opts = HeaderCompareOptions {
+            method: Some("GET".to_string()),
+            legacy_host: Some("127.0.0.1:3000".to_string()),
+            candidate_host: Some("127.0.0.1:4000".to_string()),
+            legacy_port: Some(3000),
+            candidate_port: Some(4000),
+            normalize_host_port: true,
+        };
+
+        for (legacy_origin, candidate_origin) in [
+            ("http://127.0.0.1:3000", "http://127.0.0.1:4000"),
+            ("http://LOCALHOST:3000", "http://localhost:4000"),
+            ("http://[::1]:3000", "http://[::1]:4000"),
+            ("http://10.0.2.2:3000", "http://10.0.2.2:4000"),
+        ] {
+            let mut legacy = json_snapshot(200, r#"{"ok":true}"#);
+            legacy.headers.insert(
+                "access-control-allow-origin".to_string(),
+                legacy_origin.to_string(),
+            );
+            let mut candidate = json_snapshot(200, r#"{"ok":true}"#);
+            candidate.headers.insert(
+                "access-control-allow-origin".to_string(),
+                candidate_origin.to_string(),
+            );
+            assert!(
+                compare_http_responses_with_options(
+                    "acao-match",
+                    &legacy,
+                    &candidate,
+                    &BTreeMap::new(),
+                    &opts,
+                )
+                .is_empty(),
+                "expected {legacy_origin} and {candidate_origin} to match"
+            );
+        }
+
+        let mut leak_legacy = json_snapshot(200, r#"{"ok":true}"#);
+        leak_legacy.headers.insert(
+            "access-control-allow-origin".to_string(),
+            "http://127.0.0.1:3000".to_string(),
+        );
+        let mut leak_candidate = json_snapshot(200, r#"{"ok":true}"#);
+        leak_candidate.headers.insert(
+            "access-control-allow-origin".to_string(),
+            "http://127.0.0.1:3000".to_string(),
+        );
+        let leak_mismatches = compare_http_responses_with_options(
+            "acao-leak",
+            &leak_legacy,
+            &leak_candidate,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(leak_mismatches.len(), 1);
+        assert_eq!(leak_mismatches[0].path, "$access-control-allow-origin");
+
+        let mut prefix_legacy = json_snapshot(200, r#"{"ok":true}"#);
+        prefix_legacy.headers.insert(
+            "access-control-allow-origin".to_string(),
+            "http://127.0.0.1:30000".to_string(),
+        );
+        let mut prefix_candidate = json_snapshot(200, r#"{"ok":true}"#);
+        prefix_candidate.headers.insert(
+            "access-control-allow-origin".to_string(),
+            "http://127.0.0.1:40000".to_string(),
+        );
+        let prefix_mismatches = compare_http_responses_with_options(
+            "acao-prefix",
+            &prefix_legacy,
+            &prefix_candidate,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(prefix_mismatches.len(), 1);
+        assert_eq!(prefix_mismatches[0].path, "$access-control-allow-origin");
     }
 }
