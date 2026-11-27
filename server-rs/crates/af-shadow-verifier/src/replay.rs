@@ -79,7 +79,7 @@ fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
     })?;
     let host = authority.host();
     let port = authority.port_u16().unwrap_or(80);
-    let connect_addr = if host.contains(':') {
+    let connect_addr = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
@@ -1181,5 +1181,16 @@ mod tests {
                 .legacy
                 .starts_with("<non-ascii:len=22,sha256=")
         );
+    }
+
+    #[test]
+    fn parse_target_url_handles_ipv6_without_double_brackets() {
+        let http_target = parse_target_url("http://[::1]:4317/api/host/status").unwrap();
+        assert_eq!(http_target.connect_addr, "[::1]:4317");
+        assert_eq!(http_target.host_header, "[::1]:4317");
+
+        let ws_target = parse_target_url("ws://[::1]:4317/ws").unwrap();
+        assert_eq!(ws_target.connect_addr, "[::1]:4317");
+        assert!(ws_target.is_ws);
     }
 }

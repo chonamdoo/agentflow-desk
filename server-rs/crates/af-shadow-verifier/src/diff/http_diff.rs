@@ -938,5 +938,40 @@ mod tests {
         let win_mismatches =
             compare_http_responses("http-win-eric", &win_a, &win_b, &BTreeMap::new());
         assert_eq!(win_mismatches.len(), 1);
+
+        let code_a = json_snapshot(
+            200,
+            r#"{"pairing":{"code":"PAIR-1234"},"code":"dc_secret_xyz","exitCode":1}"#,
+        );
+        let code_b = json_snapshot(
+            200,
+            r#"{"pairing":{"code":"PAIR-9999"},"code":"dc_secret_other","exitCode":2}"#,
+        );
+        let code_mismatches =
+            compare_http_responses("http-codes", &code_a, &code_b, &BTreeMap::new());
+        assert_eq!(code_mismatches.len(), 3);
+        let exit_m = code_mismatches.iter().find(|m| m.path == "$.exitCode").unwrap();
+        assert_eq!(exit_m.legacy, "1");
+        assert_eq!(exit_m.candidate, "2");
+        for p in ["$.code", "$.pairing.code"] {
+            let m = code_mismatches.iter().find(|m| m.path == p).unwrap();
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("PAIR-1234"));
+            assert!(!m.legacy.contains("dc_secret_xyz"));
+        }
+
+        let unclosed_a = json_snapshot(200, r#"{"msg":"{\"token\":\"S3CRET\""#);
+        let unclosed_b = json_snapshot(200, r#"{"msg":"{\"token\":\"OTHER\""#);
+        let unclosed_mismatches = compare_http_responses(
+            "http-unclosed",
+            &unclosed_a,
+            &unclosed_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(unclosed_mismatches.len(), 1);
+        assert!(!unclosed_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!unclosed_mismatches[0].candidate.contains("OTHER"));
+        assert!(unclosed_mismatches[0].legacy.contains("[REDACTED sha256:"));
     }
 }

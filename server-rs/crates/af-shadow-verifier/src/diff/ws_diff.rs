@@ -515,5 +515,47 @@ mod tests {
         let win_mismatches =
             compare_ws_transcripts("ws-win-eric", &win_a, &win_b, &BTreeMap::new());
         assert_eq!(win_mismatches.len(), 1);
+
+        let code_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"pairing":{"code":"PAIR-1234"},"code":"dc_secret_xyz","statusCode":200}"#
+                .to_string(),
+        }];
+        let code_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"pairing":{"code":"PAIR-9999"},"code":"dc_secret_other","statusCode":500}"#
+                .to_string(),
+        }];
+        let code_mismatches =
+            compare_ws_transcripts("ws-codes", &code_a, &code_b, &BTreeMap::new());
+        assert_eq!(code_mismatches.len(), 3);
+        let status_m = code_mismatches
+            .iter()
+            .find(|m| m.path == "$[0].statusCode")
+            .unwrap();
+        assert_eq!(status_m.legacy, "200");
+        assert_eq!(status_m.candidate, "500");
+        for p in ["$[0].code", "$[0].pairing.code"] {
+            let m = code_mismatches.iter().find(|m| m.path == p).unwrap();
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("PAIR-1234"));
+            assert!(!m.legacy.contains("dc_secret_xyz"));
+        }
+
+        let unclosed_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"msg":"{\"token\":\"S3CRET\""#.to_string(),
+        }];
+        let unclosed_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"msg":"{\"token\":\"OTHER\""#.to_string(),
+        }];
+        let unclosed_mismatches =
+            compare_ws_transcripts("ws-unclosed", &unclosed_a, &unclosed_b, &BTreeMap::new());
+        assert_eq!(unclosed_mismatches.len(), 1);
+        assert!(!unclosed_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!unclosed_mismatches[0].candidate.contains("OTHER"));
+        assert!(unclosed_mismatches[0].legacy.contains("[REDACTED sha256:"));
     }
 }

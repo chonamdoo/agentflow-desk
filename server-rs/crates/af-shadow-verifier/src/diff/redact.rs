@@ -35,7 +35,9 @@ pub fn is_sensitive_json_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "key"
         || lower == "value"
+        || lower == "code"
         || lower.ends_with("_key")
+        || lower.ends_with("_code")
         || lower.ends_with("key")
         || lower.contains("token")
         || lower.contains("secret")
@@ -365,21 +367,23 @@ fn parse_hex4_bytes(bytes: &[u8]) -> Option<u16> {
     Some(val)
 }
 
-fn scan_json_like_quoted(text: &str, start: usize) -> Option<(usize, String)> {
+fn scan_json_like_quoted_or_eof(text: &str, start: usize) -> (usize, bool, String) {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'"') {
-        return None;
+        return (start, false, String::new());
     }
     let mut i = start + 1;
     let mut out = String::new();
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
-            return Some((i + 1, out));
+            return (i + 1, true, out);
         }
         if b == b'\\' {
             i += 1;
-            let esc = text[i..].chars().next()?;
+            let Some(esc) = text[i..].chars().next() else {
+                break;
+            };
             i += esc.len_utf8();
             match esc {
                 '"' => out.push('"'),
@@ -412,11 +416,13 @@ fn scan_json_like_quoted(text: &str, start: usize) -> Option<(usize, String)> {
             }
             continue;
         }
-        let ch = text[i..].chars().next()?;
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
-    None
+    (bytes.len(), false, out)
 }
 
 fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -512,13 +518,25 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            let Some((str_end, decoded)) = scan_json_like_quoted(text, i) else {
+            let (str_end, closed, decoded) = scan_json_like_quoted_or_eof(text, i);
+            if !closed {
+                if depth < MAX_QUERY_REDACT_DEPTH
+                    && decoded.contains('"')
+                    && decoded.contains(':')
+                {
+                    let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
+                    if inner != decoded {
+                        out.push('"');
+                        push_json_escaped_inner(&inner, &mut out);
+                        break;
+                    }
+                }
                 out.push_str(&text[i..]);
                 break;
-            };
+            }
             let colon_pos = skip_json_ws(bytes, str_end);
             if bytes.get(colon_pos) == Some(&b':') {
-                if is_sensitive_json_key(&decoded) {
+                if is_sensitive_json_key(decoded.trim()) {
                     let val_start = skip_json_ws(bytes, colon_pos + 1);
                     let val_end = consume_json_like_value(text, val_start);
                     if val_end > val_start {
@@ -533,23 +551,20 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
                 i = str_end;
                 continue;
             }
-            if let Some(&next_b) = bytes.get(str_end)
-                && !matches!(
-                    next_b,
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-            {
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            if decoded.contains('"') && decoded.contains(':') {
+            if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':') {
                 let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
                 if inner != decoded {
                     push_json_escaped_str(&inner, &mut out);
                     i = str_end;
                     continue;
                 }
+            }
+            let q = str_end - 1;
+            let (next_end, next_closed, _) = scan_json_like_quoted_or_eof(text, q);
+            if next_closed && bytes.get(skip_json_ws(bytes, next_end)) == Some(&b':') {
+                out.push_str(&text[i..q]);
+                i = q;
+                continue;
             }
             out.push_str(&text[i..str_end]);
             i = str_end;
@@ -603,8 +618,7 @@ pub fn format_bytes_preview(bytes: &[u8]) -> String {
     }
 }
 
-fn push_json_escaped_str(s: &str, out: &mut String) {
-    out.push('"');
+fn push_json_escaped_inner(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -620,6 +634,11 @@ fn push_json_escaped_str(s: &str, out: &mut String) {
             c => out.push(c),
         }
     }
+}
+
+fn push_json_escaped_str(s: &str, out: &mut String) {
+    out.push('"');
+    push_json_escaped_inner(s, out);
     out.push('"');
 }
 
@@ -1069,6 +1088,12 @@ mod tests {
             (r#"{"secret":{"nested":"OBJ_SECRET"},"ok":true}"#, &["OBJ_SECRET"][..]),
             (r#"{"msg":"{\"token\":\"NESTED_S3CRET\"}","s":"\ud800"}"#, &["NESTED_S3CRET"][..]),
             (r#"x" {"token":"STRAY_S3CRET"}"#, &["STRAY_S3CRET"][..]),
+            (r#"x" a," token":"STRAY_SP_S3CRET""#, &["STRAY_SP_S3CRET"][..]),
+            (r#"fn("{\"token\":\"FN_S3CRET\"}")"#, &["FN_S3CRET"][..]),
+            (r#"x="{\"token\":\"SEMI_S3CRET\"}";"#, &["SEMI_S3CRET"][..]),
+            (r#"{"msg":"{\"token\":\"UNCLOSED_NEST_S3CRET\""#, &["UNCLOSED_NEST_S3CRET"][..]),
+            (r#"{"pairing":{"code":"PAIR-1234"}}"#, &["PAIR-1234"][..]),
+            (r#"{"code":"dc_secret_xyz","exitCode":42}"#, &["dc_secret_xyz"][..]),
             ("\"token\":\"\\é", &["\\é"][..]),
         ];
         for (input, forbidden) in cases {
@@ -1081,6 +1106,10 @@ mod tests {
                 "missing redaction marker in {out} from {input}"
             );
         }
+        let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
+        assert!(exit_out.contains("\"exitCode\":42"));
+        assert!(!exit_out.contains("dc_secret_xyz"));
+
         assert_eq!(
             redact_sensitive_text(r#"{"a_safe":"visible","ok":true}"#),
             r#"{"a_safe":"visible","ok":true}"#
@@ -1088,5 +1117,21 @@ mod tests {
         assert_eq!(redact_sensitive_text(r#""\é": "ok""#), r#""\é": "ok""#);
         let win_path = r#"{"e":"open \"C:\\Users\\Éric\": x"}"#;
         assert!(!redact_sensitive_text(win_path).is_empty());
+
+        let mut big_inner = String::from("{");
+        for idx in 0..1200 {
+            if idx > 0 {
+                big_inner.push(',');
+            }
+            let _ = write!(big_inner, "\\\"k{idx}\\\":{idx}");
+        }
+        big_inner.push('}');
+        let large_js = format!("JSON.parse(\"{big_inner}\")");
+        let start = std::time::Instant::now();
+        let _ = redact_sensitive_text(&large_js);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "non-linear slowdown on escaped JSON string"
+        );
     }
 }
