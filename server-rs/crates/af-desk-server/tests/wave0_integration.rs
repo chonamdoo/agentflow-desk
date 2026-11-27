@@ -33,7 +33,7 @@ use af_desk_server::auth::{
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
     Config, ConfigError, HostMode, paths_refer_to_same_dir, resolve_lock_home,
-    resolve_lock_home_for_mode,
+    resolve_lock_home_for_mode, resolve_lock_home_with_ts_homes,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -64,6 +64,7 @@ fn test_config(port: u16, host_mode: HostMode) -> Config {
         allowed_origins: Vec::new(),
         resume_cmd: None,
         lock_home: temp_path("srv-lock", "dir"),
+        legacy_home: None,
     }
 }
 
@@ -567,6 +568,43 @@ fn config_startup_guards_and_token_file() {
         .expect("standalone permits sharing AFDESK_HOME"),
         PathBuf::from("/tmp/afdesk-home")
     );
+    assert!(matches!(
+        resolve_lock_home_with_ts_homes(
+            Some(PathBuf::from("/tmp/custom-legacy/./")),
+            None,
+            None,
+            None,
+            Some(Path::new("/tmp/custom-legacy")),
+            None,
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    let fake_user_home = Path::new("/tmp/fake-user-home");
+    assert!(matches!(
+        resolve_lock_home_with_ts_homes(
+            Some(fake_user_home.join(".agentflow-desk")),
+            None,
+            None,
+            None,
+            None,
+            Some(fake_user_home),
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_ts_homes(
+            None,
+            fake_user_home.join(".codeden").to_str(),
+            None,
+            None,
+            None,
+            Some(fake_user_home),
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
     if std::env::var_os("AFDESK_LOCK_HOME").is_none()
         && std::env::var_os("AFDESK_HOME").is_none()
         && std::env::var_os("CODEDEN_HOME").is_none()
@@ -777,7 +815,7 @@ fn config_startup_guards_and_token_file() {
     assert!(!shared_cli_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_cli_out.stderr)
-            .contains("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")
+            .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
     let shared_env_out = Command::new(bin)
@@ -797,7 +835,82 @@ fn config_startup_guards_and_token_file() {
     assert!(!shared_env_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_env_out.stderr)
-            .contains("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")
+            .contains("--legacy-upstream cannot share lock home with TS data home")
+    );
+
+    let shared_legacy_flag_out = Command::new(bin)
+        .env_remove("AFDESK_HOME")
+        .env_remove("CODEDEN_HOME")
+        .env_remove("AFDESK_LOCK_HOME")
+        .env_remove("AFDESK_LEGACY_HOME")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+            "--legacy-home",
+            "/tmp/ts-custom-legacy-home",
+            "--lock-home",
+            "/tmp/ts-custom-legacy-home/.",
+        ])
+        .output()
+        .expect("run af-desk-server strangler with --legacy-home collision");
+    assert!(!shared_legacy_flag_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_legacy_flag_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with TS data home")
+    );
+
+    let shared_legacy_env_out = Command::new(bin)
+        .env_remove("AFDESK_HOME")
+        .env_remove("CODEDEN_HOME")
+        .env("AFDESK_LEGACY_HOME", "/tmp/ts-env-legacy-home")
+        .env("AFDESK_LOCK_HOME", "/tmp/ts-env-legacy-home/")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .expect("run af-desk-server strangler with AFDESK_LEGACY_HOME collision");
+    assert!(!shared_legacy_env_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_legacy_env_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with TS data home")
+    );
+
+    let fake_home = temp_path("fake-home-env", "dir");
+    let default_ts_dir = fake_home.join(".agentflow-desk");
+    let mut default_cmd = Command::new(bin);
+    default_cmd
+        .env_remove("AFDESK_HOME")
+        .env_remove("CODEDEN_HOME")
+        .env_remove("AFDESK_LOCK_HOME")
+        .env_remove("AFDESK_LEGACY_HOME")
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+            "--lock-home",
+            default_ts_dir.to_str().unwrap(),
+        ]);
+    let shared_default_out = default_cmd
+        .output()
+        .expect("run af-desk-server strangler with default HOME/.agentflow-desk collision");
+    assert!(!shared_default_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_default_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
     let _ = std::fs::remove_file(token_path);
@@ -4513,5 +4626,63 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         Err(LockError::NotDirectory(_))
     ));
 
+    let real_parent = base.join("real-parent");
+    let real_sub = real_parent.join("sub");
+    let real_sib = real_parent.join("sib");
+    std::fs::create_dir_all(&real_sub).expect("create real_sub");
+    std::fs::create_dir_all(&real_sib).expect("create real_sib");
+    let sym_sub = base.join("sym-sub");
+    std::os::unix::fs::symlink(&real_sub, &sym_sub).expect("create sub symlink");
+    assert!(paths_refer_to_same_dir(
+        &sym_sub.join("missing-child"),
+        &real_sub.join("missing-child")
+    ));
+    assert!(paths_refer_to_same_dir(
+        &sym_sub.join("../sib/missing-leaf"),
+        &real_sib.join("missing-leaf")
+    ));
+
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn desk_server_lock_dedicated_refuses_legacy_ts_home_markers() {
+    for marker in [
+        "server.json",
+        "agentflow.db",
+        "codeden.db",
+        "install-token",
+        "remote-access.json",
+    ] {
+        let dir = temp_path("legacy-marker", "dir");
+        std::fs::create_dir_all(&dir).expect("create marker dir");
+        std::fs::write(dir.join(marker), "{}").expect("write TS home marker");
+
+        assert!(
+            matches!(
+                DeskServerLock::acquire_dedicated(&dir),
+                Err(LockError::SharesLegacyTsHome(_))
+            ),
+            "expected SharesLegacyTsHome for marker {marker}"
+        );
+
+        let mut standalone = DeskServerLock::acquire(&dir)
+            .expect("standalone acquire must permit existing TS home markers");
+        standalone.release();
+
+        let mut strangler_cfg = test_config(0, HostMode::Normal);
+        strangler_cfg.legacy_upstream = Some("http://127.0.0.1:1".to_string());
+        strangler_cfg.lock_home = dir.clone();
+        let err = match ServerState::from_config(strangler_cfg, 0, None).await {
+            Ok(_) => panic!("ServerState::from_config must fail on TS data marker {marker}"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("refusing to share lock home with legacy TS data directory"),
+            "unexpected error for marker {marker}: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

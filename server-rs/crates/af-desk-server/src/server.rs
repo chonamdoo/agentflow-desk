@@ -61,7 +61,11 @@ impl ServerState {
         {
             return Err(Box::new(crate::config::ConfigError::ResumeCmdWithLegacyUpstream));
         }
-        let lock = Some(DeskServerLock::acquire(&config.lock_home)?);
+        let lock = Some(if config.legacy_upstream.is_some() {
+            DeskServerLock::acquire_dedicated(&config.lock_home)?
+        } else {
+            DeskServerLock::acquire(&config.lock_home)?
+        });
         let upstream = config
             .legacy_upstream
             .as_deref()

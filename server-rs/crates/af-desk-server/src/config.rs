@@ -16,6 +16,7 @@ pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
 pub const LOCK_HOME_ENV_VAR: &str = "AFDESK_LOCK_HOME";
 pub const AFDESK_HOME_ENV_VAR: &str = "AFDESK_HOME";
 pub const CODEDEN_HOME_ENV_VAR: &str = "CODEDEN_HOME";
+pub const LEGACY_HOME_ENV_VAR: &str = "AFDESK_LEGACY_HOME";
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -68,6 +69,7 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     pub resume_cmd: Option<String>,
     pub lock_home: PathBuf,
+    pub legacy_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -113,7 +115,7 @@ pub enum ConfigError {
     MissingLockHome,
     #[error("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")]
     MissingStranglerLockHome,
-    #[error("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")]
+    #[error("--legacy-upstream cannot share lock home with TS data home")]
     StranglerLockHomeSharesTsHome,
     #[error("--resume-cmd cannot be combined with --legacy-upstream")]
     ResumeCmdWithLegacyUpstream,
@@ -140,6 +142,7 @@ impl Config {
         let mut allowed_origins = Vec::new();
         let mut resume_cmd: Option<String> = None;
         let mut lock_home: Option<PathBuf> = None;
+        let mut legacy_home: Option<PathBuf> = None;
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -167,6 +170,7 @@ impl Config {
                 "--allowed-origin" => allowed_origins.push(next_value(&mut iter, &arg)?),
                 "--resume-cmd" => resume_cmd = Some(next_value(&mut iter, &arg)?),
                 "--lock-home" => lock_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+                "--legacy-home" => legacy_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 other => return Err(ConfigError::UnknownArgument(other.to_string())),
             }
         }
@@ -181,11 +185,22 @@ impl Config {
         let env_lock_home = std::env::var(LOCK_HOME_ENV_VAR).ok();
         let env_afdesk_home = std::env::var(AFDESK_HOME_ENV_VAR).ok();
         let env_codeden_home = std::env::var(CODEDEN_HOME_ENV_VAR).ok();
-        let lock_home = resolve_lock_home_for_mode(
+        let env_legacy_home = std::env::var(LEGACY_HOME_ENV_VAR).ok();
+        let effective_legacy_home = legacy_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                env_legacy_home
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let user_home = resolve_user_home_dir();
+        let lock_home = resolve_lock_home_with_ts_homes(
             lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
+            effective_legacy_home.as_deref(),
+            user_home.as_deref(),
             legacy_upstream.is_some(),
         )?;
 
@@ -206,6 +221,7 @@ impl Config {
             allowed_origins,
             resume_cmd,
             lock_home,
+            legacy_home: effective_legacy_home,
         })
     }
 }
@@ -225,7 +241,16 @@ pub fn resolve_lock_home(
     )
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let raw = std::env::var_os("HOME");
+    #[cfg(not(unix))]
+    let raw = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    raw.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn split_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    use std::ffi::OsString;
     use std::path::Component;
 
     let abs = if path.is_relative() {
@@ -235,68 +260,88 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
-    let mut stack: Vec<Component<'_>> = Vec::new();
+
+    let mut existing = PathBuf::new();
+    let mut suffix: Vec<OsString> = Vec::new();
     for comp in abs.components() {
         match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                if suffix.is_empty() {
+                    existing.push(comp.as_os_str());
+                } else {
+                    suffix.push(comp.as_os_str().to_os_string());
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if matches!(stack.last(), Some(Component::Normal(_))) {
-                    stack.pop();
-                } else if !matches!(
-                    stack.last(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    stack.push(comp);
+                if suffix.is_empty() {
+                    let next = existing.join("..");
+                    if fs::metadata(&next).is_ok() {
+                        existing = next;
+                    } else {
+                        suffix.push(OsString::from(".."));
+                    }
+                } else if suffix.last().is_some_and(|last| last != "..") {
+                    suffix.pop();
+                } else {
+                    suffix.push(OsString::from(".."));
                 }
             }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                stack.push(comp);
+            Component::Normal(part) => {
+                if suffix.is_empty() {
+                    let next = existing.join(part);
+                    if fs::metadata(&next).is_ok() {
+                        existing = next;
+                    } else {
+                        suffix.push(part.to_os_string());
+                    }
+                } else {
+                    suffix.push(part.to_os_string());
+                }
             }
         }
     }
-    if stack.is_empty() {
-        return PathBuf::from(".");
-    }
-    let mut out = PathBuf::new();
-    for comp in stack {
-        out.push(comp.as_os_str());
-    }
-    out
+    (existing, suffix)
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    let lex = normalize_lexical(path);
-    if let Ok(canon) = fs::canonicalize(&lex) {
-        return canon;
+fn canonicalize_split(anc: PathBuf, suffix: Vec<std::ffi::OsString>) -> PathBuf {
+    let mut base = fs::canonicalize(&anc).unwrap_or(anc);
+    for part in suffix {
+        base.push(part);
     }
-    let mut cur: &Path = &lex;
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(name) = cur.file_name() {
-        suffix.push(name.to_os_string());
-        match cur.parent() {
-            Some(parent) => {
-                if let Ok(mut base) = fs::canonicalize(parent) {
-                    for part in suffix.into_iter().rev() {
-                        base.push(part);
-                    }
-                    return base;
-                }
-                cur = parent;
-            }
-            None => break,
-        }
-    }
-    lex
+    base
 }
 
 pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
         return false;
     }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        let (anc_a, suf_a) = split_existing_ancestor(a);
+        let (anc_b, suf_b) = split_existing_ancestor(b);
+        if suf_a != suf_b {
+            return false;
+        }
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(&anc_a), fs::metadata(&anc_b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        canonicalize_split(anc_a, suf_a) == canonicalize_split(anc_b, suf_b)
     }
-    canonicalize_best_effort(a) == canonicalize_best_effort(b)
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        let (anc_a, suf_a) = split_existing_ancestor(a);
+        let (anc_b, suf_b) = split_existing_ancestor(b);
+        canonicalize_split(anc_a, suf_a) == canonicalize_split(anc_b, suf_b)
+    }
 }
 
 pub fn resolve_lock_home_for_mode(
@@ -304,6 +349,27 @@ pub fn resolve_lock_home_for_mode(
     env_lock_home: Option<&str>,
     env_afdesk_home: Option<&str>,
     env_codeden_home: Option<&str>,
+    requires_dedicated: bool,
+) -> Result<PathBuf, ConfigError> {
+    let user_home = resolve_user_home_dir();
+    resolve_lock_home_with_ts_homes(
+        cli_lock_home,
+        env_lock_home,
+        env_afdesk_home,
+        env_codeden_home,
+        None,
+        user_home.as_deref(),
+        requires_dedicated,
+    )
+}
+
+pub fn resolve_lock_home_with_ts_homes(
+    cli_lock_home: Option<PathBuf>,
+    env_lock_home: Option<&str>,
+    env_afdesk_home: Option<&str>,
+    env_codeden_home: Option<&str>,
+    legacy_home: Option<&Path>,
+    user_home: Option<&Path>,
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
     let resolved = if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
@@ -325,6 +391,18 @@ pub fn resolve_lock_home_for_mode(
         for ts_home in [env_afdesk_home, env_codeden_home].into_iter().flatten() {
             if !ts_home.is_empty() && paths_refer_to_same_dir(&resolved, Path::new(ts_home)) {
                 return Err(ConfigError::StranglerLockHomeSharesTsHome);
+            }
+        }
+        if let Some(lh) = legacy_home.filter(|p| !p.as_os_str().is_empty())
+            && paths_refer_to_same_dir(&resolved, lh)
+        {
+            return Err(ConfigError::StranglerLockHomeSharesTsHome);
+        }
+        if let Some(uh) = user_home.filter(|p| !p.as_os_str().is_empty()) {
+            for default_dir in [uh.join(".agentflow-desk"), uh.join(".codeden")] {
+                if paths_refer_to_same_dir(&resolved, &default_dir) {
+                    return Err(ConfigError::StranglerLockHomeSharesTsHome);
+                }
             }
         }
     }

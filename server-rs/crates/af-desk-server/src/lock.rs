@@ -7,6 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 const DESK_SERVER_LOCK_FILENAME: &str = "desk.server.lock";
+const LEGACY_TS_HOME_MARKERS: &[&str] = &[
+    "server.json",
+    "agentflow.db",
+    "codeden.db",
+    "install-token",
+    "remote-access.json",
+];
 static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -15,6 +22,8 @@ pub enum LockError {
     SymlinkRejected(PathBuf),
     #[error("lock home is not a directory: {0}")]
     NotDirectory(PathBuf),
+    #[error("refusing to share lock home with legacy TS data directory: {0}")]
+    SharesLegacyTsHome(PathBuf),
     #[error("failed to acquire exclusive server lock (already held by pid {pid}): {path}")]
     AlreadyHeldByPid { pid: u32, path: PathBuf },
     #[error("failed to acquire exclusive server lock (already held): {0}")]
@@ -38,11 +47,16 @@ pub struct DeskServerLock {
 
 impl DeskServerLock {
     pub fn acquire(home_dir: &Path) -> Result<Self, LockError> {
-        Self::acquire_with_hooks(home_dir, || {}, || {})
+        Self::acquire_with_hooks(home_dir, false, || {}, || {})
+    }
+
+    pub fn acquire_dedicated(home_dir: &Path) -> Result<Self, LockError> {
+        Self::acquire_with_hooks(home_dir, true, || {}, || {})
     }
 
     fn acquire_with_hooks<F1, F2>(
         home_dir: &Path,
+        reject_ts_home_markers: bool,
         before_unlink: F1,
         after_create: F2,
     ) -> Result<Self, LockError>
@@ -71,6 +85,13 @@ impl DeskServerLock {
             source,
         })?;
         let _mutex_guard = acquire_home_mutex(home_dir)?;
+        if reject_ts_home_markers {
+            for marker in LEGACY_TS_HOME_MARKERS {
+                if fs::symlink_metadata(home_dir.join(marker)).is_ok() {
+                    return Err(LockError::SharesLegacyTsHome(home_dir.to_path_buf()));
+                }
+            }
+        }
         let lock_path = home_dir.join(DESK_SERVER_LOCK_FILENAME);
 
         match create_pid_lock_via_link(&lock_path) {
@@ -642,6 +663,7 @@ mod tests {
 
         let res = DeskServerLock::acquire_with_hooks(
             &home.path,
+            false,
             || {
                 fs::remove_file(&reclaim_path).expect("remove reclaim guard");
                 fs::write(&reclaim_path, "999999\n").expect("replace reclaim guard");
@@ -670,6 +692,7 @@ mod tests {
 
         let res = DeskServerLock::acquire_with_hooks(
             &home.path,
+            false,
             || {},
             || {
                 fs::remove_file(&reclaim_path).expect("delete reclaim guard after create");
@@ -690,6 +713,7 @@ mod tests {
 
         let res = DeskServerLock::acquire_with_hooks(
             &home.path,
+            false,
             || {},
             || {
                 fs::remove_file(&reclaim_path).expect("delete reclaim guard after create");
