@@ -7,7 +7,7 @@ REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
 BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
 ICON_SVG="$ROOT_DIR/assets/app-icon-macos.svg"
-APP_DIR="$ROOT_DIR/dist/AgentFlow Desk GPUI.app"
+APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -155,8 +155,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <string>com.agentflow.desk.gpui</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleDisplayName</key>
+  <string>AgentFlow</string>
   <key>CFBundleName</key>
-  <string>AgentFlow Desk GPUI</string>
+  <string>AgentFlow</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

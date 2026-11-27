@@ -1532,8 +1532,8 @@ mod tests {
         fs::write(&explicit, "console.log('explicit');\n").expect("write explicit");
         fs::write(&env_entry, "console.log('env');\n").expect("write env");
 
-        let app_exe = root.join("AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui");
-        let bundle_entry = root.join("AgentFlow Desk GPUI.app/Contents/Resources/desk-server/cli.js");
+        let app_exe = root.join("AgentFlow.app/Contents/MacOS/desk-gpui");
+        let bundle_entry = root.join("AgentFlow.app/Contents/Resources/desk-server/cli.js");
         fs::create_dir_all(app_exe.parent().expect("macos dir")).expect("mkdir macos");
         fs::create_dir_all(bundle_entry.parent().expect("bundle dir")).expect("mkdir bundle");
         fs::write(&app_exe, "").expect("write fake exe");
@@ -1570,7 +1570,7 @@ mod tests {
 
         let _ = fs::remove_file(&bundle_entry);
         let dist_bundle_entry =
-            root.join("AgentFlow Desk GPUI.app/Contents/Resources/desk-server/dist/cli.js");
+            root.join("AgentFlow.app/Contents/Resources/desk-server/dist/cli.js");
         fs::create_dir_all(dist_bundle_entry.parent().expect("dist dir")).expect("mkdir dist");
         fs::write(&dist_bundle_entry, "console.log('dist-bundle');\n").expect("write dist bundle");
         assert_eq!(

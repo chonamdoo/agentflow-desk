@@ -18,7 +18,7 @@ const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GPUI_BIN = resolve(REPO_ROOT, "experiments/desk-gpui/target/release/desk-gpui");
 const DEFAULT_APP_BIN = resolve(
   REPO_ROOT,
-  "experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
+  "experiments/desk-gpui/dist/AgentFlow.app/Contents/MacOS/desk-gpui",
 );
 
 function parseArgs(argv) {

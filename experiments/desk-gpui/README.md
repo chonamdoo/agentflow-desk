@@ -24,11 +24,11 @@ Auto-discovery reads `server.json` + `install-token`, verifies `GET /api/health`
 
 ### Unsigned Local macOS `.app` Bundle
 
-Build a standalone `experiments/desk-gpui/dist/AgentFlow Desk GPUI.app` (bundling `desk-gpui`, `Resources/desk-server/`, runtime `node_modules`, and `Resources/bin/af` when available):
+Build a standalone `experiments/desk-gpui/dist/AgentFlow.app` (bundling `desk-gpui`, `Resources/desk-server/`, runtime `node_modules`, and `Resources/bin/af` when available):
 
 ```bash
 sh experiments/desk-gpui/scripts/bundle-macos-app.sh
-open "experiments/desk-gpui/dist/AgentFlow Desk GPUI.app"
+open "experiments/desk-gpui/dist/AgentFlow.app"
 ```
 
 ### Explicit Flags
