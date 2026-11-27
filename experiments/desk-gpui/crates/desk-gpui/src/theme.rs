@@ -573,7 +573,7 @@ impl ThemePalette {
 }
 
 pub fn top_highlight_hairline(_palette: &ThemePalette, _strong: bool) -> Div {
-    div()
+    div().absolute().size(px(0.0))
 }
 
 pub fn card_surface(palette: &ThemePalette) -> Div {

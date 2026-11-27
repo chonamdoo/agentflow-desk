@@ -732,7 +732,7 @@ impl Render for NewSessionModal {
                                 this.state.cycle_project();
                                 cx.notify();
                             }))
-                            .child(format!("Project: {project_label}")),
+                            .child(format!("프로젝트: {project_label}")),
                     )
                     .child(
                         div()
@@ -749,7 +749,7 @@ impl Render for NewSessionModal {
                                 this.state.cycle_provider();
                                 cx.notify();
                             }))
-                            .child(format!("Provider: {provider_label}")),
+                            .child(format!("프로바이더: {provider_label}")),
                     )
                     .when(has_accounts, |row| {
                         row.child(
@@ -856,9 +856,9 @@ impl Render for NewSessionModal {
                             this.submit(cx);
                         }))
                         .child(if submitting {
-                            "Starting..."
+                            "시작 중…"
                         } else {
-                            "Start Session"
+                            "작업 시작"
                         }),
                 ),
         )

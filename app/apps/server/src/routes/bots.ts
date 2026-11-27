@@ -2995,19 +2995,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         const needsYouRows = (filterBotId
           ? deps.db
               .prepare(
-                `SELECT run_id, bot_id, domain, policy_epoch, last_event_seq, last_event_sha256, updated_at
-                     FROM bot_runs
-                    WHERE state = 'NEEDS_YOU' AND bot_id = ?
-                    ORDER BY updated_at DESC
+                `SELECT r.run_id, r.bot_id, r.domain, r.policy_epoch, r.last_event_seq, r.last_event_sha256, r.updated_at
+                     FROM bot_runs r
+                     INNER JOIN bots b ON b.bot_id = r.bot_id
+                    WHERE r.state = 'NEEDS_YOU'
+                      AND b.state != 'archived'
+                      AND r.policy_epoch = b.policy_epoch
+                      AND r.bot_id = ?
+                    ORDER BY r.updated_at DESC
                     LIMIT 100`,
               )
               .all(filterBotId)
           : deps.db
               .prepare(
-                `SELECT run_id, bot_id, domain, policy_epoch, last_event_seq, last_event_sha256, updated_at
-                     FROM bot_runs
-                    WHERE state = 'NEEDS_YOU'
-                    ORDER BY updated_at DESC
+                `SELECT r.run_id, r.bot_id, r.domain, r.policy_epoch, r.last_event_seq, r.last_event_sha256, r.updated_at
+                     FROM bot_runs r
+                     INNER JOIN bots b ON b.bot_id = r.bot_id
+                    WHERE r.state = 'NEEDS_YOU'
+                      AND b.state != 'archived'
+                      AND r.policy_epoch = b.policy_epoch
+                    ORDER BY r.updated_at DESC
                     LIMIT 100`,
               )
               .all()) as unknown as Array<{
@@ -5459,6 +5466,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           if (!latest) {
             throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
           }
+          if (epochBumped && hasTable(db, "bot_runs")) {
+            db.prepare(
+              "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ? WHERE bot_id = ? AND state = 'NEEDS_YOU' AND policy_epoch < ?",
+            ).run(nowMs, botId, latest.policyEpoch);
+          }
           if (epochBumped && deps.botPlatform) {
             deps.botPlatform.ticketStore.bumpPolicyEpoch(botId, latest.policyEpoch);
           }
@@ -6316,17 +6328,18 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 `Run '${answer.runId}' is in state '${run.state}', not NEEDS_YOU`,
               );
             }
+            const wantsCancel = /\bcancel\b/i.test(answer.selectedOption);
             const botRow = db
               .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
               .get(answer.botId) as
               | { readonly policy_epoch: number; readonly state: string }
               | undefined;
-            if (botRow?.state !== "active") {
+            if (!wantsCancel && botRow?.state !== "active") {
               throw new TicketDispatchRollbackError(409, "bot_not_active", "Bot is not active");
             }
             if (
-              botRow.policy_epoch !== answer.policyEpoch ||
-              run.policyEpoch !== answer.policyEpoch
+              run.policyEpoch !== answer.policyEpoch ||
+              (!wantsCancel && botRow?.policy_epoch !== answer.policyEpoch)
             ) {
               throw new TicketDispatchRollbackError(
                 409,
@@ -6347,7 +6360,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 "Answer payloadSha256 does not match NEEDS_YOU run digest",
               );
             }
-            const wantsCancel = /\bcancel\b/i.test(answer.selectedOption);
             if (wantsCancel) {
               const updated = runtime.transitionRun(run.runId, "CANCELLED", {
                 reasonCode: "owner_answered_cancel",

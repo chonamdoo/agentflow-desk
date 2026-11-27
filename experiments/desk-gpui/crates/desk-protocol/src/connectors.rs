@@ -376,11 +376,8 @@ pub struct SendExecuteRequest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TicketIssueResponse {
-    ticket_id: String,
-    payload_sha256: String,
-    policy_epoch: u64,
+struct TicketIssueEnvelope {
+    ticket: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -541,29 +538,11 @@ impl DeskClient {
         action: &str,
         reason: Option<&str>,
     ) -> Result<Value, DeskError> {
-        let issued: TicketIssueResponse = self
-            .connector_send_json(
-                Method::POST,
-                "api/bots/tickets/issue",
-                Some(&serde_json::json!({
-                    "kind": "approval",
-                    "approvalId": approval_id,
-                    "payloadSha256": payload_sha256,
-                    "policyEpoch": policy_epoch,
-                })),
-            )
+        let issue_body = build_issue_ticket_body(approval_id, action, payload_sha256, policy_epoch);
+        let issued: TicketIssueEnvelope = self
+            .connector_send_json(Method::POST, "api/bots/tickets/issue", Some(&issue_body))
             .await?;
-        let mut dispatch_body = serde_json::json!({
-            "ticketId": issued.ticket_id,
-            "kind": "approval",
-            "action": action,
-            "approvalId": approval_id,
-            "payloadSha256": issued.payload_sha256,
-            "policyEpoch": issued.policy_epoch,
-        });
-        if let Some(msg) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-            dispatch_body["reason"] = serde_json::Value::String(msg.to_string());
-        }
+        let dispatch_body = build_dispatch_ticket_body(issued.ticket, reason);
         self.connector_send_json(
             Method::POST,
             "api/bots/tickets/dispatch",
@@ -581,6 +560,31 @@ impl DeskClient {
         self.connector_send_json(Method::POST, "api/bots/tickets/dispatch", Some(&body))
             .await
     }
+}
+
+pub fn build_issue_ticket_body(
+    approval_id: &str,
+    action: &str,
+    payload_sha256: &str,
+    policy_epoch: u64,
+) -> Value {
+    serde_json::json!({
+        "approvalId": approval_id,
+        "action": action,
+        "payloadSha256": payload_sha256,
+        "policyEpoch": policy_epoch,
+    })
+}
+
+pub fn build_dispatch_ticket_body(ticket: Value, reason: Option<&str>) -> Value {
+    let mut dispatch_body = serde_json::json!({
+        "kind": "ticket",
+        "ticket": ticket,
+    });
+    if let Some(msg) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        dispatch_body["reason"] = serde_json::Value::String(msg.to_string());
+    }
+    dispatch_body
 }
 
 pub fn build_answer_needs_you_body(
@@ -705,5 +709,22 @@ mod tests {
 
         let cancel = build_answer_needs_you_body(&card, "cancel");
         assert_eq!(cancel["selectedOption"], "cancel");
+    }
+
+    #[test]
+    fn issue_and_dispatch_ticket_bodies_match_server_schema() {
+        let sha = "d".repeat(64);
+        let issue = build_issue_ticket_body("apr_123", "deny", &sha, 3);
+        assert!(issue.get("kind").is_none());
+        assert_eq!(issue["approvalId"], "apr_123");
+        assert_eq!(issue["action"], "deny");
+        assert_eq!(issue["payloadSha256"], sha);
+        assert_eq!(issue["policyEpoch"], 3);
+
+        let ticket = json!({ "ticketId": "tkt_1", "approvalId": "apr_123", "action": "deny" });
+        let dispatch = build_dispatch_ticket_body(ticket.clone(), Some("rejected_from_gpui"));
+        assert_eq!(dispatch["kind"], "ticket");
+        assert_eq!(dispatch["ticket"], ticket);
+        assert_eq!(dispatch["reason"], "rejected_from_gpui");
     }
 }

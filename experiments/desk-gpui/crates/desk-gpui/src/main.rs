@@ -2573,16 +2573,30 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(busy, cx);
                 });
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.bot_action_busy = busy;
+                    cx.notify();
+                });
             }
             BackendMsg::BotsError(error) => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_error(error, cx);
+                    pane.set_error(error.clone(), cx);
+                });
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.bot_action_error = error;
+                    cx.notify();
                 });
             }
             BackendMsg::BotsActionResult(result) => {
+                let err_msg = result.err();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(false, cx);
-                    pane.set_error(result.err(), cx);
+                    pane.set_error(err_msg.clone(), cx);
+                });
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.bot_action_busy = false;
+                    pane.bot_action_error = err_msg;
+                    cx.notify();
                 });
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {

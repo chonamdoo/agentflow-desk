@@ -124,6 +124,8 @@ pub struct InboxPane {
     pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
+    pub bot_action_error: Option<String>,
+    pub bot_action_busy: bool,
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
     scroll_handle: UniformListScrollHandle,
@@ -150,6 +152,8 @@ impl InboxPane {
             active_filter: InboxFilter::All,
             selected_item_id: None,
             error_message: None,
+            bot_action_error: None,
+            bot_action_busy: false,
             busy_item_id: None,
             gate_blocked: false,
             scroll_handle: UniformListScrollHandle::new(),
@@ -419,7 +423,7 @@ impl Render for InboxPane {
             .size_full()
             .bg(rgb(palette.bg));
 
-        if let Some(err) = &self.error_message {
+        if let Some(err) = self.error_message.as_ref().or(self.bot_action_error.as_ref()) {
             root = root.child(
                 div()
                     .flex_shrink_0()
@@ -1173,8 +1177,9 @@ fn render_bot_approval_inbox_card(
     pane: &InboxPane,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
-    let gate_blocked = pane.gate_blocked;
-    let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
+    let gate_blocked = pane.gate_blocked || pane.bot_action_busy;
+    let controls_disabled = pane.gate_blocked || pane.bot_action_busy;
+    let (action_bg, action_fg) = primary_action_style(palette, !controls_disabled);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let bot_label = if card.bot_name.trim().is_empty() {
         "봇".to_string()
@@ -1284,7 +1289,7 @@ fn render_bot_approval_inbox_card(
                                 (on_decide_approve)(approve_card.clone(), true);
                             }
                         })
-                        .child("승인"),
+                        .child(if pane.bot_action_busy { "처리 중…" } else { "승인" }),
                 )
                 .child(
                     div()
