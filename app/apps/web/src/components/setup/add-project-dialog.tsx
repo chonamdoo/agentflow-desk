@@ -78,6 +78,13 @@ export function ProjectSourcePicker({
       toast.success(t("addProject.addedToast", { name }));
       toast.info(`Kit: ${kit.action}`);
       setPendingProjectId(project.id);
+      try {
+        void client.orchestration.ensure("pm", project.id).catch((error: unknown) => {
+          console.warn("Failed to ensure PM for added project", project.id, error);
+        });
+      } catch (error) {
+        console.warn("Failed to ensure PM for added project", project.id, error);
+      }
     },
     onError: (e) => toast.error(t("addProject.addError"), { description: e.message }),
   });

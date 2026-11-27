@@ -143,6 +143,7 @@ export interface ApiContext {
   projectionStatus?: () => "pending" | "unavailable" | "ready";
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
   prepareProjectGit?: PrepareProjectGit;
+  refreshProjection?: () => Promise<void>;
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   getDoctorScope?: ReturnType<typeof createContainmentReader>["diagnostics"];
   afInvoker?: AfInvokerLike;
@@ -178,7 +179,7 @@ export interface ApiContext {
   connectorRuntimeGate?: ConnectorRuntimeGate;
   connectorOAuthManager?: ConnectorOAuthFlowManager;
   serverPort?: () => number;
-  onAfterOp?: (op: string) => void;
+  onAfterOp?: (op: string) => void | Promise<void>;
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -340,7 +341,7 @@ export function createApi(ctx: ApiContext) {
       ) {
         s.prObserver?.invalidatePr(opCtx.input.project, opCtx.input.run);
       }
-      ctx.onAfterOp?.(op);
+      return ctx.onAfterOp?.(op);
     },
     log: ctx.log,
   };
@@ -520,7 +521,14 @@ export function createApi(ctx: ApiContext) {
           computeOptions: { state: ctx.inboxState },
         }),
       )
-      .route("/orchestration", orchestrationRoutes(s))
+      .route(
+        "/orchestration",
+        orchestrationRoutes(s, {
+          projectionDb: getProjectionDb,
+          prepareProjectGit: ctx.prepareProjectGit,
+          refreshProjection: ctx.refreshProjection,
+        }),
+      )
       .route("/conflicts", conflictRoutes(s))
       .route("/automations", automationRoutes(s))
       .route("/projects", projectAutomationRoutes(s))

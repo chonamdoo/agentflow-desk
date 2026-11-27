@@ -42,7 +42,7 @@ export interface AfRouteDeps {
       readonly code: number | null;
       readonly timedOut: boolean;
     },
-  ) => void;
+  ) => void | Promise<void>;
   diagnostics?: AfDiagnosticsTracker;
   resolvePreStartProvider?: (requested: string, cwd: string) => Promise<string>;
   log?: AfLogger;
@@ -378,7 +378,7 @@ export function afRoutes(deps: AfRouteDeps) {
         return c.json(executed.body, executed.status);
       }
       const body = entry.mapResult?.(executed.body, call) ?? executed.body;
-      deps.onAfterOp?.(op, {
+      await deps.onAfterOp?.(op, {
         input: inputRecord,
         code: executed.body.code,
         timedOut: executed.body.timedOut,

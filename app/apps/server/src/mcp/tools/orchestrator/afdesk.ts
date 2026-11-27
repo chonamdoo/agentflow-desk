@@ -6,6 +6,7 @@ import type { AfBoardAllSnapshot, AfBoardProjectEntry } from "../../../af/projec
 import { invokeAf } from "../../../af/routes-table";
 import { isAfdeskOrchestratorEnabled } from "../../../afdesk-flags";
 import type { AppServices } from "../../../services/container";
+import { afProjectView } from "../../../services/projects/af-projects";
 import {
   defineTool,
   type ServerToolContext,
@@ -115,6 +116,9 @@ function resolveTargetProject(services: AppServices, projectId: string): Project
   try {
     return projectFor(services, projectId);
   } catch (error) {
+    if (error instanceof ToolError && error.message.endsWith(" is archived")) {
+      throw error;
+    }
     if (services.projectionDb.isInitialized()) {
       const afEntry = services.projectionDb.getProjects().find((entry) => entry.id === projectId);
       if (afEntry) {
@@ -127,6 +131,13 @@ function resolveTargetProject(services: AppServices, projectId: string): Project
         if (mappedId) {
           return projectFor(services, mappedId);
         }
+        const projected = afProjectView(
+          services.projects.list({ includeArchived: true }),
+          services.projectionDb,
+          services.db,
+          services.store,
+        ).get(afEntry.id);
+        if (projected) return projected;
       }
     }
     throw error;

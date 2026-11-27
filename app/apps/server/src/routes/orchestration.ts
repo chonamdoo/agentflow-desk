@@ -11,18 +11,67 @@ import {
   type StartFreshRoleResponse,
 } from "@codeden/contracts";
 import { Hono } from "hono";
+import type { ProjectionDb } from "../af/projection-db";
 import type { AppServices } from "../services/container";
+import { notFound, ServiceError } from "../services/errors";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { jsonBody, queryOf } from "./validate";
+
+export interface OrchestrationRouteDeps {
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  prepareProjectGit?: PrepareProjectGit;
+  refreshProjection?: () => Promise<void>;
+}
 
 /**
  * `/api/orchestration`: the orchestrator and PM chats (§8.1) and their "Start fresh", notices,
  * digests. Messages go through the same path as wakes, so every one carries a fresh status digest.
  */
-export function orchestrationRoutes(s: AppServices) {
+export function orchestrationRoutes(s: AppServices, deps?: OrchestrationRouteDeps) {
   const o = s.orchestration;
-  const pmSession = (projectId: string): RoleSessionResponse => {
-    s.projects.get(projectId);
-    return { session: o.roles.find("pm", projectId) ?? null };
+  const getProjectionDb = () =>
+    deps && "projectionDb" in deps
+      ? typeof deps.projectionDb === "function"
+        ? deps.projectionDb()
+        : deps.projectionDb
+      : s.projectionDb;
+  const view = () =>
+    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db, s.store);
+  const findProject = (projectId: string) => {
+    const v = view();
+    const af = v.projected(projectId);
+    if (af) {
+      const stored = v.storageProject(projectId) ?? v.storageProject(af.id);
+      return { af, stored };
+    }
+    try {
+      return { af: undefined, stored: s.projects.get(projectId) };
+    } catch (err) {
+      if (!(err instanceof ServiceError && err.status === 404)) throw err;
+      return { af: undefined, stored: undefined };
+    }
+  };
+  const resolveProject = async (projectId: string) => {
+    let found = findProject(projectId);
+    if (!found.af && !found.stored && deps?.refreshProjection) {
+      await deps.refreshProjection();
+      found = findProject(projectId);
+    }
+    if (!found.af && !found.stored) {
+      throw notFound(`No project ${projectId}`, "project_not_found");
+    }
+    return found;
+  };
+  const materializeProjectId = async (projectId: string): Promise<string> => {
+    const { af, stored } = await resolveProject(projectId);
+    if (stored) return stored.id;
+    if (!af) throw notFound(`No project ${projectId}`, "project_not_found");
+    const git = await deps?.prepareProjectGit?.(af);
+    const { project, materialize } = view().projectForStorage(af.id, git);
+    if (materialize) {
+      s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);
+    }
+    return project.id;
   };
   // "Start fresh" (§8.1): the person's action only; no MCP tool reaches it.
   const startFresh = async (
@@ -68,23 +117,30 @@ export function orchestrationRoutes(s: AppServices) {
     .post("/orchestrator/start-fresh", jsonBody(StartFreshRoleRequest), async (c) =>
       c.json(await startFresh("orchestrator", null, c.req.valid("json").sessionId)),
     )
-    .get("/projects/:projectId/pm", (c) => c.json(pmSession(c.req.param("projectId"))))
-    .post("/projects/:projectId/pm", async (c) => {
+    .get("/projects/:projectId/pm", async (c) => {
       const projectId = c.req.param("projectId");
-      s.projects.get(projectId);
-      return c.json<RoleSessionResponse>({ session: await o.roles.ensure("pm", projectId) });
+      const { af, stored } = await resolveProject(projectId);
+      const resolvedId = stored?.id ?? af?.id ?? projectId;
+      const session = o.roles.find("pm", resolvedId);
+      return c.json<RoleSessionResponse>({
+        session: session ? view().publicSession(session) : null,
+      });
+    })
+    .post("/projects/:projectId/pm", async (c) => {
+      const resolvedId = await materializeProjectId(c.req.param("projectId"));
+      const session = await o.roles.ensure("pm", resolvedId);
+      return c.json<RoleSessionResponse>({ session: view().publicSession(session) });
     })
     .post("/projects/:projectId/pm/messages", jsonBody(RoleMessageRequest), async (c) => {
-      const projectId = c.req.param("projectId");
-      s.projects.get(projectId);
+      const resolvedId = await materializeProjectId(c.req.param("projectId"));
       const { input, whenBusy } = c.req.valid("json");
-      const body: RoleMessageResponse = await o.sendToRole("pm", projectId, input, whenBusy);
+      const body: RoleMessageResponse = await o.sendToRole("pm", resolvedId, input, whenBusy);
       return c.json(body);
     })
     .post("/projects/:projectId/pm/start-fresh", jsonBody(StartFreshRoleRequest), async (c) => {
-      const projectId = c.req.param("projectId");
-      s.projects.get(projectId);
-      return c.json(await startFresh("pm", projectId, c.req.valid("json").sessionId));
+      const resolvedId = await materializeProjectId(c.req.param("projectId"));
+      const result = await startFresh("pm", resolvedId, c.req.valid("json").sessionId);
+      return c.json({ ...result, session: view().publicSession(result.session) });
     })
     .get("/projects/:projectId/status", (c) => c.json(o.projectStatus(c.req.param("projectId"))))
     .get("/overview", (c) => c.json(o.overview()))
