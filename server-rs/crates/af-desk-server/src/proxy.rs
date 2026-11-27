@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE};
+use http::header::{CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::Response;
@@ -62,7 +62,6 @@ pub struct ProxyForwardOpts<'a> {
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub strip_token: bool,
-    pub inject_bearer_token: Option<&'a str>,
     pub dedup_set_cookie: bool,
 }
 
@@ -70,7 +69,6 @@ pub struct WsUpgradeOpts<'a> {
     pub rust_port: u16,
     pub csp_host: Option<&'a str>,
     pub strip_token: bool,
-    pub inject_bearer_token: Option<&'a str>,
     pub rust_set_cookie: Option<&'a str>,
 }
 
@@ -194,7 +192,6 @@ pub async fn forward_request(
     };
 
     let dynamic_hop_headers = parse_connection_headers(&parts.headers);
-    let override_auth = opts.inject_bearer_token.is_some();
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
     let mut has_host = false;
     let mut outbound_host: Option<String> = None;
@@ -212,7 +209,6 @@ pub async fn forward_request(
             continue;
         }
         if lower == "content-length"
-            || (override_auth && lower == "authorization")
             || (lower != "upgrade"
                 && (HOP_BY_HOP_HEADERS.contains(&lower.as_str())
                     || dynamic_hop_headers.contains(&lower)))
@@ -234,9 +230,6 @@ pub async fn forward_request(
             continue;
         }
         outbound = outbound.header(name, value);
-    }
-    if let Some(token) = opts.inject_bearer_token {
-        outbound = outbound.header(AUTHORIZATION, format!("Bearer {token}"));
     }
     if !has_host {
         outbound = outbound.header(HOST, &upstream.authority);
@@ -396,7 +389,6 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
         };
 
     let rewritten_ws_host = rewrite_host_for_upstream(ws_host, opts.rust_port, upstream.port);
-    let override_auth = opts.inject_bearer_token.is_some();
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
@@ -408,7 +400,6 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
         if lower == "host"
             || lower == "content-length"
             || lower == "transfer-encoding"
-            || (override_auth && lower == "authorization")
         {
             continue;
         }
@@ -426,9 +417,6 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
         req_head.push_str(": ");
         req_head.push_str(&mapped);
         req_head.push_str("\r\n");
-    }
-    if let Some(token) = opts.inject_bearer_token {
-        req_head.push_str(&format!("authorization: Bearer {token}\r\n"));
     }
     if !body_bytes.is_empty() {
         req_head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));

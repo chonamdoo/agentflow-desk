@@ -303,7 +303,7 @@ pub fn authorize_request(
         }
         return AuthDecision::Allow {
             set_cookie: Some(cookie_header),
-            strip_query_token: true,
+            strip_query_token: false,
             resolved_path,
             decoded_path,
         };

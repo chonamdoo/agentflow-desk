@@ -413,11 +413,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     .await;
             }
             if let Some(upstream) = &state.upstream {
-                let inject = if !auth_parts.proxy_only && auth_parts.strip_query_token {
-                    Some(state.config.token.as_str())
-                } else {
-                    None
-                };
                 forward_websocket_upgrade(
                     upstream,
                     &head.parts,
@@ -428,7 +423,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         rust_port: state.auth.port,
                         csp_host,
                         strip_token: auth_parts.strip_query_token,
-                        inject_bearer_token: inject,
                         rust_set_cookie: auth_parts.set_cookie.as_deref(),
                     },
                 )
@@ -589,11 +583,6 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
 
     match &state.upstream {
         Some(upstream) => {
-            let inject = if !proxy_only && strip_query_token {
-                Some(state.config.token.as_str())
-            } else {
-                None
-            };
             let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, Full::new(body_bytes));
             let outcome = forward_request(
@@ -604,7 +593,6 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                     csp_host,
                     skip_csp,
                     strip_token: strip_query_token,
-                    inject_bearer_token: inject,
                     dedup_set_cookie,
                 },
             )

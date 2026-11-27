@@ -1835,10 +1835,12 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert_eq!(rec[1].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert_eq!(
         rec[2].uri,
-        "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4"
+        format!(
+            "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4&token={TEST_TOKEN}"
+        )
     );
     assert_eq!(rec[2].host.as_deref(), Some(expected_upstream_host.as_str()));
-    assert_eq!(rec[2].auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+    assert_eq!(rec[2].auth.as_deref(), Some("Bearer wrong-stale-token"));
     assert_eq!(
         rec[2].origin.as_deref(),
         Some(format!("http://127.0.0.1:{upstream_port}").as_str())
@@ -1855,9 +1857,12 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .find(|r| r.uri == "/ws?ticket=ws-ticket-1")
         .expect("ws ticket capture");
     assert_eq!(ticket_capture.host.as_deref(), Some(expected_upstream_host.as_str()));
-    let ws_capture = rec.iter().find(|r| r.uri == "/ws").expect("ws capture");
+    let ws_capture = rec
+        .iter()
+        .find(|r| r.uri == format!("/ws?token={TEST_TOKEN}"))
+        .expect("ws capture");
     assert_eq!(ws_capture.host.as_deref(), Some(expected_upstream_host.as_str()));
-    assert_eq!(ws_capture.auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+    assert!(ws_capture.auth.is_none());
     assert_eq!(ws_capture.body, "ws-init");
     drop(rec);
 
@@ -1971,7 +1976,6 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                 rust_port: dead_srv_port,
                 csp_host: None,
                 strip_token: false,
-                inject_bearer_token: None,
                 rust_set_cookie: Some("codeden_token_x=abc; Path=/"),
             },
         )
@@ -3326,4 +3330,126 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
     assert!(na_body.contains("AgentFlow is locked"));
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn query_token_only_does_not_inject_bearer_on_mobile_pair() {
+    #[derive(Clone, Debug)]
+    struct PairReq {
+        uri: String,
+        auth: Option<String>,
+        cookie: Option<String>,
+    }
+
+    let seen = Arc::new(Mutex::new(None::<PairReq>));
+    let seen_srv = Arc::clone(&seen);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mobile-pair upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut up_rx => {}
+            accepted = upstream_listener.accept() => {
+                if let Ok((mut stream, _)) = accepted {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else { return; };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head_text = String::from_utf8_lossy(&buf);
+                    let uri = head_text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let find_hdr = |target: &str| -> Option<String> {
+                        head_text.lines().find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case(target)
+                                .then(|| val.trim().to_string())
+                        })
+                    };
+                    *seen_srv.lock().await = Some(PairReq {
+                        uri,
+                        auth: find_hdr("authorization"),
+                        cookie: find_hdr("cookie"),
+                    });
+                    let body = "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Local owner authentication is required.\"}}";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: other_cookie=keep; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        }
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let port = server.port();
+
+    let resp = send_http(
+        port,
+        Method::POST,
+        &format!("/api/network/mobile-pair?token={TEST_TOKEN}"),
+        &[(CONTENT_TYPE.as_str(), "application/json")],
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(resp.status, 401);
+    let parsed: Value = serde_json::from_slice(&resp.body).expect("parse 401 json");
+    assert_eq!(
+        parsed,
+        json!({
+            "error": {
+                "code": "unauthorized",
+                "message": "Local owner authentication is required."
+            }
+        })
+    );
+    let set_cookies: Vec<&str> = resp
+        .headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(set_cookies.len(), 2);
+    assert!(set_cookies.contains(&"other_cookie=keep; Path=/"));
+    assert_eq!(
+        set_cookies
+            .iter()
+            .filter(|c| c.starts_with(&format!("codeden_token_{port}=")))
+            .count(),
+        1
+    );
+    assert!(
+        !set_cookies
+            .iter()
+            .any(|c| c.contains(&format!("codeden_token_{upstream_port}=")))
+    );
+
+    let captured = seen.lock().await.clone().expect("captured mobile-pair request");
+    assert_eq!(captured.uri, format!("/api/network/mobile-pair?token={TEST_TOKEN}"));
+    assert!(captured.auth.is_none());
+    assert!(captured.cookie.is_none());
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
 }
