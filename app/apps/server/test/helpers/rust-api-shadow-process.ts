@@ -17,15 +17,14 @@ export const REPO_ROOT = resolve(TEST_DIR, "../../../..");
 const SERVER_PKG_DIR = join(REPO_ROOT, "app/apps/server");
 const SERVER_ENTRY_URL = pathToFileURL(join(SERVER_PKG_DIR, "src/server.ts")).href;
 const CARGO_MANIFEST = join(REPO_ROOT, "server-rs/Cargo.toml");
-const TARGET_DEBUG = join(REPO_ROOT, "server-rs/target/debug");
-const DESK_SERVER_BIN = join(
-  TARGET_DEBUG,
-  process.platform === "win32" ? "af-desk-server.exe" : "af-desk-server",
+const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR?.trim();
+const TARGET_DEBUG = join(
+  CARGO_TARGET_DIR ? resolve(REPO_ROOT, CARGO_TARGET_DIR) : join(REPO_ROOT, "server-rs/target"),
+  "debug",
 );
-export const VERIFIER_BIN = join(
-  TARGET_DEBUG,
-  process.platform === "win32" ? "af-shadow-verifier.exe" : "af-shadow-verifier",
-);
+const EXE = process.platform === "win32" ? ".exe" : "";
+const DESK_SERVER_BIN = join(TARGET_DEBUG, `af-desk-server${EXE}`);
+export const VERIFIER_BIN = join(TARGET_DEBUG, `af-shadow-verifier${EXE}`);
 
 const STARTUP_TIMEOUT_MS = 10_000;
 const STOP_TIMEOUT_MS = 3_000;
