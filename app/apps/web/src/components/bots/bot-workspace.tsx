@@ -19,6 +19,7 @@ import {
   useState,
 } from "react";
 import { Markdown } from "@/components/thread/markdown";
+import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
 import { DsContextMenu } from "@/components/ui/context-menu";
 import {
   ANTI_LOOP_CONDITIONS,
@@ -239,7 +240,10 @@ export interface BotWorkspaceProps {
   readonly streamingChatMessage?: {
     readonly messageId: string;
     readonly content: string;
+    readonly startedAt?: number;
   } | null;
+  readonly roomWorkingItems?: readonly WorkingRoomItem[];
+  readonly onStopRoom?: (roomId: string) => void;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly onSubmitGenUiForm?: (
     botId: string,
@@ -524,6 +528,8 @@ export function BotWorkspace({
   botRuns = [],
   botMessages = [],
   streamingChatMessage = null,
+  roomWorkingItems,
+  onStopRoom,
   genUiBlocks = [],
   onSubmitGenUiForm,
   runBusy = false,
@@ -572,7 +578,27 @@ export function BotWorkspace({
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
     [],
   );
+  const [runBusyStartedAt, setRunBusyStartedAt] = useState<number | null>(null);
+  const [streamFallbackStartedAt, setStreamFallbackStartedAt] = useState<number | null>(null);
+  const [roomStartedAt] = useState<number>(() => Date.now());
   const snapshotHostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
+
+  useEffect(() => {
+    if (runBusy) {
+      setRunBusyStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setRunBusyStartedAt(null);
+    }
+  }, [runBusy]);
+
+  const streamingMessageId = streamingChatMessage?.messageId ?? null;
+  useEffect(() => {
+    if (streamingMessageId) {
+      setStreamFallbackStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setStreamFallbackStartedAt(null);
+    }
+  }, [streamingMessageId]);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
@@ -1826,7 +1852,8 @@ export function BotWorkspace({
             >
               {chronologicalMessages.length === 0 &&
               chronologicalRuns.length === 0 &&
-              !streamingChatMessage ? (
+              !streamingChatMessage &&
+              !runBusy ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
                 >
@@ -2013,29 +2040,43 @@ export function BotWorkspace({
                     <li
                       key={`streaming-${streamingChatMessage.messageId}`}
                       data-testid="bot-chat-streaming"
-                      className="flex items-start gap-2.5 text-xs"
+                      className="flex flex-col"
                     >
-                      <BotCharacter
-                        seed={`${activeBot.botId}:${activeBot.name}`}
-                        state="WORKING"
-                        size={24}
-                        ground="var(--s1, var(--card))"
-                        showPip={false}
-                        className="mt-0.5 shrink-0"
+                      <WorkingCard
+                        bot={{ id: activeBot.botId, name: activeBot.name }}
+                        stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                        startedAt={
+                          streamingChatMessage.startedAt ??
+                          streamFallbackStartedAt ??
+                          runBusyStartedAt ??
+                          Date.now()
+                        }
+                        streamingText={streamingChatMessage.content}
+                        onStop={
+                          onToggleBotState
+                            ? () => onToggleBotState(activeBot.botId, "paused")
+                            : undefined
+                        }
+                        testId="bot-chat-streaming-card"
                       />
-                      <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold text-muted-foreground">
-                            {activeBot.name}
-                          </span>
-                          <ToneBadge tone="running" glyph="working">
-                            응답 중
-                          </ToneBadge>
-                        </div>
-                        <div className="text-[13px] leading-relaxed text-foreground">
-                          <Markdown>{streamingChatMessage.content}</Markdown>
-                        </div>
-                      </div>
+                    </li>
+                  ) : runBusy ? (
+                    <li
+                      key={`working-${activeBot.botId}`}
+                      data-testid="bot-chat-working"
+                      className="flex flex-col"
+                    >
+                      <WorkingCard
+                        bot={{ id: activeBot.botId, name: activeBot.name }}
+                        stage="thinking"
+                        startedAt={runBusyStartedAt ?? Date.now()}
+                        onStop={
+                          onToggleBotState
+                            ? () => onToggleBotState(activeBot.botId, "paused")
+                            : undefined
+                        }
+                        testId="bot-chat-working-card"
+                      />
                     </li>
                   ) : null}
                 </ul>
@@ -2388,6 +2429,66 @@ export function BotWorkspace({
                 );
               })}
             </div>
+
+            {(() => {
+              const items: readonly WorkingRoomItem[] =
+                roomWorkingItems && roomWorkingItems.length > 0
+                  ? roomWorkingItems
+                  : activeRoom.activeChainStatus === "running" && bots.length > 0
+                    ? (() => {
+                        const participants = bots.slice(0, Math.max(1, activeRoom.memberCount));
+                        const hasActive = participants.some(
+                          (b) =>
+                            b.status === "thinking" ||
+                            b.status === "browsing" ||
+                            b.status === "delegating",
+                        );
+                        return participants.map((participant, idx) => {
+                          const isBotActive =
+                            participant.status === "thinking" ||
+                            participant.status === "browsing" ||
+                            participant.status === "delegating" ||
+                            (!hasActive && idx === 0);
+                          return {
+                            id: participant.botId,
+                            bot: { id: participant.botId, name: participant.name },
+                            stage: participant.status === "browsing" ? "reading" : "thinking",
+                            status:
+                              participant.status === "paused"
+                                ? "stopped"
+                                : isBotActive
+                                  ? "running"
+                                  : "waiting",
+                            startedAt: roomStartedAt,
+                            onStop: onToggleBotState
+                              ? () => onToggleBotState(participant.botId, "paused")
+                              : undefined,
+                          } satisfies WorkingRoomItem;
+                        });
+                      })()
+                    : [];
+              if (items.length === 0) return null;
+              return (
+                <WorkingRoom
+                  roomName={activeRoom.name}
+                  items={items}
+                  onStopAll={
+                    onStopRoom
+                      ? () => onStopRoom(activeRoom.roomId)
+                      : onToggleBotState
+                        ? () => {
+                            for (const item of items) {
+                              if (item.status === "running" || item.status === "late") {
+                                onToggleBotState(item.id, "paused");
+                              }
+                            }
+                          }
+                        : undefined
+                  }
+                  testId="room-working-panel"
+                />
+              );
+            })()}
 
             {activeRoom.activeChainStatus === "halted_loop" ? (
               <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">

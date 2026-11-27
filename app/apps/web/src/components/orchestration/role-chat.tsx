@@ -1,7 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowUp, Lock } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
 import {
@@ -12,6 +12,7 @@ import {
 } from "@/components/composer/composer-box";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ThreadView } from "@/components/thread/thread-view";
+import { WorkingCard } from "@/components/thread/working-card";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
@@ -68,9 +69,14 @@ export function StartComposer({
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText, clear } = useComposerStore.getState();
   // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
+  const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
     mutationFn: (input: UserInputInit) => client.orchestration.send(role, projectId, input),
-    onMutate: () => clear(key),
+    onMutate: () => {
+      setStartedAt(Date.now());
+      clear(key);
+    },
+    onSettled: () => setStartedAt(null),
     onError: (e, input) => {
       setText(key, input.text);
       toast.error(t("role.sendError"), { description: e.message });
@@ -82,47 +88,66 @@ export function StartComposer({
     send.mutate({ text: draft.text.trim(), attachments: toInputAttachments(draft.attachments) });
   };
   return (
-    <ComposerBox
-      draftKey={key}
-      placeholder={composerPlaceholders[role]}
-      onKeyDown={(e) => {
-        if (!isSendKey(e)) return;
-        e.preventDefault();
-        submit();
-      }}
-      options={
-        <span className="px-2 text-2xs text-muted-foreground">
-          {t("role.firstMessageStarts", {
-            role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
-          })}
-        </span>
-      }
-      footer={
-        <div
-          className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-          data-testid="execution-location-bar"
-        >
-          <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
-            <Lock className="size-2.5" />
-            {role === "orchestrator"
-              ? t("role.readonlyNoWorktree")
-              : t("role.readonlyProject", {
-                  project: project?.name ?? t("role.projectFallback"),
-                })}
-          </span>
+    <>
+      {send.isPending ? (
+        <div className="mx-auto w-full max-w-[46rem] px-6 pb-3">
+          <WorkingCard
+            stage="thinking"
+            startedAt={startedAt ?? Date.now()}
+            steps={[
+              {
+                id: `role-start-${role}`,
+                label: "대화 시작하는 중",
+                status: "running",
+                icon: "think",
+              },
+            ]}
+            testId="role-chat-starting"
+          />
         </div>
-      }
-    >
-      <Button
-        size="icon-sm"
-        className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
-        onClick={submit}
-        disabled={!canSend || send.isPending}
-        aria-label={t("role.send")}
+      ) : null}
+      <ComposerBox
+        draftKey={key}
+        placeholder={composerPlaceholders[role]}
+        onKeyDown={(e) => {
+          if (!isSendKey(e)) return;
+          e.preventDefault();
+          submit();
+        }}
+        options={
+          <span className="px-2 text-2xs text-muted-foreground">
+            {t("role.firstMessageStarts", {
+              role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
+            })}
+          </span>
+        }
+        footer={
+          <div
+            className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+            data-testid="execution-location-bar"
+          >
+            <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
+              <Lock className="size-2.5" />
+              {role === "orchestrator"
+                ? t("role.readonlyNoWorktree")
+                : t("role.readonlyProject", {
+                    project: project?.name ?? t("role.projectFallback"),
+                  })}
+            </span>
+          </div>
+        }
       >
-        <ArrowUp />
-      </Button>
-    </ComposerBox>
+        <Button
+          size="icon-sm"
+          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
+          onClick={submit}
+          disabled={!canSend || send.isPending}
+          aria-label={t("role.send")}
+        >
+          <ArrowUp />
+        </Button>
+      </ComposerBox>
+    </>
   );
 }
 

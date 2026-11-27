@@ -75,7 +75,10 @@ export function Transcript({
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => {
       const type = rows[i]?.type;
-      return type === "work" || type === "hook" ? 30 : type === "turn-end" ? 24 : 120;
+      if (type === "work" || type === "hook") return 30;
+      if (type === "turn-end") return 24;
+      if (type === "working") return 110;
+      return 120;
     },
     getItemKey: (i) => rows[i]?.key ?? i,
     // Earlier turns go in above the rows on screen: keep those rows where they are (by key).
@@ -221,6 +224,8 @@ export function Transcript({
                       sessionId={sessionId}
                       focusItemId={focused ? focusItemId : undefined}
                       showTimestamps={showTimestamps}
+                      transcript={transcript}
+                      threadId={threadId}
                     />
                   </div>
                 </div>

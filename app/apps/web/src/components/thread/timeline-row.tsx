@@ -1,8 +1,11 @@
+import { useMutation } from "@tanstack/react-query";
 import { CircleSlash, OctagonX } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import { useTurnCostText } from "@/components/usage/session-cost";
+import { useClient } from "@/lib/api";
 import { duration, plural } from "@/lib/format";
 import { checkRunOf } from "@/lib/transcript/checks";
+import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
 import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
@@ -15,27 +18,38 @@ import { ForkFromHere } from "./fork-from-here";
 import { AssistantMessage, UserMessage } from "./messages";
 import { HookRow } from "./work/hook-row";
 import { WorkGroup } from "./work/work-group";
+import { deriveWorkingTurn, WorkingCard } from "./working-card";
 
-function Working({ startedAt }: { startedAt: string }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
+function Working({
+  turn,
+  sessionId,
+  transcript,
+  threadId,
+}: {
+  turn: TurnState;
+  sessionId: string;
+  transcript?: TranscriptState;
+  threadId?: string;
+}) {
+  const client = useClient();
+  const stopTurn = useMutation({
+    mutationFn: () => client.interrupt(sessionId),
+  });
+  const derived = useMemo(
+    () => deriveWorkingTurn(transcript, threadId, turn),
+    [transcript, threadId, turn],
+  );
   return (
-    <div className="flex items-center gap-2 px-1.5 text-2xs text-muted-foreground">
-      <span className="flex gap-0.5">
-        {[0, 1, 2].map((i) => (
-          <span
-            key={i}
-            className="size-1 animate-pulse rounded-full bg-status-running"
-            style={{ animationDelay: `${i * 160}ms` }}
-          />
-        ))}
-      </span>
-      <span className="text-shine">Working</span>
-      <span className="tabular-nums">{duration(Math.max(0, now - Date.parse(startedAt)))}</span>
-    </div>
+    <WorkingCard
+      stage={derived.stage}
+      startedAt={turn.startedAt}
+      lastActivityAt={derived.lastActivityAt}
+      steps={derived.steps}
+      details={derived.details}
+      stopDisabled={stopTurn.isPending}
+      onStop={() => stopTurn.mutate()}
+      testId={`working-turn-${turn.id}`}
+    />
   );
 }
 
@@ -81,11 +95,15 @@ export function TimelineRowView({
   sessionId,
   focusItemId,
   showTimestamps = false,
+  transcript,
+  threadId,
 }: {
   row: Row;
   sessionId: string;
   focusItemId?: string;
   showTimestamps?: boolean;
+  transcript?: TranscriptState;
+  threadId?: string;
 }) {
   switch (row.type) {
     case "user":
@@ -110,7 +128,14 @@ export function TimelineRowView({
     case "hook":
       return <HookRow run={row.item} warn />;
     case "working":
-      return <Working startedAt={row.turn.startedAt} />;
+      return (
+        <Working
+          turn={row.turn}
+          sessionId={sessionId}
+          transcript={transcript}
+          threadId={threadId}
+        />
+      );
     case "turn-end":
       return <TurnFooter row={row} sessionId={sessionId} />;
     case "card": {

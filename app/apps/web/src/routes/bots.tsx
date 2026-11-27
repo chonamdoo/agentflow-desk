@@ -195,6 +195,7 @@ export function BotsPage({
         readonly content: string;
         readonly seq: number;
         readonly baselineAssistantSeq: number;
+        readonly startedAt: number;
       } | null
     >
   >({});
@@ -547,6 +548,7 @@ export function BotsPage({
                   content: `${current.content}${delta}`,
                   seq,
                   baselineAssistantSeq: current.baselineAssistantSeq,
+                  startedAt: current.startedAt,
                 },
               };
             }
@@ -558,6 +560,7 @@ export function BotsPage({
                 content: delta,
                 seq,
                 baselineAssistantSeq,
+                startedAt: Date.now(),
               },
             };
           });
