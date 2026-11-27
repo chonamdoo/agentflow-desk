@@ -413,6 +413,8 @@ impl McpMarketplacePane {
         };
 
         let mut row = div()
+            .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -423,6 +425,8 @@ impl McpMarketplacePane {
             .border_color(rgba(palette.line))
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -582,8 +586,6 @@ impl McpMarketplacePane {
 
         div()
             .relative()
-            .flex_1()
-            .min_w(px(280.0))
             .p(px(14.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -596,6 +598,8 @@ impl McpMarketplacePane {
             .gap(px(10.0))
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -684,6 +688,8 @@ impl McpMarketplacePane {
             )
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1251,7 +1257,6 @@ impl Render for McpMarketplacePane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
             .px(px(16.0))
@@ -1268,12 +1273,16 @@ impl Render for McpMarketplacePane {
             .child(MarketplaceWidthProbe { pane: cx.entity() })
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -1294,6 +1303,7 @@ impl Render for McpMarketplacePane {
                     .child(
                         div()
                             .id("mcp-marketplace-refresh")
+                            .flex_shrink_0()
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(radius::MD))
@@ -1319,6 +1329,8 @@ impl Render for McpMarketplacePane {
         if let Some(err) = &self.error_message {
             card = card.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .rounded(px(radius::MD))
                     .bg(palette.danger_bg())
@@ -1333,6 +1345,8 @@ impl Render for McpMarketplacePane {
         if let Some(status) = &self.status_message {
             card = card.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
@@ -1345,13 +1359,19 @@ impl Render for McpMarketplacePane {
         }
 
         if !self.installs.is_empty() {
-            let mut installed_col = div().flex().flex_col().gap(px(8.0)).child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg2))
-                    .child(format!("설치된 MCP 서버 ({})", self.installs.len())),
-            );
+            let mut installed_col = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("설치된 MCP 서버 ({})", self.installs.len())),
+                );
             for install in &self.installs {
                 let cat_entry = all_entries.iter().find(|e| e.id == install.catalog_id);
                 installed_col =
@@ -1364,6 +1384,8 @@ impl Render for McpMarketplacePane {
             .child(
                 div()
                     .id("mcp-search-box")
+                    .w_full()
+                    .flex_shrink_0()
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1409,6 +1431,8 @@ impl Render for McpMarketplacePane {
         if rendered_cards.is_empty() {
             card = card.child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .p(px(16.0))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
@@ -1431,11 +1455,11 @@ impl Render for McpMarketplacePane {
                     .flex_shrink_0()
                     .flex()
                     .gap(px(10.0))
-                    .child(first);
+                    .child(first.flex_1().min_w_0());
                 if let Some(second) = iter.next() {
-                    row = row.child(second);
+                    row = row.child(second.flex_1().min_w_0());
                 } else {
-                    row = row.child(div().flex_1());
+                    row = row.child(div().flex_1().min_w_0());
                 }
                 grid = grid.child(row);
             }
@@ -1443,7 +1467,7 @@ impl Render for McpMarketplacePane {
         } else {
             let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
             for item in rendered_cards {
-                list = list.child(item);
+                list = list.child(item.w_full().flex_shrink_0());
             }
             card = card.child(list);
         }

@@ -6753,16 +6753,9 @@ impl DeskApp {
                 .child(rows_col)
         };
 
-        let mut scroll = div()
-            .id("settings-body-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_scroll)
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(36.0))
+        let mut settings_column = div()
+            .max_w(px(760.0))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -7006,9 +6999,24 @@ impl DeskApp {
             );
         }
 
-        scroll = scroll.child(self.mcp_marketplace_pane.clone());
-        scroll = scroll.child(diag_card);
-        scroll = scroll.child(div().h(px(36.0)).w_full().flex_shrink_0());
+        settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
+        settings_column = settings_column.child(diag_card);
+
+        let scroll = div()
+            .id("settings-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .px(px(24.0))
+            .pt(px(24.0))
+            .pb(px(36.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(settings_column)
+            .child(div().h(px(36.0)).w_full().flex_shrink_0());
 
         div()
             .flex_1()
