@@ -1,6 +1,5 @@
 use std::fmt::Write as _;
 
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::diff::JsonDoc;
@@ -355,12 +354,189 @@ fn redact_bare_query_tokens(
     out
 }
 
+fn parse_hex4_bytes(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn scan_json_like_quoted(text: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((i + 1, out));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    if let Some(code) = bytes.get(i..i + 4).and_then(parse_hex4_bytes) {
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && bytes.get(i..i + 2) == Some(b"\\u")
+                            && let Some(low) =
+                                bytes.get(i + 2..i + 6).and_then(parse_hex4_bytes)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            i += 6;
+                            let cp = 0x10000
+                                + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        } else {
+                            out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                }
+                other => out.push(other as char),
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        pos += 1;
+    }
+    pos
+}
+
+fn consume_quoted_to_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn consume_json_like_value(text: &str, val_start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.get(val_start) else {
+        return val_start;
+    };
+    if first == b'"' {
+        return consume_quoted_to_end(bytes, val_start);
+    }
+    if first == b'{' || first == b'[' {
+        let mut depth = 0usize;
+        let mut i = val_start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => i = consume_quoted_to_end(bytes, i),
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        return bytes.len();
+    }
+    let mut i = val_start;
+    while i < bytes.len() {
+        if matches!(
+            bytes[i],
+            b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+        ) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn redact_json_like_secrets(text: &str) -> String {
+    if !text.contains('"') || !text.contains(':') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let Some((key_end, decoded_key)) = scan_json_like_quoted(text, i) else {
+                out.push_str(&text[i..]);
+                break;
+            };
+            let colon_pos = skip_json_ws(bytes, key_end);
+            if bytes.get(colon_pos) == Some(&b':') && is_sensitive_json_key(&decoded_key) {
+                let val_start = skip_json_ws(bytes, colon_pos + 1);
+                let val_end = consume_json_like_value(text, val_start);
+                if val_end > val_start {
+                    out.push_str(&text[i..val_start]);
+                    let val_slice = &text[val_start..val_end];
+                    let _ = write!(out, "\"{}\"", redacted_marker(val_slice));
+                    i = val_end;
+                    continue;
+                }
+            }
+            out.push_str(&text[i..key_end]);
+            i = key_end;
+            continue;
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("bearer ") || lower.contains("codeden_token_") {
         return redacted_marker(text);
     }
-    redact_embedded_queries_with_depth(text, is_boundary, 0)
+    let json_redacted = redact_json_like_secrets(text);
+    redact_embedded_queries_with_depth(&json_redacted, is_boundary, 0)
 }
 
 pub fn redact_location_preview(raw: &str) -> String {
@@ -369,40 +545,6 @@ pub fn redact_location_preview(raw: &str) -> String {
         &redact_text_secrets_untruncated(&cleaned, is_plain_query_boundary),
         200,
     )
-}
-
-pub fn redact_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if is_sensitive_json_key(k) {
-                    let serialized = serde_json::to_string(v).unwrap_or_default();
-                    out.insert(k.clone(), Value::String(redacted_marker(&serialized)));
-                } else {
-                    out.insert(k.clone(), redact_json_value(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
-        Value::String(s) => Value::String(redact_text_secrets_untruncated(
-            s,
-            is_json_string_query_boundary,
-        )),
-        other => other.clone(),
-    }
-}
-
-pub fn format_json_preview(path: &str, value: &Value) -> String {
-    if path_has_sensitive_segment(path) {
-        let serialized = serde_json::to_string(value).unwrap_or_default();
-        return redacted_marker(&serialized);
-    }
-    let redacted = redact_json_value(value);
-    let serialized =
-        serde_json::to_string(&redacted).unwrap_or_else(|_| "<unserializable>".to_string());
-    truncate_preview(&serialized, 200)
 }
 
 pub fn redact_sensitive_text(text: &str) -> String {
@@ -532,9 +674,19 @@ pub fn redact_header_preview(name: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    use crate::diff::parse_json_doc;
 
     use super::*;
+
+    fn single_field_doc_preview(value: &str) -> String {
+        let doc = JsonDoc::Object(BTreeMap::from([(
+            "v".to_string(),
+            JsonDoc::String(value.to_string()),
+        )]));
+        format_json_doc_preview("$", &doc)
+    }
 
     #[test]
     fn redacts_percent_encoded_and_case_insensitive_location_params() {
@@ -559,18 +711,21 @@ mod tests {
         }
         assert!(redacted_plain.contains("ok=1"));
 
-        let obj = json!({
-            "a_safe": "visible",
-            "message": "check /ws?%74icket=TKT_VAL&%70assword=PW_VAL",
-            "apiKey": "ak_1",
-            "token": "tok_1",
-            "secret": "sec_1",
-            "password": "pw_1",
-            "ticket": "tkt_1",
-            "value": "val_1",
-            "key": "k_1"
-        });
-        let preview = format_json_preview("$", &obj);
+        let doc = parse_json_doc(
+            br#"{
+                "a_safe": "visible",
+                "message": "check /ws?%74icket=TKT_VAL&%70assword=PW_VAL",
+                "apiKey": "ak_1",
+                "token": "tok_1",
+                "secret": "sec_1",
+                "password": "pw_1",
+                "ticket": "tkt_1",
+                "value": "val_1",
+                "key": "k_1"
+            }"#,
+        )
+        .unwrap();
+        let preview = format_json_doc_preview("$", &doc);
         for secret in [
             "TKT_VAL", "PW_VAL", "ak_1", "tok_1", "sec_1", "pw_1", "tkt_1", "val_1", "k_1",
         ] {
@@ -601,10 +756,11 @@ mod tests {
         }
         assert!(redacted_apos.contains("ok=1"));
 
-        let obj = json!({
-            "redirect": "https://cb.example/hook?token=sec)ret]val}tail&ok=1"
-        });
-        let preview = format_json_preview("$", &obj);
+        let doc = parse_json_doc(
+            br#"{"redirect":"https://cb.example/hook?token=sec)ret]val}tail&ok=1"}"#,
+        )
+        .unwrap();
+        let preview = format_json_doc_preview("$", &doc);
         for leak in ["sec)", "ret]", "val}", "tail"] {
             assert!(!preview.contains(leak), "leaked {leak} in {preview}");
         }
@@ -628,16 +784,8 @@ mod tests {
                 out.contains("[REDACTED sha256:"),
                 "missing redaction marker in {out} from {input}"
             );
-        }
 
-        let json_input = json!({
-            "a": "err: 'key=mysecret'",
-            "b": "url: 'https://host/cb?key=mysecret'",
-            "c": "https://host/cb?token=sec'ret_tail&ok=1",
-            "d": "https://host/cb?a=1#ticket=mysecret"
-        });
-        for field in ["a", "b", "c", "d"] {
-            let preview = format_json_preview("$", &json!({ "v": json_input[field] }));
+            let preview = single_field_doc_preview(input);
             for leak in ["mysecret", "sec'ret_tail", "ret_tail"] {
                 assert!(!preview.contains(leak), "leaked {leak} in {preview}");
             }
@@ -684,7 +832,7 @@ mod tests {
                 "plain missing redaction marker in {plain_out} from {input}"
             );
 
-            let json_out = format_json_preview("$", &json!({ "v": input }));
+            let json_out = single_field_doc_preview(input);
             for leak in forbidden {
                 assert!(
                     !json_out.contains(leak),
@@ -735,7 +883,7 @@ mod tests {
                 "plain missing redaction marker in {plain_out} from {input}"
             );
 
-            let json_out = format_json_preview("$", &json!({ "v": input }));
+            let json_out = single_field_doc_preview(input);
             for leak in forbidden {
                 assert!(
                     !json_out.contains(leak),
@@ -786,7 +934,7 @@ mod tests {
                 "plain missing redaction marker in {plain_out} from {input}"
             );
 
-            let json_out = format_json_preview("$", &json!({ "v": input }));
+            let json_out = single_field_doc_preview(input);
             for leak in forbidden {
                 assert!(
                     !json_out.contains(leak),
@@ -855,7 +1003,7 @@ mod tests {
                 "plain missing redaction marker in {plain_out} from {input}"
             );
 
-            let json_out = format_json_preview("$", &json!({ "v": input }));
+            let json_out = single_field_doc_preview(input);
             for leak in forbidden {
                 assert!(
                     !json_out.contains(leak),
@@ -867,5 +1015,33 @@ mod tests {
                 "json missing redaction marker in {json_out} from {input}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_json_like_secrets_in_unparseable_text_and_bytes_previews() {
+        let deep = format!("{{\"token\":1e400,\"nested\":{}1{}}}", "[".repeat(140), "]".repeat(140));
+        let cases = [
+            (deep.as_str(), &["1e400"][..]),
+            (r#"{"token":"S3CRET","s":"\ud800"}"#, &["S3CRET"][..]),
+            (r#"{"token":12345,"s":"\ud800"}"#, &["12345"][..]),
+            (r#"{"secret":987654,}"#, &["987654"][..]),
+            (r#"{"token":"UNCLOSED_SECRET"#, &["UNCLOSED_SECRET"][..]),
+            (r#"{"tok\u0065n":987654,"s":"\ud800"}"#, &["987654"][..]),
+            (r#"{"secret":{"nested":"OBJ_SECRET"},"ok":true}"#, &["OBJ_SECRET"][..]),
+        ];
+        for (input, forbidden) in cases {
+            let out = format_bytes_preview(input.as_bytes());
+            for leak in forbidden {
+                assert!(!out.contains(leak), "leaked {leak} in {out} from {input}");
+            }
+            assert!(
+                out.contains("[REDACTED sha256:"),
+                "missing redaction marker in {out} from {input}"
+            );
+        }
+        assert_eq!(
+            redact_sensitive_text(r#"{"a_safe":"visible","ok":true}"#),
+            r#"{"a_safe":"visible","ok":true}"#
+        );
     }
 }

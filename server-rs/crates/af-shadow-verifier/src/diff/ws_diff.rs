@@ -430,4 +430,63 @@ mod tests {
         assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
         assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
+
+    #[test]
+    fn ws_redacts_unparseable_json_secrets_and_sensitive_boolean_mismatches() {
+        let deep_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: format!(
+                "{{\"token\":1e400,\"deep\":{}1{}}}",
+                "[".repeat(140),
+                "]".repeat(140)
+            ),
+        }];
+        let deep_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: format!(
+                "{{\"token\":2e400,\"deep\":{}1{}}}",
+                "[".repeat(140),
+                "]".repeat(140)
+            ),
+        }];
+        let deep_mismatches =
+            compare_ws_transcripts("ws-deep-json", &deep_a, &deep_b, &BTreeMap::new());
+        assert_eq!(deep_mismatches.len(), 1);
+        assert!(!deep_mismatches[0].legacy.contains("1e400"));
+        assert!(!deep_mismatches[0].candidate.contains("2e400"));
+        assert!(deep_mismatches[0].legacy.contains("[REDACTED sha256:"));
+        assert!(deep_mismatches[0].candidate.contains("[REDACTED sha256:"));
+
+        let surr_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":"S3CRET","s":"\ud800"}"#.to_string(),
+        }];
+        let surr_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":12345,"s":"\ud800"}"#.to_string(),
+        }];
+        let surr_mismatches =
+            compare_ws_transcripts("ws-surr-json", &surr_a, &surr_b, &BTreeMap::new());
+        assert_eq!(surr_mismatches.len(), 1);
+        assert!(!surr_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!surr_mismatches[0].candidate.contains("12345"));
+
+        let bool_tok_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":true,"ok":true}"#.to_string(),
+        }];
+        let bool_tok_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":false,"ok":false}"#.to_string(),
+        }];
+        let bool_mismatches =
+            compare_ws_transcripts("ws-bool", &bool_tok_a, &bool_tok_b, &BTreeMap::new());
+        assert_eq!(bool_mismatches.len(), 2);
+        assert_eq!(bool_mismatches[0].path, "$[0].ok");
+        assert_eq!(bool_mismatches[0].legacy, "true");
+        assert_eq!(bool_mismatches[0].candidate, "false");
+        assert_eq!(bool_mismatches[1].path, "$[0].token");
+        assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
+        assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+    }
 }

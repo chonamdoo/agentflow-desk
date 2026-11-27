@@ -663,8 +663,8 @@ pub(crate) fn diff_json_doc_recursive(
                     ctx.case_id,
                     "json_diff",
                     path,
-                    a.to_string(),
-                    b.to_string(),
+                    format_doc_mismatch_preview(path, legacy),
+                    format_doc_mismatch_preview(path, candidate),
                     "boolean",
                     "boolean",
                 ));

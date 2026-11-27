@@ -1,5 +1,3 @@
-use serde_json::Value;
-
 fn parse_two_digits(bytes: &[u8]) -> Option<u32> {
     if bytes.len() != 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
         return None;
@@ -102,22 +100,14 @@ pub fn is_iso_timestamp_str(s: &str) -> bool {
     false
 }
 
-pub fn is_iso_timestamp(value: &Value) -> bool {
-    value.as_str().is_some_and(is_iso_timestamp_str)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn enforces_strict_calendar_and_clock_bounds() {
-        assert!(is_iso_timestamp(&Value::String(
-            "2024-02-29T23:59:59.999Z".to_string()
-        )));
-        assert!(is_iso_timestamp(&Value::String(
-            "2026-11-27T11:31:00+09:00".to_string()
-        )));
+        assert!(is_iso_timestamp_str("2024-02-29T23:59:59.999Z"));
+        assert!(is_iso_timestamp_str("2026-11-27T11:31:00+09:00"));
         for bad in [
             "2026T12",
             "2026-02-29T12:00:00Z",
@@ -128,10 +118,7 @@ mod tests {
             "2026-11-27T12:00:00.Z",
             "2026-11-27T12:00:00+25:00",
         ] {
-            assert!(
-                !is_iso_timestamp(&Value::String(bad.to_string())),
-                "expected rejection for {bad}"
-            );
+            assert!(!is_iso_timestamp_str(bad), "expected rejection for {bad}");
         }
     }
 }

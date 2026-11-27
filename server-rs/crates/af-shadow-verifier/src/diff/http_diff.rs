@@ -861,4 +861,67 @@ mod tests {
         assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
         assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
+
+    #[test]
+    fn http_redacts_unparseable_json_secrets_and_sensitive_boolean_mismatches() {
+        let deep_a = json_snapshot(
+            200,
+            &format!(
+                "{{\"token\":1e400,\"deep\":{}1{}}}",
+                "[".repeat(140),
+                "]".repeat(140)
+            ),
+        );
+        let deep_b = json_snapshot(
+            200,
+            &format!(
+                "{{\"token\":2e400,\"deep\":{}1{}}}",
+                "[".repeat(140),
+                "]".repeat(140)
+            ),
+        );
+        let deep_mismatches =
+            compare_http_responses("http-deep-json", &deep_a, &deep_b, &BTreeMap::new());
+        assert_eq!(deep_mismatches.len(), 1);
+        assert!(!deep_mismatches[0].legacy.contains("1e400"));
+        assert!(!deep_mismatches[0].candidate.contains("2e400"));
+        assert!(deep_mismatches[0].legacy.contains("[REDACTED sha256:"));
+        assert!(deep_mismatches[0].candidate.contains("[REDACTED sha256:"));
+
+        let surr_str_a = json_snapshot(200, r#"{"token":"S3CRET","s":"\ud800"}"#);
+        let surr_str_b = json_snapshot(200, r#"{"token":"OTHER","s":"\ud800"}"#);
+        let surr_str_mismatches = compare_http_responses(
+            "http-surr-str",
+            &surr_str_a,
+            &surr_str_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(surr_str_mismatches.len(), 1);
+        assert!(!surr_str_mismatches[0].legacy.contains("S3CRET"));
+        assert!(!surr_str_mismatches[0].candidate.contains("OTHER"));
+
+        let surr_num_a = json_snapshot(200, r#"{"token":12345,"s":"\ud800"}"#);
+        let surr_num_b = json_snapshot(200, r#"{"token":67890,"s":"\ud800"}"#);
+        let surr_num_mismatches = compare_http_responses(
+            "http-surr-num",
+            &surr_num_a,
+            &surr_num_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(surr_num_mismatches.len(), 1);
+        assert!(!surr_num_mismatches[0].legacy.contains("12345"));
+        assert!(!surr_num_mismatches[0].candidate.contains("67890"));
+
+        let bool_tok_a = json_snapshot(200, r#"{"token":true,"ok":true}"#);
+        let bool_tok_b = json_snapshot(200, r#"{"token":false,"ok":false}"#);
+        let bool_mismatches =
+            compare_http_responses("http-bool", &bool_tok_a, &bool_tok_b, &BTreeMap::new());
+        assert_eq!(bool_mismatches.len(), 2);
+        assert_eq!(bool_mismatches[0].path, "$.ok");
+        assert_eq!(bool_mismatches[0].legacy, "true");
+        assert_eq!(bool_mismatches[0].candidate, "false");
+        assert_eq!(bool_mismatches[1].path, "$.token");
+        assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
+        assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+    }
 }
