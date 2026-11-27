@@ -54,6 +54,11 @@ impl AuthConfig {
         ]
         .into_iter()
         .collect();
+        if port == 80 {
+            allowed_origins.insert("http://127.0.0.1".to_string());
+            allowed_origins.insert("http://localhost".to_string());
+            allowed_origins.insert("http://[::1]".to_string());
+        }
         for origin in extra_origins {
             let trimmed = origin.trim();
             if !trimmed.is_empty() {

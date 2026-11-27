@@ -71,7 +71,6 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     pub resume_cmd: Option<String>,
     pub lock_home: PathBuf,
-    pub legacy_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -198,7 +197,6 @@ impl Config {
                 legacy_homes.push(env_path);
             }
         }
-        let effective_legacy_home = legacy_homes.first().cloned();
         let user_homes = resolve_user_home_dirs();
         let lock_home = resolve_lock_home_with_ts_home_bases(
             lock_home,
@@ -227,7 +225,6 @@ impl Config {
             allowed_origins,
             resume_cmd,
             lock_home,
-            legacy_home: effective_legacy_home,
         })
     }
 }

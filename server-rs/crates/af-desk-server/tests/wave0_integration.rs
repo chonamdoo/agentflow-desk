@@ -3,14 +3,10 @@
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
@@ -66,7 +62,47 @@ fn test_config(port: u16, host_mode: HostMode) -> Config {
         allowed_origins: Vec::new(),
         resume_cmd: None,
         lock_home: temp_path("srv-lock", "dir"),
-        legacy_home: None,
+    }
+}
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::process::Output {
+    use std::io::Read;
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn command");
+    let mut stdout = child.stdout.take().expect("capture stdout");
+    let mut stderr = child.stderr.take().expect("capture stderr");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child status") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for command after {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let stderr_bytes = err_thread.join().unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
     }
 }
 
@@ -798,7 +834,8 @@ fn config_startup_guards_and_token_file() {
     );
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let no_lock_out = Command::new(bin)
+    let mut no_lock_cmd = Command::new(bin);
+    no_lock_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("AFDESK_LOCK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -807,15 +844,15 @@ fn config_startup_guards_and_token_file() {
             "0",
             "--token-file",
             token_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run af-desk-server without lock home");
+        ]);
+    let no_lock_out = run_command_with_timeout(&mut no_lock_cmd, Duration::from_secs(5));
     assert!(!no_lock_out.status.success());
     assert!(
         String::from_utf8_lossy(&no_lock_out.stderr).contains("missing required lock home")
     );
 
-    let strangler_no_lock_out = Command::new(bin)
+    let mut strangler_no_lock_cmd = Command::new(bin);
+    strangler_no_lock_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-home")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-home")
         .env_remove("AFDESK_LOCK_HOME")
@@ -826,16 +863,17 @@ fn config_startup_guards_and_token_file() {
             token_path.to_str().unwrap(),
             "--legacy-upstream",
             "http://127.0.0.1:1",
-        ])
-        .output()
-        .expect("run af-desk-server strangler without dedicated lock home");
+        ]);
+    let strangler_no_lock_out =
+        run_command_with_timeout(&mut strangler_no_lock_cmd, Duration::from_secs(5));
     assert!(!strangler_no_lock_out.status.success());
     assert!(
         String::from_utf8_lossy(&strangler_no_lock_out.stderr)
             .contains("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")
     );
 
-    let shared_cli_out = Command::new(bin)
+    let mut shared_cli_cmd = Command::new(bin);
+    shared_cli_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
         .env_remove("AFDESK_LOCK_HOME")
@@ -848,16 +886,16 @@ fn config_startup_guards_and_token_file() {
             "http://127.0.0.1:1",
             "--lock-home",
             "/tmp/ts-afdesk-shared/./",
-        ])
-        .output()
-        .expect("run af-desk-server strangler with cli lock matching AFDESK_HOME");
+        ]);
+    let shared_cli_out = run_command_with_timeout(&mut shared_cli_cmd, Duration::from_secs(5));
     assert!(!shared_cli_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_cli_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let shared_env_out = Command::new(bin)
+    let mut shared_env_cmd = Command::new(bin);
+    shared_env_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
         .env("AFDESK_LOCK_HOME", "/tmp/ts-codeden-shared/.")
@@ -868,16 +906,16 @@ fn config_startup_guards_and_token_file() {
             token_path.to_str().unwrap(),
             "--legacy-upstream",
             "http://127.0.0.1:1",
-        ])
-        .output()
-        .expect("run af-desk-server strangler with AFDESK_LOCK_HOME matching CODEDEN_HOME");
+        ]);
+    let shared_env_out = run_command_with_timeout(&mut shared_env_cmd, Duration::from_secs(5));
     assert!(!shared_env_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_env_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let shared_legacy_flag_out = Command::new(bin)
+    let mut shared_legacy_flag_cmd = Command::new(bin);
+    shared_legacy_flag_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
         .env_remove("AFDESK_LOCK_HOME")
@@ -893,16 +931,17 @@ fn config_startup_guards_and_token_file() {
             "/tmp/ts-custom-legacy-home",
             "--lock-home",
             "/tmp/ts-custom-legacy-home/.",
-        ])
-        .output()
-        .expect("run af-desk-server strangler with --legacy-home collision");
+        ]);
+    let shared_legacy_flag_out =
+        run_command_with_timeout(&mut shared_legacy_flag_cmd, Duration::from_secs(5));
     assert!(!shared_legacy_flag_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_legacy_flag_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let shared_legacy_env_out = Command::new(bin)
+    let mut shared_legacy_env_cmd = Command::new(bin);
+    shared_legacy_env_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
         .env("AFDESK_LEGACY_HOME", "/tmp/ts-env-legacy-home")
@@ -914,16 +953,17 @@ fn config_startup_guards_and_token_file() {
             token_path.to_str().unwrap(),
             "--legacy-upstream",
             "http://127.0.0.1:1",
-        ])
-        .output()
-        .expect("run af-desk-server strangler with AFDESK_LEGACY_HOME collision");
+        ]);
+    let shared_legacy_env_out =
+        run_command_with_timeout(&mut shared_legacy_env_cmd, Duration::from_secs(5));
     assert!(!shared_legacy_env_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_legacy_env_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let dual_legacy_env_match_out = Command::new(bin)
+    let mut dual_legacy_env_match_cmd = Command::new(bin);
+    dual_legacy_env_match_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
         .env_remove("AFDESK_LOCK_HOME")
@@ -939,9 +979,9 @@ fn config_startup_guards_and_token_file() {
             "/tmp/ts-cli-legacy-home",
             "--lock-home",
             "/tmp/ts-env-legacy-home/.",
-        ])
-        .output()
-        .expect("run af-desk-server strangler with dual legacy-home env collision");
+        ]);
+    let dual_legacy_env_match_out =
+        run_command_with_timeout(&mut dual_legacy_env_match_cmd, Duration::from_secs(5));
     assert!(!dual_legacy_env_match_out.status.success());
     assert!(
         String::from_utf8_lossy(&dual_legacy_env_match_out.stderr)
@@ -968,9 +1008,7 @@ fn config_startup_guards_and_token_file() {
             "--lock-home",
             default_ts_dir.to_str().unwrap(),
         ]);
-    let shared_default_out = default_cmd
-        .output()
-        .expect("run af-desk-server strangler with default HOME/.agentflow-desk collision");
+    let shared_default_out = run_command_with_timeout(&mut default_cmd, Duration::from_secs(5));
     assert!(!shared_default_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_default_out.stderr)
@@ -980,7 +1018,8 @@ fn config_startup_guards_and_token_file() {
     let cwd_home_dir = temp_path("cwd-empty-home", "dir");
     std::fs::create_dir_all(&cwd_home_dir).expect("create cwd_home_dir");
     let empty_home_ts_dir = cwd_home_dir.join(".agentflow-desk");
-    let empty_home_out = Command::new(bin)
+    let mut empty_home_cmd = Command::new(bin);
+    empty_home_cmd
         .current_dir(&cwd_home_dir)
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -997,9 +1036,8 @@ fn config_startup_guards_and_token_file() {
             "http://127.0.0.1:1",
             "--lock-home",
             empty_home_ts_dir.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run af-desk-server strangler with empty HOME cwd/.agentflow-desk collision");
+        ]);
+    let empty_home_out = run_command_with_timeout(&mut empty_home_cmd, Duration::from_secs(5));
     assert!(!empty_home_out.status.success());
     assert!(
         String::from_utf8_lossy(&empty_home_out.stderr)
@@ -4935,4 +4973,48 @@ async fn desk_server_lock_dedicated_refuses_legacy_ts_home_markers() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn port_80_bare_origin_allowlist_and_acao_fidelity() {
+    use af_desk_server::auth::AuthConfig;
+    use af_desk_server::proxy::rewrite_acao_for_client;
+
+    let auth_80 = AuthConfig::new(TEST_TOKEN.to_string(), 80, &[]);
+    assert!(auth_80.allowed_origins.contains("http://127.0.0.1"));
+    assert!(auth_80.allowed_origins.contains("http://localhost"));
+    assert!(auth_80.allowed_origins.contains("http://[::1]"));
+    assert!(auth_80.allowed_origins.contains("http://127.0.0.1:80"));
+    assert!(auth_80.allowed_origins.contains("http://localhost:80"));
+    assert!(auth_80.allowed_origins.contains("http://[::1]:80"));
+    assert!(!auth_80.allowed_origins.contains("http://evil.test"));
+
+    let auth_non80 = AuthConfig::new(TEST_TOKEN.to_string(), 4317, &[]);
+    assert!(!auth_non80.allowed_origins.contains("http://127.0.0.1"));
+    assert!(auth_non80.allowed_origins.contains("http://127.0.0.1:4317"));
+
+    assert_eq!(
+        rewrite_acao_for_client("http://127.0.0.1:4317", 4317, 80, true),
+        "http://127.0.0.1"
+    );
+    assert_eq!(
+        rewrite_acao_for_client("http://127.0.0.1:4317", 4317, 80, false),
+        "http://127.0.0.1:80"
+    );
+    assert_eq!(
+        rewrite_acao_for_client("http://localhost:4317", 4317, 80, true),
+        "http://localhost"
+    );
+    assert_eq!(
+        rewrite_acao_for_client("http://LOCALHOST:80", 4317, 80, true),
+        "http://LOCALHOST"
+    );
+    assert_eq!(
+        rewrite_acao_for_client("http://[::1]:4317", 4317, 80, true),
+        "http://[::1]"
+    );
+    assert_eq!(
+        rewrite_acao_for_client("https://example.test", 4317, 80, true),
+        "https://example.test"
+    );
 }

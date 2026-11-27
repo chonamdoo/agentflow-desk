@@ -276,6 +276,7 @@ pub async fn forward_request_with_cancel<F: Future<Output = ()>>(
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
     let mut has_host = false;
     let mut outbound_host: Option<String> = None;
+    let mut omit_port_80 = false;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host" {
@@ -299,6 +300,9 @@ pub async fn forward_request_with_cancel<F: Future<Output = ()>>(
         if lower == "origin"
             && let Ok(origin_str) = value.to_str()
         {
+            if opts.rust_port == 80 && is_bare_http_loopback_origin(origin_str) {
+                omit_port_80 = true;
+            }
             let rewritten = rewrite_origin_for_upstream(origin_str, opts.rust_port, upstream.port);
             outbound = outbound.header(ORIGIN, rewritten);
             continue;
@@ -392,6 +396,7 @@ pub async fn forward_request_with_cancel<F: Future<Output = ()>>(
             csp_host: opts.csp_host,
             dedup_set_cookie: opts.dedup_set_cookie,
             omit_csp,
+            omit_port_80,
         },
     );
     let rebuilt = Response::from_parts(res_parts, res_body);
@@ -485,6 +490,7 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
         target_uri,
         rewritten_ws_host
     );
+    let mut omit_port_80 = false;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host"
@@ -497,6 +503,9 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
             continue;
         };
         let mapped = if lower == "origin" {
+            if opts.rust_port == 80 && is_bare_http_loopback_origin(val_str) {
+                omit_port_80 = true;
+            }
             rewrite_origin_for_upstream(val_str, opts.rust_port, upstream.port)
         } else if lower == "cookie" {
             translate_cookie_header(val_str, opts.rust_port, upstream.port)
@@ -617,6 +626,7 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
                     csp_host: opts.csp_host,
                     upstream_authority: &upstream.authority,
                     outbound_host: &rewritten_ws_host,
+                    omit_port_80,
                 },
             );
             if client_stream.write_all(&head_bytes).await.is_err()
@@ -641,6 +651,7 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
             csp_host: opts.csp_host,
             upstream_authority: &upstream.authority,
             outbound_host: &rewritten_ws_host,
+            omit_port_80,
         },
     );
     initial_out.extend_from_slice(&up_buf[head_len..]);
@@ -688,6 +699,7 @@ struct WsHeadOpts<'a> {
     csp_host: Option<&'a str>,
     upstream_authority: &'a str,
     outbound_host: &'a str,
+    omit_port_80: bool,
 }
 
 fn collect_csp_authorities<'a>(
@@ -733,8 +745,12 @@ fn format_ws_response_head(
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
             if let Ok(existing) = std::str::from_utf8(val) {
-                let rewritten =
-                    rewrite_origin_for_upstream(existing, opts.upstream_port, opts.rust_port);
+                let rewritten = rewrite_acao_for_client(
+                    existing,
+                    opts.upstream_port,
+                    opts.rust_port,
+                    opts.omit_port_80,
+                );
                 out.extend_from_slice(rewritten.as_bytes());
             } else {
                 out.extend_from_slice(val);
@@ -798,6 +814,34 @@ pub fn rewrite_host_for_upstream(host: &str, from_port: u16, to_port: u16) -> St
         };
     }
     host.to_string()
+}
+
+fn is_bare_http_loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .is_some_and(is_loopback_host_name)
+}
+
+pub fn rewrite_acao_for_client(
+    acao: &str,
+    upstream_port: u16,
+    rust_port: u16,
+    omit_port_80: bool,
+) -> String {
+    if omit_port_80
+        && rust_port == 80
+        && let Some(rest) = acao.strip_prefix("http://")
+    {
+        for suffix_port in [upstream_port, 80] {
+            let suffix = format!(":{suffix_port}");
+            if let Some(host) = rest.strip_suffix(&suffix)
+                && is_loopback_host_name(host)
+            {
+                return format!("http://{host}");
+            }
+        }
+    }
+    rewrite_origin_for_upstream(acao, upstream_port, rust_port)
 }
 
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
@@ -929,6 +973,7 @@ struct ResponseHeaderOpts<'a> {
     csp_host: Option<&'a str>,
     dedup_set_cookie: bool,
     omit_csp: bool,
+    omit_port_80: bool,
 }
 
 fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<'_>) {
@@ -952,7 +997,12 @@ fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<
     let mut rewritten_acaos: Vec<HeaderValue> = Vec::new();
     for val in headers.get_all(&ACCESS_CONTROL_ALLOW_ORIGIN) {
         if let Ok(existing) = val.to_str() {
-            let rewritten = rewrite_origin_for_upstream(existing, opts.from_port, opts.to_port);
+            let rewritten = rewrite_acao_for_client(
+                existing,
+                opts.from_port,
+                opts.to_port,
+                opts.omit_port_80,
+            );
             if let Ok(new_val) = HeaderValue::from_str(&rewritten) {
                 rewritten_acaos.push(new_val);
             } else {
