@@ -8,12 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
-use crate::diff::redact::{format_json_preview, format_raw_number_preview};
-use crate::diff::timestamp::is_iso_timestamp;
+use crate::diff::redact::{format_json_doc_preview, format_raw_number_preview_str};
+use crate::diff::timestamp::is_iso_timestamp_str;
 
 pub use crate::diff::http_diff::{compare_http_responses, compare_http_responses_with_options};
 pub use crate::diff::ws_diff::{compare_ws_transcripts, compare_ws_transcripts_with_options};
@@ -92,8 +91,6 @@ pub(crate) struct DiffContext<'a> {
     pub volatile: &'a BTreeMap<String, VolatileFieldRule>,
     pub visited_volatile: BTreeSet<String>,
     pub reported_paths: BTreeSet<String>,
-    pub raw_legacy_numbers: Option<BTreeMap<String, String>>,
-    pub raw_candidate_numbers: Option<BTreeMap<String, String>>,
     pub mismatches: Vec<Mismatch>,
 }
 
@@ -139,14 +136,24 @@ pub(crate) fn make_mismatch(
     }
 }
 
-fn json_shape(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonDoc {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonDoc>),
+    Object(BTreeMap<String, JsonDoc>),
+}
+
+fn json_doc_shape(doc: &JsonDoc) -> &'static str {
+    match doc {
+        JsonDoc::Null => "null",
+        JsonDoc::Bool(_) => "boolean",
+        JsonDoc::Number(_) => "number",
+        JsonDoc::String(_) => "string",
+        JsonDoc::Array(_) => "array",
+        JsonDoc::Object(_) => "object",
     }
 }
 
@@ -166,49 +173,29 @@ fn format_child_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn is_non_negative_number(value: &Value, raw: Option<&str>) -> bool {
-    let Some(num) = value.as_number() else {
-        return false;
-    };
-    if let Some(dec) = raw.and_then(canonical_decimal) {
-        return !dec.neg;
-    }
-    if num.as_u64().is_some() {
-        return true;
-    }
-    if let Some(i) = num.as_i64() {
-        return i >= 0;
-    }
-    match num.as_f64() {
-        Some(f) => f.is_finite() && f >= 0.0,
-        None => false,
-    }
-}
-
-fn is_non_empty_string(value: &Value) -> bool {
-    match value.as_str() {
-        Some(s) => !s.trim().is_empty(),
-        None => false,
-    }
-}
-
-fn satisfies_volatile_rule(value: &Value, raw: Option<&str>, rule: VolatileFieldRule) -> bool {
+fn satisfies_volatile_rule_doc(doc: &JsonDoc, rule: VolatileFieldRule) -> bool {
     match rule {
-        VolatileFieldRule::NumberNonNegative => is_non_negative_number(value, raw),
-        VolatileFieldRule::NonEmptyString => is_non_empty_string(value),
-        VolatileFieldRule::IsoTimestamp => is_iso_timestamp(value),
+        VolatileFieldRule::NumberNonNegative => {
+            matches!(doc, JsonDoc::Number(raw) if canonical_decimal(raw).is_some_and(|d| !d.neg))
+        }
+        VolatileFieldRule::NonEmptyString => {
+            matches!(doc, JsonDoc::String(s) if !s.trim().is_empty())
+        }
+        VolatileFieldRule::IsoTimestamp => {
+            matches!(doc, JsonDoc::String(s) if is_iso_timestamp_str(s))
+        }
     }
 }
 
-const MAX_JSON_NUMBER_SCAN_DEPTH: usize = 128;
+const MAX_JSON_PARSE_DEPTH: usize = 128;
 
-struct JsonNumberScanner<'a> {
+struct JsonDocParser<'a> {
     bytes: &'a [u8],
     src: &'a str,
     pos: usize,
 }
 
-impl<'a> JsonNumberScanner<'a> {
+impl<'a> JsonDocParser<'a> {
     fn new(src: &'a str) -> Self {
         Self {
             bytes: src.as_bytes(),
@@ -357,111 +344,91 @@ impl<'a> JsonNumberScanner<'a> {
         Some(&self.src[start..self.pos])
     }
 
-    fn parse_array(
-        &mut self,
-        path: &str,
-        out: &mut BTreeMap<String, String>,
-        depth: usize,
-    ) -> Option<()> {
+    fn parse_array(&mut self, depth: usize) -> Option<Vec<JsonDoc>> {
         self.expect_byte(b'[')?;
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Some(());
+            return Some(Vec::new());
         }
-        let mut idx = 0usize;
+        let mut items = Vec::new();
         loop {
-            let child_path = format!("{path}[{idx}]");
-            self.parse_value(&child_path, out, depth + 1)?;
+            items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek()? {
-                b',' => {
-                    self.pos += 1;
-                    idx += 1;
-                }
+                b',' => self.pos += 1,
                 b']' => {
                     self.pos += 1;
-                    return Some(());
+                    return Some(items);
                 }
                 _ => return None,
             }
         }
     }
 
-    fn parse_object(
-        &mut self,
-        path: &str,
-        out: &mut BTreeMap<String, String>,
-        depth: usize,
-    ) -> Option<()> {
+    fn parse_object(&mut self, depth: usize) -> Option<BTreeMap<String, JsonDoc>> {
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Some(());
+            return Some(BTreeMap::new());
         }
+        let mut map = BTreeMap::new();
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect_byte(b':')?;
-            let child_path = format_child_path(path, &key);
-            self.parse_value(&child_path, out, depth + 1)?;
+            let val = self.parse_value(depth + 1)?;
+            map.insert(key, val);
             self.skip_ws();
             match self.peek()? {
                 b',' => self.pos += 1,
                 b'}' => {
                     self.pos += 1;
-                    return Some(());
+                    return Some(map);
                 }
                 _ => return None,
             }
         }
     }
 
-    fn parse_value(
-        &mut self,
-        path: &str,
-        out: &mut BTreeMap<String, String>,
-        depth: usize,
-    ) -> Option<()> {
-        if depth > MAX_JSON_NUMBER_SCAN_DEPTH {
+    fn parse_value(&mut self, depth: usize) -> Option<JsonDoc> {
+        if depth > MAX_JSON_PARSE_DEPTH {
             return None;
         }
         self.skip_ws();
         match self.peek()? {
-            b'"' => {
-                self.parse_string()?;
-                Some(())
+            b'"' => Some(JsonDoc::String(self.parse_string()?)),
+            b'{' => Some(JsonDoc::Object(self.parse_object(depth)?)),
+            b'[' => Some(JsonDoc::Array(self.parse_array(depth)?)),
+            b't' => {
+                self.expect_bytes(b"true")?;
+                Some(JsonDoc::Bool(true))
             }
-            b'{' => self.parse_object(path, out, depth),
-            b'[' => self.parse_array(path, out, depth),
-            b't' => self.expect_bytes(b"true"),
-            b'f' => self.expect_bytes(b"false"),
-            b'n' => self.expect_bytes(b"null"),
-            b'-' | b'0'..=b'9' => {
-                let raw = self.parse_number()?;
-                out.insert(path.to_string(), raw.to_string());
-                Some(())
+            b'f' => {
+                self.expect_bytes(b"false")?;
+                Some(JsonDoc::Bool(false))
             }
+            b'n' => {
+                self.expect_bytes(b"null")?;
+                Some(JsonDoc::Null)
+            }
+            b'-' | b'0'..=b'9' => Some(JsonDoc::Number(self.parse_number()?.to_string())),
             _ => None,
         }
     }
 }
 
-pub(crate) fn collect_raw_json_numbers(
-    bytes: &[u8],
-    root_prefix: &str,
-) -> Option<BTreeMap<String, String>> {
+pub(crate) fn parse_json_doc(bytes: &[u8]) -> Option<JsonDoc> {
     let src = std::str::from_utf8(bytes).ok()?;
-    let mut scanner = JsonNumberScanner::new(src);
-    let mut out = BTreeMap::new();
-    scanner.parse_value(root_prefix, &mut out, 0)?;
-    scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
+    let mut parser = JsonDocParser::new(src);
+    let doc = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
         return None;
     }
-    Some(out)
+    Some(doc)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,47 +585,10 @@ fn raw_numbers_equal(raw_a: &str, raw_b: &str) -> Option<bool> {
     Some(ca == cb)
 }
 
-fn lookup_raw_pair<'a>(ctx: &'a DiffContext<'_>, path: &str) -> (Option<&'a str>, Option<&'a str>) {
-    let raw_a = ctx
-        .raw_legacy_numbers
-        .as_ref()
-        .and_then(|map| map.get(path))
-        .map(String::as_str);
-    let raw_b = ctx
-        .raw_candidate_numbers
-        .as_ref()
-        .and_then(|map| map.get(path))
-        .map(String::as_str);
-    (raw_a, raw_b)
-}
-
-fn exact_int(n: &serde_json::Number) -> Option<i128> {
-    n.as_i64()
-        .map(i128::from)
-        .or_else(|| n.as_u64().map(i128::from))
-}
-
-fn int_equals_float(i: i128, f: f64) -> bool {
-    if !f.is_finite() || f.fract() != 0.0 {
-        return false;
-    }
-    let min_f = i128::MIN as f64;
-    if !(min_f..-min_f).contains(&f) {
-        return false;
-    }
-    let fi = f as i128;
-    (fi as f64) == f && fi == i
-}
-
-fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
-    if a == b {
-        return true;
-    }
-    match (exact_int(a), exact_int(b)) {
-        (Some(ia), Some(ib)) => ia == ib,
-        (Some(ia), None) => b.as_f64().is_some_and(|fb| int_equals_float(ia, fb)),
-        (None, Some(ib)) => a.as_f64().is_some_and(|fa| int_equals_float(ib, fa)),
-        (None, None) => a.as_f64() == b.as_f64(),
+fn format_doc_mismatch_preview(path: &str, doc: &JsonDoc) -> String {
+    match doc {
+        JsonDoc::Number(raw) => format_raw_number_preview_str(path, raw),
+        _ => format_json_doc_preview(path, doc),
     }
 }
 
@@ -678,12 +608,12 @@ fn lookup_volatile_rule(
     None
 }
 
-pub(crate) fn diff_json_recursive(
+pub(crate) fn diff_json_doc_recursive(
     ctx: &mut DiffContext<'_>,
     path: &str,
     ws_rel_path: Option<&str>,
-    legacy: &Value,
-    candidate: &Value,
+    legacy: &JsonDoc,
+    candidate: &JsonDoc,
 ) {
     if let Some((matched_key, rule)) = lookup_volatile_rule(ctx.volatile, path, ws_rel_path) {
         ctx.visited_volatile.insert(matched_key.clone());
@@ -699,34 +629,25 @@ pub(crate) fn diff_json_recursive(
             ));
             return;
         }
-        let (raw_a, raw_b) = lookup_raw_pair(ctx, path);
-        let legacy_ok = satisfies_volatile_rule(legacy, raw_a, rule);
-        let candidate_ok = satisfies_volatile_rule(candidate, raw_b, rule);
+        let legacy_ok = satisfies_volatile_rule_doc(legacy, rule);
+        let candidate_ok = satisfies_volatile_rule_doc(candidate, rule);
         if !legacy_ok || !candidate_ok {
             let legacy_shape = if legacy_ok {
-                json_shape(legacy).to_string()
+                json_doc_shape(legacy).to_string()
             } else {
-                format!("invalid:{}", json_shape(legacy))
+                format!("invalid:{}", json_doc_shape(legacy))
             };
             let candidate_shape = if candidate_ok {
-                json_shape(candidate).to_string()
+                json_doc_shape(candidate).to_string()
             } else {
-                format!("invalid:{}", json_shape(candidate))
-            };
-            let legacy_preview = match legacy {
-                Value::Number(n) => format_raw_number_preview(path, raw_a, n),
-                _ => format_json_preview(path, legacy),
-            };
-            let candidate_preview = match candidate {
-                Value::Number(n) => format_raw_number_preview(path, raw_b, n),
-                _ => format_json_preview(path, candidate),
+                format!("invalid:{}", json_doc_shape(candidate))
             };
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "volatile_rule",
                 path,
-                legacy_preview,
-                candidate_preview,
+                format_doc_mismatch_preview(path, legacy),
+                format_doc_mismatch_preview(path, candidate),
                 &legacy_shape,
                 &candidate_shape,
             ));
@@ -735,8 +656,8 @@ pub(crate) fn diff_json_recursive(
     }
 
     match (legacy, candidate) {
-        (Value::Null, Value::Null) => {}
-        (Value::Bool(a), Value::Bool(b)) => {
+        (JsonDoc::Null, JsonDoc::Null) => {}
+        (JsonDoc::Bool(a), JsonDoc::Bool(b)) => {
             if a != b {
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
@@ -749,43 +670,39 @@ pub(crate) fn diff_json_recursive(
                 ));
             }
         }
-        (Value::Number(a), Value::Number(b)) => {
-            let (raw_a, raw_b) = lookup_raw_pair(ctx, path);
-            let equal = match (raw_a, raw_b) {
-                (Some(ra), Some(rb)) => raw_numbers_equal(ra, rb).unwrap_or_else(|| numbers_equal(a, b)),
-                _ => numbers_equal(a, b),
-            };
+        (JsonDoc::Number(a), JsonDoc::Number(b)) => {
+            let equal = raw_numbers_equal(a, b).unwrap_or(a == b);
             if !equal {
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
                     path,
-                    format_raw_number_preview(path, raw_a, a),
-                    format_raw_number_preview(path, raw_b, b),
+                    format_raw_number_preview_str(path, a),
+                    format_raw_number_preview_str(path, b),
                     "number",
                     "number",
                 ));
             }
         }
-        (Value::String(a), Value::String(b)) => {
+        (JsonDoc::String(a), JsonDoc::String(b)) => {
             if a != b {
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
                     path,
-                    format_json_preview(path, legacy),
-                    format_json_preview(path, candidate),
+                    format_json_doc_preview(path, legacy),
+                    format_json_doc_preview(path, candidate),
                     "string",
                     "string",
                 ));
             }
         }
-        (Value::Array(a), Value::Array(b)) => {
+        (JsonDoc::Array(a), JsonDoc::Array(b)) => {
             let shared = a.len().min(b.len());
             for idx in 0..shared {
                 let child_path = format!("{path}[{idx}]");
                 let child_rel = ws_rel_path.map(|r| format!("{r}[{idx}]"));
-                diff_json_recursive(
+                diff_json_doc_recursive(
                     ctx,
                     &child_path,
                     child_rel.as_deref(),
@@ -805,7 +722,7 @@ pub(crate) fn diff_json_recursive(
                 ));
             }
         }
-        (Value::Object(a), Value::Object(b)) => {
+        (JsonDoc::Object(a), JsonDoc::Object(b)) => {
             let mut keys = BTreeSet::new();
             for key in a.keys() {
                 keys.insert(key.as_str());
@@ -818,7 +735,7 @@ pub(crate) fn diff_json_recursive(
                 let child_rel = ws_rel_path.map(|r| format_child_path(r, key));
                 match (a.get(key), b.get(key)) {
                     (Some(va), Some(vb)) => {
-                        diff_json_recursive(ctx, &child_path, child_rel.as_deref(), va, vb)
+                        diff_json_doc_recursive(ctx, &child_path, child_rel.as_deref(), va, vb)
                     }
                     (Some(va), None) => {
                         ctx.reported_paths.insert(child_path.clone());
@@ -829,9 +746,9 @@ pub(crate) fn diff_json_recursive(
                             ctx.case_id,
                             "missing_field",
                             &child_path,
-                            format_json_preview(&child_path, va),
+                            format_json_doc_preview(&child_path, va),
                             "<missing>".to_string(),
-                            json_shape(va),
+                            json_doc_shape(va),
                             "missing",
                         ));
                     }
@@ -845,9 +762,9 @@ pub(crate) fn diff_json_recursive(
                             "extra_field",
                             &child_path,
                             "<missing>".to_string(),
-                            format_json_preview(&child_path, vb),
+                            format_json_doc_preview(&child_path, vb),
                             "missing",
-                            json_shape(vb),
+                            json_doc_shape(vb),
                         ));
                     }
                     (None, None) => {}
@@ -859,10 +776,10 @@ pub(crate) fn diff_json_recursive(
                 ctx.case_id,
                 "type_mismatch",
                 path,
-                format_json_preview(path, a),
-                format_json_preview(path, b),
-                json_shape(a),
-                json_shape(b),
+                format_json_doc_preview(path, a),
+                format_json_doc_preview(path, b),
+                json_doc_shape(a),
+                json_doc_shape(b),
             ));
         }
     }
@@ -901,50 +818,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_equal_avoids_int_float_precision_loss() {
-        let int_9007199254740993: serde_json::Number = serde_json::from_str("9007199254740993").unwrap();
-        let float_9007199254740992: serde_json::Number = serde_json::from_str("9007199254740992.0").unwrap();
-        assert!(!numbers_equal(&int_9007199254740993, &float_9007199254740992));
-
-        let int_u64_max: serde_json::Number = serde_json::from_str("18446744073709551615").unwrap();
-        let float_u64_next: serde_json::Number = serde_json::from_str("18446744073709551616.0").unwrap();
-        assert!(!numbers_equal(&int_u64_max, &float_u64_next));
-
-        let int_9007199254740992: serde_json::Number = serde_json::from_str("9007199254740992").unwrap();
-        assert!(numbers_equal(&int_9007199254740992, &float_9007199254740992));
-
-        let int_1: serde_json::Number = serde_json::from_str("1").unwrap();
-        let float_1: serde_json::Number = serde_json::from_str("1.0").unwrap();
-        assert!(numbers_equal(&int_1, &float_1));
-    }
-
-    #[test]
-    fn raw_json_number_collector_and_canonical_decimal_preserve_exact_precision() {
-        assert_eq!(raw_numbers_equal("1.0", "1"), Some(true));
-        assert_eq!(raw_numbers_equal("1e2", "100.0"), Some(true));
-        assert_eq!(raw_numbers_equal("-0.0", "0"), Some(true));
-        assert_eq!(raw_numbers_equal("1.0000000000000001", "1"), Some(false));
+    fn raw_json_doc_and_canonical_decimal_preserve_exact_precision() {
         assert_eq!(
             raw_numbers_equal("9007199254740993", "9007199254740992.0"),
             Some(false)
         );
+        assert_eq!(
+            raw_numbers_equal("18446744073709551615", "18446744073709551616.0"),
+            Some(false)
+        );
+        assert_eq!(
+            raw_numbers_equal("9007199254740992", "9007199254740992.0"),
+            Some(true)
+        );
+        assert_eq!(raw_numbers_equal("1", "1.0"), Some(true));
+        assert_eq!(raw_numbers_equal("1e2", "100.0"), Some(true));
+        assert_eq!(raw_numbers_equal("-0.0", "0"), Some(true));
+        assert_eq!(raw_numbers_equal("1.0000000000000001", "1"), Some(false));
+        assert_eq!(raw_numbers_equal("1e400", "10e399"), Some(true));
+        assert_eq!(raw_numbers_equal("1e400", "2e400"), Some(false));
 
         let raw = br#"{
             "nested": {
-                "a\u0062": [ 1.0000000000000001 , 1e2 ],
-                "k\"q": -0.0
+                "a\u0062": [ 1.0000000000000001 , 1e400 ],
+                "k\"q": -0.0,
+                "dup": 1,
+                "dup": 2
             }
         }"#;
-        let collected = collect_raw_json_numbers(raw, "$").unwrap();
+        let doc = parse_json_doc(raw).unwrap();
+        let JsonDoc::Object(root) = doc else {
+            panic!("expected object");
+        };
+        let Some(JsonDoc::Object(nested)) = root.get("nested") else {
+            panic!("expected nested object");
+        };
         assert_eq!(
-            collected.get("$.nested.ab[0]").map(String::as_str),
-            Some("1.0000000000000001")
+            nested.get("ab"),
+            Some(&JsonDoc::Array(vec![
+                JsonDoc::Number("1.0000000000000001".to_string()),
+                JsonDoc::Number("1e400".to_string()),
+            ]))
         );
-        assert_eq!(collected.get("$.nested.ab[1]").map(String::as_str), Some("1e2"));
-        assert_eq!(
-            collected.get(r#"$.nested["k\"q"]"#).map(String::as_str),
-            Some("-0.0")
-        );
+        assert_eq!(nested.get("k\"q"), Some(&JsonDoc::Number("-0.0".to_string())));
+        assert_eq!(nested.get("dup"), Some(&JsonDoc::Number("2".to_string())));
 
         assert_eq!(
             raw_numbers_equal("1e-9223372036854775809", "2e-9223372036854775809"),
@@ -962,5 +879,7 @@ mod tests {
             raw_numbers_equal("0e-9223372036854775809", "0"),
             Some(true)
         );
+        assert!(parse_json_doc(br#"{"a":1} trailing"#).is_none());
+        assert!(parse_json_doc(br#"{"bad":"\uD800"}"#).is_none());
     }
 }

@@ -31,10 +31,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-pub fn is_iso_timestamp(value: &Value) -> bool {
-    let Some(s) = value.as_str() else {
-        return false;
-    };
+pub fn is_iso_timestamp_str(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 20 {
         return false;
@@ -103,6 +100,10 @@ pub fn is_iso_timestamp(value: &Value) -> bool {
         return tz_hour <= 23 && tz_min <= 59;
     }
     false
+}
+
+pub fn is_iso_timestamp(value: &Value) -> bool {
+    value.as_str().is_some_and(is_iso_timestamp_str)
 }
 
 #[cfg(test)]

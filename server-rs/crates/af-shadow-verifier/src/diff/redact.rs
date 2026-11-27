@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::diff::JsonDoc;
+
 const MAX_QUERY_REDACT_DEPTH: usize = 8;
 
 fn sha256_short_hex(bytes: &[u8]) -> String {
@@ -420,16 +422,101 @@ pub fn format_bytes_preview(bytes: &[u8]) -> String {
     }
 }
 
-pub fn format_raw_number_preview(
-    path: &str,
-    raw: Option<&str>,
-    fallback: &serde_json::Number,
-) -> String {
-    let text = raw.map(str::to_string).unwrap_or_else(|| fallback.to_string());
-    if path_has_sensitive_segment(path) {
-        return redacted_marker(&text);
+fn push_json_escaped_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
     }
-    truncate_preview(&text, 200)
+    out.push('"');
+}
+
+fn write_json_doc(doc: &JsonDoc, out: &mut String) {
+    match doc {
+        JsonDoc::Null => out.push_str("null"),
+        JsonDoc::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonDoc::Number(raw) => out.push_str(raw),
+        JsonDoc::String(s) => push_json_escaped_str(s, out),
+        JsonDoc::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_doc(item, out);
+            }
+            out.push(']');
+        }
+        JsonDoc::Object(map) => {
+            out.push('{');
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_escaped_str(k, out);
+                out.push(':');
+                write_json_doc(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub(crate) fn serialize_json_doc(doc: &JsonDoc) -> String {
+    let mut out = String::new();
+    write_json_doc(doc, &mut out);
+    out
+}
+
+pub(crate) fn redact_json_doc(doc: &JsonDoc) -> JsonDoc {
+    match doc {
+        JsonDoc::Object(map) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    let serialized = serialize_json_doc(v);
+                    out.insert(k.clone(), JsonDoc::String(redacted_marker(&serialized)));
+                } else {
+                    out.insert(k.clone(), redact_json_doc(v));
+                }
+            }
+            JsonDoc::Object(out)
+        }
+        JsonDoc::Array(items) => JsonDoc::Array(items.iter().map(redact_json_doc).collect()),
+        JsonDoc::String(s) => JsonDoc::String(redact_text_secrets_untruncated(
+            s,
+            is_json_string_query_boundary,
+        )),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn format_json_doc_preview(path: &str, doc: &JsonDoc) -> String {
+    if path_has_sensitive_segment(path) {
+        let serialized = serialize_json_doc(doc);
+        return redacted_marker(&serialized);
+    }
+    let redacted = redact_json_doc(doc);
+    let serialized = serialize_json_doc(&redacted);
+    truncate_preview(&serialized, 200)
+}
+
+pub fn format_raw_number_preview_str(path: &str, raw: &str) -> String {
+    if path_has_sensitive_segment(path) {
+        return redacted_marker(raw);
+    }
+    truncate_preview(raw, 200)
 }
 
 pub fn redact_header_preview(name: &str, value: &str) -> String {

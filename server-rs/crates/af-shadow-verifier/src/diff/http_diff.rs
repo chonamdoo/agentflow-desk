@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
-
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
-use crate::diff::redact::{format_bytes_preview, format_json_preview, redact_header_preview};
+use crate::diff::redact::{format_bytes_preview, format_json_doc_preview, redact_header_preview};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
-    collect_raw_json_numbers, diff_json_recursive, make_mismatch,
+    diff_json_doc_recursive, make_mismatch, parse_json_doc,
 };
 
 fn is_csp_left_boundary(b: u8) -> bool {
@@ -292,8 +290,6 @@ pub fn compare_http_responses_with_options(
         volatile,
         visited_volatile: BTreeSet::new(),
         reported_paths: BTreeSet::new(),
-        raw_legacy_numbers: collect_raw_json_numbers(&legacy.body, "$"),
-        raw_candidate_numbers: collect_raw_json_numbers(&candidate.body, "$"),
         mismatches: Vec::new(),
     };
 
@@ -345,36 +341,36 @@ pub fn compare_http_responses_with_options(
         return ctx.mismatches;
     }
 
-    let legacy_json = serde_json::from_slice::<Value>(&legacy.body);
-    let candidate_json = serde_json::from_slice::<Value>(&candidate.body);
+    let legacy_json = parse_json_doc(&legacy.body);
+    let candidate_json = parse_json_doc(&candidate.body);
     match (legacy_json, candidate_json) {
-        (Ok(lv), Ok(cv)) => {
-            diff_json_recursive(&mut ctx, "$", None, &lv, &cv);
+        (Some(lv), Some(cv)) => {
+            diff_json_doc_recursive(&mut ctx, "$", None, &lv, &cv);
             check_volatile_invariants(&mut ctx);
         }
-        (Ok(lv), Err(_)) => {
+        (Some(lv), None) => {
             ctx.mismatches.push(make_mismatch(
                 case_id,
                 "body",
                 "$",
-                format_json_preview("$", &lv),
+                format_json_doc_preview("$", &lv),
                 format_bytes_preview(&candidate.body),
                 "json",
                 "non_json",
             ));
         }
-        (Err(_), Ok(cv)) => {
+        (None, Some(cv)) => {
             ctx.mismatches.push(make_mismatch(
                 case_id,
                 "body",
                 "$",
                 format_bytes_preview(&legacy.body),
-                format_json_preview("$", &cv),
+                format_json_doc_preview("$", &cv),
                 "non_json",
                 "json",
             ));
         }
-        (Err(_), Err(_)) => {
+        (None, None) => {
             if legacy.body != candidate.body {
                 ctx.mismatches.push(make_mismatch(
                     case_id,
@@ -796,5 +792,73 @@ mod tests {
         );
         assert_eq!(loc_mismatches.len(), 1);
         assert!(!loc_mismatches[0].legacy.contains('\0'));
+    }
+
+    #[test]
+    fn http_json_doc_handles_out_of_f64_range_numbers_redaction_and_volatile_rules() {
+        let tok_a = json_snapshot(200, r#"{"token":1e400}"#);
+        let tok_b = json_snapshot(200, r#"{"token":2e400}"#);
+        let tok_mismatches =
+            compare_http_responses("http-1e400-tok", &tok_a, &tok_b, &BTreeMap::new());
+        assert_eq!(tok_mismatches.len(), 1);
+        assert_eq!(tok_mismatches[0].path, "$.token");
+        assert!(tok_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(tok_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(!tok_mismatches[0].legacy.contains("1e400"));
+        assert!(!tok_mismatches[0].candidate.contains("2e400"));
+
+        let non_json = json_snapshot(200, "not-json");
+        let body_mismatches =
+            compare_http_responses("http-1e400-nonjson", &tok_a, &non_json, &BTreeMap::new());
+        assert_eq!(body_mismatches.len(), 1);
+        assert_eq!(body_mismatches[0].kind, "body");
+        assert!(!body_mismatches[0].legacy.contains("1e400"));
+        assert!(body_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let eq_a = json_snapshot(200, r#"{"val":1e400}"#);
+        let eq_b = json_snapshot(200, r#"{"val":10e399}"#);
+        assert!(compare_http_responses("http-1e400-eq", &eq_a, &eq_b, &BTreeMap::new()).is_empty());
+
+        let mut val_vol = BTreeMap::new();
+        val_vol.insert("$.val".to_string(), VolatileFieldRule::NumberNonNegative);
+        assert!(compare_http_responses("http-vol-1e400", &eq_a, &eq_b, &val_vol).is_empty());
+
+        let neg_huge = json_snapshot(200, r#"{"val":-1e400}"#);
+        let neg_tiny = json_snapshot(200, r#"{"val":-1e-400}"#);
+        let fail_huge = compare_http_responses("http-vol-neg-huge", &neg_huge, &eq_a, &val_vol);
+        assert_eq!(fail_huge.len(), 1);
+        assert_eq!(fail_huge[0].kind, "volatile_rule");
+        let fail_tiny = compare_http_responses("http-vol-neg-tiny", &neg_tiny, &eq_a, &val_vol);
+        assert_eq!(fail_tiny.len(), 1);
+        assert_eq!(fail_tiny[0].kind, "volatile_rule");
+
+        let mut sens_vol = BTreeMap::new();
+        sens_vol.insert("$.value".to_string(), VolatileFieldRule::NumberNonNegative);
+        sens_vol.insert("$.ticket".to_string(), VolatileFieldRule::NumberNonNegative);
+        let sens_bad = json_snapshot(200, r#"{"value":-1e-400,"ticket":-1e400}"#);
+        let sens_ok = json_snapshot(200, r#"{"value":1e400,"ticket":10}"#);
+        let sens_vol_mismatches =
+            compare_http_responses("http-vol-sens", &sens_bad, &sens_ok, &sens_vol);
+        assert_eq!(sens_vol_mismatches.len(), 2);
+        for m in &sens_vol_mismatches {
+            assert_eq!(m.kind, "volatile_rule");
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("1e-400"));
+            assert!(!m.legacy.contains("1e400"));
+            assert!(!m.candidate.contains("1e400"));
+        }
+
+        let mut tok_vol = BTreeMap::new();
+        tok_vol.insert("$.token".to_string(), VolatileFieldRule::NumberNonNegative);
+        let tok_neg = json_snapshot(200, r#"{"token":-1e400}"#);
+        let tok_vol_mismatches =
+            compare_http_responses("http-vol-tok", &tok_neg, &tok_a, &tok_vol);
+        assert_eq!(tok_vol_mismatches.len(), 1);
+        assert_eq!(tok_vol_mismatches[0].kind, "volatile_rule");
+        assert!(tok_vol_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(tok_vol_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
+        assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
 }

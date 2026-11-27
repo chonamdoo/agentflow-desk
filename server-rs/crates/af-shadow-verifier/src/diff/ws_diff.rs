@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
-
 use crate::cassette::VolatileFieldRule;
 use crate::diff::http_diff::{compare_header_value, compare_response_headers};
-use crate::diff::redact::{format_json_preview, redact_sensitive_text};
+use crate::diff::redact::{format_json_doc_preview, redact_sensitive_text};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, Mismatch, WsFrameSnapshot, check_volatile_invariants,
-    collect_raw_json_numbers, diff_json_recursive, make_mismatch,
+    diff_json_doc_recursive, make_mismatch, parse_json_doc,
 };
 
 pub fn compare_ws_transcripts_with_options(
@@ -24,8 +22,6 @@ pub fn compare_ws_transcripts_with_options(
         volatile,
         visited_volatile: BTreeSet::new(),
         reported_paths: BTreeSet::new(),
-        raw_legacy_numbers: None,
-        raw_candidate_numbers: None,
         mismatches: Vec::new(),
     };
 
@@ -71,39 +67,35 @@ pub fn compare_ws_transcripts_with_options(
         }
 
         if lf.kind == "text" {
-            let legacy_json = serde_json::from_str::<Value>(&lf.text);
-            let candidate_json = serde_json::from_str::<Value>(&cf.text);
+            let legacy_json = parse_json_doc(lf.text.as_bytes());
+            let candidate_json = parse_json_doc(cf.text.as_bytes());
             match (legacy_json, candidate_json) {
-                (Ok(lv), Ok(cv)) => {
-                    ctx.raw_legacy_numbers =
-                        collect_raw_json_numbers(lf.text.as_bytes(), &frame_path);
-                    ctx.raw_candidate_numbers =
-                        collect_raw_json_numbers(cf.text.as_bytes(), &frame_path);
-                    diff_json_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
+                (Some(lv), Some(cv)) => {
+                    diff_json_doc_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
                 }
-                (Ok(lv), Err(_)) => {
+                (Some(lv), None) => {
                     ctx.mismatches.push(make_mismatch(
                         case_id,
                         "ws_frame_text",
                         &frame_path,
-                        format_json_preview(&frame_path, &lv),
+                        format_json_doc_preview(&frame_path, &lv),
                         redact_sensitive_text(&cf.text),
                         "json",
                         "text",
                     ));
                 }
-                (Err(_), Ok(cv)) => {
+                (None, Some(cv)) => {
                     ctx.mismatches.push(make_mismatch(
                         case_id,
                         "ws_frame_text",
                         &frame_path,
                         redact_sensitive_text(&lf.text),
-                        format_json_preview(&frame_path, &cv),
+                        format_json_doc_preview(&frame_path, &cv),
                         "text",
                         "json",
                     ));
                 }
-                (Err(_), Err(_)) => {
+                (None, None) => {
                     if lf.text != cf.text {
                         ctx.mismatches.push(make_mismatch(
                             case_id,
@@ -339,5 +331,103 @@ mod tests {
         assert_eq!(vol_mismatches.len(), 1);
         assert_eq!(vol_mismatches[0].kind, "volatile_rule");
         assert_eq!(vol_mismatches[0].legacy, "-1e-400");
+    }
+
+    #[test]
+    fn ws_json_doc_handles_out_of_f64_range_numbers_redaction_and_volatile_rules() {
+        let tok_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":1e400}"#.to_string(),
+        }];
+        let tok_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":2e400}"#.to_string(),
+        }];
+        let tok_mismatches =
+            compare_ws_transcripts("ws-1e400-tok", &tok_a, &tok_b, &BTreeMap::new());
+        assert_eq!(tok_mismatches.len(), 1);
+        assert_eq!(tok_mismatches[0].path, "$[0].token");
+        assert!(tok_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(tok_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(!tok_mismatches[0].legacy.contains("1e400"));
+        assert!(!tok_mismatches[0].candidate.contains("2e400"));
+
+        let non_json = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: "not-json".to_string(),
+        }];
+        let frame_mismatches =
+            compare_ws_transcripts("ws-1e400-nonjson", &tok_a, &non_json, &BTreeMap::new());
+        assert_eq!(frame_mismatches.len(), 1);
+        assert_eq!(frame_mismatches[0].kind, "ws_frame_text");
+        assert!(!frame_mismatches[0].legacy.contains("1e400"));
+        assert!(frame_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let eq_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":1e400}"#.to_string(),
+        }];
+        let eq_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":10e399}"#.to_string(),
+        }];
+        assert!(compare_ws_transcripts("ws-1e400-eq", &eq_a, &eq_b, &BTreeMap::new()).is_empty());
+
+        let mut val_vol = BTreeMap::new();
+        val_vol.insert("$.val".to_string(), VolatileFieldRule::NumberNonNegative);
+        assert!(compare_ws_transcripts("ws-vol-1e400", &eq_a, &eq_b, &val_vol).is_empty());
+
+        let neg_huge = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":-1e400}"#.to_string(),
+        }];
+        let neg_tiny = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":-1e-400}"#.to_string(),
+        }];
+        let fail_huge = compare_ws_transcripts("ws-vol-neg-huge", &neg_huge, &eq_a, &val_vol);
+        assert_eq!(fail_huge.len(), 1);
+        assert_eq!(fail_huge[0].kind, "volatile_rule");
+        let fail_tiny = compare_ws_transcripts("ws-vol-neg-tiny", &neg_tiny, &eq_a, &val_vol);
+        assert_eq!(fail_tiny.len(), 1);
+        assert_eq!(fail_tiny[0].kind, "volatile_rule");
+
+        let mut sens_vol = BTreeMap::new();
+        sens_vol.insert("$.value".to_string(), VolatileFieldRule::NumberNonNegative);
+        sens_vol.insert("$.ticket".to_string(), VolatileFieldRule::NumberNonNegative);
+        let sens_bad = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"value":-1e-400,"ticket":-1e400}"#.to_string(),
+        }];
+        let sens_ok = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"value":1e400,"ticket":10}"#.to_string(),
+        }];
+        let sens_vol_mismatches =
+            compare_ws_transcripts("ws-vol-sens", &sens_bad, &sens_ok, &sens_vol);
+        assert_eq!(sens_vol_mismatches.len(), 2);
+        for m in &sens_vol_mismatches {
+            assert_eq!(m.kind, "volatile_rule");
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("1e-400"));
+            assert!(!m.legacy.contains("1e400"));
+            assert!(!m.candidate.contains("1e400"));
+        }
+
+        let mut tok_vol = BTreeMap::new();
+        tok_vol.insert("$.token".to_string(), VolatileFieldRule::NumberNonNegative);
+        let tok_neg = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":-1e400}"#.to_string(),
+        }];
+        let tok_vol_mismatches =
+            compare_ws_transcripts("ws-vol-tok", &tok_neg, &tok_a, &tok_vol);
+        assert_eq!(tok_vol_mismatches.len(), 1);
+        assert_eq!(tok_vol_mismatches[0].kind, "volatile_rule");
+        assert!(tok_vol_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(tok_vol_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
+        assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
 }
