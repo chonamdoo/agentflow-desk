@@ -16,19 +16,28 @@ export type ServiceStatus =
   | 504
   | 507;
 
+export interface ServiceErrorOptions extends ErrorOptions {
+  readonly diagnostic?: unknown;
+}
+
 /**
  * An expected failure with a machine-readable code. Routes turn it into
  * `{ error: { code, message } }` with `status`; anything else becomes a 500.
  */
 export class ServiceError extends Error {
+  readonly diagnostic?: unknown;
+
   constructor(
     readonly status: ServiceStatus,
     readonly code: string,
     message: string,
-    options?: ErrorOptions,
+    options?: ServiceErrorOptions,
   ) {
     super(message, options);
     this.name = "ServiceError";
+    if (options?.diagnostic !== undefined) {
+      this.diagnostic = options.diagnostic;
+    }
   }
 }
 

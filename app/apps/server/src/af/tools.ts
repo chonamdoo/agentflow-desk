@@ -1,8 +1,14 @@
 import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { AfProjectRegistration, type AfStartRefusalDiagnostic } from "@codeden/contracts";
+import {
+  AfProjectRegistration,
+  type AfStartRefusalMatch,
+  classifyAfStartRefusal,
+} from "@codeden/contracts";
 import { usesLoginShellPath } from "@codeden/providers";
 import { z } from "zod";
+
+export { classifyAfStartRefusal, type AfStartRefusalMatch };
 
 const LockedToolEntrySchema = z.object({
   path: z.string().min(1).refine(isAbsolute, "Tool path must be absolute"),
@@ -300,49 +306,6 @@ export function diagnoseAfExit(result: {
     message: combined.split(/\r?\n/)[0] ?? "af exited with configuration error 78",
     hint: "Run `af doctor` to inspect configuration diagnostics.",
   };
-}
-
-export type AfStartRefusalMatch = AfStartRefusalDiagnostic & {
-  readonly status: 409 | 422;
-};
-
-const COMPOSITION_INVALID_HINT =
-  "Fix the custom v2 YAML composition validation errors and retry `af start`.";
-
-export function classifyAfStartRefusal(result: {
-  code: number;
-  stdout: string;
-  stderr: string;
-}): AfStartRefusalMatch | null {
-  if (result.code === 2) {
-    const stdoutJson = parseJsonRecord(result.stdout);
-    const explicitCode =
-      extractAfLineCode(result.stderr) ??
-      extractJsonDiagnosticCode(result.stdout) ??
-      extractJsonDiagnosticCode(result.stderr) ??
-      extractAfLineCode(result.stdout);
-    if (explicitCode !== "composition_invalid") return null;
-    const errors = Array.isArray(stdoutJson?.errors) ? stdoutJson.errors : undefined;
-    return {
-      status: 422,
-      code: "composition_invalid",
-      exitCode: 2,
-      hint: COMPOSITION_INVALID_HINT,
-      ...(errors !== undefined ? { errors } : {}),
-    };
-  }
-  if (result.code === 78) {
-    const diag = diagnoseAfExit(result);
-    if (diag?.code === "kit_too_old" || diag?.code === "kit_upgrade_blocked") {
-      return {
-        status: 409,
-        code: diag.code,
-        exitCode: 78,
-        hint: diag.hint,
-      };
-    }
-  }
-  return null;
 }
 
 export interface V1RegistrationRefusal {

@@ -1,8 +1,11 @@
+import { AfStartRefusalDiagnostic } from "@codeden/contracts";
+
 export interface ApiRequestErrorDetails {
   readonly exitCode?: number;
   readonly stdout?: string;
   readonly stderr?: string;
   readonly timedOut?: boolean;
+  readonly diagnostic?: AfStartRefusalDiagnostic;
 }
 
 /** A failed API call, with the server's error code when it sent one. */
@@ -11,6 +14,7 @@ export class ApiRequestError extends Error {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly timedOut?: boolean;
+  readonly diagnostic?: AfStartRefusalDiagnostic;
 
   constructor(
     readonly status: number,
@@ -25,6 +29,7 @@ export class ApiRequestError extends Error {
       this.stdout = details.stdout;
       this.stderr = details.stderr;
       this.timedOut = details.timedOut;
+      this.diagnostic = details.diagnostic;
     }
   }
 }
@@ -81,7 +86,13 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
         stdout?: string;
         stderr?: string;
         timedOut?: boolean;
+        diagnostic?: unknown;
       } | null;
+      const parsedDiagnostic =
+        payload?.diagnostic !== undefined
+          ? AfStartRefusalDiagnostic.safeParse(payload.diagnostic)
+          : null;
+      const diagnostic = parsedDiagnostic?.success ? parsedDiagnostic.data : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
         typeof payload?.error === "string"
@@ -104,18 +115,22 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             stdout: typeof payload.stdout === "string" ? payload.stdout : "",
             stderr: typeof payload.stderr === "string" ? payload.stderr : "",
             timedOut: payload.timedOut,
+            ...(diagnostic !== undefined ? { diagnostic } : {}),
           }
-        : undefined;
-      const finalMessage = afDetails
-        ? formatAfErrorMessage(
-            errMessage ??
-              (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
-            afDetails.exitCode ?? 0,
-            afDetails.stderr ?? "",
-            afDetails.stdout ?? "",
-            afDetails.timedOut ?? false,
-          )
-        : (errMessage ?? `${method} ${path} failed (${res.status})`);
+        : diagnostic !== undefined
+          ? { diagnostic }
+          : undefined;
+      const finalMessage =
+        hasAfResult && afDetails
+          ? formatAfErrorMessage(
+              errMessage ??
+                (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
+              afDetails.exitCode ?? 0,
+              afDetails.stderr ?? "",
+              afDetails.stdout ?? "",
+              afDetails.timedOut ?? false,
+            )
+          : (errMessage ?? `${method} ${path} failed (${res.status})`);
       if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
       throw new ApiRequestError(res.status, errCode ?? fallbackCode, finalMessage, afDetails);
     }

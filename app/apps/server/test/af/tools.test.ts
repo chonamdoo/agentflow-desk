@@ -143,29 +143,47 @@ describe("apps/server/src/af/tools.ts", () => {
         stdout: JSON.stringify({
           refused: "composition_invalid",
           message: "V14 missing rounds_max",
-          errors: [{ code: "V14", path: "nodes.review" }],
+          errors: [
+            {
+              code: "V14",
+              path: "nodes.review",
+              message: "collector requires rounds_max",
+              related: [],
+            },
+          ],
         }),
         stderr: "af: composition_invalid: V14 missing rounds_max\n",
       }),
     ).toEqual({
       status: 422,
-      code: "composition_invalid",
-      exitCode: 2,
-      hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
-      errors: [{ code: "V14", path: "nodes.review" }],
+      diagnostic: {
+        code: "composition_invalid",
+        exitCode: 2,
+        message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+        errors: [
+          {
+            code: "V14",
+            path: "nodes.review",
+            message: "collector requires rounds_max",
+            related: [],
+          },
+        ],
+      },
     });
 
     expect(
       classifyAfStartRefusal({
         code: 2,
-        stdout: '{"refused":"composition_invalid","message":"bad yaml"}\n',
+        stdout: '{"refused":"composition_invalid","message":"bad yaml","errors":[{"bad":true}]}\n',
         stderr: "",
       }),
     ).toEqual({
       status: 422,
-      code: "composition_invalid",
-      exitCode: 2,
-      hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+      diagnostic: {
+        code: "composition_invalid",
+        exitCode: 2,
+        message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+      },
     });
 
     expect(
@@ -176,9 +194,11 @@ describe("apps/server/src/af/tools.ts", () => {
       }),
     ).toEqual({
       status: 409,
-      code: "kit_too_old",
-      exitCode: 78,
-      hint: "Run `af install` for this repository after unfinished runs settle.",
+      diagnostic: {
+        code: "kit_too_old",
+        exitCode: 78,
+        message: "Run `af install` for this repository after unfinished runs settle.",
+      },
     });
 
     expect(
@@ -189,9 +209,12 @@ describe("apps/server/src/af/tools.ts", () => {
       }),
     ).toEqual({
       status: 409,
-      code: "kit_upgrade_blocked",
-      exitCode: 78,
-      hint: "Finish or abort unfinished runs in this repository, then run `af project add` or `af install`.",
+      diagnostic: {
+        code: "kit_upgrade_blocked",
+        exitCode: 78,
+        message:
+          "Finish or abort unfinished runs in this repository, then run `af project add` or `af install`.",
+      },
     });
 
     expect(

@@ -689,6 +689,9 @@ export class AfControlBridge {
         executed.status,
         executed.body.error.code,
         sanitizeRouteErrorMessage(op, executed.body.error.code),
+        executed.body.diagnostic !== undefined
+          ? { diagnostic: executed.body.diagnostic }
+          : undefined,
       );
     }
     const mapped = route.mapResult

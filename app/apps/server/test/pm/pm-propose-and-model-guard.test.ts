@@ -719,4 +719,93 @@ describe("0-C PM model/effort guard and 1-B propose_code locked read-only sessio
       runner.request = origRequest;
     }
   });
+
+  it("ADR-0007: startAfPmCard preserves composition_invalid, kit_too_old, and kit_upgrade_blocked refusal diagnostics", async () => {
+    const project = {
+      id: "proj-pm-custom",
+      name: "PM Custom",
+      path: "/tmp/pm-custom",
+      defaultProvider: "claude",
+      autonomy: "ask",
+      archivedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    } as unknown as Parameters<typeof startAfPmCard>[0]["project"];
+    const afProject = { id: "proj-pm-custom", path: "/tmp/pm-custom", kit: null };
+    const projectionDb = {
+      isInitialized: () => false,
+    } as unknown as Parameters<typeof startAfPmCard>[0]["projectionDb"];
+
+    const findings = [{ code: "V14", path: "nodes.review", message: "rounds_max exceeded" }];
+    for (const tc of [
+      {
+        code: 2,
+        stdout: JSON.stringify({ refused: "composition_invalid", errors: findings }),
+        stderr: "af: composition_invalid: rounds_max exceeded\n",
+        expectedReason: "composition_invalid",
+        expectedDiagnostic: {
+          code: "composition_invalid",
+          exitCode: 2,
+          message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+          errors: findings,
+        },
+      },
+      {
+        code: 78,
+        stdout: "",
+        stderr: "af: kit_too_old: requires afdesk/5\n",
+        expectedReason: "kit_too_old",
+        expectedDiagnostic: {
+          code: "kit_too_old",
+          exitCode: 78,
+          message: "Run `af install` for this repository after unfinished runs settle.",
+        },
+      },
+      {
+        code: 78,
+        stdout: "",
+        stderr: "af: kit_upgrade_blocked: unfinished run exists\n",
+        expectedReason: "kit_upgrade_blocked",
+        expectedDiagnostic: {
+          code: "kit_upgrade_blocked",
+          exitCode: 78,
+          message:
+            "Finish or abort unfinished runs in this repository, then run `af project add` or `af install`.",
+        },
+      },
+    ]) {
+      const res = await startAfPmCard({
+        projectionDb,
+        afInvoker: async () => ({
+          code: tc.code,
+          stdout: tc.stdout,
+          stderr: tc.stderr,
+          timedOut: false,
+        }),
+        afHostId: async () => "host-pm-1",
+        homeDir: "/tmp/pm-home",
+        canPmStartCard: () => ({
+          ok: true,
+          provenance: "user" as const,
+          userTurnId: "u-pm-custom",
+          turnNo: 1,
+        }),
+        afProject,
+        project,
+        sessionId: "sess-pm-1",
+        input: {
+          prompt: "Run custom workflow",
+          purpose: "Custom workflow",
+          composition: ".agent-flow/compositions/custom.yaml",
+          provider: "claude",
+        },
+      });
+      expect(res).toMatchObject({
+        status: "needs_human",
+        reason: tc.expectedReason,
+        code: tc.code,
+        diagnostic: tc.expectedDiagnostic,
+      });
+    }
+  });
 });

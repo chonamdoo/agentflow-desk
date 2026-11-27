@@ -370,6 +370,10 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
     );
     expect(customStart.op).toBe("start");
     if (customStart.op !== "start") throw new Error("expected start");
+    expect(customArgvs).toHaveLength(1);
+    const invokedCompIdx = customArgvs[0]?.indexOf("--composition") ?? -1;
+    expect(invokedCompIdx).toBeGreaterThan(-1);
+    expect(customArgvs[0]?.[invokedCompIdx + 1]).toBe(".agent-flow/compositions/custom.yaml");
     const compIdx = customStart.executedArgv.indexOf("--composition");
     expect(compIdx).toBeGreaterThan(-1);
     expect(customStart.executedArgv[compIdx + 1]).toBe(".agent-flow/compositions/custom.yaml");
@@ -388,10 +392,18 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
         { human: true },
       ),
     ).rejects.toMatchObject({ status: 400, code: "invalid_bridge_command" });
+    expect(customArgvs).toHaveLength(1);
 
+    const bridgeFindings = [
+      { code: "V07", path: "edges.review", message: "forward cycle detected" },
+    ];
     const invalidCompBridge = makeEnabledBridge(async () => ({
       code: 2,
-      stdout: '{"refused":"composition_invalid","message":"V07"}\n',
+      stdout: `${JSON.stringify({
+        refused: "composition_invalid",
+        message: "V07",
+        errors: bridgeFindings,
+      })}\n`,
       stderr: "af: composition_invalid: /private/secret/bad.yaml failed V07\n",
       timedOut: false,
     }));
@@ -414,6 +426,12 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
       expect((error as ServiceError).status).toBe(422);
       expect((error as ServiceError).code).toBe("composition_invalid");
       expect((error as ServiceError).message).not.toContain("/private/secret");
+      expect((error as ServiceError).diagnostic).toEqual({
+        code: "composition_invalid",
+        exitCode: 2,
+        message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+        errors: bridgeFindings,
+      });
     }
 
     const oldKitBridge = makeEnabledBridge(async () => ({
@@ -441,6 +459,11 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
       expect((error as ServiceError).status).toBe(409);
       expect((error as ServiceError).code).toBe("kit_too_old");
       expect((error as ServiceError).message).not.toContain("/private/secret");
+      expect((error as ServiceError).diagnostic).toEqual({
+        code: "kit_too_old",
+        exitCode: 78,
+        message: "Run `af install` for this repository after unfinished runs settle.",
+      });
     }
   });
 

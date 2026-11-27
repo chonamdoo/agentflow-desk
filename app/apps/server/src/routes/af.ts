@@ -220,19 +220,14 @@ function invokeUntilRequestedLine(
                 status: refusal.status,
                 body: {
                   error: {
-                    code: refusal.code,
-                    message: detail || `af start refused (${refusal.code})`,
+                    code: refusal.diagnostic.code,
+                    message: detail || `af start refused (${refusal.diagnostic.code})`,
                   },
                   code: result.code,
                   stdout: result.stdout,
                   stderr: result.stderr,
                   timedOut: false,
-                  diagnostic: {
-                    code: refusal.code,
-                    exitCode: refusal.exitCode,
-                    hint: refusal.hint,
-                    ...(refusal.errors !== undefined ? { errors: refusal.errors } : {}),
-                  },
+                  diagnostic: refusal.diagnostic,
                 },
               });
               return;

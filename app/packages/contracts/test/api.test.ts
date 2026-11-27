@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AfOperationResult,
+  AfStartRefusalDiagnostic,
   ARCHIVED_SESSIONS_DEFAULT_LIMIT,
   ArchivedSessionsPage,
   ArchivedSessionsQuery,
@@ -594,6 +595,71 @@ it("round-trips AF project registration with an authoritative ID", () => {
     AfOperationResult.safeParse({
       ...result,
       registration: { ...result.registration, project: { path: "/repos/demo" } },
+    }).success,
+  ).toBe(false);
+});
+
+it("round-trips AfStartRefusalDiagnostic and enforces literal code/exitCode pairings", () => {
+  const compositionInvalid = {
+    code: "composition_invalid" as const,
+    exitCode: 2 as const,
+    message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+    errors: [
+      {
+        code: "V07",
+        path: "edges.review",
+        message: "forward cycle detected",
+        cycle: ["work", "review"],
+        related: ["nodes.work"],
+      },
+    ],
+  };
+  const kitTooOld = {
+    code: "kit_too_old" as const,
+    exitCode: 78 as const,
+    message: "Run `af install` for this repository after unfinished runs settle.",
+  };
+  const kitUpgradeBlocked = {
+    code: "kit_upgrade_blocked" as const,
+    exitCode: 78 as const,
+    message:
+      "Finish or abort unfinished runs in this repository, then run `af project add` or `af install`.",
+  };
+
+  for (const diagnostic of [compositionInvalid, kitTooOld, kitUpgradeBlocked]) {
+    expect(AfStartRefusalDiagnostic.parse(JSON.parse(JSON.stringify(diagnostic)))).toEqual(
+      diagnostic,
+    );
+    const opResult = {
+      code: diagnostic.exitCode,
+      stdout: "",
+      stderr: `af: ${diagnostic.code}: detail\n`,
+      timedOut: false,
+      diagnostic,
+    };
+    expect(AfOperationResult.parse(JSON.parse(JSON.stringify(opResult)))).toEqual(opResult);
+  }
+
+  expect(
+    AfStartRefusalDiagnostic.safeParse({
+      code: "kit_too_old",
+      exitCode: 2,
+      message: "mismatched exitCode",
+    }).success,
+  ).toBe(false);
+  expect(
+    AfStartRefusalDiagnostic.safeParse({
+      code: "composition_invalid",
+      exitCode: 78,
+      message: "mismatched exitCode",
+    }).success,
+  ).toBe(false);
+  expect(
+    AfStartRefusalDiagnostic.safeParse({
+      code: "composition_invalid",
+      exitCode: 2,
+      message: "bad finding shape",
+      errors: [{ bad: true }],
     }).success,
   ).toBe(false);
 });

@@ -23,13 +23,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import type {
-  McpFileDownloadRefWire,
-  McpFileUploadRequiredWire,
-  McpProtocolVersion,
-  McpTaskStatus,
-  RunnerCommandResult,
-  Settings,
+import {
+  AfCompositionSelector,
+  classifyAfStartRefusal,
+  type McpFileDownloadRefWire,
+  type McpFileUploadRequiredWire,
+  type McpProtocolVersion,
+  type McpTaskStatus,
+  type RunnerCommandResult,
+  type Settings,
 } from "@codeden/contracts";
 import {
   type ConflictPreviewFile,
@@ -650,6 +652,7 @@ const SAFE_DELEGATION_OPTION_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const AF_STDERR_CODE_RE = /\baf:\s*([a-z0-9_-]+)\s*:/i;
 const KNOWN_AF_START_REFUSAL_CODES = [
   "composition_required",
+  "composition_invalid",
   "invalid_args",
   "dirty_leader",
   "conflict_state",
@@ -662,6 +665,7 @@ const KNOWN_AF_START_REFUSAL_SET: ReadonlySet<string> = new Set(KNOWN_AF_START_R
 function classifyAfStartNonZeroExit(
   exitCode: number,
   stderr: string,
+  stdout = "",
 ): { readonly kind: "deterministic_refusal" | "uncertain_transport"; readonly reasonCode: string } {
   if (exitCode === 4) {
     return { kind: "uncertain_transport", reasonCode: "af_start_accepted_pending_cleanup" };
@@ -675,6 +679,13 @@ function classifyAfStartNonZeroExit(
   const trimmed = stderr.trim();
   if (/\bepipe\b|broken pipe/i.test(trimmed)) {
     return { kind: "uncertain_transport", reasonCode: "af_start_epipe" };
+  }
+  const structuredRefusal = classifyAfStartRefusal({ code: exitCode, stdout, stderr });
+  if (structuredRefusal) {
+    return {
+      kind: "deterministic_refusal",
+      reasonCode: `af_start_${structuredRefusal.diagnostic.code}`,
+    };
   }
   if (exitCode === 78) {
     return { kind: "deterministic_refusal", reasonCode: "af_start_config_error" };
@@ -757,7 +768,7 @@ export function createRealAfControlBridgeAdapter(opts: {
         input.composition?.trim() ||
         opts.defaultComposition?.trim() ||
         DEFAULT_AF_DELEGATION_COMPOSITION;
-      if (!SAFE_DELEGATION_OPTION_RE.test(composition)) {
+      if (!AfCompositionSelector.safeParse(composition).success) {
         throw new AfSubmitError({
           kind: "deterministic_refusal",
           reasonCode: "invalid_composition",
@@ -880,7 +891,7 @@ export function createRealAfControlBridgeAdapter(opts: {
         });
       }
       if (res.code !== 0) {
-        const classified = classifyAfStartNonZeroExit(res.code, res.stderr);
+        const classified = classifyAfStartNonZeroExit(res.code, res.stderr, res.stdout);
         throw new AfSubmitError({
           kind: classified.kind,
           reasonCode: classified.reasonCode,

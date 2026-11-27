@@ -2385,6 +2385,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "my-custom-flow@2",
       ".agent-flow/compositions/custom-flow.yaml",
       ".agent-flow/compositions/team/custom-flow.yml",
+      ".agent-flow/compositions/v1..v2.yaml",
       "./.agent-flow/compositions/custom-flow.yaml",
       "compositions/custom-flow.yaml",
     ]) {
@@ -2410,11 +2411,14 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "--managed",
       "-x",
       " --flag",
+      "./-flag.yaml",
       "../outside.yaml",
       ".agent-flow/compositions/../../etc/passwd.yaml",
       "..",
       "a/../b.yaml",
       "foo..bar",
+      "MyCustomFlow",
+      ".agent-flow/compositions/CUSTOM.YAML",
       "/etc/passwd",
       "/tmp/custom.yaml",
       "~/custom.yaml",
@@ -2473,7 +2477,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       diagnostic: {
         code: "composition_invalid",
         exitCode: 2,
-        hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+        message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
         errors: validationErrors,
       },
     });
@@ -2506,7 +2510,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       diagnostic: {
         code: "kit_too_old",
         exitCode: 78,
-        hint: "Run `af install` for this repository after unfinished runs settle.",
+        message: "Run `af install` for this repository after unfinished runs settle.",
       },
     });
 

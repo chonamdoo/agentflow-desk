@@ -418,6 +418,61 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       expect(refusalRun.state).toBe("FAILED");
       expect(refusalStep.state).toBe("failed");
       expect(refusalDel.status).toBe("FAILED");
+
+      const { controlBridge: invalidCompBridge, tamperGate: invalidCompTamper } =
+        createRealAfControlBridgeAdapter({
+          invoker: createFakeAfInvoker({
+            repoId: "repo-1a2",
+            onStart: () => ({
+              code: 2,
+              stdout: '{"refused":"composition_invalid","message":"V07"}\n',
+              stderr: "af: composition_invalid: V07 forward cycle\n",
+            }),
+          }),
+          resolveRepoPath: () => homeDir,
+        });
+      const invalidCompManager = new AfDelegationManager({
+        controlBridge: invalidCompBridge,
+        tamperGate: invalidCompTamper,
+        store,
+        persistedEstop: new SqliteEstopStore(db),
+      });
+      const invalidCompTaskSha = computeApprovalPayloadSha256({
+        repoId: "repo-1a2",
+        task: "Invalid custom YAML delegation task",
+        acceptance: "Tests pass",
+      });
+      invalidCompManager.registerOwnerApproval({
+        approvalId: "apr-invalid-comp",
+        botId: bot.botId,
+        repoId: "repo-1a2",
+        taskSha256: invalidCompTaskSha,
+      });
+      const invalidCompRes = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Invalid custom YAML delegation task",
+        actorId: "owner-1",
+        codingDelegation: {
+          manager: invalidCompManager,
+          repoId: "repo-1a2",
+          allowedRepoIds: ["repo-1a2"],
+          composition: ".agent-flow/compositions/bad.yaml",
+          task: "Invalid custom YAML delegation task",
+          acceptance: "Tests pass",
+          runId: "run-invalid-comp",
+          stepId: "step-invalid-comp",
+          ownerApprovalId: "apr-invalid-comp",
+        },
+      });
+      expect(invalidCompRes.ok).toBe(false);
+      if (!invalidCompRes.ok) {
+        expect(invalidCompRes.code).toBe("af_start_composition_invalid");
+      }
+      const invalidCompDel = db
+        .prepare("SELECT status FROM af_delegations WHERE run_id = ? AND step_id = ?")
+        .get("run-invalid-comp", "step-invalid-comp") as { status: string };
+      expect(invalidCompDel.status).toBe("FAILED");
       expect(refusalDel.af_run_id).toBeNull();
 
       mode = "timeout";
@@ -1367,6 +1422,93 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       kind: "deterministic_refusal",
       reasonCode: "af_start_composition_required",
     });
+
+    const customArgvs: string[][] = [];
+    const { controlBridge: customDelegationBridge } = createRealAfControlBridgeAdapter({
+      invoker: async (call) => {
+        customArgvs.push([...call.argv]);
+        return {
+          code: 0,
+          stdout: '{"run":"run-custom-delegate"}\n',
+          stderr: "",
+        };
+      },
+      resolveRepoPath: () => "/tmp/repo-custom",
+    });
+    const customSubmitted = await customDelegationBridge.submitRun({
+      requestId: computeDelegationRequestId("run-custom", "step-custom-ok"),
+      stepId: "step-custom-ok",
+      repoId: "repo-custom",
+      composition: ".agent-flow/compositions/custom.yaml",
+      task: "Run custom v2 YAML",
+      acceptance: "ok",
+      taskSha256: sha256Hex("custom"),
+    });
+    expect(customSubmitted.afRunId).toBe("run-custom-delegate");
+    expect(customArgvs).toHaveLength(1);
+    expect(customArgvs[0]).toContain(".agent-flow/compositions/custom.yaml");
+
+    await expect(
+      customDelegationBridge.submitRun({
+        requestId: computeDelegationRequestId("run-custom", "step-traversal"),
+        stepId: "step-traversal",
+        repoId: "repo-custom",
+        composition: "../outside.yaml",
+        task: "Must reject traversal",
+        acceptance: "ok",
+        taskSha256: sha256Hex("traversal"),
+      }),
+    ).rejects.toMatchObject({
+      name: "AfSubmitError",
+      kind: "deterministic_refusal",
+      reasonCode: "invalid_composition",
+    });
+    expect(customArgvs).toHaveLength(1);
+
+    for (const tc of [
+      {
+        code: 2,
+        stdout: '{"refused":"composition_invalid","message":"V07"}\n',
+        stderr: "af: composition_invalid: V07 forward cycle\n",
+        expectedReason: "af_start_composition_invalid",
+      },
+      {
+        code: 78,
+        stdout: "",
+        stderr: "af: kit_too_old: requires afdesk/5\n",
+        expectedReason: "af_start_kit_too_old",
+      },
+      {
+        code: 78,
+        stdout: "",
+        stderr: "af: kit_upgrade_blocked: unfinished run exists\n",
+        expectedReason: "af_start_kit_upgrade_blocked",
+      },
+    ]) {
+      const { controlBridge: bridge } = createRealAfControlBridgeAdapter({
+        invoker: async () => ({
+          code: tc.code,
+          stdout: tc.stdout,
+          stderr: tc.stderr,
+        }),
+        resolveRepoPath: () => "/tmp/repo-refusal",
+      });
+      await expect(
+        bridge.submitRun({
+          requestId: computeDelegationRequestId("run-ref", `step-${tc.expectedReason}`),
+          stepId: `step-${tc.expectedReason}`,
+          repoId: "repo-refusal",
+          composition: ".agent-flow/compositions/custom.yaml",
+          task: "Test deterministic refusal",
+          acceptance: "ok",
+          taskSha256: sha256Hex(tc.expectedReason),
+        }),
+      ).rejects.toMatchObject({
+        name: "AfSubmitError",
+        kind: "deterministic_refusal",
+        reasonCode: tc.expectedReason,
+      });
+    }
 
     const opened = openDatabase(":memory:");
     try {

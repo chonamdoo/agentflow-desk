@@ -686,4 +686,60 @@ describe("AgentFlow UI operations", () => {
       }
     },
   );
+
+  it("preserves structured AfStartRefusalDiagnostic on 422 composition_invalid and 409 kit_too_old", async () => {
+    const cases = [
+      {
+        status: 422,
+        diagnostic: {
+          code: "composition_invalid" as const,
+          exitCode: 2 as const,
+          message: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+          errors: [{ code: "V07", path: "edges.review", message: "forward cycle" }],
+        },
+        stderr: "af: composition_invalid: forward cycle\n",
+      },
+      {
+        status: 409,
+        diagnostic: {
+          code: "kit_too_old" as const,
+          exitCode: 78 as const,
+          message: "Run `af install` for this repository after unfinished runs settle.",
+        },
+        stderr: "af: kit_too_old: requires afdesk/5\n",
+      },
+    ];
+
+    for (const tc of cases) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json(
+            {
+              error: { code: tc.diagnostic.code, message: tc.stderr.trim() },
+              code: tc.diagnostic.exitCode,
+              stdout: "",
+              stderr: tc.stderr,
+              timedOut: false,
+              diagnostic: tc.diagnostic,
+            },
+            { status: tc.status },
+          ),
+        ),
+      );
+      const client = createHttpClient("http://desk");
+      let caught: unknown;
+      try {
+        await client.afOp("start", { project });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ApiRequestError);
+      const apiErr = caught as ApiRequestError;
+      expect(apiErr.status).toBe(tc.status);
+      expect(apiErr.code).toBe(tc.diagnostic.code);
+      expect(apiErr.exitCode).toBe(tc.diagnostic.exitCode);
+      expect(apiErr.diagnostic).toEqual(tc.diagnostic);
+    }
+  });
 });

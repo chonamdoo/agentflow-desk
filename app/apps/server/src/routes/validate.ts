@@ -25,7 +25,13 @@ export function errorResponse(error: unknown, c: Context, log?: (m: string) => v
     return c.json(disabledFeatureBody(error.feature), error.status);
   }
   if (error instanceof ServiceError) {
-    return c.json({ error: { code: error.code, message: error.message } }, error.status);
+    return c.json(
+      {
+        error: { code: error.code, message: error.message },
+        ...(error.diagnostic !== undefined ? { diagnostic: error.diagnostic } : {}),
+      },
+      error.status,
+    );
   }
   log?.(`api error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
   return c.json({ error: { code: "internal", message: "Internal server error" } }, 500);

@@ -7,7 +7,12 @@ import { canonicalPath } from "./legacy-guard";
 import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
 import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
-import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "./tools";
+import {
+  AfToolsError,
+  classifyAfStartRefusal,
+  isLoginShellPathApplied,
+  readToolsLock,
+} from "./tools";
 import type { PmStartPermission } from "./wake-provenance";
 
 export { renderAfStatusBoardSummary } from "./pm-summary";
@@ -381,6 +386,19 @@ export async function startAfPmCard(opts: {
             }
           }
           resolve(requestedReceipt(opts.input.card ?? origin, requestId, origin));
+          return;
+        }
+        const refusal = classifyAfStartRefusal(result);
+        if (refusal) {
+          resolve({
+            status: "needs_human",
+            reason: refusal.diagnostic.code,
+            code: result.code,
+            message:
+              (result.stderr || result.stdout).trim() ||
+              `af start refused (${refusal.diagnostic.code})`,
+            diagnostic: refusal.diagnostic,
+          });
           return;
         }
         resolve({

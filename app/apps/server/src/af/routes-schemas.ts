@@ -1,3 +1,4 @@
+import { AfCompositionSelector } from "@codeden/contracts";
 import { z } from "zod";
 
 export const SafeIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/);
@@ -11,33 +12,6 @@ export const NonEmptyTextSchema = z
 export const SafeNonFlagTextSchema = z
   .string()
   .refine((v) => v.trim().length > 0 && !v.trimStart().startsWith("-") && !v.includes("\0"));
-
-const COMPOSITION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[1-9][0-9]*)?$/;
-const COMPOSITION_YAML_EXT_RE = /\.ya?ml$/i;
-
-function isSafeCompositionPath(value: string): boolean {
-  if (value.startsWith("/") || value.startsWith("~")) return false;
-  if (value.includes("\\") || /^[A-Za-z]:/.test(value)) return false;
-  if (!COMPOSITION_YAML_EXT_RE.test(value)) return false;
-  const segments = value.split("/");
-  return segments.every(
-    (seg, idx) =>
-      seg.length > 0 && seg !== ".." && (seg !== "." || (idx === 0 && segments.length > 1)),
-  );
-}
-
-const CompositionSelectorSchema = z
-  .string()
-  .refine(
-    (v) =>
-      v.length > 0 &&
-      v.length <= 256 &&
-      !/[\s\0\p{Cc}]/u.test(v) &&
-      !v.startsWith("-") &&
-      !v.includes("..") &&
-      (COMPOSITION_ID_RE.test(v) || isSafeCompositionPath(v)),
-    "Invalid composition identifier or relative YAML path",
-  );
 
 export const ProviderSchema = z.enum(["claude", "codex"]);
 
@@ -110,7 +84,7 @@ export const StartBaseObject = z
     title: NonEmptyTextSchema,
     provider: ProviderOrPresetSchema,
     task: SafeNonFlagTextSchema,
-    composition: CompositionSelectorSchema.optional(),
+    composition: AfCompositionSelector.optional(),
     route: SafeNonFlagTextSchema.optional(),
     flow: SafeNonFlagTextSchema.optional(),
     reason: NonEmptyTextSchema.optional(),
