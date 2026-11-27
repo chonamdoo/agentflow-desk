@@ -705,7 +705,13 @@ pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
         .headers
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
     let upstream_cl = parts
         .headers
         .get(CONTENT_LENGTH)

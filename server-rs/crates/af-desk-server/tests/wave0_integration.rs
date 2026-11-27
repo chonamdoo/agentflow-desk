@@ -256,6 +256,20 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(!redacted_key_token.contains("SEC1"));
     assert!(!redacted_key_token.contains("SEC2"));
     assert_eq!(redacted_key_token, "/api/bots/status?[REDACTED]=[REDACTED]");
+    let key_double_encoded_code: http::Uri = "/api/bots/status?%2563ode%253DSEC1=SEC2"
+        .parse()
+        .expect("parse key double encoded code");
+    let redacted_key_code = redact_uri_path(&key_double_encoded_code);
+    assert!(!redacted_key_code.contains("SEC1"));
+    assert!(!redacted_key_code.contains("SEC2"));
+    assert_eq!(redacted_key_code, "/api/bots/status?[REDACTED]=[REDACTED]");
+    let deep_comma_pct: http::Uri = "/api/bots/status?a=1,token=part,%252525252525252525tail"
+        .parse()
+        .expect("parse deep comma pct");
+    let redacted_deep_comma = redact_uri_path(&deep_comma_pct);
+    assert!(!redacted_deep_comma.contains("part"));
+    assert!(!redacted_deep_comma.contains("tail"));
+    assert_eq!(redacted_deep_comma, "/api/bots/status?a=1,token=[REDACTED]");
     let safe_pct: http::Uri = "/api/bots/status?msg=100%25ok"
         .parse()
         .expect("parse safe pct");
@@ -281,25 +295,33 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(!loc_val.contains("FRAG_SEC"));
     assert!(loc_val.contains("access_token=[REDACTED]"));
 
-    let mut bearer_hdr = HeaderMap::new();
-    bearer_hdr.insert(
+    let mut frag_eq_q_hdr = HeaderMap::new();
+    frag_eq_q_hdr.insert(
         REFERER,
-        HeaderValue::from_static("http://127.0.0.1:4100/cb?auth=Bearer%20tok"),
+        HeaderValue::from_static("http://127.0.0.1:4100/dashboard#token%3DREF_SEC?x=1"),
     );
-    let mut bearer_space_hdr = HeaderMap::new();
-    bearer_space_hdr.insert(
-        REFERER,
-        HeaderValue::from_static("http://127.0.0.1:4100/Bearer secret-tok"),
-    );
-    assert_eq!(
-        redact_headers(&bearer_space_hdr).get("referer").map(String::as_str),
-        Some("[REDACTED]")
-    );
-    assert!(
-        redact_headers(&bearer_hdr)
-            .get("referer")
-            .is_some_and(|v| !v.contains("Bearer%20tok"))
-    );
+    let frag_eq_q_val = redact_headers(&frag_eq_q_hdr)
+        .get("referer")
+        .cloned()
+        .expect("frag eq q");
+    assert!(!frag_eq_q_val.contains("REF_SEC"));
+    assert!(frag_eq_q_val.contains("[REDACTED]"));
+
+    for bearer_or_cookie in [
+        "http://127.0.0.1:4100/cb?auth=Bearer%20tok",
+        "http://127.0.0.1:4100/Bearer secret-tok",
+        "http://127.0.0.1:4100/cb?auth=Bearer+abc123",
+        "http://127.0.0.1:4100/cb?auth=Bearer%2520abc123",
+        "http://127.0.0.1:4100/cb?c=codeden%255Ftoken%255F4100=xyz",
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(REFERER, HeaderValue::from_static(bearer_or_cookie));
+        assert_eq!(
+            redact_headers(&h).get("referer").map(String::as_str),
+            Some("[REDACTED]"),
+            "failed redacting {bearer_or_cookie}"
+        );
+    }
 }
 
 #[test]
@@ -1583,7 +1605,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     let nested_shadow_req = send_http(
         port,
         Method::GET,
-        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&dbl=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253Dnested-dbl-sec6&user[token]=brk-sec7&token%C3%BC=uni-sec8&a=1,token=part-sec3,tail-sec4&comma=1,token=part-comma,100%25&redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DKEY_SEC=ignored&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
+        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&dbl=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253Dnested-dbl-sec6&user[token]=brk-sec7&token%C3%BC=uni-sec8&a=1,token=part-sec3,tail-sec4&comma=1,token=part-comma,tail100%25&redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DKEY_SEC=ignored&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
         &[
             (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
             (
@@ -1836,6 +1858,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(!raw_log.contains("part-sec3"));
     assert!(!raw_log.contains("tail-sec4"));
     assert!(!raw_log.contains("part-comma"));
+    assert!(!raw_log.contains("tail100"));
     assert!(!raw_log.contains("KEY_SEC"));
     assert!(!raw_log.contains("REF_SEC"));
     assert!(!raw_log.contains("NEST_REF"));
@@ -2193,7 +2216,7 @@ async fn sse_downstream_abort_closes_upstream_within_500ms() {
         .await
         .expect("bind mock sse upstream");
     let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
-    let (eof_tx, eof_rx) = oneshot::channel::<()>();
+    let (eof_tx, eof_rx) = oneshot::channel::<std::io::Result<usize>>();
 
     let upstream_task = tokio::spawn(async move {
         let (mut up_stream, _) = upstream_listener.accept().await.expect("accept upstream");
@@ -2222,12 +2245,13 @@ async fn sse_downstream_abort_closes_upstream_within_500ms() {
 
         let mut sink = [0u8; 64];
         loop {
-            match up_stream.read(&mut sink).await {
-                Ok(0) | Err(_) => {
-                    let _ = eof_tx.send(());
+            let read_res = up_stream.read(&mut sink).await;
+            match read_res {
+                Ok(n) if n > 0 => {}
+                other => {
+                    let _ = eof_tx.send(other);
                     break;
                 }
-                Ok(_) => {}
             }
         }
     });
@@ -2262,10 +2286,11 @@ async fn sse_downstream_abort_closes_upstream_within_500ms() {
 
     drop(client);
 
-    tokio::time::timeout(Duration::from_millis(500), eof_rx)
+    let eof_res = tokio::time::timeout(Duration::from_millis(500), eof_rx)
         .await
         .expect("upstream SSE socket did not close within 500ms after downstream abort")
         .expect("eof channel dropped unexpectedly");
+    assert!(matches!(eof_res, Ok(0)), "expected clean upstream EOF Ok(0), got {eof_res:?}");
 
     server.shutdown().await;
     let _ = upstream_task.await;

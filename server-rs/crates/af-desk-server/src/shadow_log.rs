@@ -105,24 +105,44 @@ impl ShadowLogger {
     }
 }
 
-fn redact_url_query_or_frag(segment: &str) -> String {
-    if let Some((path_part, query_part)) = segment.split_once('?')
-        && !path_part.contains('=')
-    {
-        format!("{path_part}?{}", redact_query_string_with_depth(query_part, 0))
-    } else {
-        redact_query_string_with_depth(segment, 0)
+fn contains_bearer_or_cookie_token(raw: &str) -> bool {
+    let mut cur = std::borrow::Cow::Borrowed(raw);
+    for _ in 0..MAX_QUERY_REDACT_DEPTH {
+        let lower = cur.to_ascii_lowercase();
+        let plus_lower = cur.replace('+', " ").to_ascii_lowercase();
+        if lower.contains("bearer ")
+            || plus_lower.contains("bearer ")
+            || lower.contains("codeden_token_")
+            || plus_lower.contains("codeden_token_")
+        {
+            return true;
+        }
+        if !cur.contains('%') {
+            return false;
+        }
+        let decoded = crate::auth::percent_decode_strict(&cur);
+        if decoded == cur {
+            return false;
+        }
+        cur = std::borrow::Cow::Owned(decoded);
     }
+    true
+}
+
+fn redact_url_query_or_frag(segment: &str) -> String {
+    if let Some((before_q, after_q)) = segment.split_once('?') {
+        if !before_q.contains('=') && !has_encoded_assignment_fail_closed(before_q) {
+            return format!("{before_q}?{}", redact_query_string_with_depth(after_q, 0));
+        }
+        let red_before = redact_query_string_with_depth(before_q, 0);
+        let red_after = redact_query_string_with_depth(after_q, 0);
+        return format!("{red_before}?{red_after}");
+    }
+    redact_query_string_with_depth(segment, 0)
 }
 
 fn redact_url_value(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    let decoded_lower = crate::auth::percent_decode_strict(raw).to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || decoded_lower.contains("bearer ")
-        || lower.contains("codeden_token_")
-        || decoded_lower.contains("codeden_token_")
-    {
+    if contains_bearer_or_cookie_token(raw) {
         return "[REDACTED]".to_string();
     }
     let (before_hash, opt_frag) = match raw.split_once('#') {
@@ -205,7 +225,7 @@ fn is_sensitive_query_param(decoded_key: &str) -> bool {
     false
 }
 
-fn has_encoded_assignment(input: &str) -> bool {
+fn has_encoded_assignment_with_limit(input: &str, fail_closed: bool) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(input);
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         if cur.contains('=') {
@@ -220,7 +240,15 @@ fn has_encoded_assignment(input: &str) -> bool {
         }
         cur = std::borrow::Cow::Owned(decoded);
     }
-    true
+    fail_closed
+}
+
+fn segment_has_explicit_assignment(input: &str) -> bool {
+    has_encoded_assignment_with_limit(input, false)
+}
+
+fn has_encoded_assignment_fail_closed(input: &str) -> bool {
+    has_encoded_assignment_with_limit(input, true)
 }
 
 fn next_subpair_delim(input: &str) -> Option<usize> {
@@ -233,7 +261,7 @@ fn next_subpair_delim(input: &str) -> Option<usize> {
                 Some(end) => &rest[..end],
                 None => rest,
             };
-            if has_encoded_assignment(next_seg) {
+            if segment_has_explicit_assignment(next_seg) {
                 return Some(i);
             }
         }
@@ -243,18 +271,17 @@ fn next_subpair_delim(input: &str) -> Option<usize> {
 }
 
 fn redact_kv_pair(raw_k: &str, raw_v: &str, depth: usize) -> String {
+    if raw_k.contains('%') && has_encoded_assignment_fail_closed(raw_k) {
+        let out_k = redact_subsegment(raw_k, depth + 1);
+        return format!("{out_k}=[REDACTED]");
+    }
     let decoded_key = crate::auth::percent_decode_strict(raw_k);
-    let out_k = if raw_k.contains('%') && has_encoded_assignment(raw_k) {
-        redact_subsegment(raw_k, depth + 1)
-    } else {
-        raw_k.to_string()
-    };
     let out_v = if is_sensitive_query_param(&decoded_key) {
         "[REDACTED]".to_string()
     } else {
         redact_subsegment(raw_v, depth + 1)
     };
-    format!("{out_k}={out_v}")
+    format!("{raw_k}={out_v}")
 }
 
 fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
@@ -270,7 +297,7 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
         };
         if let Some((raw_k, raw_v)) = seg.split_once('=') {
             out.push_str(&redact_kv_pair(raw_k, raw_v, depth));
-        } else if has_encoded_assignment(seg) {
+        } else if has_encoded_assignment_fail_closed(seg) {
             let decoded_seg = crate::auth::percent_decode_strict(seg);
             if decoded_seg != seg {
                 let redacted = redact_subsegment(&decoded_seg, depth + 1);
@@ -308,7 +335,7 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
     if raw_v.contains('=') {
         return redact_delimited_subpairs(raw_v, depth + 1);
     }
-    if has_encoded_assignment(raw_v) {
+    if has_encoded_assignment_fail_closed(raw_v) {
         let decoded_v = crate::auth::percent_decode_strict(raw_v);
         if decoded_v != raw_v {
             let redacted = redact_subsegment(&decoded_v, depth + 1);
@@ -328,7 +355,7 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
         .split('&')
         .map(|pair| {
             let Some((raw_k, raw_v)) = pair.split_once('=') else {
-                if has_encoded_assignment(pair) {
+                if has_encoded_assignment_fail_closed(pair) {
                     let decoded_pair = crate::auth::percent_decode_strict(pair);
                     if decoded_pair != pair {
                         let redacted = redact_query_string_with_depth(&decoded_pair, depth + 1);
