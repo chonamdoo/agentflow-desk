@@ -9,6 +9,46 @@ use crate::diff::{
     diff_json_recursive, make_mismatch,
 };
 
+fn is_csp_authority_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b';' | b',' | b'/' | b'\'' | b'"' | b'\r' | b'\n'
+    )
+}
+
+fn match_bounded_authority(rest: &str, pat: &str) -> bool {
+    if !rest.starts_with(pat) {
+        return false;
+    }
+    match rest.as_bytes().get(pat.len()) {
+        None => true,
+        Some(&next_b) => is_csp_authority_delimiter(next_b),
+    }
+}
+
+fn replace_csp_authority_bounded(input: &str, host: &str) -> String {
+    let ws_pat = format!("ws://{host}");
+    let wss_pat = format!("wss://{host}");
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        if match_bounded_authority(rest, &wss_pat) {
+            out.push_str("wss://<normalized_host>");
+            i += wss_pat.len();
+        } else if match_bounded_authority(rest, &ws_pat) {
+            out.push_str("ws://<normalized_host>");
+            i += ws_pat.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) -> String {
     let trimmed = raw.trim().to_string();
     if !normalize {
@@ -17,9 +57,7 @@ fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) ->
     let Some(host) = own_host.filter(|h| !h.is_empty()) else {
         return trimmed;
     };
-    trimmed
-        .replace(&format!("ws://{host}"), "ws://<normalized_host>")
-        .replace(&format!("wss://{host}"), "wss://<normalized_host>")
+    replace_csp_authority_bounded(&trimmed, host)
 }
 
 fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
@@ -344,6 +382,59 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn csp_host_normalization_enforces_authority_boundary() {
+        let opts = HeaderCompareOptions {
+            method: Some("GET".to_string()),
+            legacy_host: Some("127.0.0.1:3000".to_string()),
+            candidate_host: Some("127.0.0.1:4000".to_string()),
+            legacy_port: Some(3000),
+            candidate_port: Some(4000),
+            normalize_host_port: true,
+        };
+
+        let mut exact_legacy = json_snapshot(200, r#"{"ok":true}"#);
+        exact_legacy.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' ws://127.0.0.1:3000".to_string(),
+        );
+        let mut exact_candidate = json_snapshot(200, r#"{"ok":true}"#);
+        exact_candidate.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' ws://127.0.0.1:4000".to_string(),
+        );
+        assert!(
+            compare_http_responses_with_options(
+                "csp-exact-host",
+                &exact_legacy,
+                &exact_candidate,
+                &BTreeMap::new(),
+                &opts,
+            )
+            .is_empty()
+        );
+
+        let mut prefix_legacy = json_snapshot(200, r#"{"ok":true}"#);
+        prefix_legacy.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' ws://127.0.0.1:30000".to_string(),
+        );
+        let mut prefix_candidate = json_snapshot(200, r#"{"ok":true}"#);
+        prefix_candidate.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' ws://127.0.0.1:40000".to_string(),
+        );
+        let mismatches = compare_http_responses_with_options(
+            "csp-port-prefix",
+            &prefix_legacy,
+            &prefix_candidate,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].path, "$content-security-policy");
     }
 
     #[test]
