@@ -458,9 +458,16 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 let resp = attach_cookie(
                     not_found_response(csp_host, skip_csp),
                     auth_parts.set_cookie,
-                );
-                let _ = write_buffered_response(&mut stream, resp, false, false, req_version)
-                    .await;
+                )
+                .map(|_| Full::new(Bytes::new()));
+                let _ = write_buffered_response(
+                    &mut stream,
+                    resp,
+                    is_head && !is_ws_upgrade,
+                    false,
+                    req_version,
+                )
+                .await;
             }
             break;
         }
