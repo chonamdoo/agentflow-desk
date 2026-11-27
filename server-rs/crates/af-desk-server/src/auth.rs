@@ -163,13 +163,24 @@ pub fn has_upgrade_header(parts: &Parts) -> bool {
     )
 }
 
+fn trim_http_header_ws(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+pub fn first_host_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(HOST)
+        .and_then(|val| val.to_str().ok())
+        .map(|raw| trim_http_header_ws(raw).to_string())
+}
+
 pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
     let mut values = Vec::new();
     for val in headers.get_all(HOST) {
         let Ok(raw) = val.to_str() else {
             return None;
         };
-        values.push(raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')));
+        values.push(trim_http_header_ws(raw));
     }
     if values.is_empty() {
         None
@@ -184,7 +195,12 @@ pub fn authorize_request(
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
-    let raw_host_owned = joined_host_header(&parts.headers);
+    let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
+    let raw_host_owned = if is_ws_upgrade {
+        first_host_header(&parts.headers)
+    } else {
+        joined_host_header(&parts.headers)
+    };
     let raw_host_header = raw_host_owned.as_deref();
     let skip_csp = has_upgrade_header(parts);
 
@@ -479,7 +495,9 @@ fn extract_bearer_header(parts: &Parts) -> BearerHeader {
         return BearerHeader::Absent;
     }
     match std::str::from_utf8(&joined[7..]) {
-        Ok(rest) => BearerHeader::Present(Some(rest.trim().to_string())),
+        Ok(rest) => {
+            BearerHeader::Present(Some(crate::config::trim_ecma_whitespace(rest).to_string()))
+        }
         Err(_) => BearerHeader::Present(None),
     }
 }
@@ -572,7 +590,7 @@ pub fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> S
             continue;
         }
         let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_key = try_decode_query_component(raw_key);
+        let decoded_key = percent_decode(raw_key);
         if decoded_key == target_key {
             continue;
         }

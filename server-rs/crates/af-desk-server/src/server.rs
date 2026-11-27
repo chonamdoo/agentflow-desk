@@ -332,12 +332,16 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         };
 
-        let raw_host = crate::auth::joined_host_header(&head.parts.headers);
+        let is_ws_upgrade = is_websocket_upgrade(&head.parts.headers);
+        let raw_host = if is_ws_upgrade {
+            crate::auth::first_host_header(&head.parts.headers)
+        } else {
+            crate::auth::joined_host_header(&head.parts.headers)
+        };
         let csp_host = raw_host.as_deref();
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;
         let skip_csp = has_upgrade_header(&head.parts);
-        let is_ws_upgrade = is_websocket_upgrade(&head.parts.headers);
 
         let auth_parts =
             match authorize_request(&head.parts, peer_ip, &state.auth, state.upstream.is_some()) {

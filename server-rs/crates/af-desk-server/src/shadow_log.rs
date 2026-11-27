@@ -216,25 +216,37 @@ fn redact_path_portion_fail_closed(raw: &str, depth: usize) -> String {
 }
 
 fn redact_url_path_portion(base: &str) -> String {
-    if let Some(after) = base.strip_prefix("//") {
-        if let Some(slash_idx) = after.find('/') {
+    if let Some(after) = base
+        .strip_prefix("//")
+        .or_else(|| base.strip_prefix("\\\\"))
+        .or_else(|| base.strip_prefix("/\\"))
+        .or_else(|| base.strip_prefix("\\/"))
+    {
+        if let Some(slash_idx) = after.find(['/', '\\']) {
             let prefix = &base[..2 + slash_idx];
             let path_part = &after[slash_idx..];
             return format!("{prefix}{}", redact_path_segments(path_part));
         }
         return base.to_string();
     }
-    if !base.starts_with('/')
-        && let Some(scheme_idx) = base.find("://")
-        && !base[..scheme_idx].contains(['/', '?', '#'])
+    if !base.starts_with(['/', '\\'])
+        && let Some(colon_idx) = base.find(':')
+        && !base[..colon_idx].contains(['/', '\\', '?', '#'])
     {
-        let after_scheme = &base[scheme_idx + 3..];
-        if let Some(slash_idx) = after_scheme.find('/') {
-            let prefix = &base[..scheme_idx + 3 + slash_idx];
-            let path_part = &after_scheme[slash_idx..];
-            return format!("{prefix}{}", redact_path_segments(path_part));
+        let rest_after_colon = &base[colon_idx + 1..];
+        if rest_after_colon.starts_with("//")
+            || rest_after_colon.starts_with("\\\\")
+            || rest_after_colon.starts_with("/\\")
+            || rest_after_colon.starts_with("\\/")
+        {
+            let after_scheme = &rest_after_colon[2..];
+            if let Some(slash_idx) = after_scheme.find(['/', '\\']) {
+                let prefix = &base[..colon_idx + 3 + slash_idx];
+                let path_part = &after_scheme[slash_idx..];
+                return format!("{prefix}{}", redact_path_segments(path_part));
+            }
+            return base.to_string();
         }
-        return base.to_string();
     }
     redact_path_segments(base)
 }
@@ -561,18 +573,18 @@ fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (St
 }
 
 fn redact_path_segments(path: &str) -> String {
-    let raw_decoded = crate::auth::decode_hono_path(path);
-    let (step1_path, step1_changed) =
-        redact_decoded_path_segments(&raw_decoded, path.starts_with('/'));
+    let raw_decoded = crate::auth::decode_hono_path(path).replace('\\', "/");
+    let preserve_leading = path.starts_with(['/', '\\']);
+    let (step1_path, step1_changed) = redact_decoded_path_segments(&raw_decoded, preserve_leading);
     let resolved = crate::auth::resolve_pathname(&step1_path);
     let resolved_decoded = crate::auth::decode_hono_path(&resolved);
     let (step2_path, step2_changed) =
-        redact_decoded_path_segments(&resolved_decoded, path.starts_with('/'));
+        redact_decoded_path_segments(&resolved_decoded, preserve_leading);
     if step2_changed {
         step2_path
     } else if step1_changed {
         if resolved_decoded.contains("[REDACTED sha256:") {
-            if path.starts_with('/') {
+            if preserve_leading {
                 resolved_decoded
             } else {
                 resolved_decoded

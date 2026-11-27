@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
 use af_desk_server::auth::{
-    decode_hono_path, encode_uri_component, is_loopback_ip, resolve_pathname,
+    decode_hono_path, encode_uri_component, is_loopback_ip, resolve_pathname, strip_query_param,
     try_decode_uri_component, ui_content_security_policy,
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
@@ -591,6 +591,37 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(
         rel_ref.contains("remote-image/[REDACTED sha256:"),
         "unexpected rel referer: {rel_ref}"
+    );
+
+    for (hdr_url, bs_needle) in [
+        (
+            "http://127.0.0.1:4317\\api\\remote-image\\grant-bs-1",
+            "grant-bs-1",
+        ),
+        ("/api\\remote-image\\grant-bs-2", "grant-bs-2"),
+        ("/api/remote-image\\grant-bs-3", "grant-bs-3"),
+        ("/api/remote-image%5Cgrant-bs-4", "grant-bs-4"),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(REFERER, HeaderValue::from_static(hdr_url));
+        h.insert(LOCATION, HeaderValue::from_static(hdr_url));
+        let got = redact_headers(&h);
+        for key in ["referer", "location"] {
+            let val = got.get(key).expect("header present");
+            assert!(!val.contains(bs_needle), "leaked {bs_needle} in {val}");
+            assert!(
+                val.contains("[REDACTED sha256:"),
+                "missing sha256 marker for {hdr_url}: {val}"
+            );
+        }
+    }
+    let mut h_non_grant_bs = HeaderMap::new();
+    h_non_grant_bs.insert(REFERER, HeaderValue::from_static("/api/sessions/a\\b"));
+    assert_eq!(
+        redact_headers(&h_non_grant_bs)
+            .get("referer")
+            .map(String::as_str),
+        Some("/api/sessions/a\\b")
     );
 
     let mut hdr_tab_bearer = HeaderMap::new();
@@ -1623,6 +1654,42 @@ async fn auth_csp_redirect_and_security_match_ts() {
 
     assert_eq!(try_decode_uri_component("abc%FFxyz"), "abc%FFxyz");
     assert_eq!(try_decode_uri_component("a%20b%2Fc"), "a b/c");
+    assert_eq!(
+        strip_query_param("/cb", Some("%FF=1&v=%FF&token=abc"), "token"),
+        "/cb?%EF%BF%BD=1&v=%EF%BF%BD"
+    );
+
+    let dup_host_ws_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:8080\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let dup_host_ws_resp = send_raw_http(port, dup_host_ws_req.as_bytes()).await;
+    assert!(
+        dup_host_ws_resp.starts_with("HTTP/1.1 401"),
+        "expected 401 (passing Host check via first Host) on WS upgrade, got: {dup_host_ws_resp}"
+    );
+
+    let dup_host_http_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n"
+    );
+    let dup_host_http_resp = send_raw_http(port, dup_host_http_req.as_bytes()).await;
+    assert!(
+        dup_host_http_resp.starts_with("HTTP/1.1 403"),
+        "expected 403 Forbidden host on HTTP duplicate Host, got: {dup_host_http_resp}"
+    );
+
+    let mut nel_cfg = test_config(0, HostMode::Normal);
+    nel_cfg.token = format!("\u{0085}{TEST_TOKEN}");
+    let nel_server = spawn_server(nel_cfg, None).await.expect("spawn NEL server");
+    let nel_port = nel_server.port();
+    let nel_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{nel_port}\r\nAuthorization: Bearer \u{0085}{TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    let nel_resp = send_raw_http(nel_port, nel_req.as_bytes()).await;
+    assert!(
+        nel_resp.starts_with("HTTP/1.1 200"),
+        "expected Bearer U+0085 preserved to authenticate 200, got: {nel_resp}"
+    );
+    nel_server.shutdown().await;
 
     let dup_host_ok_req = format!(
         "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
