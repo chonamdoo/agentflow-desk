@@ -204,7 +204,7 @@ describe("push-to-talk", () => {
     };
     renderComposer(engine, withPushToTalk(COMBO));
     // The shortcut shows on the button once Settings have loaded.
-    await screen.findByRole("button", { name: /· hold Ctrl Shift Space$/ });
+    await screen.findByRole("button", { name: /· hold Ctrl\+Shift\+Space$/ });
 
     fireEvent.keyDown(window, held);
     expect(engine.start).toHaveBeenCalledTimes(1);
@@ -260,7 +260,7 @@ describe("push-to-talk", () => {
       stop: vi.fn(),
     };
     renderComposer(engine, withPushToTalk(COMBO));
-    await screen.findByRole("button", { name: /· hold Ctrl Shift Space$/ });
+    await screen.findByRole("button", { name: /· hold Ctrl\+Shift\+Space$/ });
 
     fireEvent.click(mic());
     textbox().focus();

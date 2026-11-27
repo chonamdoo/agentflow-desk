@@ -9,7 +9,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
-import { formatCombo, isTyping, matchesCombo, SHORTCUTS, type ShortcutId } from "@/lib/shortcuts";
+import {
+  formatCombo,
+  isMacPlatform,
+  isTyping,
+  matchesCombo,
+  SHORTCUTS,
+  type ShortcutId,
+} from "@/lib/shortcuts";
 import { useComposerStore } from "@/stores/composer";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
@@ -64,8 +71,12 @@ export function useGlobalShortcuts() {
 export function ShortcutList() {
   const { t } = useI18n();
   const groups = ["General", "Navigation", "Panels", "Composer"] as const;
+  const activeOsLabel = isMacPlatform() ? t("shortcuts.osMac") : t("shortcuts.osOther");
   return (
     <div className="space-y-4">
+      <p className="text-2xs font-medium text-muted-foreground">
+        {t("shortcuts.activeOs", { os: activeOsLabel })}
+      </p>
       <div className="grid gap-5 sm:grid-cols-2">
         {groups.map((g) => (
           <div key={g}>

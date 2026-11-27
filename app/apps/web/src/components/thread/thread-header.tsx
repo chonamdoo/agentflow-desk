@@ -45,6 +45,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { MARKDOWN_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
@@ -234,7 +235,9 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 <SquareTerminal />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{t("thread.terminalTip")}</TooltipContent>
+            <TooltipContent>
+              {t("thread.terminalTip", { shortcut: formatCombo(shortcut("terminal").combo) })}
+            </TooltipContent>
           </Tooltip>
         )}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
@@ -250,7 +253,9 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 <PanelRight />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{t("thread.rightPanelTip")}</TooltipContent>
+            <TooltipContent>
+              {t("thread.rightPanelTip", { shortcut: formatCombo(shortcut("rightPanel").combo) })}
+            </TooltipContent>
           </Tooltip>
         )}
         <DropdownMenu>

@@ -242,9 +242,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.itsBranch": "해당 브랜치",
   "thread.anotherSession": "다른 세션",
   "thread.toggleTerminal": "터미널 토글",
-  "thread.terminalTip": "터미널 · Ctrl J",
+  "thread.terminalTip": "터미널 · {shortcut}",
   "thread.toggleRightPanel": "오른쪽 패널 토글",
-  "thread.rightPanelTip": "오른쪽 패널 · Ctrl \\",
+  "thread.rightPanelTip": "오른쪽 패널 · {shortcut}",
   "thread.more": "더보기",
   "thread.copyBranch": "브랜치 이름 복사",
   "thread.branchCopied": "브랜치 이름이 복사되었습니다",
@@ -299,7 +299,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.saveError": "설정을 저장하지 못했습니다",
   "setup.dictation": "음성 받아쓰기",
   "setup.dictationSupported":
-    "이 브라우저는 음성 인식을 지원합니다. 입력창에서 Ctrl Shift M을 누르세요.",
+    "이 브라우저는 음성 인식을 지원합니다. 입력창에서 {shortcut}을(를) 누르세요.",
   "setup.dictationUnsupported":
     "이 브라우저는 음성 인식을 지원하지 않습니다. 아래의 로컬 Whisper를 사용하거나 설정에서 클라우드 엔진을 선택하세요.",
   "setup.available": "사용 가능",

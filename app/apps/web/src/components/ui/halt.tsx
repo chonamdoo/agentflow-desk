@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Kbd } from "@/components/ui/code";
 import { DsIcon } from "@/components/ui/ds-icon";
+import { formatCombo, GLOBAL_HALT_COMBO } from "@/lib/shortcuts";
 
 export interface GlobalHaltControlProps {
   active: boolean;
@@ -19,11 +20,12 @@ export function GlobalHaltControl({
   active,
   onTrigger,
   onRelease,
-  shortcut = "⌃⌥⌘.",
+  shortcut,
   showBoundaryNote = true,
   className,
 }: GlobalHaltControlProps) {
   const [confirmedRelease, setConfirmedRelease] = useState(false);
+  const shortcutLabel = shortcut ?? formatCombo(GLOBAL_HALT_COMBO);
 
   return (
     <div
@@ -37,7 +39,7 @@ export function GlobalHaltControl({
           <Button variant="danger" size="lg" onClick={onTrigger}>
             <DsIcon name="stop" size={16} />
             <span>전체 봇 멈춤</span>
-            <Kbd>{shortcut}</Kbd>
+            <Kbd>{shortcutLabel}</Kbd>
           </Button>
           <p className="mt-3.5 t-2xs ink2">
             전 봇 턴과 브로커 토큰, 루틴 디스패치를 즉시 멈춥니다.

@@ -4,6 +4,7 @@ import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -64,12 +65,14 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         <Logo className="size-[22px]" small />
       </div>
       <div className="flex flex-col items-center gap-1">
-        <RailItem label={t("nav.expandSidebarTip")}>
+        <RailItem
+          label={t("nav.expandSidebarTip", { shortcut: formatCombo(shortcut("sidebar").combo) })}
+        >
           <button type="button" onClick={toggleSidebar} aria-label={t("nav.expandSidebar")}>
             <PanelLeftOpen className="size-4" />
           </button>
         </RailItem>
-        <RailItem label={t("nav.searchTip")}>
+        <RailItem label={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}>
           <button type="button" onClick={() => openPalette(true)} aria-label={t("nav.search")}>
             <Search className="size-4" />
           </button>

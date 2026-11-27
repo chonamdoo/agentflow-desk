@@ -237,9 +237,9 @@ export const enPages = {
   "thread.itsBranch": "its branch",
   "thread.anotherSession": "another session",
   "thread.toggleTerminal": "Toggle terminal",
-  "thread.terminalTip": "Terminal · Ctrl J",
+  "thread.terminalTip": "Terminal · {shortcut}",
   "thread.toggleRightPanel": "Toggle right panel",
-  "thread.rightPanelTip": "Right panel · Ctrl \\",
+  "thread.rightPanelTip": "Right panel · {shortcut}",
   "thread.more": "More",
   "thread.copyBranch": "Copy branch name",
   "thread.branchCopied": "Branch copied",
@@ -294,7 +294,7 @@ export const enPages = {
   "setup.saveError": "Setup wasn't saved",
   "setup.dictation": "Dictation",
   "setup.dictationSupported":
-    "Your browser supports speech to text. Press Ctrl Shift M in the composer.",
+    "Your browser supports speech to text. Press {shortcut} in the composer.",
   "setup.dictationUnsupported":
     "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings.",
   "setup.available": "Available",

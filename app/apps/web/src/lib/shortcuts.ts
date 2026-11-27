@@ -54,42 +54,83 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "modelPicker", combo: "alt+m", label: "Choose model and effort", group: "Composer" },
 ];
 
-export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+export const GLOBAL_HALT_COMBO = "ctrl+alt+mod+.";
 
-/** Human label for a combo, e.g. `Ctrl Shift L`, `⌘ ⇧ L` or `Ctrl Shift Space`. */
-export function formatCombo(combo: string): string {
-  return combo
-    .split("+")
-    .map((part) => {
-      if (part === "mod") return isMac ? "⌘" : "Ctrl";
-      if (part === "shift") return isMac ? "⇧" : "Shift";
-      if (part === "alt") return isMac ? "⌥" : "Alt";
-      // Combos store keys in lowercase (`l`, `enter`, `space`, `f5`); labels capitalise them.
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    })
-    .join(" ");
+export interface NavigatorPlatformLike {
+  userAgentData?: { platform?: string };
+  platform?: string;
+  userAgent?: string;
+}
+
+const MAC_PLATFORM_RE = /Mac|iPhone|iPad|iPod/i;
+
+export function isMacPlatform(nav?: NavigatorPlatformLike | null): boolean {
+  const source: NavigatorPlatformLike | null =
+    nav === undefined
+      ? typeof navigator !== "undefined"
+        ? (navigator as NavigatorPlatformLike)
+        : null
+      : nav;
+  if (!source) return false;
+  const candidate = source.userAgentData?.platform || source.platform || source.userAgent || "";
+  return MAC_PLATFORM_RE.test(candidate);
+}
+
+export const isMac = isMacPlatform();
+
+export interface ComboFormatOptions {
+  mac?: boolean;
+}
+
+export function formatComboParts(combo: string, options?: ComboFormatOptions): string[] {
+  const mac = options?.mac ?? isMacPlatform();
+  const rawParts = combo.split("+");
+  const out: string[] = [];
+  for (const raw of rawParts) {
+    const part = raw.toLowerCase();
+    let token: string;
+    if (part === "mod") token = mac ? "⌘" : "Ctrl";
+    else if (part === "ctrl") token = mac ? "⌃" : "Ctrl";
+    else if (part === "shift") token = mac ? "⇧" : "Shift";
+    else if (part === "alt") token = mac ? "⌥" : "Alt";
+    else token = raw.charAt(0).toUpperCase() + raw.slice(1);
+    if (!mac && token === "Ctrl" && out.includes("Ctrl")) continue;
+    out.push(token);
+  }
+  return out;
+}
+
+/** Human label for a combo, e.g. `Ctrl+Shift+L`, `⌘⇧L`, `⌃⌥⌘.`, or `Ctrl+Alt+.`. */
+export function formatCombo(combo: string, options?: ComboFormatOptions): string {
+  const mac = options?.mac ?? isMacPlatform();
+  const parts = formatComboParts(combo, { mac });
+  return parts.join(mac ? "" : "+");
 }
 
 /** Does a keyboard event match a combo like `mod+shift+l`? */
 export function matchesCombo(
   e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "code">,
   combo: string,
+  options?: ComboFormatOptions,
 ): boolean {
+  const mac = options?.mac ?? isMacPlatform();
   const parts = combo.toLowerCase().split("+");
   const key = parts.at(-1) ?? "";
-  const mod = parts.includes("mod");
-  const wantShift = parts.includes("shift");
-  const wantAlt = parts.includes("alt");
-  const modPressed = isMac ? e.metaKey : e.ctrlKey;
-  if (mod !== modPressed) return false;
+  const modifiers = parts.slice(0, -1);
+  const wantMod = modifiers.includes("mod");
+  const wantCtrl = modifiers.includes("ctrl");
+  const wantShift = modifiers.includes("shift");
+  const wantAlt = modifiers.includes("alt");
+  const modPressed = mac ? e.metaKey : e.ctrlKey;
+  if (wantMod !== modPressed) return false;
+  if (wantCtrl && !e.ctrlKey) return false;
+  if (!wantMod && !wantCtrl && (e.ctrlKey || e.metaKey)) return false;
   if (wantAlt !== e.altKey) return false;
-  // `?` implies shift on most layouts; don't require an exact shift match for symbols.
   if (key.length === 1 && !/[a-z0-9]/.test(key)) {
     return e.key === key || (key === "\\" && e.code === "Backslash");
   }
   if (wantShift !== e.shiftKey) return false;
   if (/^[0-9]$/.test(key)) return e.code === `Digit${key}` || e.key === key;
-  // Combos name the space bar `space` (as recorded in Settings); its key is " ".
   return (e.key === " " ? "space" : e.key.toLowerCase()) === key;
 }
 

@@ -16,9 +16,34 @@ pub const MONO_FONT_FAMILY: &str = "Cascadia Mono";
 pub const MONO_FONT_FAMILY: &str = "monospace";
 
 #[cfg(target_os = "macos")]
+pub const IS_MACOS: bool = true;
+#[cfg(not(target_os = "macos"))]
+pub const IS_MACOS: bool = false;
+
+#[cfg(target_os = "macos")]
+pub const ACTIVE_OS_SHORTCUT_LABEL: &str = "macOS";
+#[cfg(not(target_os = "macos"))]
+pub const ACTIVE_OS_SHORTCUT_LABEL: &str = "Windows · Linux";
+
+#[cfg(target_os = "macos")]
 pub const PRIMARY_MOD_GLYPH: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
 pub const PRIMARY_MOD_GLYPH: &str = "Ctrl+";
+
+#[cfg(target_os = "macos")]
+pub const ALT_MOD_GLYPH: &str = "⌥";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_MOD_GLYPH: &str = "Alt+";
+
+#[cfg(target_os = "macos")]
+pub const SHIFT_MOD_GLYPH: &str = "⇧";
+#[cfg(not(target_os = "macos"))]
+pub const SHIFT_MOD_GLYPH: &str = "Shift+";
+
+#[cfg(target_os = "macos")]
+pub const CTRL_MOD_GLYPH: &str = "⌃";
+#[cfg(not(target_os = "macos"))]
+pub const CTRL_MOD_GLYPH: &str = "Ctrl+";
 
 #[cfg(target_os = "macos")]
 pub const TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
@@ -29,6 +54,16 @@ pub const TRAFFIC_LIGHT_INSET_PX: f32 = 0.0;
 pub const SHORTCUT_COPY_HINT: &str = "⌘C";
 #[cfg(not(target_os = "macos"))]
 pub const SHORTCUT_COPY_HINT: &str = "Ctrl+C";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_PASTE_HINT: &str = "⌘V";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_PASTE_HINT: &str = "Ctrl+V";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_SELECT_ALL_HINT: &str = "⌘A";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_SELECT_ALL_HINT: &str = "Ctrl+A";
 
 #[cfg(target_os = "macos")]
 pub const SHORTCUT_FIND_HINT: &str = "⌘F";
@@ -50,19 +85,118 @@ pub const SHORTCUT_NEW_SESSION_HINT: &str = "⌘N";
 #[cfg(not(target_os = "macos"))]
 pub const SHORTCUT_NEW_SESSION_HINT: &str = "Ctrl+N";
 
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_ATTACH_HINT: &str = "⌘U";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_ATTACH_HINT: &str = "Ctrl+U";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_THEME_HINT: &str = "⇧⌘T";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_THEME_HINT: &str = "Ctrl+Shift+T";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_WEB_UI_HINT: &str = "⇧⌘W";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_WEB_UI_HINT: &str = "Ctrl+Shift+W";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_HALT_HINT: &str = "⌃⌥⌘.";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_HALT_HINT: &str = "Ctrl+Alt+.";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_CLOSE_WINDOW_HINT: &str = "⌘W";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_CLOSE_WINDOW_HINT: &str = "Ctrl+W";
+
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_QUIT_HINT: &str = "⌘Q";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_QUIT_HINT: &str = "Ctrl+Q";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShortcutMods {
+    pub primary: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl ShortcutMods {
+    pub const PRIMARY: Self = Self {
+        primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+
+    pub const PRIMARY_SHIFT: Self = Self {
+        primary: true,
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+
+    pub const HALT: Self = Self {
+        primary: true,
+        ctrl: true,
+        alt: true,
+        shift: false,
+    };
+}
+
+pub fn format_shortcut_for_os(is_mac: bool, mods: ShortcutMods, key: &str) -> String {
+    if is_mac {
+        let mut out = String::new();
+        if mods.ctrl {
+            out.push('⌃');
+        }
+        if mods.alt {
+            out.push('⌥');
+        }
+        if mods.shift {
+            out.push('⇧');
+        }
+        if mods.primary {
+            out.push('⌘');
+        }
+        out.push_str(key);
+        return out;
+    }
+
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if mods.primary || mods.ctrl {
+        parts.push("Ctrl");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    if mods.shift {
+        parts.push("Shift");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+pub fn primary_shortcut_hint_for_os(is_mac: bool, key: &str) -> String {
+    format_shortcut_for_os(is_mac, ShortcutMods::PRIMARY, key)
+}
+
 pub fn primary_shortcut_hint(key: &str) -> String {
-    format!("{PRIMARY_MOD_GLYPH}{key}")
+    primary_shortcut_hint_for_os(IS_MACOS, key)
+}
+
+pub fn is_primary_shortcut_modifier_for_os(is_mac: bool, mods: &gpui::Modifiers) -> bool {
+    if is_mac {
+        mods.platform
+    } else {
+        mods.control || mods.platform
+    }
 }
 
 pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        mods.platform
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        mods.control || mods.platform
-    }
+    is_primary_shortcut_modifier_for_os(IS_MACOS, mods)
 }
 
 pub mod space {
@@ -1052,5 +1186,94 @@ mod tests {
         assert_eq!(resolved.corner_radii.top_right, expected);
         assert_eq!(resolved.corner_radii.bottom_left, expected);
         assert_eq!(resolved.corner_radii.bottom_right, expected);
+    }
+
+    #[test]
+    fn formats_shortcuts_for_macos_and_windows_linux() {
+        assert_eq!(primary_shortcut_hint_for_os(true, "K"), "⌘K");
+        assert_eq!(primary_shortcut_hint_for_os(false, "K"), "Ctrl+K");
+        assert_eq!(primary_shortcut_hint_for_os(true, "U"), "⌘U");
+        assert_eq!(primary_shortcut_hint_for_os(false, "U"), "Ctrl+U");
+        assert_eq!(primary_shortcut_hint_for_os(true, "\\"), "⌘\\");
+        assert_eq!(primary_shortcut_hint_for_os(false, "\\"), "Ctrl+\\");
+
+        assert_eq!(
+            format_shortcut_for_os(true, ShortcutMods::PRIMARY_SHIFT, "T"),
+            "⇧⌘T"
+        );
+        assert_eq!(
+            format_shortcut_for_os(false, ShortcutMods::PRIMARY_SHIFT, "T"),
+            "Ctrl+Shift+T"
+        );
+
+        assert_eq!(
+            format_shortcut_for_os(true, ShortcutMods::HALT, "."),
+            "⌃⌥⌘."
+        );
+        assert_eq!(
+            format_shortcut_for_os(false, ShortcutMods::HALT, "."),
+            "Ctrl+Alt+."
+        );
+
+        let alt_only = ShortcutMods {
+            alt: true,
+            ..ShortcutMods::default()
+        };
+        assert_eq!(format_shortcut_for_os(true, alt_only, "1"), "⌥1");
+        assert_eq!(format_shortcut_for_os(false, alt_only, "1"), "Alt+1");
+
+        let shift_only = ShortcutMods {
+            shift: true,
+            ..ShortcutMods::default()
+        };
+        assert_eq!(format_shortcut_for_os(true, shift_only, "Enter"), "⇧Enter");
+        assert_eq!(
+            format_shortcut_for_os(false, shift_only, "Enter"),
+            "Shift+Enter"
+        );
+
+        assert_eq!(
+            SHORTCUT_SEARCH_HINT,
+            primary_shortcut_hint_for_os(IS_MACOS, "K")
+        );
+        assert_eq!(
+            SHORTCUT_ATTACH_HINT,
+            primary_shortcut_hint_for_os(IS_MACOS, "U")
+        );
+        assert_eq!(
+            SHORTCUT_HALT_HINT,
+            format_shortcut_for_os(IS_MACOS, ShortcutMods::HALT, ".")
+        );
+        assert_eq!(
+            SHORTCUT_THEME_HINT,
+            format_shortcut_for_os(IS_MACOS, ShortcutMods::PRIMARY_SHIFT, "T")
+        );
+    }
+
+    #[test]
+    fn matches_primary_shortcut_modifier_per_os() {
+        let cmd_only = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl_only = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt_only = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let none = gpui::Modifiers::default();
+
+        assert!(is_primary_shortcut_modifier_for_os(true, &cmd_only));
+        assert!(!is_primary_shortcut_modifier_for_os(true, &ctrl_only));
+        assert!(!is_primary_shortcut_modifier_for_os(true, &alt_only));
+        assert!(!is_primary_shortcut_modifier_for_os(true, &none));
+
+        assert!(is_primary_shortcut_modifier_for_os(false, &ctrl_only));
+        assert!(is_primary_shortcut_modifier_for_os(false, &cmd_only));
+        assert!(!is_primary_shortcut_modifier_for_os(false, &alt_only));
+        assert!(!is_primary_shortcut_modifier_for_os(false, &none));
     }
 }

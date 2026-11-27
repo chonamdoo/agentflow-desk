@@ -30,6 +30,7 @@ import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -247,7 +248,9 @@ export function Sidebar({
                 <PanelLeftClose />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{t("nav.collapseSidebarTip")}</TooltipContent>
+            <TooltipContent>
+              {t("nav.collapseSidebarTip", { shortcut: formatCombo(shortcut("sidebar").combo) })}
+            </TooltipContent>
           </Tooltip>
         )}
       </div>
@@ -430,7 +433,7 @@ export function Sidebar({
         >
           <Search className="size-4 shrink-0" />
           <span className="min-w-0 flex-1 truncate text-left">{t("nav.search")}</span>
-          <Hotkey keys="⌘K" className="ml-auto shrink-0" />
+          <Hotkey keys={formatCombo(shortcut("palette").combo)} className="ml-auto shrink-0" />
         </button>
         <NavRow
           href="/settings"

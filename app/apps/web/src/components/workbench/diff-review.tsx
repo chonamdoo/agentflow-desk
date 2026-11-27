@@ -12,6 +12,7 @@ import {
   rangeLabel,
 } from "@/lib/diff-review";
 import { sendToSession } from "@/lib/send-to-session";
+import { formatCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import {
   currentRange,
@@ -226,7 +227,7 @@ function CommentCard({
               className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               disabled={!comment.draft?.trim()}
               onClick={() => save(sessionId, comment.id)}
-              title="Save the comment (Ctrl/Cmd+Enter)"
+              title={`Save the comment (${formatCombo("mod+enter")})`}
             >
               Comment
             </Button>

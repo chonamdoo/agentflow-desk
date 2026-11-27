@@ -17,6 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { stt, tts } from "@/lib/voice/engines";
 
@@ -35,7 +36,11 @@ function Extras() {
           <div className="min-w-0">
             <div className="t-ui font-medium text-foreground">{t("setup.dictation")}</div>
             <div className="t-2xs ink3 mt-0.5">
-              {browserStt ? t("setup.dictationSupported") : t("setup.dictationUnsupported")}
+              {browserStt
+                ? t("setup.dictationSupported", {
+                    shortcut: formatCombo(shortcut("dictate").combo),
+                  })
+                : t("setup.dictationUnsupported")}
             </div>
           </div>
           <span

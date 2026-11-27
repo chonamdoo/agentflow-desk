@@ -5811,6 +5811,123 @@ impl DeskApp {
                 .child(channel_chips)
         };
 
+        let shortcuts_card = {
+            let shortcut_rows: Vec<(&'static str, String)> = vec![
+                ("검색 · 명령", crate::theme::SHORTCUT_SEARCH_HINT.to_string()),
+                ("새 작업 시작", crate::theme::SHORTCUT_NEW_SESSION_HINT.to_string()),
+                ("사이드바 토글", crate::theme::SHORTCUT_SIDEBAR_HINT.to_string()),
+                ("화면 전환", crate::theme::primary_shortcut_hint("1–6")),
+                ("복사 · 붙여넣기", format!("{} / {}", crate::theme::SHORTCUT_COPY_HINT, crate::theme::SHORTCUT_PASTE_HINT)),
+                ("대화 내 찾기", crate::theme::SHORTCUT_FIND_HINT.to_string()),
+                ("테마 전환", crate::theme::SHORTCUT_THEME_HINT.to_string()),
+                ("웹 콘솔 열기", crate::theme::SHORTCUT_WEB_UI_HINT.to_string()),
+                ("앱 종료", crate::theme::SHORTCUT_QUIT_HINT.to_string()),
+            ];
+            let mut rows_col = div().w_full().flex().flex_col().gap(px(4.0));
+            for (label, hint) in shortcut_rows {
+                rows_col = rows_col.child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_sunk))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.text_secondary))
+                                .child(label),
+                        )
+                        .child(crate::theme::kbd_chip(palette, hint)),
+                );
+            }
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child("키보드 단축키"),
+                                        )
+                                        .child(crate::theme::neutral_chip(
+                                            palette,
+                                            crate::theme::ACTIVE_OS_SHORTCUT_LABEL,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child(format!(
+                                            "현재 운영체제({}) 기준으로 자동 적용됩니다.",
+                                            crate::theme::ACTIVE_OS_SHORTCUT_LABEL
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-open-web-shortcuts")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(5.5))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.surface_elevated))
+                                .hover(|s| {
+                                    s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
+                                })
+                                .active(|s| {
+                                    s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
+                                })
+                                .border_1()
+                                .border_color(rgba(palette.border_strong))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_web_ui(Some("/settings/shortcuts"), cx);
+                                }))
+                                .child("전체 단축키 →"),
+                        ),
+                )
+                .child(rows_col)
+        };
+
         let mut scroll = div()
             .id("settings-body-scroll")
             .flex_1()
@@ -5826,6 +5943,7 @@ impl DeskApp {
             .gap(px(14.0))
             .child(provider_accounts_section)
             .child(connections_card)
+            .child(shortcuts_card)
             .child(
                 div()
                     .relative()
@@ -6852,54 +6970,43 @@ impl Render for DeskApp {
     }
 }
 
-fn primary_key(suffix: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        format!("cmd-{suffix}")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        format!("ctrl-{suffix}")
-    }
-}
-
 fn build_app_keybindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
-        KeyBinding::new(&primary_key("1"), FocusTasks, None),
-        KeyBinding::new(&primary_key("2"), FocusThread, None),
-        KeyBinding::new(&primary_key("3"), FocusTerminal, None),
-        KeyBinding::new(&primary_key("4"), FocusDiff, None),
-        KeyBinding::new(&primary_key("5"), FocusInbox, None),
-        KeyBinding::new(&primary_key("6"), FocusBots, None),
-        KeyBinding::new(&primary_key("k"), FocusSearch, None),
-        KeyBinding::new(&primary_key("\\"), ToggleSidebar, None),
-        KeyBinding::new(&primary_key("shift-t"), ToggleTheme, None),
-        KeyBinding::new(&primary_key("shift-w"), OpenWebUi, None),
-        KeyBinding::new(&primary_key("n"), OpenNewSession, None),
-        KeyBinding::new(&primary_key("w"), CloseWindow, None),
-        KeyBinding::new(&primary_key("q"), QuitApp, None),
-        KeyBinding::new(&primary_key("v"), ComposerPaste, Some("ThreadPane")),
-        KeyBinding::new(&primary_key("c"), ThreadCopySelection, Some("ThreadPane")),
-        KeyBinding::new(&primary_key("a"), ThreadSelectAll, Some("ThreadPane")),
-        KeyBinding::new(&primary_key("f"), ThreadFindInChat, Some("ThreadPane")),
-        KeyBinding::new(&primary_key("v"), BotsComposerPaste, Some("BotsPane")),
-        KeyBinding::new(&primary_key("c"), BotsCopySelection, Some("BotsPane")),
-        KeyBinding::new(&primary_key("a"), BotsSelectAll, Some("BotsPane")),
-        KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
-        KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
-        KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
-        KeyBinding::new(&primary_key("v"), AddProjectPaste, Some("AddProjectModal")),
+        KeyBinding::new("secondary-1", FocusTasks, None),
+        KeyBinding::new("secondary-2", FocusThread, None),
+        KeyBinding::new("secondary-3", FocusTerminal, None),
+        KeyBinding::new("secondary-4", FocusDiff, None),
+        KeyBinding::new("secondary-5", FocusInbox, None),
+        KeyBinding::new("secondary-6", FocusBots, None),
+        KeyBinding::new("secondary-k", FocusSearch, None),
+        KeyBinding::new("secondary-\\", ToggleSidebar, None),
+        KeyBinding::new("secondary-shift-t", ToggleTheme, None),
+        KeyBinding::new("secondary-shift-w", OpenWebUi, None),
+        KeyBinding::new("secondary-n", OpenNewSession, None),
+        KeyBinding::new("secondary-w", CloseWindow, None),
+        KeyBinding::new("secondary-q", QuitApp, None),
+        KeyBinding::new("secondary-v", ComposerPaste, Some("ThreadPane")),
+        KeyBinding::new("secondary-c", ThreadCopySelection, Some("ThreadPane")),
+        KeyBinding::new("secondary-a", ThreadSelectAll, Some("ThreadPane")),
+        KeyBinding::new("secondary-f", ThreadFindInChat, Some("ThreadPane")),
+        KeyBinding::new("secondary-v", BotsComposerPaste, Some("BotsPane")),
+        KeyBinding::new("secondary-c", BotsCopySelection, Some("BotsPane")),
+        KeyBinding::new("secondary-a", BotsSelectAll, Some("BotsPane")),
+        KeyBinding::new("secondary-f", BotsFindInChat, Some("BotsPane")),
+        KeyBinding::new("secondary-v", NewSessionPaste, Some("NewSessionModal")),
+        KeyBinding::new("secondary-v", AddBotPaste, Some("AddBotModal")),
+        KeyBinding::new("secondary-v", AddProjectPaste, Some("AddProjectModal")),
         KeyBinding::new(
-            &primary_key("v"),
+            "secondary-v",
             McpMarketplaceSearchPaste,
             Some("McpMarketplacePane"),
         ),
-        KeyBinding::new(&primary_key("v"), McpInstallPaste, Some("McpInstallModal")),
-        KeyBinding::new(&primary_key("v"), RoutineModalPaste, Some("RoutineModal")),
-        KeyBinding::new(&primary_key("v"), WorkflowModalPaste, Some("WorkflowModal")),
-        KeyBinding::new(&primary_key("v"), WizardPaste, Some("ConnectWizardModal")),
-        KeyBinding::new(&primary_key("v"), AddAccountPaste, Some("AddAccountModal")),
-        KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
+        KeyBinding::new("secondary-v", McpInstallPaste, Some("McpInstallModal")),
+        KeyBinding::new("secondary-v", RoutineModalPaste, Some("RoutineModal")),
+        KeyBinding::new("secondary-v", WorkflowModalPaste, Some("WorkflowModal")),
+        KeyBinding::new("secondary-v", WizardPaste, Some("ConnectWizardModal")),
+        KeyBinding::new("secondary-v", AddAccountPaste, Some("AddAccountModal")),
+        KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
     ];
 
     #[cfg(target_os = "macos")]
@@ -7547,5 +7654,11 @@ mod tests {
         assert!(items[0].tasks[0].is_draft);
         assert_eq!(items[0].tasks[0].title, "새 작업");
         assert_eq!(items[0].tasks[1].session_id.as_deref(), Some("s-needs"));
+    }
+
+    #[test]
+    fn builds_cross_platform_app_keybindings_without_panicking() {
+        let bindings = build_app_keybindings();
+        assert!(bindings.len() >= 32);
     }
 }

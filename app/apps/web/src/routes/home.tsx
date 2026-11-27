@@ -13,6 +13,7 @@ import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { BotCharacter, Kbd } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
@@ -126,7 +127,7 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
       <ProjectsStrip />
       <div className="relative mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-3xs text-[var(--fg4,var(--muted-foreground))]">
         <span className="inline-flex items-center gap-1.5">
-          <Kbd>⌘K</Kbd>
+          <Kbd>{formatCombo(shortcut("palette").combo)}</Kbd>
           <span>{t("home.kbdPalette")}</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
@@ -134,7 +135,7 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
           <span>{t("home.kbdSkills")}</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <Kbd>Ctrl J</Kbd>
+          <Kbd>{formatCombo(shortcut("terminal").combo)}</Kbd>
           <span>{t("home.kbdTerminal")}</span>
         </span>
       </div>
