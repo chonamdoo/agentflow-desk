@@ -62,6 +62,8 @@ scope: agentflow-desk, crates/af-provider-exec
 
 ### 2.5 CodeDen 업스트림 동기화 정책 (`#672`–`#677`)
 
+> 대체([`ADR-0006`](./0006-end-codeden-upstream-and-strangler-rust-api-migration.md)): 2026-11-27부로 CodeDen 업스트림 PR·`app/UPSTREAM` 정기 동기화를 종료하고 필요 기능만 선별 체리픽 또는 클린룸 도입한다.
+
 - **채택 (`#677`):** `leonvanzyl/codeden` PR `#677`의 `gpt-6.2-astra`(`[8, 40, 0.4, 0]`)와 `gpt-6.2-sol`(`[2, 10, 0.1, 0]`) 단가를 `app/apps/server/src/services/usage/prices.ts`, `usage-units.test.ts`, `app/changes/gpt-6.2-prices.md`에 반영한다.
 - **포크 적응 (`#676`, `#657` 수정):** `app/apps/server/src/services/sessions/session-service.ts`에 지연 응답 송신 복구(`mayHaveStarted` + `turnCount` 검사)와 비사용자 중복 큐잉 제거를 이식하되, 포크의 `app/apps/server/src/af/wake-provenance.ts`가 의존하는 `queuedMessageId` 계약이 깨지지 않도록 중복 스킵 시 `undefined`가 아닌 **기존 대기 메시지의 `queuedMessageId`**를 반환한다. `app/apps/web/src/components/thread/queued-messages.tsx`에 대기 경과 시간 표시를 반영한다.
 - **추적 메타데이터 및 워터마크:** `app/UPSTREAM`에 `#676`과 `#677`의 40자 전체 커밋 SHA를 `upstream-unmerged` 항목으로 기록하고, `design/SPEC/notes/codeden-upstream-issues-guard.md` 워터마크를 `#671`에서 `#677`로 올린다(`#668`·`#669`·`#671`·`#675`는 포크 기반영).

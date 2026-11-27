@@ -1,0 +1,85 @@
+---
+status: accepted
+date: 2026-11-27
+scope: agentflow-desk, server-rs, docs/adr
+---
+
+# ADR-0006: CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관
+
+본 ADR은 `leonvanzyl/codeden` 업스트림 추적·동기화를 공식 종료하고, TypeScript/Hono 서버(`app/apps/server`)를 Strangler Fig 패턴과 차등 재생 검증(Shadow Differential Replay)으로 격리된 Rust 워크스페이스(`server-rs/`)에 단계적으로 이관하기 위한 아키텍처 결정을 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 플랫폼·위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 단일 제품 IA·한글 UI 용어 정본(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`)과 함께 적용한다.
+
+---
+
+## 1. 결정 사항 (Decisions)
+
+### 1.1 CodeDen 업스트림 동기화 종료 (`ADR-0004 §2.5` 및 `IMPLEMENTER-GUIDE.md §2.2` 대체)
+
+- **정기 추적·동기화 중단:** `leonvanzyl/codeden` 업스트림 PR 목록 추적, `design/SPEC/notes/codeden-upstream-issues-guard.md` 워터마크 상향, `app/UPSTREAM`의 정기 `upstream-unmerged` 동기화 운영을 종료한다(현 기준 커밋 `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` 및 기존 `app/UPSTREAM` 기록 `#576`·`#604`·`#676`·`#677`에서 동결).
+- **선별적 도입:** 향후 업스트림에서 필요한 수정·기능은 정기 추종 없이 필요 시에만 명시적 근거를 붙여 개별 체리픽하거나 클린룸 재구현한다.
+- **라이선스 보존:** 포크 의무에 따라 `app/LICENSE`(MIT) 및 기존 저작권 고지는 그대로 유지한다.
+- **대체 범위:** 본 결정은 `docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md` §2.5(CodeDen 업스트림 동기화 정책)와 `design/SPEC/IMPLEMENTER-GUIDE.md` §2.2의 업스트림 PR 추종·`app/UPSTREAM` 갱신 규칙을 공식 대체(supersede)한다.
+
+### 1.2 격리된 Rust API 워크스페이스(`server-rs/`) 승인 및 경계 불변식 (`ADR-0002 §3` 부분 대체)
+
+Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Differential Replay 기반 Rust API 이관을 승인하되, 기존 순수 Rust 핫패스 코어와 코딩 상태 코어를 엄격히 분리한다.
+
+- **루트 `Cargo.toml` 및 `crates/af-provider-exec` 절대 불변:**
+  - 루트 `Cargo.toml`(`members = ["crates/af-provider-exec"]`)과 `crates/af-provider-exec`는 수정하지 않으며, `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), 릴리스 바이너리 `< 1 MiB` 상한 / `<= 512 KiB` 목표, `bench --iterations 1000` 지연 게이트(`ADR-0002` §2.6)를 그대로 유지한다.
+- **독립 워크스페이스 `server-rs/`:**
+  - HTTP/WS/SQLite/비동기 런타임 의존성(`tokio`, `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes`, `tokio-tungstenite`, `futures-util`, `serde`, `serde_json`, `sha2`, `thiserror` 등)은 전부 별도 Cargo 워크스페이스 `server-rs/`(`server-rs/Cargo.toml`, `server-rs/crates/af-shadow-verifier`, `server-rs/crates/af-desk-server` 등)에만 격리한다.
+  - `server-rs/`의 모든 크레이트도 Rust `edition = "2024"`, `#![forbid(unsafe_code)]`, `cargo clippy --all-targets -- -D warnings` 통과, `ADR-0001`의 `no-comments`·8가지 설계 원칙을 준수한다.
+- **`ADR-0002 §3` 부분 대체:**
+  - `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §3의 "두 번째 Rust 크레이트 신설 또는 Rust 내 SQLite 상태 기계 폐기" 결정은 **격리된 `server-rs/` 워크스페이스에 한해 부분 대체**한다. 루트 `Cargo.toml`과 `crates/af-provider-exec`에 대해서는 기존 금지 결정이 그대로 유효하다.
+- **`../agentFlow` (`af`) 단일 코딩 코어 불변:**
+  - `AGENTS.md` §3 및 `IMPLEMENTER-GUIDE.md` §3의 절대 규칙에 따라 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, claim/scope 파일), 워크트리, 게이트, `run.done` 완료 판정은 계속 `../agentFlow`(`af`) CLI 프로세스만 소유한다.
+  - `server-rs/`는 `app/apps/server/src/af/invoke.ts`와 동일하게 `af` 서브프로세스 호출로만 코딩 상태를 전이하며 원장 파일을 직접 쓰지 않는다.
+
+### 1.3 하드 컷오버 게이트 (Hard Cutover Gates)
+
+어떤 라우트 Wave도 아래 4가지 하드 게이트를 모두 통과하기 전에는 트래픽을 컷오버할 수 없다.
+
+1. **`af-shadow-verifier` 100% HTTP/WS 차등 동치성 증명 (0 Mismatches):**
+   - 레거시 TS 서버(`app/apps/server`)와 후보 Rust 서버(`server-rs`)에 동일 녹화 카세트(HTTP + WebSocket)를 재생해 **불일치 0건(`mismatched == 0`)**을 증명해야 한다.
+   - 검증 항목: 정확한 HTTP 상태 코드, 핵심 응답 헤더(`Content-Type` 등), 깊은 JSON 구조 동등성, 타입 검증된 휘발성 필드 규칙(`number_non_negative`, `non_empty_string`, `iso_timestamp` — 단순 필드 제거나 와일드카드 무시 금지), 정확한 `error.code` 및 `error.message`, WebSocket 프레임 동등성.
+   - **단언 약화 금지 (`AGENTS.md` §3, `IMPLEMENTER-GUIDE.md` §3.3):** 실패하는 단언을 삭제·완화·`skip`·`xfail` 처리해 통과시키는 행위를 영구 금지한다.
+   - **시크릿 비기록 (`AGENTS.md` §3):** 녹화 카세트 및 `--shadow-log`는 `authorization`, `cookie`, `x-api-key` 헤더를 `[REDACTED]`로 치환해 원문 비밀을 기록하지 않는다.
+2. **테이블당 단일 기록자 (Single-Writer-Per-Table) + 투명 프록시:**
+   - 이관 중 `<home>/agentflow.db`의 모든 SQLite 테이블은 어느 시점에서든 **TS 또는 Rust 중 정확히 한쪽만 쓰기 권한**을 갖는다(동일 테이블 이중 쓰기 금지).
+   - 미이관 라우트는 `af-desk-server`가 `--legacy-upstream`으로 HTTP/1.1 투명 리버스 프록시한다.
+3. **프로세스·보안·잠금 계약 보존:**
+   - 서버 생존 기간 `<home>/desk.server.lock` 커널/PID 배타 잠금(`ADR-0002` §1 C-1)을 보존한다.
+   - `app/apps/server/src/security.ts` 및 `server-network.ts`의 인증·인가 경계(`publicPaths`: `/api/health`, `/mcp`, `/.well-known/afdesk/environment`; `loopbackOnlyPaths`; 루프백 토큰·쿠키·Bearer; Tailscale·SSH-attach·`mobile:readonly` 게이트; `401`/`403`/`404` JSON·HTML 본문)와 `host-mode.ts`의 `boot-hold` 14개 시작 차단 패턴(`409 host_boot_hold`)을 바이트 단위로 일치시킨다.
+4. **코드 품질 및 제품 용어 불변식 보존:**
+   - `ADR-0001`(`no-comments`·8원칙·10점검), `ADR-0003`, `ADR-0005` 부록의 확정 한글 UI 용어 정본(서버는 `statusCode`/`reasonCode`와 구조화 근거를 반환하고, 기본 UI에 내부 프로토콜 식별자를 노출하지 않음)을 보존한다.
+
+---
+
+## 2. Wave 0–4 단계적 이관 계획
+
+전수 라우트 목록(모든 `app/apps/server/src/routes/*.ts`, `studio-routes.ts`, `server.ts` 최상위 마운트)과 테이블·부작용 분류는 [`design/SPEC/notes/rust-api-migration-route-inventory.md`](../../design/SPEC/notes/rust-api-migration-route-inventory.md)를 정본 인벤토리로 삼는다.
+
+| Wave | 범위 | SQLite 쓰기 소유권 | 컷오버 게이트 |
+|---|---|---|---|
+| **Wave 0** | Strangler 에지(`af-desk-server`), `af-shadow-verifier`, `--legacy-upstream` 투명 리버스 프록시, `--shadow-log` 비식별 기록, `securityMiddleware` 인증·`boot-hold` 14패턴 가드, `GET /api/health`, `GET /api/host/status`, `POST /api/host/resume` | **Rust 쓰기 0개** (전 테이블 TS 단독 소유) | `af-shadow-verifier` 0 불일치(health, host status/resume, 401/403, 14종 boot-hold 409, 프록시 패스스루), `cargo test --offline` 및 `clippy -D warnings` 통과 |
+| **Wave 1** | 순수 읽기 전용 조회·투영·진단·정적 웹 셸 (`/api/snapshot`, `/api/activity`, `/api/af/state`, `GET` 전용 `projects`·`sessions`·`inbox`·`usage`·`search`·`af/diagnostics`·`af/retro`·`execution/backends`·`artifacts`·`settings` GET, `/.well-known/afdesk/environment`, 정적 UI `static.ts` 등) | **Rust 읽기 전용** (전 테이블 TS 단독 쓰기 유지) | TS가 유일한 기록자인 상태에서 `af-shadow-verifier`로 Wave 1 전 GET 라우트·SQLite/projection.db 읽기 스냅샷 동치성 100% 증명 |
+| **Wave 2** | 제어 평면 CRUD 및 `af` CLI 패스스루 (`POST /api/af/:op`, `projects`·`settings` PATCH·`secrets`·`provider-accounts`·`providers`·`setup`·`updates`·`network`/`auth`/`mobile`·`agent-config`·`mcp-marketplace`·`automations` CRUD·`github`/`prs`·`qa`/`qa-node`·`af-incidents`·`af-retro`·`usage` 설정·`shutdown`) | **도메인 테이블별 단독 기록자 이관** (이관 완료 도메인은 TS 쓰기 경로 차단) | 도메인별 Single-Writer-Per-Table 전환 검증, `af` E-1–E-12 적합성 시험 동등성, `af-shadow-verifier` 0 불일치 |
+| **Wave 3** | 핵심 세션·오케스트레이션·봇 플랫폼·채널·커넥터·스튜디오·브라우저·음성·워크벤치·팩토리 변이 (`sessions` 실행/큐, `orchestration`/`conflicts`, `bots`/`bots-templates`/`bots-p45`/`bots-genui`, `channels`/`webhooks`, `connectors`, `studios`, `browser`, `voice`/`speech`, `workbench`, `harness-progress`, `factory`) | **`sessions`/`threads`/`turns`/`schema-p4*`/`schema-p5` 등 Rust 단독 기록자 전환** | L0 행동 단위 승인·CAS 단건 소비·SSRF/DNS 리바인딩·이메일 `403` 등 가드 해제 부정 시험 통과, `af-shadow-verifier` 0 불일치 |
+| **Wave 4** | 실시간 WebSocket·SSE·AG-UI·MCP·러너 브리지 (`/ws`, `/ws/pty`, `/ws/browser`, `/ws/browser-host`, `/api/ag-ui/bots/:botId/stream`, `/api/bots/:botId/computer/stream`, `/mcp`, `/runner`) 및 레거시 TS 서버(`app/apps/server`) 은퇴 | **Rust 단독 기록자 100%** (프록시 업스트림 제거) | WS 프레임·SSE·MCP(`2025-11-25`+`2026-07-28`) 차등 동치성 100%, `<home>/desk.server.lock` 단독 점유, 메모리·지연 게이트 통과 후 TS 서버 제거 |
+
+---
+
+## 3. 버린 대안 (Rejected Alternatives)
+
+1. **빅뱅 일괄 재작성 (Big-Bang Rewrite):** 전 엔드포인트를 한 번에 Rust로 교체하는 안은 장기간 회귀 블라인드 스팟과 계약 이탈을 유발하므로 폐기하고 Wave 0–4 Strangler Fig를 채택한다.
+2. **`crates/af-provider-exec` 또는 루트 `Cargo.toml` 비대화:** `tokio`/`hyper`/`serde`/`tungstenite`를 루트 워크스페이스에 넣으면 `ADR-0002` §2.6의 외부 크레이트 0개·`< 1 MiB`(`<= 512 KiB` 목표) 불변식을 파괴하므로 폐기하고 `server-rs/`로 물리 격리한다.
+3. **동일 SQLite 테이블 이중 쓰기 (Dual-Write):** 이관 중 TS와 Rust가 같은 테이블에 동시 기록하면 스플릿 브레인, CAS 경합, WAL 잠금 오류를 일으키므로 폐기하고 Single-Writer-Per-Table을 강제한다.
+4. **차등 검증 단언 약화 또는 단순 필드 무시:** 휘발성 필드를 타입 검증 없이 통째로 제외하거나 실패 테스트를 `skip`해 통과시키는 안은 `AGENTS.md` §3 위반이자 거짓 양성(false pass)을 만들므로 영구 폐기한다.
+5. **Rust 이관 중 CodeDen 업스트림 동기화 병행:** 두 런타임에 업스트림 변경을 중복 추적하면 이동 표적이 되어 수렴을 막으므로 본 ADR로 업스트림 동기화를 종료한다.
+
+---
+
+## 4. 결과 및 확인 기준 (Consequences)
+
+- **문서·코드 경계:** 본 ADR은 `ADR-0002` §3(격리 `server-rs/` 허용으로 부분 대체)과 `ADR-0004` §2.5(CodeDen 업스트림 동기화 종료로 대체)에 상호 참조를 남긴다.
+- **Wave별 컷오버 규율:** 모든 Wave PR은 해당 Wave의 `af-shadow-verifier` 0 불일치 실행 출력, 부정 시험(가드 해제 시 실패), `cargo test --offline`, `cargo clippy --all-targets -- -D warnings`, `ADR-0001` `no-comments` 검증을 PR에 첨부해야 한다.
+- **GitHub CI 비활성 준수:** 2026-12-02 전까지 모든 워크플로우 상태가 `disabled_manually`임을 유지하며 원격 CI를 실행하지 않는다(`AGENTS.md` §3).
