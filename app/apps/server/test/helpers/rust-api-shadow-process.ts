@@ -17,7 +17,7 @@ export const REPO_ROOT = resolve(TEST_DIR, "../../../..");
 const SERVER_PKG_DIR = join(REPO_ROOT, "app/apps/server");
 const SERVER_ENTRY_URL = pathToFileURL(join(SERVER_PKG_DIR, "src/server.ts")).href;
 const CARGO_MANIFEST = join(REPO_ROOT, "server-rs/Cargo.toml");
-const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR?.trim();
+const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR;
 const TARGET_DEBUG = join(
   CARGO_TARGET_DIR ? resolve(REPO_ROOT, CARGO_TARGET_DIR) : join(REPO_ROOT, "server-rs/target"),
   "debug",
