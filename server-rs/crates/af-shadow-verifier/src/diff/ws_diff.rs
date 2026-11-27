@@ -810,5 +810,43 @@ mod tests {
             assert!(!m[0].legacy.contains("NL_S3CRET"));
             assert!(m[0].legacy.contains("[REDACTED sha256:"));
         }
+
+        for (id, leg_s, cand_s, leaks) in [
+            (
+                "ws-cred-q",
+                r#"{"credential?":"S1"}"#,
+                r#"{"credential?":"S2"}"#,
+                &["S1", "S2"][..],
+            ),
+            (
+                "ws-pass-q",
+                r#"{"password?":"hunter2"}"#,
+                r#"{"password?":"hunter3"}"#,
+                &["hunter2", "hunter3"][..],
+            ),
+            (
+                "ws-url-direct",
+                r#"{"https://x?token=S":"DIRECT_VAL1"}"#,
+                r#"{"https://x?token=S":"DIRECT_VAL2"}"#,
+                &["DIRECT_VAL1", "DIRECT_VAL2"][..],
+            ),
+        ] {
+            let leg = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: leg_s.to_string(),
+            }];
+            let cand = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: cand_s.to_string(),
+            }];
+            let m = compare_ws_transcripts(id, &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            for leak in leaks {
+                assert!(!m[0].legacy.contains(leak));
+                assert!(!m[0].candidate.contains(leak));
+            }
+            assert!(m[0].legacy.starts_with("[REDACTED sha256:"));
+            assert!(m[0].candidate.starts_with("[REDACTED sha256:"));
+        }
     }
 }

@@ -1175,5 +1175,37 @@ mod tests {
             assert!(!m[0].legacy.contains("NL_S3CRET"));
             assert!(m[0].legacy.contains("[REDACTED sha256:"));
         }
+
+        for (id, leg_s, cand_s, leaks) in [
+            (
+                "http-cred-q",
+                r#"{"credential?":"S1"}"#,
+                r#"{"credential?":"S2"}"#,
+                &["S1", "S2"][..],
+            ),
+            (
+                "http-pass-q",
+                r#"{"password?":"hunter2"}"#,
+                r#"{"password?":"hunter3"}"#,
+                &["hunter2", "hunter3"][..],
+            ),
+            (
+                "http-url-direct",
+                r#"{"https://x?token=S":"DIRECT_VAL1"}"#,
+                r#"{"https://x?token=S":"DIRECT_VAL2"}"#,
+                &["DIRECT_VAL1", "DIRECT_VAL2"][..],
+            ),
+        ] {
+            let leg = json_snapshot(200, leg_s);
+            let cand = json_snapshot(200, cand_s);
+            let m = compare_http_responses(id, &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            for leak in leaks {
+                assert!(!m[0].legacy.contains(leak));
+                assert!(!m[0].candidate.contains(leak));
+            }
+            assert!(m[0].legacy.starts_with("[REDACTED sha256:"));
+            assert!(m[0].candidate.starts_with("[REDACTED sha256:"));
+        }
     }
 }
