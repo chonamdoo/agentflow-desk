@@ -209,36 +209,6 @@ pub async fn read_http1_head<S: AsyncRead + AsyncWrite + Unpin>(
         skip_csp,
     })?;
     let keep_alive = determine_keep_alive(minor_version, &header_map);
-    let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
-    if minor_version >= 1 && header_map.contains_key(EXPECT) {
-        let mut has_100 = false;
-        let mut unsupported = false;
-        for val in header_map.get_all(EXPECT) {
-            let Ok(raw) = val.to_str() else {
-                unsupported = true;
-                break;
-            };
-            if raw.trim().eq_ignore_ascii_case("100-continue") {
-                has_100 = true;
-            } else {
-                unsupported = true;
-                break;
-            }
-        }
-        if unsupported || !has_100 {
-            return Err(hono_empty_err(StatusCode::EXPECTATION_FAILED));
-        }
-        if !is_ws
-            && (stream
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .await
-                .is_err()
-                || stream.flush().await.is_err())
-        {
-            return Ok(None);
-        }
-    }
-
     let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
         head_err(
             StatusCode::BAD_REQUEST,
@@ -247,6 +217,38 @@ pub async fn read_http1_head<S: AsyncRead + AsyncWrite + Unpin>(
             skip_csp,
         )
     })?;
+    if method == Method::CONNECT {
+        return Ok(None);
+    }
+    let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
+    if minor_version >= 1 && !is_ws && !header_map.contains_key(HOST) {
+        return Err(hono_empty_err(StatusCode::BAD_REQUEST));
+    }
+    if minor_version >= 1 && !is_ws && header_map.contains_key(EXPECT) {
+        let mut joined = String::new();
+        let mut non_utf8 = false;
+        for val in header_map.get_all(EXPECT) {
+            let Ok(raw) = val.to_str() else {
+                non_utf8 = true;
+                break;
+            };
+            if !joined.is_empty() {
+                joined.push_str(", ");
+            }
+            joined.push_str(raw);
+        }
+        if non_utf8 || !matches_node_100_continue(&joined) {
+            return Err(hono_empty_err(StatusCode::EXPECTATION_FAILED));
+        }
+        if stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+            || stream.flush().await.is_err()
+        {
+            return Ok(None);
+        }
+    }
 
     let uri_path_part = uri_str.split('?').next().unwrap_or(&uri_str);
     if uri_path_part.contains('\\') {
@@ -574,6 +576,153 @@ fn is_valid_url_port(port: &str, allow_empty: bool) -> bool {
     port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
+fn is_js_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn matches_node_100_continue(joined: &str) -> bool {
+    let needle = b"100-continue";
+    let bytes = joined.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - needle.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let left_ok = i == 0 || !is_js_word_byte(bytes[i - 1]);
+            let right_ok =
+                i + needle.len() == bytes.len() || !is_js_word_byte(bytes[i + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_forbidden_whatwg_host_char(c: char) -> bool {
+    c <= '\u{0020}'
+        || c == '\u{007F}'
+        || matches!(
+            c,
+            '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+        )
+}
+
+fn punycode_encode_digit(d: u32) -> Option<char> {
+    match d {
+        0..=25 => Some((b'a' + d as u8) as char),
+        26..=35 => Some((b'0' + (d - 26) as u8) as char),
+        _ => None,
+    }
+}
+
+fn punycode_adapt(mut delta: u32, numpoints: u32, firsttime: bool) -> u32 {
+    delta = if firsttime { delta / 700 } else { delta / 2 };
+    delta += delta / numpoints;
+    let mut k = 0u32;
+    while delta > ((36 - 1) * 26) / 2 {
+        delta /= 36 - 1;
+        k += 36;
+    }
+    k + (36 * delta) / (delta + 38)
+}
+
+fn punycode_encode_label(label: &str) -> Option<String> {
+    let codepoints: Vec<u32> = label.chars().map(|c| c as u32).collect();
+    if codepoints.iter().all(|&c| c < 0x80) {
+        return Some(label.to_string());
+    }
+    let mut out = String::from("xn--");
+    let mut basic_count = 0usize;
+    for &cp in &codepoints {
+        if cp < 0x80 {
+            out.push(char::from_u32(cp)?);
+            basic_count += 1;
+        }
+    }
+    let mut h = basic_count;
+    if basic_count > 0 {
+        out.push('-');
+    }
+    let mut n = 128u32;
+    let mut delta = 0u32;
+    let mut bias = 72u32;
+    let total = codepoints.len();
+    while h < total {
+        let m = codepoints.iter().copied().filter(|&c| c >= n).min()?;
+        let diff = m.checked_sub(n)?;
+        let h1 = u32::try_from(h + 1).ok()?;
+        delta = delta.checked_add(diff.checked_mul(h1)?)?;
+        n = m;
+        for &c in &codepoints {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            } else if c == n {
+                let mut q = delta;
+                let mut k = 36u32;
+                loop {
+                    let t = if k <= bias {
+                        1
+                    } else if k >= bias + 26 {
+                        26
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    let digit = t + (q - t) % (36 - t);
+                    out.push(punycode_encode_digit(digit)?);
+                    q = (q - t) / (36 - t);
+                    k += 36;
+                }
+                out.push(punycode_encode_digit(q)?);
+                bias = punycode_adapt(delta, h1, h == basic_count);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
+    }
+    Some(out)
+}
+
+fn percent_decode_utf8_host(host_raw: &str) -> Option<String> {
+    let bytes = host_raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = crate::auth::hex_val(*bytes.get(i + 1)?)?;
+            let lo = crate::auth::hex_val(*bytes.get(i + 2)?)?;
+            let b = (hi << 4) | lo;
+            if b == b'%' {
+                return None;
+            }
+            decoded.push(b);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded_str = String::from_utf8(decoded).ok()?;
+    if decoded_str.chars().any(is_forbidden_whatwg_host_char) {
+        return None;
+    }
+    let lowered: String = decoded_str.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut encoded_labels = Vec::new();
+    for label in lowered.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}']) {
+        encoded_labels.push(punycode_encode_label(label)?);
+    }
+    let ascii_host = encoded_labels.join(".");
+    if !ascii_host.is_ascii() || ascii_host.bytes().any(|b| !is_valid_whatwg_host_char(b)) {
+        return None;
+    }
+    Some(ascii_host)
+}
+
 fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
     let (scheme, after_scheme) = uri_str.split_once("://")?;
     let trimmed = after_scheme.trim_start_matches('/');
@@ -621,18 +770,11 @@ fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
         if host_raw.is_empty() || !host_raw.bytes().all(is_valid_whatwg_host_char) {
             return None;
         }
-        let host_decoded = if host_raw.contains('%') {
-            decode_percent_whatwg_host(host_raw)?
+        let host_ascii = if host_raw.contains('%') || !host_raw.is_ascii() {
+            percent_decode_utf8_host(host_raw)?
         } else {
-            host_raw.to_string()
+            host_raw.to_ascii_lowercase()
         };
-        if !host_decoded
-            .bytes()
-            .all(|b| b.is_ascii() && is_valid_whatwg_host_char(b))
-        {
-            return None;
-        }
-        let host_ascii = host_decoded.to_ascii_lowercase();
         if validate_whatwg_host_name(&host_ascii) == HostBuildResult::UrlTypeError {
             return None;
         }
@@ -654,15 +796,15 @@ fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
 }
 
 fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
-    let res = validate_hono_build_url_host_inner(host, uri_str);
-    if res == HostBuildResult::Ok && !uri_str.is_empty() && !uri_str.starts_with('/') {
-        return HostBuildResult::RequestError400;
-    }
-    res
-}
-
-fn validate_hono_build_url_host_inner(host: &str, uri_str: &str) -> HostBuildResult {
+    let non_slash_target = !uri_str.is_empty() && !uri_str.starts_with('/');
     if is_hono_fast_valid_host(host) {
+        if non_slash_target {
+            let name = host.split_once(':').map_or(host, |(n, _)| n);
+            if validate_whatwg_host_name(name) == HostBuildResult::UrlTypeError {
+                return HostBuildResult::UrlTypeError;
+            }
+            return HostBuildResult::RequestError400;
+        }
         if is_hono_fast_valid_request_url(uri_str) && !has_hono_dot_segment(uri_str) {
             return HostBuildResult::Ok;
         }
@@ -672,6 +814,14 @@ fn validate_hono_build_url_host_inner(host: &str, uri_str: &str) -> HostBuildRes
         }
         return HostBuildResult::Ok;
     }
+    let res = validate_hono_build_url_host_non_fast(host);
+    if res == HostBuildResult::Ok && non_slash_target {
+        return HostBuildResult::UrlTypeError;
+    }
+    res
+}
+
+fn validate_hono_build_url_host_non_fast(host: &str) -> HostBuildResult {
     if let Some(after_open) = host.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
             return HostBuildResult::UrlTypeError;
@@ -874,51 +1024,126 @@ fn is_rfc7230_tchar(b: u8) -> bool {
         )
 }
 
-fn try_consume_buffered_chunked(buf: &mut Vec<u8>) -> bool {
+enum TrailerScan {
+    Complete(usize),
+    Incomplete,
+    TooLarge,
+    Invalid,
+}
+
+enum BufferedChunkedScan {
+    Complete,
+    Incomplete,
+    Invalid,
+}
+
+fn is_rfc7230_field_value_byte(b: u8) -> bool {
+    b == b'\t' || (b >= 0x20 && b != 0x7f)
+}
+
+fn scan_chunk_trailers(slice: &[u8]) -> TrailerScan {
+    let mut t_pos = 0usize;
+    loop {
+        if t_pos >= MAX_HEADER_BYTES {
+            return TrailerScan::TooLarge;
+        }
+        if slice[t_pos..].starts_with(b"\r\n") {
+            return TrailerScan::Complete(t_pos + 2);
+        }
+        if slice[t_pos..].starts_with(b"\r") && slice.len() - t_pos == 1 {
+            return TrailerScan::Incomplete;
+        }
+        let Some(rel_end) = slice[t_pos..].windows(2).position(|w| w == b"\r\n") else {
+            return if slice.len() >= MAX_HEADER_BYTES {
+                TrailerScan::TooLarge
+            } else {
+                TrailerScan::Incomplete
+            };
+        };
+        if t_pos + rel_end + 2 > MAX_HEADER_BYTES {
+            return TrailerScan::TooLarge;
+        }
+        let line = &slice[t_pos..t_pos + rel_end];
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return TrailerScan::Invalid;
+        };
+        if colon == 0 || !line[..colon].iter().copied().all(is_rfc7230_tchar) {
+            return TrailerScan::Invalid;
+        }
+        if !line[colon + 1..]
+            .iter()
+            .copied()
+            .all(is_rfc7230_field_value_byte)
+        {
+            return TrailerScan::Invalid;
+        }
+        t_pos += rel_end + 2;
+    }
+}
+
+fn scan_buffered_chunked(buf: &mut Vec<u8>) -> BufferedChunkedScan {
     let mut pos = 0usize;
     loop {
-        let Ok(httparse::Status::Complete((idx, size))) = httparse::parse_chunk_size(&buf[pos..])
-        else {
-            return false;
-        };
-        pos += idx;
-        if size == 0 {
-            let trailer_start = pos;
-            let mut t_pos = pos;
-            loop {
-                if t_pos - trailer_start >= MAX_HEADER_BYTES {
-                    return false;
+        match httparse::parse_chunk_size(&buf[pos..]) {
+            Ok(httparse::Status::Complete((idx, size))) => {
+                pos += idx;
+                if size == 0 {
+                    return match scan_chunk_trailers(&buf[pos..]) {
+                        TrailerScan::Complete(t_len) => {
+                            buf.drain(..pos + t_len);
+                            BufferedChunkedScan::Complete
+                        }
+                        TrailerScan::Incomplete => BufferedChunkedScan::Incomplete,
+                        TrailerScan::TooLarge | TrailerScan::Invalid => {
+                            BufferedChunkedScan::Invalid
+                        }
+                    };
                 }
-                if buf[t_pos..].starts_with(b"\r\n") {
-                    buf.drain(..t_pos + 2);
+                let Ok(chunk_size) = usize::try_from(size) else {
+                    return BufferedChunkedScan::Invalid;
+                };
+                let Some(next_pos) = pos.checked_add(chunk_size).and_then(|p| p.checked_add(2))
+                else {
+                    return BufferedChunkedScan::Invalid;
+                };
+                if buf.len() < next_pos {
+                    return BufferedChunkedScan::Incomplete;
+                }
+                if &buf[pos + chunk_size..next_pos] != b"\r\n" {
+                    return BufferedChunkedScan::Invalid;
+                }
+                pos = next_pos;
+            }
+            Ok(httparse::Status::Partial) => return BufferedChunkedScan::Incomplete,
+            Err(_) => return BufferedChunkedScan::Invalid,
+        }
+    }
+}
+
+async fn consume_immediate_chunked_get_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+    loop {
+        match scan_buffered_chunked(buf) {
+            BufferedChunkedScan::Complete => return false,
+            BufferedChunkedScan::Invalid => return true,
+            BufferedChunkedScan::Incomplete => {
+                if buf.len() >= MAX_HEADER_BYTES + 4096 {
                     return true;
                 }
-                let Some(rel_end) = buf[t_pos..].windows(2).position(|w| w == b"\r\n") else {
-                    return false;
+                let mut tmp = [0u8; 4096];
+                let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await
+                else {
+                    return true;
                 };
-                if (t_pos - trailer_start) + rel_end + 2 > MAX_HEADER_BYTES {
-                    return false;
+                if n == 0 {
+                    return true;
                 }
-                let line = &buf[t_pos..t_pos + rel_end];
-                let Some(colon) = line.iter().position(|&b| b == b':') else {
-                    return false;
-                };
-                if colon == 0 || !line[..colon].iter().copied().all(is_rfc7230_tchar) {
-                    return false;
-                }
-                t_pos += rel_end + 2;
+                buf.extend_from_slice(&tmp[..n]);
             }
         }
-        let Ok(chunk_size) = usize::try_from(size) else {
-            return false;
-        };
-        let Some(next_pos) = pos.checked_add(chunk_size).and_then(|p| p.checked_add(2)) else {
-            return false;
-        };
-        if buf.len() < next_pos || &buf[pos + chunk_size..next_pos] != b"\r\n" {
-            return false;
-        }
-        pos = next_pos;
     }
 }
 
@@ -969,7 +1194,7 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
             return Ok((Bytes::new(), len > 0));
         }
         if framing == BodyFraming::Chunked && ctx.immediate_chunked_get_head {
-            let discarded = !try_consume_buffered_chunked(buf);
+            let discarded = consume_immediate_chunked_get_head(stream, buf).await;
             return Ok((Bytes::new(), discarded));
         }
     }
@@ -1198,22 +1423,30 @@ async fn drain_chunk_trailers<S: AsyncRead + Unpin>(
     skip_csp: bool,
 ) -> Result<(), Response<Full<Bytes>>> {
     loop {
-        if buf.starts_with(b"\r\n") {
-            buf.drain(..2);
-            return Ok(());
-        }
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            buf.drain(..pos + 4);
-            return Ok(());
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err(json_error_opts(
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                "bad_request",
-                "Chunk trailers exceed maximum size",
-                csp_host,
-                skip_csp,
-            ));
+        match scan_chunk_trailers(buf) {
+            TrailerScan::Complete(consumed) => {
+                buf.drain(..consumed);
+                return Ok(());
+            }
+            TrailerScan::TooLarge => {
+                return Err(json_error_opts(
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "bad_request",
+                    "Chunk trailers exceed maximum size",
+                    csp_host,
+                    skip_csp,
+                ));
+            }
+            TrailerScan::Invalid => {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Malformed chunk trailers",
+                    csp_host,
+                    skip_csp,
+                ));
+            }
+            TrailerScan::Incomplete => {}
         }
         let mut tmp = [0u8; 1024];
         let n = stream.read(&mut tmp).await.map_err(|_| {

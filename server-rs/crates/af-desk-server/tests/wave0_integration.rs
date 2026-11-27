@@ -7108,3 +7108,170 @@ async fn round50_shadow_subseg_options_star_abs_url_expect_and_many_trailers() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn round51_shadow_union_node_expect_connect_ws_star_punycode_and_split_trailers() {
+    for (raw_path, forbidden) in [
+        ("/api/remote-image%2Fgrant-a/other/grant-a", "grant-a"),
+        ("/api/remote-image%2Fgrant-a/other/grant-a%5Cx", "grant-a"),
+        (
+            "/api/remote-image%2Fgrant-a/%252Fremote-image%252Fgrant-b",
+            "grant-b",
+        ),
+        (
+            "/api/remote-image/./grant-a/remote-image%5Cgrant-b",
+            "grant-b",
+        ),
+    ] {
+        let uri: http::Uri = raw_path.parse().expect("parse round51 grant uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(
+            !redacted.contains("grant-a") && !redacted.contains(forbidden),
+            "leaked grant in {raw_path} -> {redacted}"
+        );
+    }
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn round51 server");
+    let port = server.port();
+
+    for req in [
+        b"GET /api/health HTTP/1.1\r\nExpect: 100-continue\r\n\r\n".as_slice(),
+        b"GET /api/health HTTP/1.1\r\nExpect: foo\r\n\r\n".as_slice(),
+        b"GET http://localhost/api/health HTTP/1.1\r\n\r\n".as_slice(),
+    ] {
+        let raw = send_raw_http(port, req).await;
+        assert!(
+            raw.starts_with("HTTP/1.1 400") && !raw.contains("100 Continue"),
+            "expected immediate 400 without 100 Continue for {}, got: {raw}",
+            String::from_utf8_lossy(req)
+        );
+    }
+
+    let joined_expect = send_raw_http(
+        port,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue\r\nExpect: foo\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        joined_expect.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"),
+        "expected 100 Continue then 200 for joined Expect headers, got: {joined_expect}"
+    );
+
+    let ws_expect_foo = send_raw_http(
+        port,
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: foo\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        ws_expect_foo.starts_with("HTTP/1.1 401") && !ws_expect_foo.contains("417"),
+        "expected WS Expect: foo to skip 417 and hit 401, got: {ws_expect_foo}"
+    );
+
+    let connect_raw = send_raw_http(
+        port,
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    )
+    .await;
+    assert!(
+        connect_raw.is_empty(),
+        "expected 0-byte EOF on CONNECT, got: {connect_raw:?}"
+    );
+
+    let ws_star_ipv6 = send_raw_http(
+        port,
+        b"GET * HTTP/1.1\r\nHost: [::1]:4318\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ws_star_ipv6.starts_with("HTTP/1.1 500"),
+        "expected 500 on WS * with IPv6 Host, got: {ws_star_ipv6}"
+    );
+
+    let ws_star_fast = send_raw_http(
+        port,
+        b"GET * HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ws_star_fast.starts_with("HTTP/1.1 400"),
+        "expected 400 on WS * with fast Host, got: {ws_star_fast}"
+    );
+
+    let puny_ok = send_raw_http(
+        port,
+        b"GET http:///b%C3%BCcher.example/api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert!(
+        puny_ok.starts_with("HTTP/1.1 200"),
+        "expected 200 on punycode UTF-8 abs-form URL, got: {puny_ok}"
+    );
+
+    let mut split_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect split-tcp 65 trailers");
+    let mut part1 = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+    );
+    for idx in 0..40 {
+        part1.push_str(&format!("X-T{idx}: {idx}\r\n"));
+    }
+    split_stream
+        .write_all(part1.as_bytes())
+        .await
+        .expect("write split part1");
+    split_stream.flush().await.expect("flush split part1");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut part2 = String::new();
+    for idx in 40..65 {
+        part2.push_str(&format!("X-T{idx}: {idx}\r\n"));
+    }
+    part2.push_str(&format!(
+        "\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    split_stream
+        .write_all(part2.as_bytes())
+        .await
+        .expect("write split part2");
+    split_stream.flush().await.expect("flush split part2");
+    let mut split_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        split_stream.read_to_end(&mut split_out),
+    )
+    .await
+    .expect("read split-tcp timeout")
+    .expect("read split-tcp err");
+    let split_text = String::from_utf8_lossy(&split_out);
+    assert_eq!(
+        split_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs on split-TCP 65 trailers, got:\n{split_text}"
+    );
+
+    let bad_trailer_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Bad: a\x01b\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let bad_tr_resp = send_raw_http(port, bad_trailer_req.as_bytes()).await;
+    assert_eq!(
+        bad_tr_resp.matches("HTTP/1.1 200 OK").count(),
+        1,
+        "expected malformed trailer to close keep-alive after 1st response, got:\n{bad_tr_resp}"
+    );
+    assert!(
+        bad_tr_resp
+            .to_ascii_lowercase()
+            .contains("connection: close"),
+        "expected connection: close on malformed trailer, got:\n{bad_tr_resp}"
+    );
+
+    server.shutdown().await;
+}

@@ -708,13 +708,12 @@ fn mask_matching_grants(path: &str, preserve_leading: bool, grants: &[String]) -
 fn redact_path_segments(path: &str) -> String {
     let preserve_leading = path.starts_with(['/', '\\']);
     let lit_norm = strip_whatwg_url_ascii_tabs_newlines(path).replace('\\', "/");
-    let mut pass_a_grants = Vec::new();
-    let (out, a_changed) = run_path_pass(&lit_norm, preserve_leading, &mut pass_a_grants);
+    let mut all_grants = Vec::new();
+    let (out, a_changed) = run_path_pass(&lit_norm, preserve_leading, &mut all_grants);
 
     let mut raw_probe = lit_norm;
     let mut dec_out = String::new();
     let mut dec_changed = false;
-    let mut dec_grants = Vec::new();
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         let next =
             strip_whatwg_url_ascii_tabs_newlines(&crate::auth::percent_decode_strict(&raw_probe))
@@ -724,24 +723,20 @@ fn redact_path_segments(path: &str) -> String {
         }
         raw_probe = next;
         let (layer_out, layer_changed) =
-            run_path_pass(&raw_probe, preserve_leading, &mut dec_grants);
+            run_path_pass(&raw_probe, preserve_leading, &mut all_grants);
         if layer_changed {
-            dec_out = layer_out;
+            if !dec_changed {
+                dec_out = layer_out;
+            }
             dec_changed = true;
         }
     }
 
-    if !a_changed {
-        if dec_changed {
-            dec_out
-        } else {
-            path.to_string()
-        }
-    } else if dec_changed && !dec_grants.is_empty() {
-        mask_matching_grants(&out, preserve_leading, &dec_grants)
-    } else {
-        out
+    if !a_changed && !dec_changed {
+        return path.to_string();
     }
+    let base_out = if a_changed { out } else { dec_out };
+    mask_matching_grants(&base_out, preserve_leading, &all_grants)
 }
 
 pub fn redact_uri_path(uri: &http::Uri) -> String {
