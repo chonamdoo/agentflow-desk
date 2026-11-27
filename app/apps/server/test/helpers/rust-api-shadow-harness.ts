@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -239,6 +239,33 @@ function normalizeHostCsp(csp: string | null, baseUrl: string): string | null {
   return csp.replaceAll(`ws://${host}`, "ws://<host>").replaceAll(`wss://${host}`, "wss://<host>");
 }
 
+interface SseChunkReader {
+  read: () => Promise<{ value?: Uint8Array; done: boolean }>;
+  cancel: () => Promise<unknown>;
+}
+
+async function readWithDeadline(
+  reader: SseChunkReader,
+  deadline: number,
+): Promise<{ value?: Uint8Array; done: boolean }> {
+  const remaining = Math.max(1, deadline - Date.now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, rejectTimeout) => {
+        timer = setTimeout(() => {
+          rejectTimeout(new Error("Timed out waiting for live SSE chunk"));
+        }, remaining);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function assertSseStreamParity(opts: {
   legacyUrl: string;
   candidateUrl: string;
@@ -303,28 +330,69 @@ export async function assertSseStreamParity(opts: {
   if (!reader) {
     throw new Error("Live SSE response body reader unavailable");
   }
+  let nextRead: Promise<{ value?: Uint8Array; done: boolean }> | undefined;
   try {
     const decoder = new TextDecoder();
     let buffer = "";
     const deadline = Date.now() + 5_000;
     while (!buffer.includes("\n\n") && Date.now() < deadline) {
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<never>((_, rejectTimeout) => {
-          setTimeout(() => rejectTimeout(new Error("Timed out waiting for live SSE chunk")), 5_000);
-        }),
-      ]);
+      const chunk = await readWithDeadline(reader, deadline);
       expect(chunk.done).toBe(false);
       buffer += decoder.decode(chunk.value, { stream: true });
     }
     const liveEvents = parseSseEvents(buffer);
     expect(liveEvents.length).toBeGreaterThanOrEqual(1);
     expect(liveEvents[0]?.data.type).toBe("STATE_SNAPSHOT");
+
+    const pendingRead = reader.read();
+    nextRead = pendingRead;
+    let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    const holdOutcome = await (async () => {
+      try {
+        return await Promise.race([
+          pendingRead.then((res) => ({ kind: "read" as const, res })),
+          new Promise<{ kind: "open" }>((resolveHold) => {
+            holdTimer = setTimeout(() => {
+              resolveHold({ kind: "open" });
+            }, 150);
+          }),
+        ]);
+      } finally {
+        if (holdTimer !== undefined) {
+          clearTimeout(holdTimer);
+        }
+      }
+    })();
+    expect(holdOutcome).toEqual({ kind: "open" });
   } finally {
     controller.abort();
     await reader.cancel().catch((err: unknown) => {
       if (err instanceof Error && err.name === "AbortError") return;
       throw err;
     });
+    if (nextRead) {
+      await nextRead.catch((err: unknown) => {
+        if (err instanceof Error && err.name === "AbortError") return;
+        throw err;
+      });
+    }
+  }
+}
+
+export function assertShadowLogRedacted(
+  shadowLog: string,
+  forbiddenSecrets: readonly string[],
+): void {
+  expect(existsSync(shadowLog)).toBe(true);
+  if (process.platform !== "win32") {
+    expect(statSync(shadowLog).mode & 0o777).toBe(0o600);
+  }
+  const shadowText = readFileSync(shadowLog, "utf8");
+  for (const secret of forbiddenSecrets) {
+    expect(shadowText).not.toContain(secret);
+  }
+  for (const line of shadowText.trim().split(/\r?\n/)) {
+    const entry = JSON.parse(line) as Record<string, unknown>;
+    expect(entry).not.toHaveProperty("body");
   }
 }

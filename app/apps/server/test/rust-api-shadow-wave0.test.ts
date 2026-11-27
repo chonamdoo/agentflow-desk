@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODEDEN_VERSION } from "@codeden/contracts";
@@ -7,6 +7,7 @@ import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
 import {
   assertResume502ByteParity,
+  assertShadowLogRedacted,
   assertSseStreamParity,
   BOOTHOLD_CASSETTE_PATH,
   buildNonAsciiOriginRequest,
@@ -244,17 +245,18 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(cdsBody.error.code).toBe("unauthorized");
       expect(existsSync(resumeMarker)).toBe(false);
 
-      expect(existsSync(shadowLog)).toBe(true);
-      if (process.platform !== "win32") {
-        expect(statSync(shadowLog).mode & 0o777).toBe(0o600);
-      }
-      const shadowText = readFileSync(shadowLog, "utf8");
-      expect(shadowText).not.toContain(TOKEN);
-      expect(shadowText).not.toContain("cds_unverified");
-      for (const line of shadowText.trim().split(/\r?\n/)) {
-        const entry = JSON.parse(line) as Record<string, unknown>;
-        expect(entry).not.toHaveProperty("body");
-      }
+      const secretQueryRes = await fetch(
+        `${rust.url}/api/host/status?redirect=https://example.test/cb?token=NESTED_SECRET&token[]=BRACKET_SECRET`,
+        { headers: { authorization: `Bearer ${TOKEN}` } },
+      );
+      expect(secretQueryRes.status).toBe(200);
+
+      assertShadowLogRedacted(shadowLog, [
+        TOKEN,
+        "cds_unverified",
+        "NESTED_SECRET",
+        "BRACKET_SECRET",
+      ]);
     } finally {
       rmSync(guardDir, { recursive: true, force: true });
     }
