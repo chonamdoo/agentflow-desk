@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::proxy::{PinnedUpstreamConn, parse_connection_headers};
 use crate::routes_wave0::json_error_opts;
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 2000;
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -704,17 +704,6 @@ pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> std::io::Result<bool> {
     let (parts, mut body) = response.into_parts();
     let hop_headers = parse_connection_headers(&parts.headers);
-    let is_sse = parts
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("text/event-stream")
-        });
     let upstream_cl = parts
         .headers
         .get(CONTENT_LENGTH)
@@ -774,7 +763,7 @@ pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
     let mut conn_done = upstream_conn.is_none();
     let mut probe = [0u8; 512];
     loop {
-        let watch_client = is_sse && read_buf.len() < MAX_HEADER_BYTES;
+        let watch_client = read_buf.len() < MAX_HEADER_BYTES;
         let frame_res = tokio::select! {
             next_frame = body.frame() => match next_frame {
                 Some(res) => res,

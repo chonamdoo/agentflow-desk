@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::Response;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -114,6 +115,7 @@ pub enum ProxyOutcome {
         upstream_conn: Option<PinnedUpstreamConn>,
     },
     Buffered(Response<Full<Bytes>>),
+    ClientDisconnected,
 }
 
 pub struct ProxyForwardOpts<'a> {
@@ -198,46 +200,65 @@ pub async fn forward_request(
     req: Request<Bytes>,
     opts: ProxyForwardOpts<'_>,
 ) -> ProxyOutcome {
+    forward_request_with_cancel(upstream, req, opts, std::future::pending::<()>()).await
+}
+
+pub async fn forward_request_with_cancel<F: Future<Output = ()>>(
+    upstream: &UpstreamTarget,
+    req: Request<Bytes>,
+    opts: ProxyForwardOpts<'_>,
+    cancel: F,
+) -> ProxyOutcome {
+    let mut cancel = std::pin::pin!(cancel);
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            return ProxyOutcome::Buffered(json_error_opts(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                &format!("Failed to connect to legacy upstream: {err}"),
-                opts.csp_host,
-                opts.skip_csp,
-            ));
-        }
-        Err(_) => {
-            return ProxyOutcome::Buffered(json_error_opts(
-                StatusCode::GATEWAY_TIMEOUT,
-                "gateway_timeout",
-                "Timed out connecting to legacy upstream",
-                opts.csp_host,
-                opts.skip_csp,
-            ));
+    let stream = tokio::select! {
+        biased;
+        () = &mut cancel => return ProxyOutcome::ClientDisconnected,
+        res = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)) => match res {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                return ProxyOutcome::Buffered(json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Failed to connect to legacy upstream: {err}"),
+                    opts.csp_host,
+                    opts.skip_csp,
+                ));
+            }
+            Err(_) => {
+                return ProxyOutcome::Buffered(json_error_opts(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    "Timed out connecting to legacy upstream",
+                    opts.csp_host,
+                    opts.skip_csp,
+                ));
+            }
         }
     };
 
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return ProxyOutcome::Buffered(json_error_opts(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                &format!("Upstream HTTP handshake failed: {err}"),
-                opts.csp_host,
-                opts.skip_csp,
-            ));
+    let (mut sender, conn) = tokio::select! {
+        biased;
+        () = &mut cancel => return ProxyOutcome::ClientDisconnected,
+        res = hyper::client::conn::http1::handshake(io) => match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                return ProxyOutcome::Buffered(json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Upstream HTTP handshake failed: {err}"),
+                    opts.csp_host,
+                    opts.skip_csp,
+                ));
+            }
         }
     };
     let mut pinned_conn = Box::pin(conn);
 
     let (parts, body) = req.into_parts();
+    let allow_chunked =
+        opts.use_chunked && !matches!(parts.method, Method::GET | Method::HEAD | Method::CONNECT);
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
@@ -295,7 +316,7 @@ pub async fn forward_request(
         outbound = outbound.header(HOST, &upstream.authority);
     }
 
-    let proxy_body = if opts.use_chunked {
+    let proxy_body = if allow_chunked {
         ProxyBody::chunked(body)
     } else {
         ProxyBody::Sized(Full::new(body))
@@ -315,21 +336,24 @@ pub async fn forward_request(
     };
 
     let mut conn_done = false;
-    let send_res = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
-        let mut send_fut = std::pin::pin!(sender.send_request(outbound_req));
-        loop {
-            tokio::select! {
-                res = &mut send_fut => break res,
-                conn_res = &mut pinned_conn, if !conn_done => {
-                    conn_done = true;
-                    if let Err(err) = conn_res {
-                        break Err(err);
+    let send_res = tokio::select! {
+        biased;
+        () = &mut cancel => return ProxyOutcome::ClientDisconnected,
+        res = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
+            let mut send_fut = std::pin::pin!(sender.send_request(outbound_req));
+            loop {
+                tokio::select! {
+                    res = &mut send_fut => break res,
+                    conn_res = &mut pinned_conn, if !conn_done => {
+                        conn_done = true;
+                        if let Err(err) = conn_res {
+                            break Err(err);
+                        }
                     }
                 }
             }
-        }
-    })
-    .await;
+        }) => res,
+    };
 
     let upstream_res = match send_res {
         Ok(Ok(res)) => res,

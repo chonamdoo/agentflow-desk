@@ -677,7 +677,7 @@ fn desk_server_lock_fail_closed_eperm_and_inode_guard() {
     let mutex_path = lock_home.join("desk.server.lock.mutex");
     let mut lock = DeskServerLock::acquire(&lock_home).expect("acquire lock");
     assert!(lock.lock_path().exists());
-    assert!(mutex_path.exists());
+    assert!(!mutex_path.exists());
     assert!(DeskServerLock::acquire(&lock_home).is_err());
 
     let replacement = b"1\n";
@@ -686,13 +686,13 @@ fn desk_server_lock_fail_closed_eperm_and_inode_guard() {
     std::fs::rename(&tmp_swap, lock.lock_path()).expect("swap inode");
     lock.release();
     assert!(lock.lock_path().exists());
-    assert!(mutex_path.exists());
+    assert!(!mutex_path.exists());
 
     std::fs::write(lock.lock_path(), "99999999\n").expect("write stale pid");
     let mut reclaimed = DeskServerLock::acquire(&lock_home).expect("reclaim stale lock");
     reclaimed.release();
     assert!(!reclaimed.lock_path().exists());
-    assert!(mutex_path.exists());
+    assert!(!mutex_path.exists());
 
     std::fs::write(reclaimed.lock_path(), "1\n").expect("write pid 1 lock");
     assert!(DeskServerLock::acquire(&lock_home).is_err());
@@ -3864,40 +3864,59 @@ async fn proxy_preserves_chunked_request_framing() {
                             }
                         };
                         let head_text = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let head_lower = head_text.to_ascii_lowercase();
                         let mut rest = buf[head_end..].to_vec();
                         let mut decoded = Vec::new();
-                        let mut cursor = 0usize;
-                        loop {
-                            while !rest[cursor..].windows(2).any(|w| w == b"\r\n") {
-                                let Ok(n) = stream.read(&mut tmp).await else { return; };
-                                if n == 0 {
-                                    return;
-                                }
-                                rest.extend_from_slice(&tmp[..n]);
-                            }
-                            let crlf_rel = rest[cursor..].windows(2).position(|w| w == b"\r\n").expect("crlf");
-                            let size_hex = std::str::from_utf8(&rest[cursor..cursor + crlf_rel]).expect("chunk size utf8");
-                            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).expect("chunk hex");
-                            cursor += crlf_rel + 2;
-                            if chunk_len == 0 {
-                                while rest.len() < cursor + 2 {
+                        if head_lower.contains("transfer-encoding: chunked") {
+                            let mut cursor = 0usize;
+                            loop {
+                                while !rest[cursor..].windows(2).any(|w| w == b"\r\n") {
                                     let Ok(n) = stream.read(&mut tmp).await else { return; };
                                     if n == 0 {
-                                        break;
+                                        return;
                                     }
                                     rest.extend_from_slice(&tmp[..n]);
                                 }
-                                break;
+                                let crlf_rel = rest[cursor..].windows(2).position(|w| w == b"\r\n").expect("crlf");
+                                let size_hex = std::str::from_utf8(&rest[cursor..cursor + crlf_rel]).expect("chunk size utf8");
+                                let chunk_len = usize::from_str_radix(size_hex.trim(), 16).expect("chunk hex");
+                                cursor += crlf_rel + 2;
+                                if chunk_len == 0 {
+                                    while rest.len() < cursor + 2 {
+                                        let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        rest.extend_from_slice(&tmp[..n]);
+                                    }
+                                    break;
+                                }
+                                while rest.len() < cursor + chunk_len + 2 {
+                                    let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    rest.extend_from_slice(&tmp[..n]);
+                                }
+                                decoded.extend_from_slice(&rest[cursor..cursor + chunk_len]);
+                                cursor += chunk_len + 2;
                             }
-                            while rest.len() < cursor + chunk_len + 2 {
+                        } else if let Some(cl_line) = head_lower
+                            .lines()
+                            .find(|l| l.starts_with("content-length:"))
+                            && let Ok(cl) = cl_line
+                                .trim_start_matches("content-length:")
+                                .trim()
+                                .parse::<usize>()
+                        {
+                            while rest.len() < cl {
                                 let Ok(n) = stream.read(&mut tmp).await else { return; };
                                 if n == 0 {
                                     return;
                                 }
                                 rest.extend_from_slice(&tmp[..n]);
                             }
-                            decoded.extend_from_slice(&rest[cursor..cursor + chunk_len]);
-                            cursor += chunk_len + 2;
+                            decoded.extend_from_slice(&rest[..cl]);
                         }
                         cap.lock().await.push(CapturedChunkedReq {
                             head: head_text,
@@ -3944,27 +3963,207 @@ async fn proxy_preserves_chunked_request_framing() {
     .await;
     assert!(raw_empty.starts_with("HTTP/1.1 200 OK"), "unexpected empty response: {raw_empty}");
 
+    let raw_get = send_raw_http(
+        port,
+        format!(
+            "GET /api/chunked-get HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(raw_get.starts_with("HTTP/1.1 200 OK"), "unexpected get chunked response: {raw_get}");
+
     let seen = captured.lock().await;
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 3);
     for (idx, req) in seen.iter().enumerate() {
         let head = &req.head;
         let body = &req.body;
         let lower = head.to_ascii_lowercase();
-        assert!(
-            lower.contains("transfer-encoding: chunked"),
-            "req {idx} missing transfer-encoding: chunked in:\n{head}"
-        );
-        assert!(
-            !lower.contains("content-length:"),
-            "req {idx} unexpectedly had content-length in:\n{head}"
-        );
-        if idx == 0 {
-            assert_eq!(body, b"hello world");
+        if idx < 2 {
+            assert!(
+                lower.contains("transfer-encoding: chunked"),
+                "req {idx} missing transfer-encoding: chunked in:\n{head}"
+            );
+            assert!(
+                !lower.contains("content-length:"),
+                "req {idx} unexpectedly had content-length in:\n{head}"
+            );
+            if idx == 0 {
+                assert_eq!(body, b"hello world");
+            } else {
+                assert!(body.is_empty());
+            }
         } else {
-            assert!(body.is_empty());
+            assert_eq!(body, b"hello world");
         }
     }
     drop(seen);
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[test]
+fn lock_does_not_leave_mutex_file_in_home_dir() {
+    let dir = temp_path("clean-lock-dir", "dir");
+    std::fs::create_dir_all(&dir).expect("create lock dir");
+    let mut lock = DeskServerLock::acquire(&dir).expect("acquire lock");
+    lock.release();
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read lock dir")
+        .collect();
+    assert!(entries.is_empty(), "expected empty dir after release, got {entries:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_propagates_client_disconnect_during_header_wait_and_non_sse_stream() {
+    let (hdr_seen_tx, hdr_seen_rx) = oneshot::channel::<()>();
+    let (hdr_disc_tx, hdr_disc_rx) = oneshot::channel::<bool>();
+    let (stream_disc_tx, stream_disc_rx) = oneshot::channel::<bool>();
+
+    let hdr_seen_cell = Arc::new(tokio::sync::Mutex::new(Some(hdr_seen_tx)));
+    let hdr_disc_cell = Arc::new(tokio::sync::Mutex::new(Some(hdr_disc_tx)));
+    let stream_disc_cell = Arc::new(tokio::sync::Mutex::new(Some(stream_disc_tx)));
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind disconnect upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let hdr_seen_cell = Arc::clone(&hdr_seen_cell);
+                    let hdr_disc_cell = Arc::clone(&hdr_disc_cell);
+                    let stream_disc_cell = Arc::clone(&stream_disc_cell);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&buf);
+                        let path = head_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        if path == "/api/stt" {
+                            if let Some(tx) = hdr_seen_cell.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            let mut probe = [0u8; 64];
+                            let disconnected = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                stream.read(&mut probe),
+                            )
+                            .await
+                            .is_ok_and(|res| !matches!(res, Ok(n) if n > 0));
+                            if let Some(tx) = hdr_disc_cell.lock().await.take() {
+                                let _ = tx.send(disconnected);
+                            }
+                        } else {
+                            let head_and_chunk = b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+                            if stream.write_all(head_and_chunk).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let mut probe = [0u8; 64];
+                            let disconnected = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                stream.read(&mut probe),
+                            )
+                            .await
+                            .is_ok_and(|res| !matches!(res, Ok(n) if n > 0));
+                            if let Some(tx) = stream_disc_cell.lock().await.take() {
+                                let _ = tx.send(disconnected);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None)
+        .await
+        .expect("spawn disconnect server");
+    let port = server.port();
+
+    let mut slow_client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect slow header client");
+    let req1 = format!(
+        "POST /api/stt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 2\r\n\r\nhi"
+    );
+    slow_client
+        .write_all(req1.as_bytes())
+        .await
+        .expect("write slow header req");
+    slow_client.flush().await.expect("flush slow header req");
+    tokio::time::timeout(Duration::from_secs(2), hdr_seen_rx)
+        .await
+        .expect("upstream did not observe slow header req")
+        .expect("hdr_seen_rx closed");
+    drop(slow_client);
+    let hdr_disconnected = tokio::time::timeout(Duration::from_secs(1), hdr_disc_rx)
+        .await
+        .expect("header disconnect wait timed out")
+        .expect("hdr_disc_rx closed");
+    assert!(hdr_disconnected, "expected upstream to observe client disconnect during header wait");
+
+    let mut audio_client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect audio stream client");
+    let req2 = format!(
+        "GET /api/voice/speak HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+    );
+    audio_client
+        .write_all(req2.as_bytes())
+        .await
+        .expect("write audio req");
+    audio_client.flush().await.expect("flush audio req");
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), audio_client.read(&mut chunk))
+            .await
+            .expect("audio chunk read timeout")
+            .expect("audio chunk read error");
+        assert!(n > 0);
+        out.extend_from_slice(&chunk[..n]);
+        if out.windows(5).any(|w| w == b"hello") {
+            break;
+        }
+    }
+    drop(audio_client);
+    let stream_disconnected = tokio::time::timeout(Duration::from_secs(1), stream_disc_rx)
+        .await
+        .expect("non-SSE stream disconnect wait timed out")
+        .expect("stream_disc_rx closed");
+    assert!(
+        stream_disconnected,
+        "expected upstream to observe client disconnect during non-SSE stream"
+    );
 
     server.shutdown().await;
     let _ = up_tx.send(());

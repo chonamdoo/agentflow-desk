@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 const DESK_SERVER_LOCK_FILENAME: &str = "desk.server.lock";
-const DESK_SERVER_MUTEX_FILENAME: &str = "desk.server.lock.mutex";
 static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -108,20 +107,11 @@ impl DeskServerLock {
         let Ok(_mutex_guard) = acquire_home_mutex(&self.home_dir) else {
             return;
         };
-        let Ok(meta) = fs::symlink_metadata(&self.lock_path) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != self.dev || meta.ino() != self.ino {
-                return;
-            }
-        }
-        let _ = fs::remove_file(&self.lock_path);
+        let (dev, ino) = (self.dev, self.ino);
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        remove_if_owned_file(&self.lock_path, dev, ino);
     }
 }
 
@@ -141,8 +131,29 @@ impl Drop for HomeMutexGuard {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn mutex_lock_path(home_dir: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+    #[cfg(unix)]
+    let hash = {
+        use std::os::unix::ffi::OsStrExt;
+        fnv1a_64(canonical.as_os_str().as_bytes())
+    };
+    #[cfg(not(unix))]
+    let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
+    std::env::temp_dir().join(format!("afdesk-lock-mutex-{hash:016x}.lock"))
+}
+
 fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
-    let mutex_path = home_dir.join(DESK_SERVER_MUTEX_FILENAME);
+    let mutex_path = mutex_lock_path(home_dir);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -260,23 +271,34 @@ fn finish_acquired_lock(home_dir: &Path, lock_path: PathBuf, dev: u64, ino: u64)
     }
 }
 
+fn remove_if_owned_file(path: &Path, expected_dev: u64, expected_ino: u64) {
+    if is_owned_regular_file(path, expected_dev, expected_ino) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn remove_if_same_inode(path: &Path, expected_dev: u64, expected_ino: u64) {
+    remove_if_owned_file(path, expected_dev, expected_ino);
+}
+
+fn is_owned_regular_file(path: &Path, expected_dev: u64, expected_ino: u64) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
+        return false;
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return;
+        return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.dev() != expected_dev || meta.ino() != expected_ino {
-            return;
-        }
+        meta.dev() == expected_dev && meta.ino() == expected_ino
     }
     #[cfg(not(unix))]
-    let _ = (expected_dev, expected_ino);
-    let _ = fs::remove_file(path);
+    {
+        let _ = (expected_dev, expected_ino);
+        let expected_body = format!("{}\n", std::process::id());
+        fs::read_to_string(path).is_ok_and(|body| body == expected_body)
+    }
 }
 
 fn unlink_if_unchanged_stale(path: &Path, expected: &LockOwnerInfo) -> Result<(), LockError> {
@@ -390,6 +412,7 @@ pub fn interpret_kill_probe(success: bool, stderr: &str) -> bool {
     !stderr.to_ascii_lowercase().contains("no such process")
 }
 
+#[cfg(unix)]
 pub fn is_pid_alive(pid: u32) -> bool {
     let pid_arg = pid.to_string();
     for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
@@ -411,6 +434,33 @@ pub fn is_pid_alive(pid: u32) -> bool {
     true
 }
 
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    let needle = format!(",\"{pid}\",");
+    match Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                return true;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.lines().any(|line| line.contains(&needle))
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn is_pid_alive(_pid: u32) -> bool {
+    true
+}
+
 struct ReclaimGuard {
     path: PathBuf,
     dev: u64,
@@ -419,40 +469,13 @@ struct ReclaimGuard {
 
 impl ReclaimGuard {
     fn is_still_owned(&self) -> bool {
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            meta.dev() == self.dev && meta.ino() == self.ino
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        is_owned_regular_file(&self.path, self.dev, self.ino)
     }
 }
 
 impl Drop for ReclaimGuard {
     fn drop(&mut self) {
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != self.dev || meta.ino() != self.ino {
-                return;
-            }
-        }
-        let _ = fs::remove_file(&self.path);
+        remove_if_owned_file(&self.path, self.dev, self.ino);
     }
 }
 

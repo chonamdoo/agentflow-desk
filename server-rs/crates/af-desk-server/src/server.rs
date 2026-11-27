@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::header::{HOST, SET_COOKIE};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use hyper::Response;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -20,12 +20,12 @@ use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_request_body_li
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    finish_early_response, read_http1_body, read_http1_head, write_buffered_response,
-    write_streamed_response,
+    MAX_HEADER_BYTES, finish_early_response, read_http1_body, read_http1_head,
+    write_buffered_response, write_streamed_response,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
-    ProxyForwardOpts, ProxyOutcome, UpstreamTarget, WsUpgradeOpts, forward_request,
+    ProxyForwardOpts, ProxyOutcome, UpstreamTarget, WsUpgradeOpts, forward_request_with_cancel,
     forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
 use crate::routes_wave0::{
@@ -467,6 +467,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 proxy_only: auth_parts.proxy_only,
                 csp_host,
                 skip_csp,
+                client_stream: &mut stream,
+                read_buf: &mut buf,
             },
             &state,
         )
@@ -475,6 +477,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let status_is_ok = match &outcome {
             ProxyOutcome::Buffered(r) => r.status() == StatusCode::OK,
             ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
+            ProxyOutcome::ClientDisconnected => false,
         };
         let resume_succeeded = is_resume_call && status_is_ok;
         let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
@@ -516,6 +519,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 req_version,
             )
             .await,
+            ProxyOutcome::ClientDisconnected => break,
         };
         if shutdown_triggered {
             if write_outcome.is_ok() {
@@ -535,7 +539,18 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     }
 }
 
-struct DispatchArgs<'a> {
+async fn wait_client_disconnect<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) {
+    let mut probe = [0u8; 512];
+    while buf.len() < MAX_HEADER_BYTES {
+        match stream.read(&mut probe).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&probe[..n]),
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+struct DispatchArgs<'a, S> {
     parts: http::request::Parts,
     body_bytes: Bytes,
     use_chunked: bool,
@@ -545,9 +560,14 @@ struct DispatchArgs<'a> {
     proxy_only: bool,
     csp_host: Option<&'a str>,
     skip_csp: bool,
+    client_stream: &'a mut S,
+    read_buf: &'a mut Vec<u8>,
 }
 
-async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> ProxyOutcome {
+async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
+    args: DispatchArgs<'_, S>,
+    state: &ServerState,
+) -> ProxyOutcome {
     let DispatchArgs {
         parts,
         body_bytes,
@@ -558,6 +578,8 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         proxy_only,
         csp_host,
         skip_csp,
+        client_stream,
+        read_buf,
     } = args;
 
     if !proxy_only
@@ -591,7 +613,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         Some(upstream) => {
             let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, body_bytes);
-            let outcome = forward_request(
+            let outcome = forward_request_with_cancel(
                 upstream,
                 reconstructed,
                 ProxyForwardOpts {
@@ -602,6 +624,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                     dedup_set_cookie,
                     use_chunked,
                 },
+                wait_client_disconnect(client_stream, read_buf),
             )
             .await;
             match outcome {
@@ -615,6 +638,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                     response: attach_cookie(response, set_cookie),
                     upstream_conn,
                 },
+                ProxyOutcome::ClientDisconnected => ProxyOutcome::ClientDisconnected,
             }
         }
         None if proxy_only => ProxyOutcome::Buffered(json_error_opts(
