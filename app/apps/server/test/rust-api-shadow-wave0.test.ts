@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODEDEN_VERSION } from "@codeden/contracts";
@@ -19,6 +19,7 @@ import {
   writeCassetteLines,
 } from "./helpers/rust-api-shadow-harness";
 import {
+  assertStranglerHostResumeParity,
   buildRustWorkspace,
   createTokenFile,
   execFileAsync,
@@ -108,10 +109,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       tokenFile,
       handles: processHandles,
     });
-    await assertSseStreamParity({
-      legacyUrl: tsServer.url,
-      candidateUrl: rust.url,
-    });
+    await assertSseStreamParity({ legacyUrl: tsServer.url, candidateUrl: rust.url });
   }, 15_000);
 
   it("detects a version mutant with non-zero exit, exact mismatched=1, and SHA-256 fingerprint", async () => {
@@ -205,7 +203,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     const guardDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-indep-"));
     const modeFile = join(guardDir, "host-mode");
     const shadowLog = join(guardDir, "shadow.jsonl");
-    const resumeMarker = join(guardDir, "resume-ran");
     writeFileSync(modeFile, "boot-hold\n", "utf8");
 
     try {
@@ -215,7 +212,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
-        resumeCmd: `touch ${JSON.stringify(resumeMarker)}`,
         shadowLog,
         handles: processHandles,
       });
@@ -225,10 +221,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       for (const blocked of blockedCases) {
         const res = await fetch(`${rust.url}${blocked.path}`, {
           method: "POST",
-          headers: {
-            authorization: `Bearer ${TOKEN}`,
-            "content-type": "application/json",
-          },
+          headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
           body: "{}",
         });
         expect(res.status, `expected 409 for ${blocked.id} (${blocked.path})`).toBe(409);
@@ -243,7 +236,14 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(cdsRes.status).toBe(401);
       const cdsBody = (await cdsRes.json()) as { error: { code: string } };
       expect(cdsBody.error.code).toBe("unauthorized");
-      expect(existsSync(resumeMarker)).toBe(false);
+
+      const normalResumeRes = await fetch(`${rust.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(normalResumeRes.status).toBe(409);
+      const normalResumeBody = (await normalResumeRes.json()) as { error: { code: string } };
+      expect(normalResumeBody.error.code).toBe("host_resume_forbidden");
 
       const secretQueryRes = await fetch(
         `${rust.url}/api/host/status?redirect=https://example.test/cb?token=NESTED_SECRET&token[]=BRACKET_SECRET`,
@@ -314,7 +314,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         });
         const failingRust = await spawnRustCandidate({
           version: CODEDEN_VERSION,
-          legacyUpstream: failingTs.url,
           tokenFile,
           hostModeFile: modeFile,
           headlessHost: true,
@@ -345,10 +344,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         headers: { authorization: `Bearer ${TOKEN}` },
       });
       expect(rust500.status).toBe(500);
-      const rust500Body = (await rust500.json()) as {
-        error: { code: string; message: string };
-      };
-      expect(rust500Body).toEqual({
+      expect(await rust500.json()).toEqual({
         error: {
           code: "host_resume_unavailable",
           message: "Host resume handler is not configured",
@@ -364,7 +360,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       });
       const rust = await spawnRustCandidate({
         version: CODEDEN_VERSION,
-        legacyUpstream: tsBootHoldChild.url,
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
@@ -388,6 +383,13 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
       await expect(tsBootHoldChild.waitForExit()).resolves.toEqual({ code: 0, signal: null });
       await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+      await assertStranglerHostResumeParity({
+        bootHoldDir,
+        tokenFile,
+        modeFile,
+        version: CODEDEN_VERSION,
+        handles: processHandles,
+      });
     } finally {
       if (failingTs) {
         await failingTs.close({ stopRunner: false });

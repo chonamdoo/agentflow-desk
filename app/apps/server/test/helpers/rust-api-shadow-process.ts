@@ -1,9 +1,11 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { expect } from "vitest";
 
 export const execFileAsync = promisify(execFile);
 
@@ -287,16 +289,18 @@ export async function spawnTsBootHoldChild(opts: {
   dataDir: string;
   tokenFile: string;
   modeFile: string;
+  resumeMarker?: string;
   handles: ServerProcessHandle[];
 }): Promise<ServerProcessHandle> {
   const { createRequire } = await import("node:module");
   const tsxEntry = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
   const script = [
-    'import { readFileSync } from "node:fs";',
+    'import { readFileSync, writeFileSync } from "node:fs";',
     `import { startServer } from ${JSON.stringify(SERVER_ENTRY_URL)};`,
     "const dataDir = process.env.SHADOW_TS_DATA_DIR;",
     "const tokenFile = process.env.SHADOW_TS_TOKEN_FILE;",
     "const modeFile = process.env.SHADOW_TS_MODE_FILE;",
+    "const resumeMarker = process.env.SHADOW_TS_RESUME_MARKER;",
     'if (!dataDir || !tokenFile || !modeFile) throw new Error("missing shadow ts env");',
     'const token = readFileSync(tokenFile, "utf8").trim();',
     "const srv = await startServer({",
@@ -307,7 +311,10 @@ export async function spawnTsBootHoldChild(opts: {
     '  secrets: "memory",',
     "  checkSetupOnStart: false,",
     "  afdeskFlags: { headlessHost: true },",
-    "  host: { modeFile, resumeHelper: async () => {} },",
+    "  host: {",
+    "    modeFile,",
+    '    resumeHelper: async () => { if (resumeMarker) writeFileSync(resumeMarker, "resumed\\n", "utf8"); },',
+    "  },",
     "  onShutdownRequest: (exitCode) => process.exit(exitCode),",
     "});",
     'process.stdout.write(JSON.stringify({ ready: true, url: srv.url, port: srv.port }) + "\\n");',
@@ -323,7 +330,51 @@ export async function spawnTsBootHoldChild(opts: {
       SHADOW_TS_DATA_DIR: opts.dataDir,
       SHADOW_TS_TOKEN_FILE: opts.tokenFile,
       SHADOW_TS_MODE_FILE: opts.modeFile,
+      ...(opts.resumeMarker ? { SHADOW_TS_RESUME_MARKER: opts.resumeMarker } : {}),
     },
     handles: opts.handles,
   });
+}
+
+export async function assertStranglerHostResumeParity(opts: {
+  bootHoldDir: string;
+  tokenFile: string;
+  modeFile: string;
+  version: string;
+  handles: ServerProcessHandle[];
+}): Promise<void> {
+  writeFileSync(opts.modeFile, "boot-hold\n", "utf8");
+  const tsStranglerDir = join(opts.bootHoldDir, "ts-strangler");
+  const resumeMarker = join(opts.bootHoldDir, "ts-strangler-resumed");
+  const tsStrangler = await spawnTsBootHoldChild({
+    dataDir: tsStranglerDir,
+    tokenFile: opts.tokenFile,
+    modeFile: opts.modeFile,
+    resumeMarker,
+    handles: opts.handles,
+  });
+  const rust = await spawnRustCandidate({
+    version: opts.version,
+    legacyUpstream: tsStrangler.url,
+    tokenFile: opts.tokenFile,
+    hostModeFile: opts.modeFile,
+    headlessHost: true,
+    handles: opts.handles,
+  });
+  const res = await fetch(`${rust.url}/api/host/resume`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ ok: true, mode: "normal", restarting: true });
+  await expect(tsStrangler.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+  await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+  expect(existsSync(resumeMarker)).toBe(true);
+  const db = new DatabaseSync(join(tsStranglerDir, "agentflow.db"));
+  try {
+    const rows = db.prepare("SELECT type FROM events WHERE type = ?").all("host.mode_changed");
+    expect(rows.length).toBeGreaterThanOrEqual(1);
+  } finally {
+    db.close();
+  }
 }
