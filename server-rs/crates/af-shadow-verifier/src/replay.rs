@@ -406,13 +406,29 @@ pub async fn replay_cases(
                     (
                         WsSessionOutcome::HttpRejected(l_http),
                         WsSessionOutcome::HttpRejected(c_http),
-                    ) => compare_http_responses_with_options(
-                        &ws_case.id,
-                        &l_http,
-                        &c_http,
-                        &ws_case.volatile,
-                        &options,
-                    ),
+                    ) => {
+                        let mut mismatches = compare_http_responses_with_options(
+                            &ws_case.id,
+                            &l_http,
+                            &c_http,
+                            &ws_case.volatile,
+                            &options,
+                        );
+                        if let Some(expected) = ws_case.expected_frames
+                            && expected > 0
+                        {
+                            mismatches.push(make_mismatch(
+                                &ws_case.id,
+                                "ws_frame_count",
+                                "$frames.length",
+                                format!("0 (http {})", l_http.status),
+                                format!("expected>={expected} (http {})", c_http.status),
+                                "http_rejected",
+                                "expected_frames",
+                            ));
+                        }
+                        mismatches
+                    }
                     (WsSessionOutcome::Upgraded { .. }, WsSessionOutcome::HttpRejected(c_http)) => {
                         vec![make_mismatch(
                             &ws_case.id,
@@ -884,6 +900,28 @@ mod tests {
         .await
         .expect("ws non-101 split chunked body matches");
         assert!(ws_reject_ok.ok);
+
+        let ws_reject_expected_cases = vec![CassetteCase::Ws(RecordedWsCase {
+            id: "ws-bad-ticket-expected".to_string(),
+            path: "/ws?ticket=bad".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: Some(1),
+            volatile: BTreeMap::new(),
+        })];
+        let ws_reject_expected_err = replay_cases(
+            &format!("http://{legacy_addr}"),
+            &format!("http://{good_addr}"),
+            &ws_reject_expected_cases,
+            None,
+        )
+        .await
+        .expect("ws non-101 with expected_frames reports mismatch");
+        assert!(!ws_reject_expected_err.ok);
+        assert_eq!(ws_reject_expected_err.mismatched, 1);
+        assert_eq!(ws_reject_expected_err.mismatches[0].kind, "ws_frame_count");
+        assert_eq!(ws_reject_expected_err.mismatches[0].path, "$frames.length");
 
         let ws_reject_diff = replay_cases(
             &format!("http://{legacy_addr}"),

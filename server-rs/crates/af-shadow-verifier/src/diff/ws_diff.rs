@@ -848,5 +848,40 @@ mod tests {
             assert!(m[0].legacy.starts_with("[REDACTED sha256:"));
             assert!(m[0].candidate.starts_with("[REDACTED sha256:"));
         }
+
+        let grant_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"id":"grant_secret_1","instanceId":"inst-1","expiresAt":"2026-01-01T00:00:00Z"}"#.to_string(),
+        }];
+        let grant_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"id":"grant_secret_2","instanceId":"inst-2","expiresAt":"2026-01-01T00:00:00Z"}"#.to_string(),
+        }];
+        let grant_m = compare_ws_transcripts("ws-grant-id", &grant_a, &grant_b, &BTreeMap::new());
+        assert_eq!(grant_m.len(), 2);
+        let id_m = grant_m.iter().find(|m| m.path == "$[0].id").unwrap();
+        assert!(!id_m.legacy.contains("grant_secret_1"));
+        assert!(!id_m.candidate.contains("grant_secret_2"));
+        assert!(id_m.legacy.starts_with("[REDACTED sha256:"));
+        assert!(id_m.candidate.starts_with("[REDACTED sha256:"));
+        let inst_m = grant_m
+            .iter()
+            .find(|m| m.path == "$[0].instanceId")
+            .unwrap();
+        assert_eq!(inst_m.legacy, "\"inst-1\"");
+        assert_eq!(inst_m.candidate, "\"inst-2\"");
+
+        let url_ts_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"https://x?token=SECRET":{"ts":1}}"#.to_string(),
+        }];
+        let url_ts_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"https://x?token=SECRET":{"ts":2}}"#.to_string(),
+        }];
+        let url_ts_m = compare_ws_transcripts("ws-url-ts", &url_ts_a, &url_ts_b, &BTreeMap::new());
+        assert_eq!(url_ts_m.len(), 1);
+        assert!(!url_ts_m[0].path.contains("SECRET"));
+        assert!(url_ts_m[0].path.ends_with("].ts"));
     }
 }

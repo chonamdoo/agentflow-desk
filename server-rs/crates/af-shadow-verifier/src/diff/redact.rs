@@ -36,6 +36,7 @@ pub fn is_sensitive_json_key(key: &str) -> bool {
     lower == "key"
         || lower == "value"
         || lower == "code"
+        || lower == "id"
         || lower.ends_with("_key")
         || lower.ends_with("_code")
         || lower.ends_with("key")
@@ -77,10 +78,7 @@ fn is_exact_redacted_marker(s: &str) -> bool {
     else {
         return false;
     };
-    hex.len() == 12
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn contains_bearer_scheme(s: &str) -> bool {
@@ -161,47 +159,57 @@ fn walk_json_path_segments<'a>(path: &'a str, mut visit: impl FnMut(JsonPathSegm
     }
 }
 
+fn segment_is_sensitive(segment: &JsonPathSegment<'_>, final_direct: bool) -> bool {
+    match segment {
+        JsonPathSegment::Root => false,
+        JsonPathSegment::Dot(seg) | JsonPathSegment::Bare(seg) => {
+            !seg.is_empty()
+                && if final_direct {
+                    is_sensitive_json_key(seg.trim())
+                } else {
+                    segment_marks_children_sensitive(seg)
+                }
+        }
+        JsonPathSegment::BracketQuoted { decoded } => {
+            !decoded.is_empty()
+                && if final_direct {
+                    is_sensitive_json_key(decoded.trim())
+                } else {
+                    segment_marks_children_sensitive(decoded)
+                }
+        }
+        JsonPathSegment::BracketOther { raw, inner } => {
+            let candidate = inner.unwrap_or(raw);
+            !candidate.is_empty()
+                && candidate != "*"
+                && !candidate.bytes().all(|b| b.is_ascii_digit())
+                && if final_direct {
+                    is_sensitive_json_key(candidate.trim())
+                } else {
+                    segment_marks_children_sensitive(candidate)
+                }
+        }
+    }
+}
+
+pub(crate) fn path_taints_children(path: &str) -> bool {
+    let mut tainted = false;
+    walk_json_path_segments(path, |segment| {
+        if !tainted && segment_is_sensitive(&segment, false) {
+            tainted = true;
+        }
+    });
+    tainted
+}
+
 pub(crate) fn path_has_sensitive_segment(path: &str) -> bool {
     let mut segments = Vec::new();
     walk_json_path_segments(path, |segment| segments.push(segment));
     let total = segments.len();
-    for (idx, segment) in segments.into_iter().enumerate() {
-        let is_final = idx + 1 == total;
-        let is_sensitive = match segment {
-            JsonPathSegment::Root => false,
-            JsonPathSegment::Dot(seg) | JsonPathSegment::Bare(seg) => {
-                !seg.is_empty()
-                    && if is_final {
-                        is_sensitive_json_key(seg.trim())
-                    } else {
-                        segment_marks_children_sensitive(seg)
-                    }
-            }
-            JsonPathSegment::BracketQuoted { decoded } => {
-                !decoded.is_empty()
-                    && if is_final {
-                        is_sensitive_json_key(decoded.trim())
-                    } else {
-                        segment_marks_children_sensitive(&decoded)
-                    }
-            }
-            JsonPathSegment::BracketOther { raw, inner } => {
-                let candidate = inner.unwrap_or(raw);
-                !candidate.is_empty()
-                    && candidate != "*"
-                    && !candidate.bytes().all(|b| b.is_ascii_digit())
-                    && if is_final {
-                        is_sensitive_json_key(candidate.trim())
-                    } else {
-                        segment_marks_children_sensitive(candidate)
-                    }
-            }
-        };
-        if is_sensitive {
-            return true;
-        }
-    }
-    false
+    segments
+        .iter()
+        .enumerate()
+        .any(|(idx, segment)| segment_is_sensitive(segment, idx + 1 == total))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1569,6 +1577,22 @@ mod tests {
         assert!(path_has_sensitive_segment(r#"$["password?"]"#));
         assert!(path_has_sensitive_segment(r#"$["https://x?token=S"]"#));
         assert!(!path_has_sensitive_segment(r#"$["https://x?token=S"].ts"#));
+        assert!(!path_taints_children(r#"$["https://x?token=S"]"#));
+        assert!(path_taints_children(r#"$["credential?"]"#));
+
+        let upper_marker_json = r#"{"token":"[REDACTED sha256:0123456789AB]"}"#;
+        let upper_doc = crate::diff::parse_json_doc(upper_marker_json.as_bytes()).unwrap();
+        assert_eq!(
+            serialize_json_doc(&redact_json_doc(&upper_doc)),
+            upper_marker_json
+        );
+        assert_eq!(redact_sensitive_text(upper_marker_json), upper_marker_json);
+
+        let id_bad = r#"{"id":"grant_secret_1","instanceId":"inst-42","s":"\ud800"}"#;
+        let id_out = format_bytes_preview(id_bad.as_bytes());
+        assert!(!id_out.contains("grant_secret_1"));
+        assert!(id_out.contains("inst-42"));
+        assert!(id_out.contains("[REDACTED sha256:"));
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));

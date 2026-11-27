@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
 use crate::diff::redact::{
-    format_json_doc_preview, format_raw_number_preview_str, path_has_sensitive_segment,
+    format_json_doc_preview, format_raw_number_preview_str, path_taints_children,
     redact_json_key_for_display, redact_json_path_for_display, redacted_marker,
 };
 use crate::diff::timestamp::is_iso_timestamp_str;
@@ -177,7 +177,7 @@ fn format_child_path(parent: &str, key: &str) -> String {
 }
 
 fn format_display_child_path(raw_parent: &str, parent_display: &str, key: &str) -> String {
-    if path_has_sensitive_segment(raw_parent) {
+    if path_taints_children(raw_parent) {
         format_child_path(parent_display, &redacted_marker(key))
     } else {
         format_child_path(parent_display, &redact_json_key_for_display(key))
