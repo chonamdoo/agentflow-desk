@@ -12,7 +12,7 @@ Derived from `app/apps/server/src/security.ts`, `app/apps/server/src/server-netw
 
 | Tier Code | Definition |
 |---|---|
-| **Public** | Reachable without install/session token (`publicPaths` in `server-network.ts:97`: `/api/health`, `/mcp` [loopback-only], `/.well-known/afdesk/environment`; plus `AUTH_PATHS`: `/api/auth/status`, `/api/auth/sign-in`, `/api/auth/sign-out`; plus `PWA_FILES` & static shell `GET/HEAD`). Still subject to `Host`/`Origin` validation (`403 Forbidden host` / `Forbidden origin`) and ingress-specific gates. |
+| **Public** | Reachable without install/session token on loopback (`security.ts:395`): explicit `publicPaths` (`server-network.ts:97`: `/api/health`, `/mcp` [loopback-only], `/.well-known/afdesk/environment`), `AUTH_PATHS` (`/api/auth/status`, `/api/auth/sign-in`, `/api/auth/sign-out`), and `PWA_FILES`. General static shell routes (`/`, `/dashboard`, SPA routes outside `PWA_FILES`) require loopback install-token/cookie auth (`401` HTML lock page or JSON when unauthenticated, `security.ts:395,443`), and are served without session only via `remoteGate` `isShellRequest` (`security.ts:869`) for the remote sign-in UI. Still subject to `Host`/`Origin` validation (`403 Forbidden host` / `Forbidden origin`) and ingress-specific gates. |
 | **Auth** | Standard authenticated tier: loopback install token (`Authorization: Bearer`, HttpOnly cookie, or `?token=`), remote password session cookie, or Tailscale/mobile bearer session (`mobile:standard` / `mobile:readonly` [GET/HEAD + `isReadOnlyAllowedMutation` only] / `desktop:attach`). Unauthorized returns `401` (`{"error":{"code":"unauthorized","message":"Missing or invalid token"}}` on loopback JSON, `"sign_in_required"` on remote/Tailscale/SSH-attach, or HTML lock page when `Accept: text/html`). |
 | **Auth (Owner)** | Requires `desktop_owner` or `mobile_owner` (`mobile:standard` / `desktop:attach`); `mobile:readonly` is denied with `403 mobile_scope_denied`. |
 | **Auth (Local/Desktop)** | Denied on Tailscale/mobile ingress (`isTailscaleDeniedPath` -> `403 mobile_scope_denied`) and/or restricted to `desktop_owner` (`403 desktop_owner_required`), or denied on SSH-attach (`isSshAttachDeniedPath` -> `404`). |
@@ -69,7 +69,7 @@ Accounted for completeness (0 HTTP endpoints defined directly):
 | W1 | `af-retro.ts` (`/api/af/retro`) | `GET` | `/api/af/retro/proposals`, `/api/af/retro/incidents` | Auth | `none` (tracking store/retro files) | `read-only` | `af-shadow-verifier` 0 mismatches |
 | W1 | `images.ts` (`/api/images`) | `GET` | `/api/images/engines` | Auth | `none` | `read-only` | `af-shadow-verifier` 0 mismatches |
 | W1 | `remote-image.ts` (`/api/remote-image`) | `GET` | `/api/remote-image/:id` | Auth | `none` (cache file read) | `read-only` | `af-shadow-verifier` 0 mismatches |
-| W1 | `static.ts` (`/`) | `GET` | `/`, `/*` (web SPA assets & `manifest.webmanifest`) | Public (UI bundle + `PWA_FILES`) | `none` | `read-only` | Static asset byte, MIME, CSP, and SPA fallback parity |
+| W1 | `static.ts` (`/`) | `GET` | `/`, `/*` (web SPA assets & `manifest.webmanifest`) | `PWA_FILES` Public (`security.ts:395`); general shell/SPA routes (`/`, `/dashboard`, etc.) Auth on loopback (`401` HTML/JSON unauthenticated, `security.ts:395,443`), `isShellRequest` Public on `remoteGate` (`security.ts:869`) | `none` | `read-only` | Static asset byte, MIME, CSP, `401` HTML lock page, and SPA fallback parity |
 
 ---
 
