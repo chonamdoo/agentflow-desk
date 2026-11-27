@@ -8,7 +8,10 @@ import type {
   ConnectorGateState,
   ExternalConnectorStatus,
 } from "@/components/channels/channels-api";
-import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
+import {
+  ConnectWizardModal,
+  parseGoogleOAuthCredentialsJson,
+} from "@/components/channels/connect-wizard-modal";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { renderWithClient } from "./utils";
 
@@ -215,5 +218,157 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       );
       expect(putCall).toBeTruthy();
     });
+  });
+
+  it("parses Google credentials.json and supports 1-click preconfigured Gmail OAuth with auto-open browser", async () => {
+    expect(
+      parseGoogleOAuthCredentialsJson(
+        JSON.stringify({ installed: { client_id: "cid-inst", client_secret: "sec-inst" } }),
+      ),
+    ).toEqual({ clientId: "cid-inst", clientSecret: "sec-inst" });
+    expect(
+      parseGoogleOAuthCredentialsJson(JSON.stringify({ web: { client_id: "cid-web" } })),
+    ).toEqual({ clientId: "cid-web" });
+    expect(() => parseGoogleOAuthCredentialsJson("bad-json")).toThrow();
+
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/connectors/gmail-primary/oauth/start") && init?.method === "POST") {
+        capturedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            state: "st-1click-0001",
+            authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
+            redirectUri: "http://127.0.0.1:43210/oauth/callback",
+            expiresAt: "2026-11-27T12:00:00.000Z",
+            mode: "loopback",
+            scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/connectors")) {
+        return new Response(
+          JSON.stringify({
+            connectors: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            mcpConnectors: [],
+            oauthConfiguredProviders: ["gmail"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(
+      <ConnectWizardModal
+        open={true}
+        initialKind="gmail"
+        gateBlocked={false}
+        oauthConfiguredProviders={["gmail"]}
+        onClose={vi.fn()}
+        onConnected={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(screen.queryByTestId("wizard-advanced-panel")).toBeNull();
+    expect(document.body.textContent).not.toContain("taint=1");
+    expect(document.body.textContent).not.toContain("CodeDen");
+
+    const connectBtn = screen.getByTestId("wizard-oauth-connect-btn");
+    expect(connectBtn.textContent).toContain("Google로 연결");
+    fireEvent.click(connectBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("wizard-oauth-pending-banner")).toBeTruthy();
+    });
+    expect(capturedBody).toMatchObject({ kind: "gmail", mode: "loopback" });
+    expect(capturedBody).not.toHaveProperty("clientId");
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://accounts.google.com/o/oauth2/v2/auth?state=st-1click-0001",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("imports credentials.json in self-hosted Gmail OAuth flow without exposing secret in DOM", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/connectors/gmail-primary/oauth/start") && init?.method === "POST") {
+        capturedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            state: "st-selfhost-0002",
+            authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=st-selfhost-0002",
+            redirectUri: "http://127.0.0.1:43211/oauth/callback",
+            expiresAt: "2026-11-27T12:00:00.000Z",
+            mode: "loopback",
+            scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/connectors")) {
+        return new Response(
+          JSON.stringify({
+            connectors: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(
+      <ConnectWizardModal
+        open={true}
+        initialKind="gmail"
+        gateBlocked={false}
+        oauthConfiguredProviders={[]}
+        onClose={vi.fn()}
+        onConnected={vi.fn(async () => {})}
+      />,
+    );
+
+    const fileInput = screen.getByTestId("wizard-credentials-file-input") as HTMLInputElement;
+    const jsonFile = new File(
+      [
+        JSON.stringify({
+          installed: {
+            client_id: "selfhost-cid-1234.apps.googleusercontent.com",
+            client_secret: "GOCSPX-never-leak-me",
+          },
+        }),
+      ],
+      "credentials.json",
+      { type: "application/json" },
+    );
+    fireEvent.change(fileInput, { target: { files: [jsonFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("wizard-credentials-loaded-badge")).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain("GOCSPX-never-leak-me");
+
+    fireEvent.click(screen.getByTestId("wizard-oauth-connect-btn"));
+    await waitFor(() => {
+      expect(capturedBody).toMatchObject({
+        kind: "gmail",
+        clientId: "selfhost-cid-1234.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-never-leak-me",
+        mode: "loopback",
+      });
+    });
+    expect(openSpy).toHaveBeenCalledTimes(1);
   });
 });

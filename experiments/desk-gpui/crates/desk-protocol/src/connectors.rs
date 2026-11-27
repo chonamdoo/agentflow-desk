@@ -214,6 +214,8 @@ pub struct UnifiedConnectorsResponse {
     pub gate: ConnectorGateState,
     #[serde(default, deserialize_with = "null_as_default")]
     pub mcp_connectors: Vec<McpConnectorSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub oauth_configured_providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +249,8 @@ pub struct OAuthStartRequest {
     pub kind: ExternalConnectorKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     pub mode: String,
@@ -658,6 +661,27 @@ mod tests {
         );
         assert_eq!(parsed.connectors[0].state, ExternalConnectorState::Connected);
         assert_eq!(parsed.mcp_connectors.len(), 1);
+        assert!(parsed.oauth_configured_providers.is_empty());
+
+        let with_oauth = json!({
+            "connectors": [],
+            "gate": { "blocked": false, "code": null, "hostMode": "normal", "estop": false },
+            "mcpConnectors": [],
+            "oauthConfiguredProviders": ["gmail", "x"]
+        });
+        let parsed_oauth: UnifiedConnectorsResponse = serde_json::from_value(with_oauth).unwrap();
+        assert_eq!(parsed_oauth.oauth_configured_providers, vec!["gmail", "x"]);
+
+        let req_without_client = OAuthStartRequest {
+            kind: ExternalConnectorKind::Gmail,
+            label: None,
+            client_id: None,
+            client_secret: None,
+            mode: "loopback".to_string(),
+            include_send_scope: None,
+        };
+        let serialized = serde_json::to_value(&req_without_client).unwrap();
+        assert!(serialized.get("clientId").is_none());
     }
 
     #[test]

@@ -1,5 +1,15 @@
-import { CheckCircle2, Lock, ShieldCheck, X } from "lucide-react";
-import { useState } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Lock,
+  ShieldCheck,
+  Upload,
+  X,
+} from "lucide-react";
+import { type ChangeEvent, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -7,6 +17,7 @@ import {
   type ConnectorTransportMode,
   completeConnectorOAuth,
   type ExternalConnectorKind,
+  fetchUnifiedConnectors,
   startConnectorOAuth,
   testUnifiedConnector,
   upsertUnifiedConnector,
@@ -16,9 +27,58 @@ export interface ConnectWizardModalProps {
   readonly open: boolean;
   readonly initialKind?: ExternalConnectorKind;
   readonly gateBlocked?: boolean;
+  readonly oauthConfiguredProviders?: readonly string[];
   readonly onClose: () => void;
   readonly onConnected: () => Promise<void>;
 }
+
+export interface ParsedGoogleCredentials {
+  readonly clientId: string;
+  readonly clientSecret?: string;
+}
+
+export function parseGoogleOAuthCredentialsJson(rawJson: string): ParsedGoogleCredentials {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("올바른 JSON 형식의 credentials.json 파일이 아닙니다.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("credentials.json 형식이 올바르지 않습니다.");
+  }
+  const root = parsed as Record<string, unknown>;
+  const section =
+    root.installed && typeof root.installed === "object" && !Array.isArray(root.installed)
+      ? (root.installed as Record<string, unknown>)
+      : root.web && typeof root.web === "object" && !Array.isArray(root.web)
+        ? (root.web as Record<string, unknown>)
+        : root;
+
+  const clientId = typeof section.client_id === "string" ? section.client_id.trim() : "";
+  if (clientId.length < 4) {
+    throw new Error("credentials.json에서 유효한 client_id를 찾을 수 없습니다.");
+  }
+  const clientSecret =
+    typeof section.client_secret === "string" ? section.client_secret.trim() : "";
+  return {
+    clientId,
+    ...(clientSecret.length > 0 ? { clientSecret } : {}),
+  };
+}
+
+type OAuthKind = Extract<ExternalConnectorKind, "gmail" | "x" | "threads" | "linkedin">;
+
+function isOAuthKind(kind: ExternalConnectorKind): kind is OAuthKind {
+  return kind === "gmail" || kind === "x" || kind === "threads" || kind === "linkedin";
+}
+
+const OAUTH_CONNECT_LABELS: Readonly<Record<OAuthKind, string>> = {
+  gmail: "Google로 연결",
+  x: "X로 연결",
+  threads: "Threads로 연결",
+  linkedin: "LinkedIn으로 연결",
+};
 
 interface WizardPreset {
   readonly kind: ExternalConnectorKind;
@@ -29,6 +89,34 @@ interface WizardPreset {
 }
 
 const WIZARD_PRESETS: readonly WizardPreset[] = [
+  {
+    kind: "gmail",
+    title: "Gmail",
+    transportMode: "oauth_polling",
+    transportBadge: "브라우저 간편 연결 · 읽기/초안 기본",
+    guide: "브라우저에서 Google 계정에 로그인하면 메일을 안전하게 연결합니다.",
+  },
+  {
+    kind: "x",
+    title: "X (Twitter)",
+    transportMode: "oauth_rest",
+    transportBadge: "브라우저 간편 연결 · 게시 전 승인",
+    guide: "브라우저에서 X 계정에 로그인해 연결합니다. 모든 게시는 승인 후 실행합니다.",
+  },
+  {
+    kind: "threads",
+    title: "Threads",
+    transportMode: "oauth_rest",
+    transportBadge: "브라우저 간편 연결 · 게시 전 승인",
+    guide: "브라우저에서 Threads 계정에 로그인해 연결합니다. 모든 게시는 승인 후 실행합니다.",
+  },
+  {
+    kind: "linkedin",
+    title: "LinkedIn",
+    transportMode: "oauth_rest",
+    transportBadge: "브라우저 간편 연결 · 게시 전 승인",
+    guide: "브라우저에서 LinkedIn 계정에 로그인해 연결합니다. 모든 게시는 승인 후 실행합니다.",
+  },
   {
     kind: "slack",
     title: "Slack",
@@ -54,40 +142,11 @@ const WIZARD_PRESETS: readonly WizardPreset[] = [
       "Discord Developer Portal에서 Bot Token을 발급받아 입력하세요. 공개 인바운드 URL이 필요 없습니다.",
   },
   {
-    kind: "gmail",
-    title: "Gmail",
-    transportMode: "oauth_polling",
-    transportBadge: "OAuth · 읽기/초안 기본",
-    guide:
-      "로컬 맥북에서는 127.0.0.1 루프백으로, 클라우드 VM에서는 인증 코드 붙여넣기로 연결합니다.",
-  },
-  {
     kind: "imap_smtp",
     title: "IMAP / SMTP",
     transportMode: "imap_smtp",
     transportBadge: "앱 비밀번호 · TLS",
     guide: "Naver, Daum, iCloud, Fastmail 등의 앱 비밀번호와 IMAP/SMTP 호스트를 입력하세요.",
-  },
-  {
-    kind: "x",
-    title: "X (Twitter)",
-    transportMode: "oauth_rest",
-    transportBadge: "OAuth · 게시 전 승인 필수",
-    guide: "X OAuth 액세스 토큰으로 연결합니다. 모든 게시는 내용 보고 승인하기를 거칩니다.",
-  },
-  {
-    kind: "threads",
-    title: "Threads",
-    transportMode: "oauth_rest",
-    transportBadge: "OAuth · 게시 전 승인 필수",
-    guide: "Meta Threads 액세스 토큰으로 연결합니다. 모든 게시는 내용 보고 승인하기를 거칩니다.",
-  },
-  {
-    kind: "linkedin",
-    title: "LinkedIn",
-    transportMode: "oauth_rest",
-    transportBadge: "OAuth · 게시 전 승인 필수",
-    guide: "LinkedIn OAuth 토큰으로 연결합니다. 모든 게시는 내용 보고 승인하기를 거칩니다.",
   },
 ];
 
@@ -95,6 +154,7 @@ export function ConnectWizardModal({
   open,
   initialKind = "slack",
   gateBlocked = false,
+  oauthConfiguredProviders,
   onClose,
   onConnected,
 }: ConnectWizardModalProps) {
@@ -107,9 +167,13 @@ export function ConnectWizardModal({
   const [accountLabel, setAccountLabel] = useState("");
   const [oauthMode, setOauthMode] = useState<"loopback" | "paste_code">("loopback");
   const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [loadedCredentialsName, setLoadedCredentialsName] = useState<string | null>(null);
   const [oauthState, setOauthState] = useState("");
   const [oauthAuthUrl, setOauthAuthUrl] = useState("");
   const [oauthCode, setOauthCode] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [discoveredOAuthProviders, setDiscoveredOAuthProviders] = useState<readonly string[]>([]);
   const [imapHost, setImapHost] = useState("imap.gmail.com");
   const [smtpHost, setSmtpHost] = useState("smtp.gmail.com");
   const [appPassword, setAppPassword] = useState("");
@@ -118,33 +182,209 @@ export function ConnectWizardModal({
   const [confirmedApprovalPolicy, setConfirmedApprovalPolicy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [testOutcome, setTestOutcome] = useState<{
     readonly ok: boolean;
     readonly accountLabel: string | null;
     readonly error: string | null;
   } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevUpdatedAtRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setKind(initialKind);
+    setStep(1);
+    setShowAdvanced(false);
+    setError(null);
+    setInfoMessage(null);
+    setTestOutcome(null);
+    setOauthState("");
+    setOauthAuthUrl("");
+    setOauthCode("");
+  }, [open, initialKind]);
+
+  useEffect(() => {
+    if (!open || oauthConfiguredProviders !== undefined) return;
+    const controller = new AbortController();
+    void fetchUnifiedConnectors(controller.signal)
+      .then((res) => {
+        if (Array.isArray(res.oauthConfiguredProviders)) {
+          setDiscoveredOAuthProviders(res.oauthConfiguredProviders);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [open, oauthConfiguredProviders]);
+
+  const connectorId = `${kind}-primary`;
+  const effectiveOAuthProviders = oauthConfiguredProviders ?? discoveredOAuthProviders;
+  const oauthKind = isOAuthKind(kind);
+  const isProviderPreconfigured = oauthKind && effectiveOAuthProviders.includes(kind);
+
+  useEffect(() => {
+    if (!open || !oauthKind || oauthMode !== "loopback" || !oauthState) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void fetchUnifiedConnectors()
+        .then(async (res) => {
+          if (!active) return;
+          const found = res.connectors.find((c) => c.id === connectorId);
+          if (
+            found?.hasCredentials &&
+            (found.state === "connected" || found.state === "paused") &&
+            found.updatedAt !== prevUpdatedAtRef.current
+          ) {
+            active = false;
+            setOauthState("");
+            setOauthAuthUrl("");
+            setInfoMessage(`${found.label} 연결이 완료되었습니다.`);
+            await onConnected();
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [open, oauthKind, oauthMode, oauthState, connectorId, onConnected]);
 
   if (!open) return null;
 
   const preset = WIZARD_PRESETS.find((p) => p.kind === kind) ?? WIZARD_PRESETS[0];
   if (!preset) return null;
-  const connectorId = `${kind}-primary`;
 
-  const handleStartGmailOAuth = async () => {
+  const handleSelectKind = (nextKind: ExternalConnectorKind) => {
+    setKind(nextKind);
+    setStep(1);
+    setShowAdvanced(false);
     setError(null);
+    setInfoMessage(null);
+    setTestOutcome(null);
+    setOauthState("");
+    setOauthAuthUrl("");
+    setOauthCode("");
+    setLoadedCredentialsName(null);
+  };
+
+  const handleCredentialsFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseGoogleOAuthCredentialsJson(text);
+      setOauthClientId(parsed.clientId);
+      setOauthClientSecret(parsed.clientSecret ?? "");
+      setLoadedCredentialsName(file.name || "credentials.json");
+      setInfoMessage(
+        `${file.name || "credentials.json"} 불러옴 — 이제 브라우저로 인증하기를 눌러 주세요.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "credentials.json을 읽을 수 없습니다.");
+    }
+  };
+
+  const handleStartOAuth = async () => {
+    if (!isOAuthKind(kind)) return;
+    setError(null);
+    setInfoMessage(null);
+    const trimmedClientId = oauthClientId.trim();
+    if (!isProviderPreconfigured && trimmedClientId.length < 4) {
+      setError("먼저 credentials.json을 불러오거나 고급 설정에서 Client ID를 입력해 주세요.");
+      return;
+    }
     setBusy(true);
     try {
+      const current = await fetchUnifiedConnectors().catch(() => null);
+      prevUpdatedAtRef.current =
+        current?.connectors.find((c) => c.id === connectorId)?.updatedAt ?? null;
+
       const res = await startConnectorOAuth(connectorId, {
-        kind: "gmail",
-        label: label.trim() || "Gmail",
-        clientId: oauthClientId.trim(),
+        kind,
+        label: label.trim() || `${preset.title} 연결`,
+        ...(trimmedClientId.length >= 4 ? { clientId: trimmedClientId } : {}),
+        ...(oauthClientSecret.trim() ? { clientSecret: oauthClientSecret.trim() } : {}),
         mode: oauthMode,
         includeSendScope: allowSend,
       });
       setOauthState(res.state);
       setOauthAuthUrl(res.authorizeUrl);
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(res.authorizeUrl, "_blank", "noopener,noreferrer");
+      }
+      setInfoMessage(
+        res.mode === "loopback"
+          ? "브라우저에서 로그인을 완료하면 자동으로 연결됩니다."
+          : "브라우저에서 로그인한 뒤 표시된 코드나 주소를 붙여넣어 주세요.",
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "OAuth 시작에 실패했습니다.");
+      setError(err instanceof Error ? err.message : "브라우저 인증 시작에 실패했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompleteOAuthCode = async () => {
+    if (!oauthState || !oauthCode.trim()) {
+      setError("인증 코드 또는 리디렉션 주소를 붙여넣어 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const trimmed = oauthCode.trim();
+      const isUrl = trimmed.startsWith("http://") || trimmed.startsWith("https://");
+      await completeConnectorOAuth(connectorId, {
+        state: oauthState,
+        ...(isUrl ? { redirectUrl: trimmed } : { code: trimmed }),
+        accountLabel: accountLabel.trim() || undefined,
+      });
+      setOauthState("");
+      setOauthAuthUrl("");
+      setOauthCode("");
+      setInfoMessage(`${label.trim() || preset.title} 연결이 완료되었습니다.`);
+      await onConnected();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "인증 완료 처리에 실패했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveManualOAuthToken = async () => {
+    if (!accessToken.trim()) {
+      setError("Access Token을 입력해 주세요.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const senders = allowlistedSenders
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await upsertUnifiedConnector({
+        id: connectorId,
+        kind,
+        label: label.trim() || `${preset.title} 연결`,
+        transportMode: preset.transportMode,
+        ...(accountLabel.trim() ? { accountLabel: accountLabel.trim() } : {}),
+        allowlist: {
+          allowlistedSenders: senders,
+          allowlistedChannels: [],
+          ownerOnlyChat: senders.length === 0,
+        },
+        secrets: { accessToken: accessToken.trim() },
+      });
+      const res = await testUnifiedConnector(connectorId);
+      setTestOutcome(res);
+      setAccessToken("");
+      await onConnected();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "연결 확인에 실패했습니다.");
     } finally {
       setBusy(false);
     }
@@ -154,47 +394,39 @@ export function ConnectWizardModal({
     setError(null);
     setBusy(true);
     try {
-      if (kind === "gmail" && oauthState && oauthCode.trim()) {
-        await completeConnectorOAuth(connectorId, {
-          state: oauthState,
-          code: oauthCode.trim(),
-          accountLabel: accountLabel.trim() || undefined,
-        });
+      const secrets: Record<string, unknown> = {};
+      if (kind === "slack") {
+        secrets.botToken = botToken.trim();
+        secrets.appToken = appToken.trim();
+      } else if (kind === "telegram" || kind === "discord") {
+        secrets.botToken = botToken.trim();
+      } else if (kind === "imap_smtp") {
+        secrets.username = accountLabel.trim();
+        secrets.password = appPassword;
+        secrets.imapHost = imapHost.trim();
+        secrets.smtpHost = smtpHost.trim();
       } else {
-        const secrets: Record<string, unknown> = {};
-        if (kind === "slack") {
-          secrets.botToken = botToken.trim();
-          secrets.appToken = appToken.trim();
-        } else if (kind === "telegram" || kind === "discord") {
-          secrets.botToken = botToken.trim();
-        } else if (kind === "imap_smtp") {
-          secrets.username = accountLabel.trim();
-          secrets.password = appPassword;
-          secrets.imapHost = imapHost.trim();
-          secrets.smtpHost = smtpHost.trim();
-        } else {
-          secrets.accessToken = accessToken.trim();
-        }
-
-        const senders = allowlistedSenders
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-
-        await upsertUnifiedConnector({
-          id: connectorId,
-          kind,
-          label: label.trim() || preset.title,
-          transportMode: preset.transportMode,
-          ...(accountLabel.trim() ? { accountLabel: accountLabel.trim() } : {}),
-          allowlist: {
-            allowlistedSenders: senders,
-            allowlistedChannels: [],
-            ownerOnlyChat: senders.length === 0,
-          },
-          secrets,
-        });
+        secrets.accessToken = accessToken.trim();
       }
+
+      const senders = allowlistedSenders
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      await upsertUnifiedConnector({
+        id: connectorId,
+        kind,
+        label: label.trim() || `${preset.title} 연결`,
+        transportMode: preset.transportMode,
+        ...(accountLabel.trim() ? { accountLabel: accountLabel.trim() } : {}),
+        allowlist: {
+          allowlistedSenders: senders,
+          allowlistedChannels: [],
+          ownerOnlyChat: senders.length === 0,
+        },
+        secrets,
+      });
       const res = await testUnifiedConnector(connectorId);
       setTestOutcome(res);
       await onConnected();
@@ -205,20 +437,24 @@ export function ConnectWizardModal({
     }
   };
 
+  const hasClientId = oauthClientId.trim().length >= 4;
+
   return (
     <div
       data-testid="connect-wizard-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex w-full max-w-xl flex-col gap-4 rounded-[22px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5"
+        className="flex max-h-[88vh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[22px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5"
         style={{ boxShadow: "inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-foreground">연결 마법사 ({step}/3)</h2>
+            <h2 className="text-base font-semibold text-foreground">
+              {oauthKind ? "외부 채널 연결" : `외부 채널 연결 (${step}/3)`}
+            </h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              포트 개방 없이 아웃바운드 연결로 안전하게 연동하고 암호화 Vault에 저장합니다.
+              인증 정보는 기기 내 암호화 금고에만 보관되며 안전하게 연결됩니다.
             </p>
           </div>
           <Button type="button" size="icon-xs" variant="ghost" onClick={onClose}>
@@ -231,17 +467,29 @@ export function ConnectWizardModal({
             data-testid="wizard-gate-banner"
             className="rounded-[12px] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3 py-2 text-xs font-medium text-foreground"
           >
-            재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 연결이 일시 멈춤 상태로 저장됩니다.
+            전체 봇 멈춤 또는 재개 대기 상태에서는 연결이 일시 멈춤 상태로 저장됩니다.
           </div>
         ) : null}
 
         {error ? (
-          <div className="rounded-[10px] border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]">
+          <div
+            data-testid="wizard-error-banner"
+            className="rounded-[10px] border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
+          >
             {error}
           </div>
         ) : null}
 
-        {step === 1 ? (
+        {infoMessage ? (
+          <div
+            data-testid="wizard-info-banner"
+            className="rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 text-xs text-foreground"
+          >
+            {infoMessage}
+          </div>
+        ) : null}
+
+        {oauthKind ? (
           <div className="flex flex-col gap-3">
             <div className="grid grid-cols-4 gap-1.5">
               {WIZARD_PRESETS.map((item) => (
@@ -249,7 +497,7 @@ export function ConnectWizardModal({
                   key={item.kind}
                   type="button"
                   data-testid={`wizard-kind-${item.kind}`}
-                  onClick={() => setKind(item.kind)}
+                  onClick={() => handleSelectKind(item.kind)}
                   className={`rounded-[10px] border px-2.5 py-2 text-left text-xs font-medium transition ${
                     kind === item.kind
                       ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
@@ -261,272 +509,314 @@ export function ConnectWizardModal({
               ))}
             </div>
 
-            <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground">
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <span className="font-semibold text-foreground">{preset.title}</span>
-                <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px]">
+            <div className="flex flex-col gap-3 rounded-[14px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] p-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold text-foreground">{preset.title} 연결</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {isProviderPreconfigured
+                      ? "버튼 한 번으로 브라우저에서 로그인하면 바로 연결됩니다."
+                      : kind === "gmail"
+                        ? "Google Cloud에서 받은 credentials.json을 불러온 뒤 브라우저에서 로그인하세요."
+                        : "credentials.json을 불러오거나 고급 설정에서 Client ID를 입력한 뒤 브라우저에서 로그인하세요."}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 text-[10px] text-muted-foreground">
                   {preset.transportBadge}
                 </span>
               </div>
-              <p>{preset.guide}</p>
-            </div>
 
-            <div className="grid grid-cols-1 gap-2.5">
-              <div className="flex flex-col gap-1">
-                <Label className="text-xs">표시 이름</Label>
-                <Input
-                  data-testid="wizard-label-input"
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  placeholder={`${preset.title} 연결`}
-                />
-              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                data-testid="wizard-credentials-file-input"
+                className="hidden"
+                onChange={(e) => void handleCredentialsFileChange(e)}
+              />
 
-              {kind === "slack" ? (
-                <>
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">App-Level Token (xapp-)</Label>
-                    <Input
-                      type="password"
-                      data-testid="wizard-slack-app-token"
-                      value={appToken}
-                      onChange={(e) => setAppToken(e.target.value)}
-                      placeholder="xapp-1-..."
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">Bot User OAuth Token (xoxb-)</Label>
-                    <Input
-                      type="password"
-                      data-testid="wizard-slack-bot-token"
-                      value={botToken}
-                      onChange={(e) => setBotToken(e.target.value)}
-                      placeholder="xoxb-..."
-                    />
-                  </div>
-                </>
-              ) : null}
-
-              {kind === "telegram" || kind === "discord" ? (
-                <div className="flex flex-col gap-1">
-                  <Label className="text-xs">Bot Token</Label>
-                  <Input
-                    type="password"
-                    data-testid="wizard-bot-token"
-                    value={botToken}
-                    onChange={(e) => setBotToken(e.target.value)}
-                    placeholder={kind === "telegram" ? "123456789:AABB..." : "Discord Bot Token"}
-                  />
-                </div>
-              ) : null}
-
-              {kind === "gmail" ? (
+              {isProviderPreconfigured ? (
+                <Button
+                  type="button"
+                  data-testid="wizard-oauth-connect-btn"
+                  disabled={busy || gateBlocked}
+                  onClick={() => void handleStartOAuth()}
+                  className="w-full border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                >
+                  {busy ? "브라우저 여는 중…" : OAUTH_CONNECT_LABELS[kind]}
+                </Button>
+              ) : (
                 <div className="flex flex-col gap-2">
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      data-testid="wizard-gmail-mode-loopback"
-                      onClick={() => setOauthMode("loopback")}
-                      className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
-                        oauthMode === "loopback"
-                          ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
-                          : "border-[var(--line)] text-muted-foreground"
-                      }`}
-                    >
-                      로컬 맥북 (127.0.0.1 자동)
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="wizard-gmail-mode-paste"
-                      onClick={() => setOauthMode("paste_code")}
-                      className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
-                        oauthMode === "paste_code"
-                          ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
-                          : "border-[var(--line)] text-muted-foreground"
-                      }`}
-                    >
-                      클라우드 VM (코드 붙여넣기)
-                    </button>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">OAuth Client ID</Label>
-                    <Input
-                      data-testid="wizard-oauth-client-id"
-                      value={oauthClientId}
-                      onChange={(e) => setOauthClientId(e.target.value)}
-                      placeholder="123456.apps.googleusercontent.com"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
-                      size="sm"
                       variant="outline"
-                      data-testid="wizard-gmail-start-oauth"
-                      disabled={busy || oauthClientId.trim().length < 4}
-                      onClick={() => void handleStartGmailOAuth()}
+                      data-testid="wizard-load-credentials-btn"
+                      disabled={busy}
+                      onClick={() => fileInputRef.current?.click()}
                     >
-                      OAuth 인증 링크 생성
+                      <Upload className="mr-1.5 size-3.5" />
+                      credentials.json 불러오기
                     </Button>
-                    {oauthAuthUrl ? (
-                      <a
-                        href={oauthAuthUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs underline"
-                      >
-                        브라우저에서 열기
-                      </a>
-                    ) : null}
+                    <Button
+                      type="button"
+                      data-testid="wizard-oauth-connect-btn"
+                      disabled={busy || gateBlocked}
+                      onClick={() => void handleStartOAuth()}
+                      className="flex-1 border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                    >
+                      {busy
+                        ? "브라우저 여는 중…"
+                        : hasClientId
+                          ? OAUTH_CONNECT_LABELS[kind]
+                          : "브라우저로 인증하기"}
+                    </Button>
                   </div>
-                  {oauthAuthUrl ? (
-                    <div className="flex flex-col gap-1">
-                      <Label className="text-xs">승인 코드 (Authorization Code)</Label>
+                  {loadedCredentialsName ? (
+                    <div
+                      data-testid="wizard-credentials-loaded-badge"
+                      className="flex items-center gap-1.5 rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 text-xs text-foreground"
+                    >
+                      <CheckCircle2 className="size-3.5 shrink-0" />
+                      <span>{loadedCredentialsName} 불러옴</span>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              {oauthAuthUrl ? (
+                <div
+                  data-testid="wizard-oauth-pending-banner"
+                  className="flex flex-col gap-2 rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
+                >
+                  <p className="font-medium text-foreground">
+                    {oauthMode === "loopback"
+                      ? "브라우저에서 로그인을 완료하면 자동으로 연결됩니다."
+                      : "브라우저에서 로그인한 뒤 표시된 코드나 주소를 아래에 붙여넣어 주세요."}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={oauthAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-[8px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-xs font-medium text-foreground hover:opacity-90"
+                    >
+                      <ExternalLink className="size-3" />
+                      브라우저 다시 열기
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(oauthAuthUrl).then(() => {
+                          setInfoMessage("인증 주소를 클립보드에 복사했습니다.");
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-[8px] border border-[var(--line,var(--border))] px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      <Copy className="size-3" />
+                      인증 주소 복사
+                    </button>
+                  </div>
+                  {oauthMode === "paste_code" ? (
+                    <div className="mt-1 flex flex-col gap-2">
                       <Input
                         type="password"
                         data-testid="wizard-oauth-code"
                         value={oauthCode}
                         onChange={(e) => setOauthCode(e.target.value)}
-                        placeholder="리다이렉트된 code 값 붙여넣기"
+                        placeholder="리디렉션 주소 또는 인증 코드 붙여넣기"
                       />
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="wizard-oauth-complete-btn"
+                        disabled={busy || !oauthCode.trim()}
+                        onClick={() => void handleCompleteOAuthCode()}
+                        className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                      >
+                        인증 완료
+                      </Button>
                     </div>
                   ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div
+              data-testid="wizard-safety-authority"
+              className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground"
+            >
+              <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                <ShieldCheck className="size-3.5" />
+                안전한 연결 원칙
+              </p>
+              <ul className="flex flex-col gap-1">
+                <li>
+                  • 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로
+                  바꾸지 않습니다.
+                </li>
+                <li>• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.</li>
+              </ul>
+            </div>
+
+            <button
+              type="button"
+              data-testid="wizard-advanced-toggle"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="flex items-center gap-1 self-start text-xs font-medium text-muted-foreground hover:text-foreground"
+            >
+              {showAdvanced ? (
+                <ChevronDown className="size-3.5" />
+              ) : (
+                <ChevronRight className="size-3.5" />
+              )}
+              고급 / 수동 설정
+            </button>
+
+            {showAdvanced ? (
+              <div
+                data-testid="wizard-advanced-panel"
+                className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5"
+              >
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    data-testid="wizard-oauth-mode-auto"
+                    onClick={() => setOauthMode("loopback")}
+                    className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
+                      oauthMode === "loopback"
+                        ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
+                        : "border-[var(--line)] text-muted-foreground"
+                    }`}
+                  >
+                    로컬 브라우저 자동 연결
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="wizard-oauth-mode-paste"
+                    onClick={() => setOauthMode("paste_code")}
+                    className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
+                      oauthMode === "paste_code"
+                        ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
+                        : "border-[var(--line)] text-muted-foreground"
+                    }`}
+                  >
+                    원격 환경 · 코드 붙여넣기
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
                   <div className="flex flex-col gap-1">
-                    <Label className="text-xs">계정 이메일 (선택)</Label>
+                    <Label className="text-xs">연결 이름 (선택)</Label>
+                    <Input
+                      data-testid="wizard-label-input"
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                      placeholder={`${preset.title} 연결`}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <Label className="text-xs">계정 표시명 (선택)</Label>
                     <Input
                       data-testid="wizard-account-label"
                       value={accountLabel}
                       onChange={(e) => setAccountLabel(e.target.value)}
-                      placeholder="owner@gmail.com"
+                      placeholder={kind === "gmail" ? "owner@gmail.com" : "@handle"}
                     />
                   </div>
                 </div>
-              ) : null}
 
-              {kind === "imap_smtp" ? (
                 <div className="grid grid-cols-2 gap-2">
-                  <div className="col-span-2 flex flex-col gap-1">
-                    <Label className="text-xs">이메일 주소</Label>
+                  <div className="flex flex-col gap-1">
+                    <Label className="text-xs">Client ID 직접 입력</Label>
                     <Input
-                      data-testid="wizard-account-label"
-                      value={accountLabel}
-                      onChange={(e) => setAccountLabel(e.target.value)}
-                      placeholder="user@naver.com"
+                      data-testid="wizard-oauth-client-id"
+                      value={oauthClientId}
+                      onChange={(e) => setOauthClientId(e.target.value)}
+                      placeholder="OAuth Client ID"
                     />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <Label className="text-xs">IMAP 호스트</Label>
-                    <Input value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">SMTP 호스트</Label>
-                    <Input value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
-                  </div>
-                  <div className="col-span-2 flex flex-col gap-1">
-                    <Label className="text-xs">앱 비밀번호</Label>
+                    <Label className="text-xs">Client Secret (선택)</Label>
                     <Input
                       type="password"
-                      data-testid="wizard-imap-password"
-                      value={appPassword}
-                      onChange={(e) => setAppPassword(e.target.value)}
-                      placeholder="앱 전용 비밀번호"
+                      data-testid="wizard-oauth-client-secret"
+                      value={oauthClientSecret}
+                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                      placeholder="선택 입력"
                     />
                   </div>
                 </div>
-              ) : null}
 
-              {kind === "x" || kind === "threads" || kind === "linkedin" ? (
-                <div className="flex flex-col gap-2">
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">계정 핸들 / 이름</Label>
-                    <Input
-                      data-testid="wizard-account-label"
-                      value={accountLabel}
-                      onChange={(e) => setAccountLabel(e.target.value)}
-                      placeholder="@agentflow_handle"
-                    />
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                  <input
+                    type="checkbox"
+                    data-testid="wizard-allow-send-toggle"
+                    checked={allowSend}
+                    onChange={(e) => setAllowSend(e.target.checked)}
+                  />
+                  <span>승인 후 외부 전송 권한 포함 (기본: 읽기·초안 전용)</span>
+                </label>
+
+                <div className="flex flex-col gap-1">
+                  <Label className="text-xs">허용 발신자 (쉼표 구분 · 선택)</Label>
+                  <Input
+                    data-testid="wizard-allowlist-input"
+                    value={allowlistedSenders}
+                    onChange={(e) => setAllowlistedSenders(e.target.value)}
+                    placeholder="owner@example.com"
+                  />
+                </div>
+
+                {oauthState && oauthMode === "loopback" ? (
+                  <div className="flex flex-col gap-1.5 border-t border-[var(--line,var(--border))] pt-2.5">
+                    <Label className="text-xs">원격 코드 / 리디렉션 주소 수동 붙여넣기</Label>
+                    <div className="flex gap-2">
+                      <Input
+                        type="password"
+                        data-testid="wizard-oauth-code"
+                        value={oauthCode}
+                        onChange={(e) => setOauthCode(e.target.value)}
+                        placeholder="자동 연결이 안 될 때만 붙여넣기"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || !oauthCode.trim()}
+                        onClick={() => void handleCompleteOAuthCode()}
+                      >
+                        완료
+                      </Button>
+                    </div>
                   </div>
-                  <div className="flex flex-col gap-1">
-                    <Label className="text-xs">OAuth Access Token</Label>
+                ) : null}
+
+                <div className="flex flex-col gap-1.5 border-t border-[var(--line,var(--border))] pt-2.5">
+                  <Label className="text-xs">Access Token 수동 입력 (고급)</Label>
+                  <div className="flex gap-2">
                     <Input
                       type="password"
                       data-testid="wizard-social-token"
                       value={accessToken}
                       onChange={(e) => setAccessToken(e.target.value)}
-                      placeholder="OAuth Bearer 토큰"
+                      placeholder="OAuth Bearer Access Token"
                     />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="wizard-manual-token-save-btn"
+                      disabled={busy || gateBlocked || !accessToken.trim()}
+                      onClick={() => void handleSaveManualOAuthToken()}
+                    >
+                      직접 연결
+                    </Button>
                   </div>
                 </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
+              </div>
+            ) : null}
 
-        {step === 2 ? (
-          <div className="flex flex-col gap-3">
-            <div
-              data-testid="wizard-safety-authority"
-              className="authority rounded-[12px] border border-[color-mix(in_oklch,var(--fg,var(--foreground))_20%,transparent)] bg-[var(--s2,var(--secondary))] p-3.5 text-xs"
-            >
-              <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.08em] uppercase">
-                <ShieldCheck className="size-3.5" />
-                안전 기본값 확인
-              </p>
-              <ul className="flex flex-col gap-1.5 text-muted-foreground">
-                <li>• 외부 메시지·이메일·소셜 멘션은 taint=1 격리 데이터로만 읽습니다.</li>
-                <li>
-                  • 봇이 읽은 내용으로 MEMORY.md에 직접 쓰거나 승인 명령을 실행할 수 없습니다.
-                </li>
-                <li>
-                  • 모든 외부 이메일 발송·소셜 게시·채널 전송은 소유자의 내용 보고 승인하기를
-                  거칩니다.
-                </li>
-              </ul>
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-              <input
-                type="checkbox"
-                data-testid="wizard-allow-send-toggle"
-                checked={allowSend}
-                onChange={(e) => setAllowSend(e.target.checked)}
-              />
-              <span>승인 후 외부 전송 허용 (기본값: 읽기·초안 전용)</span>
-            </label>
-
-            <div className="flex flex-col gap-1">
-              <Label className="text-xs">
-                허용 발신자 ID (쉼표 구분, 비우면 소유자 페어링만 허용)
-              </Label>
-              <Input
-                data-testid="wizard-allowlist-input"
-                value={allowlistedSenders}
-                onChange={(e) => setAllowlistedSenders(e.target.value)}
-                placeholder="U_OWNER_1, 777"
-              />
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs font-medium text-foreground">
-              <input
-                type="checkbox"
-                data-testid="wizard-confirm-policy-checkbox"
-                checked={confirmedApprovalPolicy}
-                onChange={(e) => setConfirmedApprovalPolicy(e.target.checked)}
-              />
-              <span>외부 발송·게시는 항상 승인/거절 확인을 거침을 확인합니다.</span>
-            </label>
-          </div>
-        ) : null}
-
-        {step === 3 ? (
-          <div className="flex flex-col gap-3">
-            <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5 text-xs">
-              <p className="font-semibold text-foreground">암호화 Vault 저장 및 연결 확인</p>
-              <p className="mt-1 text-muted-foreground">
-                비밀 키는 AES-256-GCM으로 암호화되어 Vault에만 저장되며 외부 메시지를 발송하지 않는
-                읽기 전용 테스트를 실행합니다.
-              </p>
-            </div>
             {testOutcome ? (
               <div
                 data-testid="wizard-test-outcome"
@@ -545,48 +835,257 @@ export function ConnectWizardModal({
               </div>
             ) : null}
           </div>
-        ) : null}
+        ) : (
+          <>
+            {step === 1 ? (
+              <div className="flex flex-col gap-3">
+                <div className="grid grid-cols-4 gap-1.5">
+                  {WIZARD_PRESETS.map((item) => (
+                    <button
+                      key={item.kind}
+                      type="button"
+                      data-testid={`wizard-kind-${item.kind}`}
+                      onClick={() => handleSelectKind(item.kind)}
+                      className={`rounded-[10px] border px-2.5 py-2 text-left text-xs font-medium transition ${
+                        kind === item.kind
+                          ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
+                          : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {item.title}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">{preset.title}</span>
+                    <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px]">
+                      {preset.transportBadge}
+                    </span>
+                  </div>
+                  <p>{preset.guide}</p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5">
+                  <div className="flex flex-col gap-1">
+                    <Label className="text-xs">표시 이름 (비우면 자동 입력)</Label>
+                    <Input
+                      data-testid="wizard-label-input"
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                      placeholder={`${preset.title} 연결`}
+                    />
+                  </div>
+
+                  {kind === "slack" ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <Label className="text-xs">App-Level Token (xapp-)</Label>
+                        <Input
+                          type="password"
+                          data-testid="wizard-slack-app-token"
+                          value={appToken}
+                          onChange={(e) => setAppToken(e.target.value)}
+                          placeholder="xapp-1-..."
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label className="text-xs">Bot User OAuth Token (xoxb-)</Label>
+                        <Input
+                          type="password"
+                          data-testid="wizard-slack-bot-token"
+                          value={botToken}
+                          onChange={(e) => setBotToken(e.target.value)}
+                          placeholder="xoxb-..."
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  {kind === "telegram" || kind === "discord" ? (
+                    <div className="flex flex-col gap-1">
+                      <Label className="text-xs">Bot Token</Label>
+                      <Input
+                        type="password"
+                        data-testid="wizard-bot-token"
+                        value={botToken}
+                        onChange={(e) => setBotToken(e.target.value)}
+                        placeholder={
+                          kind === "telegram" ? "123456789:AABB..." : "Discord Bot Token"
+                        }
+                      />
+                    </div>
+                  ) : null}
+
+                  {kind === "imap_smtp" ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="col-span-2 flex flex-col gap-1">
+                        <Label className="text-xs">이메일 주소</Label>
+                        <Input
+                          data-testid="wizard-account-label"
+                          value={accountLabel}
+                          onChange={(e) => setAccountLabel(e.target.value)}
+                          placeholder="user@naver.com"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label className="text-xs">IMAP 호스트</Label>
+                        <Input value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label className="text-xs">SMTP 호스트</Label>
+                        <Input value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
+                      </div>
+                      <div className="col-span-2 flex flex-col gap-1">
+                        <Label className="text-xs">앱 비밀번호</Label>
+                        <Input
+                          type="password"
+                          data-testid="wizard-imap-password"
+                          value={appPassword}
+                          onChange={(e) => setAppPassword(e.target.value)}
+                          placeholder="앱 전용 비밀번호"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {step === 2 ? (
+              <div className="flex flex-col gap-3">
+                <div
+                  data-testid="wizard-safety-authority"
+                  className="authority rounded-[12px] border border-[color-mix(in_oklch,var(--fg,var(--foreground))_20%,transparent)] bg-[var(--s2,var(--secondary))] p-3.5 text-xs"
+                >
+                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.08em] uppercase">
+                    <ShieldCheck className="size-3.5" />
+                    안전 기본값 확인
+                  </p>
+                  <ul className="flex flex-col gap-1.5 text-muted-foreground">
+                    <li>
+                      • 외부에서 들어온 메시지와 이메일은 안전하게 격리해서 읽으며, 봇의 장기 기억을
+                      임의로 바꾸지 않습니다.
+                    </li>
+                    <li>
+                      • 모든 외부 이메일 발송·소셜 게시·채널 전송은 항상 사용자 승인 후에만
+                      실행합니다.
+                    </li>
+                  </ul>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                  <input
+                    type="checkbox"
+                    data-testid="wizard-allow-send-toggle"
+                    checked={allowSend}
+                    onChange={(e) => setAllowSend(e.target.checked)}
+                  />
+                  <span>승인 후 외부 전송 허용 (기본값: 읽기·초안 전용)</span>
+                </label>
+
+                <div className="flex flex-col gap-1">
+                  <Label className="text-xs">
+                    허용 발신자 ID (쉼표 구분, 비우면 소유자 페어링만 허용)
+                  </Label>
+                  <Input
+                    data-testid="wizard-allowlist-input"
+                    value={allowlistedSenders}
+                    onChange={(e) => setAllowlistedSenders(e.target.value)}
+                    placeholder="U_OWNER_1, 777"
+                  />
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs font-medium text-foreground">
+                  <input
+                    type="checkbox"
+                    data-testid="wizard-confirm-policy-checkbox"
+                    checked={confirmedApprovalPolicy}
+                    onChange={(e) => setConfirmedApprovalPolicy(e.target.checked)}
+                  />
+                  <span>외부 발송·게시는 항상 승인/거절 확인을 거침을 확인합니다.</span>
+                </label>
+              </div>
+            ) : null}
+
+            {step === 3 ? (
+              <div className="flex flex-col gap-3">
+                <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5 text-xs">
+                  <p className="font-semibold text-foreground">암호화 금고 저장 및 연결 확인</p>
+                  <p className="mt-1 text-muted-foreground">
+                    인증 정보는 기기 내 암호화 금고에만 저장되며 외부 메시지를 발송하지 않는 읽기
+                    전용 테스트를 실행합니다.
+                  </p>
+                </div>
+                {testOutcome ? (
+                  <div
+                    data-testid="wizard-test-outcome"
+                    className={`flex items-center gap-2 rounded-[12px] border p-3 text-xs ${
+                      testOutcome.ok
+                        ? "border-[color-mix(in_oklch,var(--done)_40%,transparent)] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] text-foreground"
+                        : "border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] text-[var(--failed)]"
+                    }`}
+                  >
+                    <CheckCircle2 className="size-4 shrink-0" />
+                    <span>
+                      {testOutcome.ok
+                        ? `연결됨 (${testOutcome.accountLabel ?? preset.title})`
+                        : `연결 실패: ${testOutcome.error ?? "확인 필요"}`}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
 
         <div className="flex items-center justify-between border-t border-[var(--line,var(--border))] pt-3">
           <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <Lock className="size-3.5" />
-            <span>AES-256-GCM Vault</span>
+            <span>암호화 금고 보호</span>
           </div>
-          <div className="flex items-center gap-2">
-            {step > 1 ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
-              >
-                이전
-              </Button>
-            ) : null}
-            {step < 3 ? (
-              <Button
-                type="button"
-                size="sm"
-                data-testid="wizard-next-btn"
-                disabled={step === 2 && !confirmedApprovalPolicy}
-                onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
-                className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-              >
-                다음
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                data-testid="wizard-save-test-btn"
-                disabled={busy}
-                onClick={() => void handleSaveAndTest()}
-                className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-              >
-                {busy ? "확인 중…" : "연결 확인 및 저장"}
-              </Button>
-            )}
-          </div>
+          {oauthKind ? (
+            <Button type="button" size="sm" variant="ghost" onClick={onClose}>
+              닫기
+            </Button>
+          ) : (
+            <div className="flex items-center gap-2">
+              {step > 1 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                >
+                  이전
+                </Button>
+              ) : null}
+              {step < 3 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="wizard-next-btn"
+                  disabled={step === 2 && !confirmedApprovalPolicy}
+                  onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
+                  className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                >
+                  다음
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="wizard-save-test-btn"
+                  disabled={busy}
+                  onClick={() => void handleSaveAndTest()}
+                  className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                >
+                  {busy ? "확인 중…" : "연결 확인 및 저장"}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

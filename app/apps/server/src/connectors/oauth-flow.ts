@@ -13,6 +13,161 @@ export type OAuthProviderKind = Extract<
   "gmail" | "x" | "threads" | "linkedin"
 >;
 
+const OAUTH_PROVIDER_KINDS: readonly OAuthProviderKind[] = Object.freeze([
+  "gmail",
+  "x",
+  "threads",
+  "linkedin",
+]);
+
+interface OAuthEnvVarPair {
+  readonly clientIdKey: string;
+  readonly clientSecretKey: string;
+}
+
+const OAUTH_ENV_VAR_MAP: Readonly<Record<OAuthProviderKind, OAuthEnvVarPair>> = Object.freeze({
+  gmail: Object.freeze({
+    clientIdKey: "AGENTFLOW_GOOGLE_OAUTH_CLIENT_ID",
+    clientSecretKey: "AGENTFLOW_GOOGLE_OAUTH_CLIENT_SECRET",
+  }),
+  x: Object.freeze({
+    clientIdKey: "AGENTFLOW_X_OAUTH_CLIENT_ID",
+    clientSecretKey: "AGENTFLOW_X_OAUTH_CLIENT_SECRET",
+  }),
+  threads: Object.freeze({
+    clientIdKey: "AGENTFLOW_THREADS_OAUTH_CLIENT_ID",
+    clientSecretKey: "AGENTFLOW_THREADS_OAUTH_CLIENT_SECRET",
+  }),
+  linkedin: Object.freeze({
+    clientIdKey: "AGENTFLOW_LINKEDIN_OAUTH_CLIENT_ID",
+    clientSecretKey: "AGENTFLOW_LINKEDIN_OAUTH_CLIENT_SECRET",
+  }),
+});
+
+const DEFAULT_OAUTH_CONNECTOR_LABELS: Readonly<Record<OAuthProviderKind, string>> = Object.freeze({
+  gmail: "Gmail 연결",
+  x: "X (Twitter) 연결",
+  threads: "Threads 연결",
+  linkedin: "LinkedIn 연결",
+});
+
+export interface OAuthAppCredentials {
+  readonly clientId: string;
+  readonly clientSecret?: string;
+}
+
+export interface ParsedGoogleOAuthCredentials extends OAuthAppCredentials {
+  readonly redirectUris?: readonly string[];
+  readonly projectId?: string;
+}
+
+export function defaultOAuthConnectorLabel(kind: OAuthProviderKind): string {
+  return DEFAULT_OAUTH_CONNECTOR_LABELS[kind];
+}
+
+export function resolveConfiguredOAuthApp(
+  kind: OAuthProviderKind,
+  env: Record<string, string | undefined> = process.env,
+): OAuthAppCredentials | null {
+  const keys = OAUTH_ENV_VAR_MAP[kind];
+  const clientId = env[keys.clientIdKey]?.trim() ?? "";
+  if (clientId.length < 4) {
+    return null;
+  }
+  const clientSecret = env[keys.clientSecretKey]?.trim() ?? "";
+  return {
+    clientId,
+    ...(clientSecret.length > 0 ? { clientSecret } : {}),
+  };
+}
+
+export function listConfiguredOAuthProviders(
+  env: Record<string, string | undefined> = process.env,
+): OAuthProviderKind[] {
+  return OAUTH_PROVIDER_KINDS.filter((kind) => resolveConfiguredOAuthApp(kind, env) !== null);
+}
+
+export function resolveEffectiveOAuthCredentials(
+  kind: OAuthProviderKind,
+  input: { readonly clientId?: string; readonly clientSecret?: string },
+  env: Record<string, string | undefined> = process.env,
+): OAuthAppCredentials & { readonly source: "request" | "env" } {
+  const reqClientId = input.clientId?.trim() ?? "";
+  if (reqClientId.length >= 4) {
+    const reqClientSecret = input.clientSecret?.trim() ?? "";
+    return {
+      clientId: reqClientId,
+      ...(reqClientSecret.length > 0 ? { clientSecret: reqClientSecret } : {}),
+      source: "request",
+    };
+  }
+  const envApp = resolveConfiguredOAuthApp(kind, env);
+  if (envApp) {
+    return {
+      ...envApp,
+      source: "env",
+    };
+  }
+  throw new OAuthFlowError(
+    400,
+    "oauth_client_id_required",
+    "OAuth Client ID가 필요합니다. credentials.json을 불러오거나 고급 설정에서 Client ID를 입력해 주세요.",
+  );
+}
+
+export function parseGoogleOAuthCredentialsJson(rawJson: string): ParsedGoogleOAuthCredentials {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new OAuthFlowError(
+      400,
+      "invalid_credentials_json",
+      "올바른 JSON 형식의 credentials.json 파일이 아닙니다.",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new OAuthFlowError(
+      400,
+      "invalid_credentials_json",
+      "credentials.json 최상위 객체가 올바르지 않습니다.",
+    );
+  }
+  const root = parsed as Record<string, unknown>;
+  const sectionCandidate =
+    root.installed && typeof root.installed === "object" && !Array.isArray(root.installed)
+      ? (root.installed as Record<string, unknown>)
+      : root.web && typeof root.web === "object" && !Array.isArray(root.web)
+        ? (root.web as Record<string, unknown>)
+        : root;
+
+  const clientId =
+    typeof sectionCandidate.client_id === "string" ? sectionCandidate.client_id.trim() : "";
+  if (clientId.length < 4) {
+    throw new OAuthFlowError(
+      400,
+      "invalid_credentials_json",
+      "credentials.json에서 유효한 client_id를 찾을 수 없습니다.",
+    );
+  }
+  const clientSecret =
+    typeof sectionCandidate.client_secret === "string" ? sectionCandidate.client_secret.trim() : "";
+  const projectId =
+    typeof sectionCandidate.project_id === "string" ? sectionCandidate.project_id.trim() : "";
+  const redirectUris = Array.isArray(sectionCandidate.redirect_uris)
+    ? sectionCandidate.redirect_uris.filter(
+        (u): u is string => typeof u === "string" && u.trim().length > 0,
+      )
+    : undefined;
+
+  return {
+    clientId,
+    ...(clientSecret.length > 0 ? { clientSecret } : {}),
+    ...(projectId.length > 0 ? { projectId } : {}),
+    ...(redirectUris && redirectUris.length > 0 ? { redirectUris } : {}),
+  };
+}
+
 export interface OAuthProviderEndpoints {
   readonly authorizeUrl: string;
   readonly tokenUrl: string;
@@ -257,11 +412,11 @@ export class ConnectorOAuthFlowManager {
       }
       void this.completeFlow({ state, code })
         .then(async (result) => {
+          await onCompleted?.({ state, ok: true, tokens: result.tokens });
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(
-            "<!doctype html><html><body><h2>AgentFlow Desk 연결 완료</h2><p>이 창을 닫고 앱으로 돌아가 주세요.</p></body></html>",
+            '<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>AgentFlow 연결 완료</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:48px 24px"><h2>AgentFlow 연결 완료</h2><p>이 창을 닫고 앱으로 돌아가 주세요.</p></body></html>',
           );
-          await onCompleted?.({ state, ok: true, tokens: result.tokens });
         })
         .catch(async (err: unknown) => {
           res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });

@@ -30,8 +30,11 @@ import {
 import { ImapSmtpConnector, ImapSmtpConnectorError } from "../connectors/imap-smtp-connector";
 import {
   ConnectorOAuthFlowManager,
+  defaultOAuthConnectorLabel,
+  listConfiguredOAuthProviders,
   OAuthFlowError,
   type OAuthProviderKind,
+  resolveEffectiveOAuthCredentials,
 } from "../connectors/oauth-flow";
 import { OutboundSendGate, OutboundSendGateError } from "../connectors/outbound-send-gate";
 import {
@@ -53,6 +56,7 @@ export interface ConnectorsRoutesDeps {
   readonly oauthManager?: ConnectorOAuthFlowManager;
   readonly transport?: MessengerHttpTransport;
   readonly allowLoopbackForTests?: boolean;
+  readonly env?: Record<string, string | undefined>;
   readonly log?: (message: string) => void;
 }
 
@@ -78,9 +82,9 @@ const OAuthStartBodySchema = z
   .object({
     kind: z.enum(["gmail", "x", "threads", "linkedin"]),
     label: z.string().min(1).max(128).optional(),
-    clientId: z.string().min(4).max(256),
-    clientSecret: z.string().min(4).max(256).optional(),
-    mode: z.enum(["loopback", "paste_code"]),
+    clientId: z.string().min(4).max(256).optional(),
+    clientSecret: z.string().min(1).max(256).optional(),
+    mode: z.enum(["loopback", "paste_code"]).default("loopback"),
     includeSendScope: z.boolean().optional(),
     scopes: z.array(z.string().max(160)).max(32).optional(),
     authorizeUrl: z.string().url().optional(),
@@ -179,6 +183,7 @@ function listMcpConnectorSummaries(db: DatabaseSync): Array<{
 }
 
 export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
+  const env = deps.env ?? process.env;
   const store = deps.store ?? new ConnectorStore(deps.db);
   const runtimeGate = deps.runtimeGate ?? new ConnectorRuntimeGate({ db: deps.db });
   const oauthManager =
@@ -217,6 +222,7 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
         connectors,
         gate: runtimeGate.getState(),
         mcpConnectors: listMcpConnectorSummaries(deps.db),
+        oauthConfiguredProviders: listConfiguredOAuthProviders(env),
       });
     })
     .post("/", jsonBody(UpsertConnectorBodySchema), async (c) => {
@@ -395,13 +401,21 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
       const id = c.req.param("id");
       const body = c.req.valid("json");
       const existing = store.getConnector(id);
-      const transportMode = body.kind === "gmail" ? "oauth_polling" : "oauth_rest";
+      const kind = body.kind as OAuthProviderKind;
+      const transportMode = kind === "gmail" ? "oauth_polling" : "oauth_rest";
+      const effectiveLabel =
+        body.label?.trim() || existing?.label || defaultOAuthConnectorLabel(kind);
+      const creds = resolveEffectiveOAuthCredentials(
+        kind,
+        { clientId: body.clientId, clientSecret: body.clientSecret },
+        env,
+      );
 
       const started = await oauthManager.startPkceFlow({
         connectorId: id,
-        kind: body.kind as OAuthProviderKind,
-        clientId: body.clientId,
-        clientSecret: body.clientSecret,
+        kind,
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
         mode: body.mode,
         includeSendScope: body.includeSendScope,
         scopes: body.scopes,
@@ -413,32 +427,39 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
             store.updateState(id, "error", { lastError: cbRes.error ?? "oauth_failed" });
             return;
           }
+          const latest = store.getConnector(id);
           const sealed = await deps.vault.putJson(id, {
-            clientId: body.clientId,
-            ...(body.clientSecret ? { clientSecret: body.clientSecret } : {}),
+            clientId: creds.clientId,
+            ...(creds.clientSecret ? { clientSecret: creds.clientSecret } : {}),
             ...cbRes.tokens,
           });
           store.upsertConnector({
             id,
-            kind: body.kind,
-            label: body.label ?? existing?.label ?? id,
+            kind,
+            label: body.label?.trim() || latest?.label || defaultOAuthConnectorLabel(kind),
             transportMode,
             state: runtimeGate.isBlocked() ? "paused" : "connected",
             vaultRef: sealed.vaultRef,
             configNonsecret: {
-              ...(existing?.configNonsecret ?? {}),
+              ...(latest?.configNonsecret ?? {}),
               scopes: cbRes.tokens.scopes,
               credentialFingerprint: computeCredentialFingerprint(cbRes.tokens.accessToken),
             },
+            allowlist: latest?.allowlist,
+            lastError: null,
           });
+          if (deps.supervisor) {
+            await deps.supervisor.reconcile();
+          }
+          deps.log?.(`connectors: oauth loopback connected ${id} (${kind})`);
         },
       });
 
       if (!existing) {
         store.upsertConnector({
           id,
-          kind: body.kind,
-          label: body.label ?? id,
+          kind,
+          label: effectiveLabel,
           transportMode,
           state: "disconnected",
           vaultRef: null,
@@ -472,7 +493,7 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
       const updated = store.upsertConnector({
         id,
         kind: session.kind,
-        label: existing?.label ?? id,
+        label: existing?.label ?? defaultOAuthConnectorLabel(session.kind),
         transportMode: session.kind === "gmail" ? "oauth_polling" : "oauth_rest",
         state: runtimeGate.isBlocked() ? "paused" : "connected",
         vaultRef: sealed.vaultRef,
@@ -482,6 +503,8 @@ export function createConnectorsRoutes(deps: ConnectorsRoutesDeps) {
           scopes: tokens.scopes,
           credentialFingerprint: computeCredentialFingerprint(tokens.accessToken),
         },
+        allowlist: existing?.allowlist,
+        lastError: null,
       });
       return c.json({ connector: store.toPublicStatus(updated) });
     })

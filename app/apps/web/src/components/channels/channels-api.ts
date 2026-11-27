@@ -466,6 +466,7 @@ export function fetchUnifiedConnectors(signal?: AbortSignal) {
     connectors: ExternalConnectorStatus[];
     gate: ConnectorGateState;
     mcpConnectors: McpConnectorSummary[];
+    oauthConfiguredProviders?: string[];
   }>("", { ...(signal ? { signal } : {}) });
 }
 
@@ -504,7 +505,7 @@ export function startConnectorOAuth(
   input: {
     kind: "gmail" | "x" | "threads" | "linkedin";
     label?: string;
-    clientId: string;
+    clientId?: string;
     clientSecret?: string;
     mode: "loopback" | "paste_code";
     includeSendScope?: boolean;

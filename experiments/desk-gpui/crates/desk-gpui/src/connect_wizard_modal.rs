@@ -6,10 +6,10 @@ use desk_protocol::{
     OAuthStartRequest, UpsertConnectorRequest,
 };
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -21,6 +21,84 @@ use crate::theme::{
 };
 
 actions!(desk_connect_wizard, [WizardPaste]);
+
+const MAX_CREDENTIALS_JSON_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedOAuthCredentials {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+pub fn parse_google_credentials_json(raw: &str) -> Result<ParsedOAuthCredentials, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| "올바른 JSON 형식의 credentials.json 파일이 아닙니다.".to_string())?;
+    let root = parsed
+        .as_object()
+        .ok_or_else(|| "credentials.json 최상위 객체가 올바르지 않습니다.".to_string())?;
+    let section = root
+        .get("installed")
+        .and_then(|v| v.as_object())
+        .or_else(|| root.get("web").and_then(|v| v.as_object()))
+        .unwrap_or(root);
+    let client_id = section
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if client_id.len() < 4 {
+        return Err("credentials.json에서 유효한 client_id를 찾을 수 없습니다.".to_string());
+    }
+    let client_secret = section
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(ParsedOAuthCredentials {
+        client_id: client_id.to_string(),
+        client_secret,
+    })
+}
+
+pub fn oauth_provider_key(kind: ExternalConnectorKind) -> Option<&'static str> {
+    match kind {
+        ExternalConnectorKind::Gmail => Some("gmail"),
+        ExternalConnectorKind::X => Some("x"),
+        ExternalConnectorKind::Threads => Some("threads"),
+        ExternalConnectorKind::Linkedin => Some("linkedin"),
+        _ => None,
+    }
+}
+
+pub fn oauth_connect_button_label(kind: ExternalConnectorKind) -> &'static str {
+    match kind {
+        ExternalConnectorKind::Gmail => "Google로 연결",
+        ExternalConnectorKind::X => "X로 연결",
+        ExternalConnectorKind::Threads => "Threads로 연결",
+        ExternalConnectorKind::Linkedin => "LinkedIn으로 연결",
+        _ => "브라우저로 연결",
+    }
+}
+
+fn detect_env_oauth_providers() -> Vec<String> {
+    const PAIRS: [(&str, &str); 4] = [
+        ("gmail", "AGENTFLOW_GOOGLE_OAUTH_CLIENT_ID"),
+        ("x", "AGENTFLOW_X_OAUTH_CLIENT_ID"),
+        ("threads", "AGENTFLOW_THREADS_OAUTH_CLIENT_ID"),
+        ("linkedin", "AGENTFLOW_LINKEDIN_OAUTH_CLIENT_ID"),
+    ];
+    PAIRS
+        .iter()
+        .filter_map(|(provider, env_key)| {
+            std::env::var(env_key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| v.len() >= 4)
+                .map(|_| (*provider).to_string())
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WizardStep {
@@ -46,6 +124,7 @@ pub struct ConnectWizardState {
     pub step: WizardStep,
     pub kind: ExternalConnectorKind,
     pub use_oauth_paste: bool,
+    pub show_advanced: bool,
     pub owner_only_chat: bool,
     pub policy_acknowledged: bool,
     pub active_field: WizardField,
@@ -55,6 +134,9 @@ pub struct ConnectWizardState {
     pub secondary_secret_composer: ComposerBuffer,
     pub allowlist_composer: ComposerBuffer,
     pub oauth_code_composer: ComposerBuffer,
+    pub oauth_configured_providers: Vec<String>,
+    pub loaded_credentials_filename: Option<String>,
+    pub picking_credentials: bool,
     pub pending_oauth_state: Option<String>,
     pub pending_authorize_url: Option<String>,
     pub busy: bool,
@@ -68,6 +150,7 @@ impl Default for ConnectWizardState {
             step: WizardStep::Credentials,
             kind: ExternalConnectorKind::Slack,
             use_oauth_paste: false,
+            show_advanced: false,
             owner_only_chat: false,
             policy_acknowledged: false,
             active_field: WizardField::PrimarySecret,
@@ -77,6 +160,9 @@ impl Default for ConnectWizardState {
             secondary_secret_composer: ComposerBuffer::default(),
             allowlist_composer: ComposerBuffer::default(),
             oauth_code_composer: ComposerBuffer::default(),
+            oauth_configured_providers: Vec::new(),
+            loaded_credentials_filename: None,
+            picking_credentials: false,
             pending_oauth_state: None,
             pending_authorize_url: None,
             busy: false,
@@ -95,9 +181,12 @@ impl ConnectWizardState {
         self.step = WizardStep::Credentials;
         self.kind = kind;
         self.use_oauth_paste = is_remote;
+        self.show_advanced = false;
         self.owner_only_chat = false;
         self.policy_acknowledged = false;
         self.active_field = WizardField::PrimarySecret;
+        self.loaded_credentials_filename = None;
+        self.picking_credentials = false;
         self.pending_oauth_state = None;
         self.pending_authorize_url = None;
         self.busy = false;
@@ -111,7 +200,58 @@ impl ConnectWizardState {
         self.primary_secret_composer.clear();
         self.secondary_secret_composer.clear();
         self.oauth_code_composer.clear();
+        self.loaded_credentials_filename = None;
         self.pending_oauth_state = None;
+        self.pending_authorize_url = None;
+    }
+
+    pub fn connector_id(&self) -> String {
+        format!(
+            "{}-primary",
+            match self.kind {
+                ExternalConnectorKind::Slack => "slack",
+                ExternalConnectorKind::Telegram => "telegram",
+                ExternalConnectorKind::Discord => "discord",
+                ExternalConnectorKind::Whatsapp => "whatsapp",
+                ExternalConnectorKind::Gmail => "gmail",
+                ExternalConnectorKind::ImapSmtp => "imap_smtp",
+                ExternalConnectorKind::X => "x",
+                ExternalConnectorKind::Threads => "threads",
+                ExternalConnectorKind::Linkedin => "linkedin",
+            }
+        )
+    }
+
+    pub fn is_oauth_preconfigured(&self) -> bool {
+        oauth_provider_key(self.kind)
+            .is_some_and(|key| self.oauth_configured_providers.iter().any(|p| p == key))
+    }
+
+    pub fn has_oauth_client_id(&self) -> bool {
+        self.primary_secret_composer.text().trim().len() >= 4
+    }
+
+    pub fn apply_credentials_json(
+        &mut self,
+        filename: Option<String>,
+        raw_json: &str,
+    ) -> Result<ParsedOAuthCredentials, String> {
+        let parsed = parse_google_credentials_json(raw_json)?;
+        self.primary_secret_composer.clear();
+        self.primary_secret_composer
+            .replace_text_in_range(None, &parsed.client_id);
+        self.secondary_secret_composer.clear();
+        if let Some(secret) = parsed.client_secret.as_deref() {
+            self.secondary_secret_composer
+                .replace_text_in_range(None, secret);
+        }
+        let display_name = filename.unwrap_or_else(|| "credentials.json".to_string());
+        self.loaded_credentials_filename = Some(display_name.clone());
+        self.error_message = None;
+        self.verify_message = Some(format!(
+            "{display_name} 불러옴 — 이제 브라우저로 인증하기를 눌러 주세요."
+        ));
+        Ok(parsed)
     }
 
     pub fn active_composer(&self) -> &ComposerBuffer {
@@ -145,33 +285,26 @@ impl ConnectWizardState {
     }
 
     pub fn build_upsert_request(&self) -> Result<UpsertConnectorRequest, String> {
-        let label = self.label_composer.text().trim().to_string();
-        if label.is_empty() {
-            return Err("연결 이름을 입력해 주세요.".to_string());
-        }
+        let label = {
+            let trimmed = self.label_composer.text().trim().to_string();
+            if trimmed.is_empty() {
+                format!("{} 연결", connector_kind_label(self.kind))
+            } else {
+                trimmed
+            }
+        };
         let account = self.account_composer.text().trim().to_string();
         let primary = self.primary_secret_composer.text().trim().to_string();
         let secondary = self.secondary_secret_composer.text().trim().to_string();
-
-        let id = format!(
-            "{}-primary",
-            match self.kind {
-                ExternalConnectorKind::Slack => "slack",
-                ExternalConnectorKind::Telegram => "telegram",
-                ExternalConnectorKind::Discord => "discord",
-                ExternalConnectorKind::Whatsapp => "whatsapp",
-                ExternalConnectorKind::Gmail => "gmail",
-                ExternalConnectorKind::ImapSmtp => "imap_smtp",
-                ExternalConnectorKind::X => "x",
-                ExternalConnectorKind::Threads => "threads",
-                ExternalConnectorKind::Linkedin => "linkedin",
-            }
-        );
+        let id = self.connector_id();
 
         let secrets = match self.kind {
             ExternalConnectorKind::Slack => {
                 if primary.is_empty() || secondary.is_empty() {
-                    return Err("Slack Bot 토큰(xoxb-)과 App 토큰(xapp-)을 모두 입력해 주세요.".to_string());
+                    return Err(
+                        "Slack Bot 토큰(xoxb-)과 App 토큰(xapp-)을 모두 입력해 주세요."
+                            .to_string(),
+                    );
                 }
                 serde_json::json!({ "botToken": primary, "appToken": secondary })
             }
@@ -183,7 +316,10 @@ impl ConnectWizardState {
             }
             ExternalConnectorKind::Whatsapp => {
                 if primary.is_empty() || account.is_empty() || secondary.is_empty() {
-                    return Err("Access Token, Phone Number ID(계정 칸), App Secret을 입력해 주세요.".to_string());
+                    return Err(
+                        "Access Token, Phone Number ID(계정 칸), App Secret을 입력해 주세요."
+                            .to_string(),
+                    );
                 }
                 serde_json::json!({
                     "accessToken": primary,
@@ -219,7 +355,7 @@ impl ConnectWizardState {
             | ExternalConnectorKind::Threads
             | ExternalConnectorKind::Linkedin => {
                 if primary.is_empty() {
-                    return Err("OAuth Client ID 또는 Access Token을 입력해 주세요.".to_string());
+                    return Err("Access Token을 입력해 주세요.".to_string());
                 }
                 serde_json::json!({ "accessToken": primary })
             }
@@ -250,27 +386,38 @@ impl ConnectWizardState {
     }
 
     pub fn build_oauth_start_request(&self) -> Result<(String, OAuthStartRequest), String> {
-        let client_id = self.primary_secret_composer.text().trim().to_string();
-        if client_id.len() < 4 {
-            return Err("OAuth Client ID(4자 이상)를 입력해 주세요.".to_string());
-        }
-        let client_secret = {
-            let trimmed = self.secondary_secret_composer.text().trim().to_string();
-            if trimmed.is_empty() { None } else { Some(trimmed) }
+        let Some(kind_str) = oauth_provider_key(self.kind) else {
+            return Err("브라우저 간편 연결을 지원하지 않는 채널입니다.".to_string());
+        };
+        let typed_client_id = self.primary_secret_composer.text().trim().to_string();
+        let (client_id, client_secret) = if typed_client_id.len() >= 4 {
+            let trimmed_secret = self.secondary_secret_composer.text().trim().to_string();
+            (
+                Some(typed_client_id),
+                if trimmed_secret.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_secret)
+                },
+            )
+        } else if self.is_oauth_preconfigured() {
+            (None, None)
+        } else {
+            return Err(
+                "먼저 credentials.json을 불러오거나 고급 설정에서 Client ID를 입력해 주세요."
+                    .to_string(),
+            );
         };
         let label = self.label_composer.text().trim().to_string();
-        let kind_str = match self.kind {
-            ExternalConnectorKind::Gmail => "gmail",
-            ExternalConnectorKind::X => "x",
-            ExternalConnectorKind::Threads => "threads",
-            ExternalConnectorKind::Linkedin => "linkedin",
-            _ => return Err("OAuth 마법사가 지원되지 않는 채널입니다.".to_string()),
-        };
         Ok((
             format!("{kind_str}-primary"),
             OAuthStartRequest {
                 kind: self.kind,
-                label: if label.is_empty() { None } else { Some(label) },
+                label: if label.is_empty() {
+                    Some(format!("{} 연결", connector_kind_label(self.kind)))
+                } else {
+                    Some(label)
+                },
                 client_id,
                 client_secret,
                 mode: if self.use_oauth_paste {
@@ -285,25 +432,20 @@ impl ConnectWizardState {
 
     pub fn build_oauth_complete_request(&self) -> Result<(String, OAuthCompleteRequest), String> {
         let Some(state) = self.pending_oauth_state.clone() else {
-            return Err("먼저 OAuth 인증 시작을 눌러 주세요.".to_string());
+            return Err("먼저 브라우저 인증을 시작해 주세요.".to_string());
         };
         let raw_code = self.oauth_code_composer.text().trim().to_string();
         if raw_code.is_empty() {
-            return Err("인증 코드 또는 리디렉션 URL을 붙여넣어 주세요.".to_string());
+            return Err("인증 코드 또는 리디렉션 주소를 붙여넣어 주세요.".to_string());
         }
-        let kind_str = match self.kind {
-            ExternalConnectorKind::Gmail => "gmail",
-            ExternalConnectorKind::X => "x",
-            ExternalConnectorKind::Threads => "threads",
-            ExternalConnectorKind::Linkedin => "linkedin",
-            _ => "oauth",
-        };
+        let kind_str = oauth_provider_key(self.kind).unwrap_or("oauth");
         let account = self.account_composer.text().trim().to_string();
-        let (code, redirect_url) = if raw_code.starts_with("http://") || raw_code.starts_with("https://") {
-            (None, Some(raw_code))
-        } else {
-            (Some(raw_code), None)
-        };
+        let (code, redirect_url) =
+            if raw_code.starts_with("http://") || raw_code.starts_with("https://") {
+                (None, Some(raw_code))
+            } else {
+                (Some(raw_code), None)
+            };
         Ok((
             format!("{kind_str}-primary"),
             OAuthCompleteRequest {
@@ -349,14 +491,14 @@ pub struct ConnectWizardModal {
 }
 
 const WIZARD_KINDS: [ExternalConnectorKind; 8] = [
-    ExternalConnectorKind::Slack,
-    ExternalConnectorKind::Telegram,
-    ExternalConnectorKind::Discord,
     ExternalConnectorKind::Gmail,
-    ExternalConnectorKind::ImapSmtp,
     ExternalConnectorKind::X,
     ExternalConnectorKind::Threads,
     ExternalConnectorKind::Linkedin,
+    ExternalConnectorKind::Slack,
+    ExternalConnectorKind::Telegram,
+    ExternalConnectorKind::Discord,
+    ExternalConnectorKind::ImapSmtp,
 ];
 
 fn field_index(field: WizardField) -> usize {
@@ -394,15 +536,102 @@ impl ConnectWizardModal {
     ) {
         self.is_remote = is_remote;
         self.gate_blocked = gate_blocked;
+        if self.state.oauth_configured_providers.is_empty() {
+            self.state.oauth_configured_providers = detect_env_oauth_providers();
+        }
         self.state.reset_for_kind(kind, is_remote);
         cx.notify();
+    }
+
+    fn open_credentials_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.busy || self.state.picking_credentials {
+            return;
+        }
+        self.state.picking_credentials = true;
+        self.state.error_message = None;
+        cx.notify();
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("credentials.json 선택".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            let selected_path = match picked {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let loaded = if let Some(path) = selected_path {
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                let read_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let meta = std::fs::metadata(&path)
+                            .map_err(|_| "선택한 파일을 읽을 수 없습니다.".to_string())?;
+                        if meta.len() > MAX_CREDENTIALS_JSON_BYTES {
+                            return Err(
+                                "파일 크기가 너무 큽니다. Google credentials.json 파일을 선택해 주세요."
+                                    .to_string(),
+                            );
+                        }
+                        std::fs::read_to_string(&path)
+                            .map_err(|_| "파일 내용을 UTF-8 텍스트로 읽을 수 없습니다.".to_string())
+                    })
+                    .await;
+                Some((filename, read_res))
+            } else {
+                None
+            };
+            let _ = this.update(cx, |modal, cx| {
+                modal.state.picking_credentials = false;
+                if let Some((filename, read_res)) = loaded {
+                    match read_res {
+                        Ok(raw) => {
+                            if let Err(err) = modal.state.apply_credentials_json(filename, &raw) {
+                                modal.state.error_message = Some(err);
+                            }
+                        }
+                        Err(err) => {
+                            modal.state.error_message = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        self.focus_handle.focus(window);
+    }
+
+    fn start_oauth_flow(&mut self, cx: &mut Context<Self>) {
+        if self.gate_blocked || self.state.busy {
+            return;
+        }
+        match self.state.build_oauth_start_request() {
+            Ok((id, req)) => {
+                self.state.busy = true;
+                self.state.error_message = None;
+                cx.notify();
+                (self.callbacks.on_start_oauth)(id, req);
+            }
+            Err(msg) => {
+                self.state.error_message = Some(msg);
+                cx.notify();
+            }
+        }
     }
 
     fn on_paste(&mut self, _: &WizardPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.state.active_composer_mut().replace_text_in_range(None, &text);
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, &text);
             self.state.error_message = None;
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
@@ -417,7 +646,9 @@ impl ConnectWizardModal {
                 && let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                self.state.active_composer_mut().replace_text_in_range(None, &text);
+                self.state
+                    .active_composer_mut()
+                    .replace_text_in_range(None, &text);
                 self.state.error_message = None;
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.notify();
@@ -463,7 +694,9 @@ impl ConnectWizardModal {
             && !ch.is_empty()
             && ch.chars().all(|c| !c.is_control())
         {
-            self.state.active_composer_mut().replace_text_in_range(None, ch);
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, ch);
             self.state.error_message = None;
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
@@ -535,6 +768,588 @@ impl ConnectWizardModal {
                         is_active: active,
                     }),
             )
+    }
+
+    fn render_kind_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
+        for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
+            let active = self.state.kind == kind;
+            let is_remote = self.is_remote;
+            kind_row = kind_row.child(
+                div()
+                    .id(("wizard-kind", ix))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.reset_for_kind(kind, is_remote);
+                        cx.notify();
+                    }))
+                    .child(connector_kind_label(kind)),
+            );
+        }
+        kind_row
+    }
+
+    fn render_oauth_card(
+        &self,
+        palette: &'static ThemePalette,
+        can_submit: bool,
+        action_bg: gpui::Rgba,
+        action_fg: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let kind = self.state.kind;
+        let preconfigured = self.state.is_oauth_preconfigured();
+        let has_client_id = self.state.has_oauth_client_id();
+        let can_start_oauth = can_submit && (preconfigured || has_client_id);
+        let (oauth_btn_bg, oauth_btn_fg) = primary_action_style(palette, can_start_oauth);
+        let subtitle = if preconfigured {
+            "버튼 한 번으로 브라우저에서 로그인하면 바로 연결됩니다."
+        } else if kind == ExternalConnectorKind::Gmail {
+            "Google Cloud에서 받은 credentials.json을 불러온 뒤 브라우저에서 로그인하세요."
+        } else {
+            "credentials.json을 불러오거나 고급 설정에서 Client ID를 입력한 뒤 브라우저에서 로그인하세요."
+        };
+
+        let mut card = div().flex().flex_col().gap(px(12.0));
+
+        let mut hero = div()
+            .relative()
+            .overflow_hidden()
+            .p(px(14.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{} 연결", connector_kind_label(kind))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(subtitle),
+                    ),
+            );
+
+        if preconfigured {
+            hero = hero.child(
+                div()
+                    .id("wizard-oauth-one-click-btn")
+                    .w_full()
+                    .py(px(10.0))
+                    .px(px(14.0))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(action_fg)
+                    .when(can_submit, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.start_oauth_flow(cx);
+                        }))
+                    })
+                    .child(if self.state.busy {
+                        "브라우저 여는 중…"
+                    } else {
+                        oauth_connect_button_label(kind)
+                    }),
+            );
+        } else {
+            let mut action_row = div().flex().items_center().gap(px(8.0));
+            action_row = action_row
+                .child(
+                    div()
+                        .id("wizard-load-credentials-json")
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s3))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .when(!self.state.busy && !self.state.picking_credentials, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_credentials_file_picker(window, cx);
+                                }))
+                        })
+                        .child(if self.state.picking_credentials {
+                            "파일 선택 중…"
+                        } else {
+                            "credentials.json 불러오기"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("wizard-oauth-start-btn")
+                        .flex_1()
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(radius::MD))
+                        .bg(oauth_btn_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(oauth_btn_fg)
+                        .when(can_submit, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.start_oauth_flow(cx);
+                            }))
+                        })
+                        .child(if self.state.busy {
+                            "브라우저 여는 중…"
+                        } else if has_client_id {
+                            oauth_connect_button_label(kind)
+                        } else {
+                            "브라우저로 인증하기"
+                        }),
+                );
+            hero = hero.child(action_row);
+
+            if let Some(filename) = self.state.loaded_credentials_filename.as_deref() {
+                hero = hero.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.bg))
+                        .border_1()
+                        .border_color(palette.active_border())
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg))
+                        .child(format!("✓ {filename} 불러옴")),
+                );
+            }
+        }
+
+        card = card.child(hero);
+
+        if let Some(auth_url) = self.state.pending_authorize_url.clone() {
+            let on_open_url = self.callbacks.on_open_url.clone();
+            let open_url = auth_url.clone();
+            let copy_url = auth_url.clone();
+            let banner_text = if self.state.use_oauth_paste {
+                "브라우저에서 로그인한 뒤 표시된 코드나 주소를 아래에 붙여넣어 주세요."
+            } else {
+                "브라우저에서 로그인을 완료하면 자동으로 연결됩니다."
+            };
+            card = card.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(palette.active_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(banner_text),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("wizard-oauth-open-browser")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s3))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_open_url(open_url.clone()))
+                                    .child("브라우저 다시 열기"),
+                            )
+                            .child(
+                                div()
+                                    .id("wizard-oauth-copy-url")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.bg))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        this.state.verify_message = Some(
+                                            "인증 주소를 클립보드에 복사했습니다.".to_string(),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("인증 주소 복사"),
+                            ),
+                    ),
+            );
+
+            if self.state.use_oauth_paste {
+                let on_complete_oauth = self.callbacks.on_complete_oauth.clone();
+                card = card
+                    .child(self.render_field(
+                        WizardField::OAuthCode,
+                        "인증 코드 또는 리디렉션 주소",
+                        "브라우저 주소창의 URL 또는 인증 코드 붙여넣기",
+                        true,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("wizard-oauth-complete-btn")
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .when(can_submit, |d| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        match this.state.build_oauth_complete_request() {
+                                            Ok((id, req)) => {
+                                                this.state.busy = true;
+                                                this.state.error_message = None;
+                                                this.state.clear_secrets();
+                                                cx.notify();
+                                                on_complete_oauth(id, req);
+                                            }
+                                            Err(msg) => {
+                                                this.state.error_message = Some(msg);
+                                                cx.notify();
+                                            }
+                                        }
+                                    },
+                                ))
+                            })
+                            .child("인증 완료"),
+                    );
+            }
+        }
+
+        card = card.child(
+            div()
+                .p(px(12.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.0))
+                .line_height(px(17.0))
+                .text_color(rgb(palette.fg2))
+                .child(
+                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 기기 내 암호화 금고에만 안전하게 보관됩니다.",
+                ),
+        );
+
+        let advanced_open = self.state.show_advanced;
+        card = card.child(
+            div()
+                .id("wizard-oauth-advanced-toggle")
+                .py(px(4.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.show_advanced = !this.state.show_advanced;
+                    cx.notify();
+                }))
+                .child(if advanced_open {
+                    "고급 / 수동 설정 ▾"
+                } else {
+                    "고급 / 수동 설정 ▸"
+                }),
+        );
+
+        if advanced_open {
+            let paste = self.state.use_oauth_paste;
+            let owner_only = self.state.owner_only_chat;
+            let on_submit = self.callbacks.on_submit_upsert.clone();
+            let on_complete_oauth = self.callbacks.on_complete_oauth.clone();
+            let mut adv = div()
+                .p(px(12.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("wizard-oauth-mode-auto")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(if !paste {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.bg)
+                                })
+                                .border_1()
+                                .border_color(if !paste {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.use_oauth_paste = false;
+                                    cx.notify();
+                                }))
+                                .child("로컬 브라우저 자동 연결"),
+                        )
+                        .child(
+                            div()
+                                .id("wizard-oauth-mode-paste")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(if paste {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.bg)
+                                })
+                                .border_1()
+                                .border_color(if paste {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.use_oauth_paste = true;
+                                    cx.notify();
+                                }))
+                                .child("원격 환경 · 코드 붙여넣기"),
+                        ),
+                )
+                .child(self.render_field(
+                    WizardField::Label,
+                    "연결 이름 (선택)",
+                    "예: 업무 Gmail",
+                    false,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_field(
+                    WizardField::Account,
+                    "계정 표시명 (선택)",
+                    "예: owner@gmail.com 또는 @handle",
+                    false,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_field(
+                    WizardField::PrimarySecret,
+                    "Client ID 또는 Access Token 직접 입력",
+                    "Client ID 또는 수동 Access Token",
+                    false,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_field(
+                    WizardField::SecondarySecret,
+                    "Client Secret (선택)",
+                    "필요한 경우에만 입력",
+                    true,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_field(
+                    WizardField::AllowlistSenders,
+                    "허용 발신자 (쉼표 구분 · 선택)",
+                    "예: owner@example.com",
+                    false,
+                    palette,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("wizard-oauth-owner-only")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(radius::MD))
+                                .bg(if owner_only {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.bg)
+                                })
+                                .border_1()
+                                .border_color(if owner_only {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.owner_only_chat = !this.state.owner_only_chat;
+                                    cx.notify();
+                                }))
+                                .child(if owner_only {
+                                    "✓ 소유자 전용 제한"
+                                } else {
+                                    "소유자 전용 제한 (선택)"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("wizard-oauth-manual-token-save")
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s3))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .when(can_submit, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            match this.state.build_upsert_request() {
+                                                Ok(req) => {
+                                                    this.state.busy = true;
+                                                    this.state.error_message = None;
+                                                    this.state.clear_secrets();
+                                                    cx.notify();
+                                                    on_submit(req);
+                                                }
+                                                Err(msg) => {
+                                                    this.state.error_message = Some(msg);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        },
+                                    ))
+                                })
+                                .child("Access Token으로 직접 저장"),
+                        ),
+                );
+
+            if self.state.pending_oauth_state.is_some() && !self.state.use_oauth_paste {
+                adv = adv
+                    .child(self.render_field(
+                        WizardField::OAuthCode,
+                        "수동 인증 코드 / 리디렉션 주소",
+                        "자동 연결이 안 될 때만 붙여넣기",
+                        true,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("wizard-oauth-manual-complete-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s3))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .when(can_submit, |d| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        match this.state.build_oauth_complete_request() {
+                                            Ok((id, req)) => {
+                                                this.state.busy = true;
+                                                this.state.error_message = None;
+                                                this.state.clear_secrets();
+                                                cx.notify();
+                                                on_complete_oauth(id, req);
+                                            }
+                                            Err(msg) => {
+                                                this.state.error_message = Some(msg);
+                                                cx.notify();
+                                            }
+                                        }
+                                    },
+                                ))
+                            })
+                            .child("코드로 연결 완료"),
+                    );
+            }
+
+            card = card.child(adv);
+        }
+
+        card
     }
 }
 
@@ -758,7 +1573,11 @@ impl gpui::Element for WizardFieldInputHook {
     ) {
         if self.is_active {
             let focus = self.modal.read(cx).focus_handle.clone();
-            window.handle_input(&focus, ElementInputHandler::new(bounds, self.modal.clone()), cx);
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
         }
         if let Some(shaped) = prepaint.take() {
             let _ = shaped.paint(bounds.origin, px(18.0), window, cx);
@@ -773,32 +1592,50 @@ impl Render for ConnectWizardModal {
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close = self.callbacks.on_close.clone();
+        let is_oauth = self.state.is_oauth_kind();
 
-        let step_tabs = div()
+        let mut header_left = div()
             .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(step_chip(
-                "1. 채널 · 인증",
-                self.state.step == WizardStep::Credentials,
-                palette,
-            ))
-            .child(step_chip(
-                "2. 안전 정책",
-                self.state.step == WizardStep::SafetyPolicy,
-                palette,
-            ))
-            .child(step_chip(
-                "3. 검증 · 저장",
-                self.state.step == WizardStep::VerifyAndSave,
-                palette,
-            ));
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("외부 채널 연결"),
+            );
+
+        if !is_oauth {
+            header_left = header_left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(step_chip(
+                        "1. 채널 · 인증",
+                        self.state.step == WizardStep::Credentials,
+                        palette,
+                    ))
+                    .child(step_chip(
+                        "2. 안전 정책",
+                        self.state.step == WizardStep::SafetyPolicy,
+                        palette,
+                    ))
+                    .child(step_chip(
+                        "3. 연결 확인",
+                        self.state.step == WizardStep::VerifyAndSave,
+                        palette,
+                    )),
+            );
+        }
 
         let mut body = div()
             .relative()
             .overflow_hidden()
-            .w(px(580.0))
-            .max_w(px(620.0))
+            .w(px(560.0))
+            .max_w(px(600.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -807,27 +1644,14 @@ impl Render for ConnectWizardModal {
             .p(px(20.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("외부 채널 연결 마법사"),
-                            )
-                            .child(step_tabs),
-                    )
+                    .child(header_left)
                     .child(
                         div()
                             .id("wizard-close-btn")
@@ -858,314 +1682,147 @@ impl Render for ConnectWizardModal {
                     .border_color(danger_border)
                     .text_size(px(11.5))
                     .text_color(danger_fg)
-                    .child("재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 새 연결을 저장할 수 없습니다."),
+                    .child("전체 봇 멈춤 또는 재개 대기 상태에서는 새 연결을 저장할 수 없습니다."),
             );
         }
 
-        match self.state.step {
-            WizardStep::Credentials => {
-                let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
-                for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
-                    let active = self.state.kind == kind;
-                    let is_remote = self.is_remote;
-                    kind_row = kind_row.child(
-                        div()
-                            .id(("wizard-kind", ix))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
-                            .border_1()
-                            .border_color(if active {
-                                palette.active_border()
+        let mut content = div()
+            .id("wizard-scroll-content")
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if is_oauth {
+            content = content
+                .child(self.render_kind_row(palette, cx))
+                .child(self.render_oauth_card(palette, can_submit, action_bg, action_fg, cx));
+        } else {
+            match self.state.step {
+                WizardStep::Credentials => {
+                    let (primary_title, primary_ph, sec_title, sec_ph) = match self.state.kind {
+                        ExternalConnectorKind::Slack => (
+                            "Bot Token (xoxb-)",
+                            "xoxb-...",
+                            Some("App Token (xapp-)"),
+                            Some("xapp-..."),
+                        ),
+                        ExternalConnectorKind::Telegram | ExternalConnectorKind::Discord => (
+                            "Bot Token",
+                            "봇 토큰을 입력하세요",
+                            None,
+                            None,
+                        ),
+                        ExternalConnectorKind::ImapSmtp => (
+                            "앱 비밀번호",
+                            "앱 전용 비밀번호",
+                            Some("IMAP 호스트 (기본 imap.gmail.com:993)"),
+                            Some("imap.gmail.com:993"),
+                        ),
+                        _ => (
+                            "Access Token",
+                            "토큰을 입력하세요",
+                            Some("App Secret (선택)"),
+                            Some("비워 두어도 됩니다"),
+                        ),
+                    };
+
+                    content = content.child(self.render_kind_row(palette, cx));
+
+                    if matches!(
+                        self.state.kind,
+                        ExternalConnectorKind::ImapSmtp | ExternalConnectorKind::Whatsapp
+                    ) {
+                        content = content.child(self.render_field(
+                            WizardField::Account,
+                            if self.state.kind == ExternalConnectorKind::ImapSmtp {
+                                "이메일 주소"
                             } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.reset_for_kind(kind, is_remote);
-                                cx.notify();
-                            }))
-                            .child(connector_kind_label(kind)),
-                    );
-                }
+                                "Phone Number ID"
+                            },
+                            if self.state.kind == ExternalConnectorKind::ImapSmtp {
+                                "예: user@naver.com"
+                            } else {
+                                "WhatsApp Phone Number ID"
+                            },
+                            false,
+                            palette,
+                            cx,
+                        ));
+                    }
 
-                let (primary_title, primary_ph, sec_title, sec_ph) = match self.state.kind {
-                    ExternalConnectorKind::Slack => (
-                        "Bot Token (xoxb-)",
-                        "xoxb-...",
-                        Some("App Token (xapp- · Socket Mode용)"),
-                        Some("xapp-..."),
-                    ),
-                    ExternalConnectorKind::Telegram | ExternalConnectorKind::Discord => (
-                        "Bot Token (Long-polling / Gateway WSS)",
-                        "봇 토큰을 입력하세요",
-                        None,
-                        None,
-                    ),
-                    ExternalConnectorKind::ImapSmtp => (
-                        "앱 비밀번호 (TLS 인증)",
-                        "앱 전용 비밀번호",
-                        Some("IMAP 호스트 (기본 imap.gmail.com:993)"),
-                        Some("imap.gmail.com:993"),
-                    ),
-                    _ => (
-                        "OAuth Client ID 또는 Access Token",
-                        "Client ID 또는 Access Token",
-                        Some("Client Secret (선택)"),
-                        Some("비워 두어도 됩니다"),
-                    ),
-                };
-
-                body = body
-                    .child(kind_row)
-                    .child(self.render_field(
-                        WizardField::Label,
-                        "연결 이름",
-                        "예: 회사 Slack",
-                        false,
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_field(
-                        WizardField::Account,
-                        "계정 / 워크스페이스 표시명 (선택)",
-                        "예: owner@example.com",
-                        false,
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_field(
+                    content = content.child(self.render_field(
                         WizardField::PrimarySecret,
                         primary_title,
                         primary_ph,
-                        !self.state.is_oauth_kind(),
-                        palette,
-                        cx,
-                    ));
-
-                if let (Some(t), Some(p)) = (sec_title, sec_ph) {
-                    body = body.child(self.render_field(
-                        WizardField::SecondarySecret,
-                        t,
-                        p,
                         true,
                         palette,
                         cx,
                     ));
-                }
 
-                if self.state.is_oauth_kind() {
-                    let paste = self.state.use_oauth_paste;
-                    body = body.child(
+                    if let (Some(t), Some(p)) = (sec_title, sec_ph) {
+                        content = content.child(self.render_field(
+                            WizardField::SecondarySecret,
+                            t,
+                            p,
+                            self.state.kind != ExternalConnectorKind::ImapSmtp,
+                            palette,
+                            cx,
+                        ));
+                    }
+
+                    let advanced_open = self.state.show_advanced;
+                    content = content.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("wizard-oauth-loopback")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(if !paste { rgb(palette.s3) } else { rgb(palette.s2) })
-                                    .border_1()
-                                    .border_color(if !paste {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.use_oauth_paste = false;
-                                        cx.notify();
-                                    }))
-                                    .child("로컬 브라우저 인증 (Loopback)"),
-                            )
-                            .child(
-                                div()
-                                    .id("wizard-oauth-paste")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(if paste { rgb(palette.s3) } else { rgb(palette.s2) })
-                                    .border_1()
-                                    .border_color(if paste {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.use_oauth_paste = true;
-                                        cx.notify();
-                                    }))
-                                    .child("원격 VM · 코드 붙여넣기"),
-                            ),
+                            .id("wizard-non-oauth-advanced-toggle")
+                            .py(px(2.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.show_advanced = !this.state.show_advanced;
+                                cx.notify();
+                            }))
+                            .child(if advanced_open {
+                                "이름 · 계정 표시명 설정 ▾"
+                            } else {
+                                "이름 · 계정 표시명 설정 ▸"
+                            }),
                     );
-                }
 
-                body = body.child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            div()
-                                .id("wizard-step1-next")
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.step = WizardStep::SafetyPolicy;
-                                    this.state.error_message = None;
-                                    cx.notify();
-                                }))
-                                .child("다음: 안전 정책 확인"),
-                        ),
-                );
-            }
-            WizardStep::SafetyPolicy => {
-                let ack = self.state.policy_acknowledged;
-                let owner_only = self.state.owner_only_chat;
-                body = body
-                    .child(
-                        div()
-                            .relative()
-                            .overflow_hidden()
-                            .p(px(14.0))
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(palette.authority_border())
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(top_highlight_hairline(palette, false))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("외부 채널 보안 및 발송 승인 경계"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.0))
-                                    .text_color(rgb(palette.fg2))
-                                    .child("• 모든 수신 메시지는 비신뢰 데이터(taint=1, authorityCeiling=1)로 격리되며 봇 장기 기억(MEMORY.md)에 직접 기록할 수 없습니다.\n• 외부 메일·메신저·소셜 발송은 소유자 미리보기 확인(payload_sha256 바인딩) 승인 없이는 절대 실행되지 않습니다."),
-                            ),
-                    )
-                    .child(self.render_field(
-                        WizardField::AllowlistSenders,
-                        "허용 발신자 ID (쉼표로 구분 · 비우면 채널 기본 정책)",
-                        "예: U12345, owner@example.com",
-                        false,
-                        palette,
-                        cx,
-                    ))
-                    .child(
+                    if advanced_open {
+                        content = content.child(self.render_field(
+                            WizardField::Label,
+                            "연결 이름",
+                            "예: 회사 Slack",
+                            false,
+                            palette,
+                            cx,
+                        ));
+                        if !matches!(
+                            self.state.kind,
+                            ExternalConnectorKind::ImapSmtp | ExternalConnectorKind::Whatsapp
+                        ) {
+                            content = content.child(self.render_field(
+                                WizardField::Account,
+                                "계정 / 워크스페이스 표시명 (선택)",
+                                "예: 우리 팀 워크스페이스",
+                                false,
+                                palette,
+                                cx,
+                            ));
+                        }
+                    }
+
+                    content = content.child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                            .justify_end()
                             .child(
                                 div()
-                                    .id("wizard-owner-only-toggle")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(if owner_only {
-                                        rgb(palette.s3)
-                                    } else {
-                                        rgb(palette.s2)
-                                    })
-                                    .border_1()
-                                    .border_color(if owner_only {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.owner_only_chat = !this.state.owner_only_chat;
-                                        cx.notify();
-                                    }))
-                                    .child(if owner_only {
-                                        "✓ 소유자 전용 발신자만 허용"
-                                    } else {
-                                        "소유자 전용 제한 (선택)"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("wizard-policy-ack")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(if ack { rgb(palette.s3) } else { rgb(palette.s2) })
-                                    .border_1()
-                                    .border_color(if ack {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.policy_acknowledged =
-                                            !this.state.policy_acknowledged;
-                                        this.state.error_message = None;
-                                        cx.notify();
-                                    }))
-                                    .child(if ack {
-                                        "✓ 보안 경계에 동의함"
-                                    } else {
-                                        "위 보안 정책 확인함 (필수)"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("wizard-step2-prev")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.step = WizardStep::Credentials;
-                                        cx.notify();
-                                    }))
-                                    .child("이전"),
-                            )
-                            .child(
-                                div()
-                                    .id("wizard-step2-next")
+                                    .id("wizard-step1-next")
                                     .px(px(14.0))
                                     .py(px(7.0))
                                     .rounded(px(radius::MD))
@@ -1175,70 +1832,150 @@ impl Render for ConnectWizardModal {
                                     .text_color(action_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.state.policy_acknowledged {
-                                            this.state.error_message = Some(
-                                                "2단계 보안 정책 확인에 동의해 주세요.".to_string(),
-                                            );
-                                            cx.notify();
-                                            return;
-                                        }
-                                        this.state.step = WizardStep::VerifyAndSave;
+                                        this.state.step = WizardStep::SafetyPolicy;
                                         this.state.error_message = None;
                                         cx.notify();
                                     }))
-                                    .child("다음: 검증 · 저장"),
+                                    .child("다음: 안전 정책 확인"),
                             ),
                     );
-            }
-            WizardStep::VerifyAndSave => {
-                if self.state.is_oauth_kind() {
-                    let on_start_oauth = self.callbacks.on_start_oauth.clone();
-                    let on_complete_oauth = self.callbacks.on_complete_oauth.clone();
-                    let on_open_url = self.callbacks.on_open_url.clone();
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("wizard-oauth-start-btn")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .when(can_submit, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                match this.state.build_oauth_start_request() {
-                                                    Ok((id, req)) => {
-                                                        this.state.busy = true;
-                                                        this.state.error_message = None;
-                                                        cx.notify();
-                                                        on_start_oauth(id, req);
-                                                    }
-                                                    Err(msg) => {
-                                                        this.state.error_message = Some(msg);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            },
-                                        ))
-                                    })
-                                    .child("OAuth 인증 링크 생성"),
-                            )
-                            .when_some(self.state.pending_authorize_url.clone(), |d, auth_url| {
-                                d.child(
+                }
+                WizardStep::SafetyPolicy => {
+                    let ack = self.state.policy_acknowledged;
+                    let owner_only = self.state.owner_only_chat;
+                    content = content
+                        .child(
+                            div()
+                                .relative()
+                                .overflow_hidden()
+                                .p(px(14.0))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(palette.authority_border())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(top_highlight_hairline(palette, false))
+                                .child(
                                     div()
-                                        .id("wizard-oauth-open-browser")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("안전한 메시지 읽기 및 발송 승인 안내"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(17.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .child("• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일·메신저 발송과 게시글 작성은 항상 사용자 미리보기 승인 후에만 실행합니다."),
+                                ),
+                        )
+                        .child(self.render_field(
+                            WizardField::AllowlistSenders,
+                            "허용 발신자 ID (쉼표로 구분 · 비우면 기본 정책)",
+                            "예: U12345, owner@example.com",
+                            false,
+                            palette,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("wizard-owner-only-toggle")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(if owner_only {
+                                            rgb(palette.s3)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if owner_only {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line)
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.owner_only_chat =
+                                                !this.state.owner_only_chat;
+                                            cx.notify();
+                                        }))
+                                        .child(if owner_only {
+                                            "✓ 소유자 전용 발신자만 허용"
+                                        } else {
+                                            "소유자 전용 제한 (선택)"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("wizard-policy-ack")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(if ack {
+                                            rgb(palette.s3)
+                                        } else {
+                                            rgb(palette.s2)
+                                        })
+                                        .border_1()
+                                        .border_color(if ack {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line)
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.policy_acknowledged =
+                                                !this.state.policy_acknowledged;
+                                            this.state.error_message = None;
+                                            cx.notify();
+                                        }))
+                                        .child(if ack {
+                                            "✓ 안전 정책 확인함"
+                                        } else {
+                                            "위 안전 정책 확인함 (필수)"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("wizard-step2-prev")
                                         .px(px(12.0))
+                                        .py(px(7.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.step = WizardStep::Credentials;
+                                            cx.notify();
+                                        }))
+                                        .child("이전"),
+                                )
+                                .child(
+                                    div()
+                                        .id("wizard-step2-next")
+                                        .px(px(14.0))
                                         .py(px(7.0))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
@@ -1246,116 +1983,101 @@ impl Render for ConnectWizardModal {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(action_fg)
                                         .cursor_pointer()
-                                        .on_click(move |_, _, _| on_open_url(auth_url.clone()))
-                                        .child("브라우저에서 로그인"),
-                                )
-                            }),
-                    );
-                    if self.state.pending_oauth_state.is_some() {
-                        body = body
-                            .child(self.render_field(
-                                WizardField::OAuthCode,
-                                "리디렉션 URL 또는 인증 코드 붙여넣기",
-                                "http://127.0.0.1/...?code=... 또는 코드",
-                                true,
-                                palette,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("wizard-oauth-complete-btn")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .when(can_submit, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                match this.state.build_oauth_complete_request() {
-                                                    Ok((id, req)) => {
-                                                        this.state.busy = true;
-                                                        this.state.error_message = None;
-                                                        this.state.clear_secrets();
-                                                        cx.notify();
-                                                        on_complete_oauth(id, req);
-                                                    }
-                                                    Err(msg) => {
-                                                        this.state.error_message = Some(msg);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            },
-                                        ))
-                                    })
-                                    .child("OAuth 토큰 교환 및 저장"),
-                            );
-                    }
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state.policy_acknowledged {
+                                                this.state.error_message = Some(
+                                                    "안전 정책 확인 항목을 선택해 주세요."
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.state.step = WizardStep::VerifyAndSave;
+                                            this.state.error_message = None;
+                                            cx.notify();
+                                        }))
+                                        .child("다음: 연결 확인"),
+                                ),
+                        );
                 }
-
-                let on_submit = self.callbacks.on_submit_upsert.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
+                WizardStep::VerifyAndSave => {
+                    let on_submit = self.callbacks.on_submit_upsert.clone();
+                    content = content
                         .child(
                             div()
-                                .id("wizard-step3-prev")
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(radius::MD))
+                                .p(px(12.0))
+                                .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
                                 .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(12.0))
+                                .border_color(rgba(palette.line))
+                                .text_size(px(11.5))
+                                .line_height(px(17.0))
                                 .text_color(rgb(palette.fg2))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.step = WizardStep::SafetyPolicy;
-                                    cx.notify();
-                                }))
-                                .child("이전"),
+                                .child(
+                                    "입력한 인증 정보는 기기 내 암호화 금고에만 저장되며, 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인합니다.",
+                                ),
                         )
                         .child(
                             div()
-                                .id("wizard-save-and-test")
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .when(can_submit, |d| {
-                                    d.cursor_pointer().on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            match this.state.build_upsert_request() {
-                                                Ok(req) => {
-                                                    this.state.busy = true;
-                                                    this.state.error_message = None;
-                                                    this.state.clear_secrets();
-                                                    cx.notify();
-                                                    on_submit(req);
-                                                }
-                                                Err(msg) => {
-                                                    this.state.error_message = Some(msg);
-                                                    cx.notify();
-                                                }
-                                            }
-                                        },
-                                    ))
-                                })
-                                .child("금고 저장 및 연결 확인"),
-                        ),
-                );
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("wizard-step3-prev")
+                                        .px(px(12.0))
+                                        .py(px(7.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.step = WizardStep::SafetyPolicy;
+                                            cx.notify();
+                                        }))
+                                        .child("이전"),
+                                )
+                                .child(
+                                    div()
+                                        .id("wizard-save-and-test")
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
+                                        .when(can_submit, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    match this.state.build_upsert_request() {
+                                                        Ok(req) => {
+                                                            this.state.busy = true;
+                                                            this.state.error_message = None;
+                                                            this.state.clear_secrets();
+                                                            cx.notify();
+                                                            on_submit(req);
+                                                        }
+                                                        Err(msg) => {
+                                                            this.state.error_message = Some(msg);
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child("금고 저장 및 연결 확인"),
+                                ),
+                        );
+                }
             }
         }
 
         if let Some(err) = self.state.error_message.as_deref() {
-            body = body.child(
+            content = content.child(
                 div()
                     .px(px(11.0))
                     .py(px(8.0))
@@ -1370,7 +2092,7 @@ impl Render for ConnectWizardModal {
         }
 
         if let Some(info) = self.state.verify_message.as_deref() {
-            body = body.child(
+            content = content.child(
                 div()
                     .px(px(11.0))
                     .py(px(8.0))
@@ -1383,6 +2105,8 @@ impl Render for ConnectWizardModal {
                     .child(info.to_string()),
             );
         }
+
+        body = body.child(content);
 
         div()
             .id("connect-wizard-modal")
@@ -1430,14 +2154,19 @@ mod tests {
 
     #[test]
     fn secret_mask_never_exposes_raw_secret_and_clear_wipes_buffers() {
-        assert_eq!(mask_secret_display("xoxb-secret-token", true), "•••••••••••••••••");
+        assert_eq!(
+            mask_secret_display("xoxb-secret-token", true),
+            "•••••••••••••••••"
+        );
         assert_eq!(mask_secret_display("plain-label", false), "plain-label");
 
         let mut state = ConnectWizardState {
             kind: ExternalConnectorKind::Slack,
             ..Default::default()
         };
-        state.label_composer.replace_text_in_range(None, "Team Slack");
+        state
+            .label_composer
+            .replace_text_in_range(None, "Team Slack");
         state
             .primary_secret_composer
             .replace_text_in_range(None, "xoxb-111");
@@ -1473,6 +2202,87 @@ mod tests {
             .replace_text_in_range(None, "client-id-test");
         let (id, oauth_req) = state.build_oauth_start_request().expect("valid oauth start");
         assert_eq!(id, "gmail-primary");
+        assert_eq!(oauth_req.client_id.as_deref(), Some("client-id-test"));
         assert_eq!(oauth_req.mode, "paste_code");
+    }
+
+    #[test]
+    fn parse_google_credentials_json_supports_installed_web_and_rejects_invalid() {
+        let installed = r#"{
+            "installed": {
+                "client_id": "123456-abc.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-secret-val",
+                "project_id": "my-proj"
+            }
+        }"#;
+        let parsed_inst = parse_google_credentials_json(installed).expect("installed json");
+        assert_eq!(
+            parsed_inst.client_id,
+            "123456-abc.apps.googleusercontent.com"
+        );
+        assert_eq!(
+            parsed_inst.client_secret.as_deref(),
+            Some("GOCSPX-secret-val")
+        );
+
+        let web = r#"{
+            "web": {
+                "client_id": "999888-web.apps.googleusercontent.com"
+            }
+        }"#;
+        let parsed_web = parse_google_credentials_json(web).expect("web json");
+        assert_eq!(
+            parsed_web.client_id,
+            "999888-web.apps.googleusercontent.com"
+        );
+        assert!(parsed_web.client_secret.is_none());
+
+        assert!(parse_google_credentials_json("{not json").is_err());
+        assert!(parse_google_credentials_json(r#"{"installed":{}}"#).is_err());
+        assert!(parse_google_credentials_json(r#"{"web":{"client_id":"ab"}}"#).is_err());
+    }
+
+    #[test]
+    fn simplified_oauth_flow_supports_preconfigured_one_click_and_json_import() {
+        let mut state = ConnectWizardState {
+            oauth_configured_providers: vec!["gmail".to_string()],
+            ..Default::default()
+        };
+        state.reset_for_kind(ExternalConnectorKind::Gmail, false);
+        assert!(state.is_oauth_preconfigured());
+        assert!(!state.show_advanced);
+
+        let (id, req) = state
+            .build_oauth_start_request()
+            .expect("preconfigured gmail starts without manual client_id");
+        assert_eq!(id, "gmail-primary");
+        assert!(req.client_id.is_none());
+        assert!(req.client_secret.is_none());
+        assert_eq!(req.mode, "loopback");
+        assert_eq!(req.label.as_deref(), Some("Gmail 연결"));
+
+        state.oauth_configured_providers.clear();
+        state.reset_for_kind(ExternalConnectorKind::Gmail, false);
+        assert!(!state.is_oauth_preconfigured());
+        assert!(state.build_oauth_start_request().is_err());
+
+        let json_payload = r#"{"installed":{"client_id":"cid-from-file","client_secret":"sec-from-file"}}"#;
+        state
+            .apply_credentials_json(Some("google-cred.json".to_string()), json_payload)
+            .expect("apply credentials.json");
+        assert_eq!(
+            state.loaded_credentials_filename.as_deref(),
+            Some("google-cred.json")
+        );
+
+        let (_, imported_req) = state
+            .build_oauth_start_request()
+            .expect("imported credentials start oauth");
+        assert_eq!(imported_req.client_id.as_deref(), Some("cid-from-file"));
+        assert_eq!(
+            imported_req.client_secret.as_deref(),
+            Some("sec-from-file")
+        );
+        assert_eq!(imported_req.mode, "loopback");
     }
 }
