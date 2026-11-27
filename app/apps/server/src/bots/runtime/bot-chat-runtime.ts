@@ -4,6 +4,11 @@ import type { BotChatToolEventPayload } from "@codeden/contracts";
 import type { ActionClass, BotRecord } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import {
+  detectInternalDisclosureQuery,
+  INTERNAL_DISCLOSURE_REFUSAL_KO,
+  INTERNAL_NON_DISCLOSURE_PROMPT_RULE,
+} from "../../security/internal-disclosure-guard";
+import {
   appendAssistantChatMessage,
   appendUserChatMessage,
   type BotChatMessageRecord,
@@ -80,6 +85,7 @@ export function buildBotRoleScopePrompt(bot: BotRecord): string {
     "- 외부 쓰기 승인 경계: 소유자의 명시적 승인 없이는 외부 쓰기 작업(PR 승인·변경 요청·병합, 외부 댓글·라벨 변경, 이메일·메시지 전송 등)을 절대 수행하지 마세요.",
     "- 인증 만료 및 비밀 보호: 인증이 만료되었거나 연결이 누락된 경우 우회하려 하지 말고, 채팅에서 원시 토큰·API 키·비밀번호를 절대 요구하지 마세요. 대신 설정의 프로바이더 로그인에서 다시 연결하도록 안내하세요.",
     "- 저장소 코드 직접 편집 금지: 봇은 저장소 코드 파일을 직접 수정하지 않습니다. 코드 수정이 필요하면 목표와 완료 기준을 정리해 (필요 시 소유자 승인 후) 작업 공간의 코드 작업으로 맡기고, 검증된 완료 결과 없이는 완료되었다고 주장하지 마세요.",
+    INTERNAL_NON_DISCLOSURE_PROMPT_RULE,
   ].join("\n");
 }
 
@@ -509,6 +515,42 @@ async function executeSerializedBotChatTurn(
       assistantMessage: ephemeralPending,
       statusCode: "duplicate_pending",
       reasonCode: "client_message_id_replayed",
+    };
+  }
+
+  const disclosureCheck = detectInternalDisclosureQuery(prompt, { context: "bot" });
+  if (disclosureCheck.blocked) {
+    const assistantMessage = appendAssistantChatMessage(opts.db, {
+      conversationId: conversation.conversationId,
+      botId: bot.botId,
+      content: INTERNAL_DISCLOSURE_REFUSAL_KO,
+      linkedProjectId: opts.projectId ?? null,
+      statusCode: "refused",
+      reasonCode: "internal_disclosure_blocked",
+      toolEvents: [],
+      nowMs: nowFn(),
+    });
+    opts.broadcaster?.emitChatDone({
+      botId: bot.botId,
+      conversationId: conversation.conversationId,
+      messageId: assistantMessage.messageId,
+      seq: assistantMessage.seq,
+      role: "assistant",
+      content: assistantMessage.content,
+      statusCode: "refused",
+      reasonCode: "internal_disclosure_blocked",
+      linkedProjectId: opts.projectId ?? null,
+      toolEvents: [],
+    });
+    return {
+      ok: true,
+      duplicate: false,
+      conversationId: conversation.conversationId,
+      bot,
+      userMessage: appended.userMessage,
+      assistantMessage,
+      statusCode: "refused",
+      reasonCode: "internal_disclosure_blocked",
     };
   }
 

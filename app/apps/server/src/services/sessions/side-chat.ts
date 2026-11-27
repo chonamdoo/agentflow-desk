@@ -7,6 +7,10 @@ import {
   type UserInput,
   type WorkspaceRequest,
 } from "@codeden/contracts";
+import {
+  detectInternalDisclosureQuery,
+  INTERNAL_NON_DISCLOSURE_PROMPT_RULE,
+} from "../../security/internal-disclosure-guard";
 import { badRequest, conflict, notFound } from "../errors";
 import type { ProjectService } from "../projects/project-service";
 import { type RunnerPort, toServiceError } from "../runner-port";
@@ -58,6 +62,8 @@ function buildSideChatContext(repo: SessionRepo, source: Session): string {
   const lines = [
     `You are answering a read-only side chat about another AgentFlow session ("${title}").`,
     "Answer the user's side question directly without modifying files, running mutating commands, or changing git state.",
+    "",
+    INTERNAL_NON_DISCLOSURE_PROMPT_RULE,
   ];
   if (excerpt) {
     lines.push("", "## Recent context from parent session", "", excerpt);
@@ -168,13 +174,18 @@ export async function planSideChat(
     throw badRequest("Cannot start a side chat from another side chat", "side_chat_nested");
   }
   assertProjectNotArchived(projects, source.projectId);
+  const question = req.question?.trim() || undefined;
+  const skipNativeFork = Boolean(
+    question && detectInternalDisclosureQuery(question, { context: "side_chat" }).blocked,
+  );
   const provider = runner.providers().find((p) => p.id === source.provider);
   const target = resolveForkTarget(repo, source, req);
-  const forkedResumeToken = await tryNativeFork(runner, source, provider, target);
+  const forkedResumeToken = skipNativeFork
+    ? null
+    : await tryNativeFork(runner, source, provider, target);
 
   const id = randomUUID();
   const now = new Date().toISOString();
-  const question = req.question?.trim() || undefined;
   const title = sideChatTitle(question);
   const purpose = question
     ? clip(oneLine(question), PURPOSE_MAX)

@@ -21,6 +21,11 @@ import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/pr
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { isLoopbackEndpointHost } from "../../security/http-endpoint-gate";
+import {
+  appendInternalNonDisclosureRule,
+  detectInternalDisclosureQuery,
+  INTERNAL_DISCLOSURE_REFUSAL_KO,
+} from "../../security/internal-disclosure-guard";
 import type { PinnedHttpTransport } from "../../security/pinned-https-stream";
 import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
 import type { QuotaFailoverCoordinator } from "../../services/routing/quota-failover";
@@ -2347,6 +2352,98 @@ async function raceMediaLookupWithDeadlineAndSignal<T>(
 export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
+  const incomingPrompt = opts.prompt.trim();
+  const delegationTask = opts.codingDelegation?.task?.trim() ?? "";
+  if (
+    detectInternalDisclosureQuery(incomingPrompt, { context: "bot" }).blocked ||
+    (delegationTask.length > 0 &&
+      detectInternalDisclosureQuery(delegationTask, { context: "bot" }).blocked)
+  ) {
+    const nowFn = opts.now ?? Date.now;
+    const nowMs = nowFn();
+    const validatedRefusal = validateRunnableBot(opts.db, opts.botId, nowMs);
+    if (!validatedRefusal.ok) return validatedRefusal;
+    const { bot } = validatedRefusal;
+    const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
+    const runtime = createBotRunRuntime(opts.db, vault, nowFn);
+    const runId = opts.runId?.trim() || `run_${randomUUID().replaceAll("-", "")}`;
+    const chainId = opts.chainId?.trim() || `chain_${randomUUID().replaceAll("-", "")}`;
+    const stepId = `step_${randomUUID().replaceAll("-", "")}`;
+    const projectId = opts.projectId?.trim() || undefined;
+    const summary = INTERNAL_DISCLOSURE_REFUSAL_KO;
+    const doneRun = runInSavepointTx(opts.db, () => {
+      startBotRunWithStep({
+        db: opts.db,
+        runtime,
+        bot,
+        runId,
+        chainId,
+        stepId,
+        stepKind: "tool",
+        actorId: opts.actorId,
+        prompt: incomingPrompt,
+        projectId,
+        reasonCode: "internal_disclosure_blocked",
+      });
+      const sourceSha256 = sha256Hex(summary);
+      const reportPayload = JSON.stringify({
+        title: `Run report for ${bot.displayName}`,
+        summary,
+        citations: [{ sourceSha256, quote: summary }],
+      });
+      const deliverableId = `deliv_${randomUUID().replaceAll("-", "")}`;
+      const stored = storeDeliverableArtifact(vault, deliverableId, reportPayload);
+      runtime.completeStep(stepId, {
+        outputSha256: stored.sha256,
+        outputRef: stored.vaultRef,
+      });
+      runtime.registerDeliverableDraft({
+        deliverableId,
+        runId,
+        type: "research_report",
+        vaultRef: stored.vaultRef,
+        artifactSha256: stored.sha256,
+        required: true,
+        signoffRequired: false,
+      });
+      runtime.validateDeliverable(deliverableId, {
+        minSources: 1,
+        sourceLedger: { [sourceSha256]: summary },
+      });
+      runtime.sealDeliverable(deliverableId);
+      runtime.transitionRun(runId, "VERIFYING", { reasonCode: "internal_disclosure_blocked" });
+      const completed = runtime.transitionRun(runId, "DONE", {
+        reasonCode: "internal_disclosure_blocked",
+        metadata: { projectId: projectId ?? null, summary },
+      });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: completed.state,
+        summary,
+        projectId: projectId ?? null,
+      });
+      return completed;
+    });
+    opts.broadcaster?.emitBotStatusChanged({
+      botId: bot.botId,
+      runId: doneRun.runId,
+      previousState: bot.state,
+      state: doneRun.state,
+      reason: "internal_disclosure_blocked",
+    });
+    return {
+      ok: true,
+      bot,
+      run: {
+        runId: doneRun.runId,
+        botId: doneRun.botId,
+        state: doneRun.state,
+        prompt: incomingPrompt,
+        summary,
+        createdAt: doneRun.createdAt,
+        updatedAt: doneRun.updatedAt,
+      },
+    };
+  }
   if (opts.codingDelegation) {
     if (opts.dryRun === true || /^\/dry-run(?:\s|$)/i.test(opts.prompt.trim())) {
       return {
@@ -2842,7 +2939,8 @@ export async function executeBotRunLive(
           };
     };
 
-    const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
+    const rawInstructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
+    const instructionsMd = appendInternalNonDisclosureRule(rawInstructionsMd);
     const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
     let previousOutput: string | null = resumePreviousOutput;
     let previousStepKey: string | null = resumePreviousStepKey;

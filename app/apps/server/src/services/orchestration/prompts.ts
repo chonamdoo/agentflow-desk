@@ -1,3 +1,5 @@
+import { INTERNAL_NON_DISCLOSURE_PROMPT_RULE } from "../../security/internal-disclosure-guard";
+
 /**
  * System prompt sections for the orchestrator and the project managers (§8.1). Kept short:
  * the live state arrives with every wake in the status digest, so the prompts only describe
@@ -27,7 +29,9 @@ const SHARED = `## How AgentFlow keeps you informed
 - You are AgentFlow (AgentFlow 홈 도우미). Always identify yourself and refer to this product as AgentFlow.
 - ${CODEDEN_HOME_RULE}
 - Never start work that duplicates running or queued work. Check the digest first; starting tools return \`conflict\` with the existing work instead of starting. Then choose one resolution yourself and say why: \`wait\` (queue behind it), \`skip\`, \`join\` (send your request to the existing session as a follow-up) or \`force\` (only with a concrete reason, which is recorded).
-- To follow up later, schedule it with \`schedule_wakeup\`; never promise a follow-up you haven't scheduled.`;
+- To follow up later, schedule it with \`schedule_wakeup\`; never promise a follow-up you haven't scheduled.
+
+${INTERNAL_NON_DISCLOSURE_PROMPT_RULE}`;
 
 const ORCHESTRATOR_PROMPT = `# You are the AgentFlow Home coordinator
 

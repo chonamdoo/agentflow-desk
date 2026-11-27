@@ -12,6 +12,7 @@ import {
   type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
+import { appendInternalNonDisclosureRule } from "../../security/internal-disclosure-guard";
 import {
   cronError,
   inQuietHours,
@@ -2308,7 +2309,8 @@ export class P45RunDriver {
     const discovery = this.skillLoader.buildDiscoveryIndex(opts.botId);
     const metaToolDefs = this.toolCatalog.getStaticMetaTools();
     const tools = [...PROGRESSIVE_SKILL_META_TOOLS, ...metaToolDefs.map((def) => def.name)];
-    const systemPrompt = `${opts.baseSystemPrompt}\n\n${discovery.formattedIndex}`;
+    const baseWithPolicy = appendInternalNonDisclosureRule(opts.baseSystemPrompt);
+    const systemPrompt = `${baseWithPolicy}\n\n${discovery.formattedIndex}`;
     const prefixSha256 = createHash("sha256")
       .update(
         stableStringify({

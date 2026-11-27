@@ -187,8 +187,9 @@ export interface IngestMessageInput {
 }
 
 export interface IngestMessageResult {
-  readonly outcome: "routing" | "queued";
+  readonly outcome: "routing" | "queued" | "refused";
   readonly message: RoomMessageRecord;
+  readonly refusalMessage?: RoomMessageRecord;
   readonly chain: RoomChainRecord | null;
   readonly targetBotId: string | null;
   readonly pipelineTargets: readonly string[];

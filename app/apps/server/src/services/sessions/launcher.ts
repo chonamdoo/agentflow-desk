@@ -18,6 +18,7 @@ import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "../../af/t
 import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
+import { appendInternalNonDisclosureRule } from "../../security/internal-disclosure-guard";
 import type { ArtifactService } from "../artifacts";
 import { errorMessage, ServiceError } from "../errors";
 import { buildEverydaySystemPrompt, ensureEverydayWorkspace } from "../everyday/everyday-studio";
@@ -564,14 +565,15 @@ export class SessionLauncher {
       ? (this.deps.repo.find(session.id)?.startMeta?.sideChatContext ?? null)
       : null;
     const withSideContext = sideChatContext ? `${base}\n\n${sideChatContext}` : base;
+    const withGuard = appendInternalNonDisclosureRule(withSideContext);
     const settings = this.deps.tokenSaver?.();
-    if (!settings) return withSideContext;
+    if (!settings) return withGuard;
     const provider = runnerForSession(this.deps, session.id)
       .providers()
       .find((p) => p.id === session.provider);
-    if (!provider?.capabilities.systemPrompt) return withSideContext;
+    if (!provider?.capabilities.systemPrompt) return withGuard;
     const note = tokenSaverNote(tokenSaverLevel(settings, session.role, session.projectId));
-    return note ? `${withSideContext}\n\n${note}` : withSideContext;
+    return note ? `${withGuard}\n\n${note}` : withGuard;
   }
 
   /** A fork's workspace plan while its worktree doesn't exist yet (`ForkStart`). */

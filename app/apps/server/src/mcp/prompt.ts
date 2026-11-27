@@ -1,4 +1,5 @@
 import type { Project, Session } from "@codeden/contracts";
+import { INTERNAL_NON_DISCLOSURE_PROMPT_RULE } from "../security/internal-disclosure-guard";
 import { CODEDEN_HOME_RULE, rolePrompt } from "../services/orchestration/prompts";
 
 /** Name of AgentFlow's MCP server inside agent sessions (tools appear as `agentflow` tools). */
@@ -111,6 +112,8 @@ export function agentPrompt(session: PromptSession, project: PromptProject): str
     ...lines,
     "",
     TOOLS,
+    "",
+    INTERNAL_NON_DISCLOSURE_PROMPT_RULE,
   ].join("\n");
 }
 

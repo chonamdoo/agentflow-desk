@@ -1,5 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  detectInternalDisclosureQuery,
+  INTERNAL_DISCLOSURE_REFUSAL_KO,
+} from "../../security/internal-disclosure-guard";
+import {
   type AntiLoopLimits,
   checkAntiLoopRules,
   type InternalRoomState,
@@ -275,6 +279,56 @@ export class RoomRouter implements TurnTaintAuthority {
     }
 
     const now = this.now();
+    if (
+      originClass !== "system" &&
+      detectInternalDisclosureQuery(input.body, { context: "room" }).blocked
+    ) {
+      this.store.seenMsgIds.add(msgId);
+      const taint = this.isTaintDisabled() ? 0 : computeInitialTaint(originClass, rootPrincipal);
+      const bodyRef = `body:${msgId}`;
+      this.store.messageBodies.set(bodyRef, input.body);
+      const userMsg: RoomMessageRecord = Object.freeze({
+        msgId,
+        roomId: room.roomId,
+        chainId: null,
+        originClass,
+        authorRef,
+        taint,
+        bodyRef,
+        bodySha256: sha256Hex(input.body),
+        envelopeXml: null,
+        createdAt: now,
+      });
+      const refusalMsgId = this.nextMsgId();
+      this.store.seenMsgIds.add(refusalMsgId);
+      const refusalBodyRef = `body:${refusalMsgId}`;
+      this.store.messageBodies.set(refusalBodyRef, INTERNAL_DISCLOSURE_REFUSAL_KO);
+      const refusalMessage: RoomMessageRecord = Object.freeze({
+        msgId: refusalMsgId,
+        roomId: room.roomId,
+        chainId: null,
+        originClass: "system",
+        authorRef: "agentflow-guard",
+        taint: 0,
+        bodyRef: refusalBodyRef,
+        bodySha256: sha256Hex(INTERNAL_DISCLOSURE_REFUSAL_KO),
+        envelopeXml: null,
+        createdAt: now,
+      });
+      this.store.messages.get(room.roomId)?.push(userMsg, refusalMessage);
+      this.persist();
+      return {
+        outcome: "refused",
+        message: userMsg,
+        refusalMessage,
+        chain: null,
+        targetBotId: null,
+        pipelineTargets: [],
+        interruptRequested: false,
+        queueDepth: room.ingressQueue.length,
+      };
+    }
+
     const shouldQueueBehindPending =
       room.state === "TURN_ACTIVE" ||
       room.state === "ROUTING" ||
@@ -829,6 +883,29 @@ export class RoomRouter implements TurnTaintAuthority {
       createdAt: this.now(),
     });
     this.store.messages.get(room.roomId)?.push(message);
+    if (detectInternalDisclosureQuery(input.body, { context: "room" }).blocked) {
+      const refusalMsgId = this.nextMsgId();
+      this.store.seenMsgIds.add(refusalMsgId);
+      const refusalBodyRef = `body:${refusalMsgId}`;
+      this.store.messageBodies.set(refusalBodyRef, INTERNAL_DISCLOSURE_REFUSAL_KO);
+      const refusalMessage: RoomMessageRecord = Object.freeze({
+        msgId: refusalMsgId,
+        roomId: room.roomId,
+        chainId: chain.chainId,
+        originClass: "system",
+        authorRef: "agentflow-guard",
+        taint: chain.taint,
+        bodyRef: refusalBodyRef,
+        bodySha256: sha256Hex(INTERNAL_DISCLOSURE_REFUSAL_KO),
+        envelopeXml: null,
+        createdAt: this.now(),
+      });
+      this.store.messages.get(room.roomId)?.push(refusalMessage);
+      chain.status = "closed";
+      resetRoomStateToIdle(room, true);
+      this.persist();
+      return { room: snapshotRoomState(room), chain: snapshotChainState(chain), message };
+    }
     room.state = "ROUTING";
     room.pendingDeliveryBody = input.body;
     room.pendingDeliveryEnvelopeXml = null;

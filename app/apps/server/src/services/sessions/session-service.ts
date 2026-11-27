@@ -8,7 +8,9 @@ import {
   type ForkSessionResponse,
   type HandoffSessionRequest,
   type HandoffSessionResponse,
+  isEverydaySession,
   isEverydaySessionMode,
+  isSideChatSession,
   type JsonValue,
   type ProviderInfo,
   type QueuedMessage,
@@ -32,6 +34,11 @@ import {
 import type { AfLegacyRouteGuard } from "../../af/legacy-guard";
 import type { SandboxService } from "../../execution/sandboxes";
 import type { McpTokenStore } from "../../mcp/tokens";
+import {
+  detectInternalDisclosureQuery,
+  INTERNAL_DISCLOSURE_REFUSAL_KO,
+  type InternalDisclosureContext,
+} from "../../security/internal-disclosure-guard";
 import type { SettingsStore } from "../../settings-store";
 import type { ArtifactService } from "../artifacts";
 import { badRequest, conflict, ServiceError } from "../errors";
@@ -118,6 +125,24 @@ const NOT_STARTED = new Set(["created", "queued", "starting"]);
 const FLUSHABLE = new Set(["idle", "interrupted", "failed"]);
 /** Final outcomes a stop never rewrites: the session's status keeps saying what happened. */
 const FINISHED = new Set(["completed", "failed", "stopped"]);
+
+function disclosureContextForSession(session: Session): InternalDisclosureContext {
+  if (isSideChatSession(session)) return "side_chat";
+  if (session.role === "orchestrator") return "orchestrator";
+  if (session.role === "pm") return "pm";
+  if (isEverydaySession(session) || session.projectId === null) return "bot";
+  return "agent";
+}
+
+function disclosureContextForStart(
+  req: StartSessionRequest,
+  isEveryday: boolean,
+): InternalDisclosureContext {
+  if (req.role === "orchestrator") return "orchestrator";
+  if (req.role === "pm") return "pm";
+  if (isEveryday || req.projectId === null) return "bot";
+  return "agent";
+}
 
 /**
  * Agent sessions: start (with the §8.4 conflict check), messages, steering, interrupts,
@@ -306,7 +331,13 @@ export class SessionService {
       }
     }
 
-    const queued = queuedBehind.length > 0;
+    const blockedInitialInput = Boolean(
+      req.input &&
+        detectInternalDisclosureQuery(req.input.text, {
+          context: disclosureContextForStart(req, isEveryday),
+        }).blocked,
+    );
+    const queued = !blockedInitialInput && queuedBehind.length > 0;
     const session = this.buildSession(req, project, {
       purpose,
       workKey,
@@ -324,7 +355,7 @@ export class SessionService {
     let runnerInput: UserInput | undefined;
     try {
       runnerInput =
-        !queued && prepared
+        !queued && !blockedInitialInput && prepared
           ? artifacts.resolveAttachments(prepared.input, prepared.events)
           : undefined;
       const meta: StoredStartMeta = {
@@ -333,6 +364,7 @@ export class SessionService {
         forced,
         queuedBehind,
         pending: queued ? { input: prepared?.input, workspace } : null,
+        ...(blockedInitialInput ? { workspaceStart: workspace } : {}),
         ...(lockedReadOnly ? { lockedReadOnly: true } : {}),
         ...(req.role !== "agent" && {
           roleProvider: this.deps.settings.get().providers[req.role].provider,
@@ -342,6 +374,14 @@ export class SessionService {
     } catch (error) {
       if (prepared) artifacts.discardUncommitted(prepared.events);
       throw error;
+    }
+    if (blockedInitialInput && req.input) {
+      repo.recordLocalRefusalTurn(
+        session.id,
+        prepared?.input ?? req.input,
+        INTERNAL_DISCLOSURE_REFUSAL_KO,
+      );
+      return { status: "started", sessionId: session.id };
     }
     if (queued) {
       return { status: "queued", sessionId: session.id, behind: queuedBehind };
@@ -406,6 +446,19 @@ export class SessionService {
   async sideChat(id: string, req: StartSideChatRequest): Promise<StartSideChatResponse> {
     const { repo, projects } = this.deps;
     const plan = await planSideChat({ repo, projects, runner: this.runnerOf(id) }, id, req);
+    const trimmedQuestion = req.question?.trim() ?? "";
+    const blockedQuestion =
+      trimmedQuestion.length > 0 &&
+      detectInternalDisclosureQuery(trimmedQuestion, { context: "side_chat" }).blocked;
+    if (blockedQuestion) {
+      repo.create(plan.session, { ...plan.meta, workspaceStart: plan.workspace });
+      repo.recordLocalRefusalTurn(
+        plan.session.id,
+        { text: trimmedQuestion, attachments: [] },
+        INTERNAL_DISCLOSURE_REFUSAL_KO,
+      );
+      return { sessionId: plan.session.id };
+    }
     repo.create(plan.session, plan.meta);
     this.launchInBackground(plan.session.id, plan.input, plan.workspace);
     return { sessionId: plan.session.id };
@@ -464,6 +517,21 @@ export class SessionService {
     }
     this.deps.legacyGuard?.assertAfSessionLive(session, "messages");
     assertProjectActive(this.deps.projects, session);
+    if (
+      (from === "user" || req.input.relayedForUser === true) &&
+      detectInternalDisclosureQuery(req.input.text, {
+        context: disclosureContextForSession(session),
+      }).blocked
+    ) {
+      const busy = BUSY.has(session.status) || this.delivering.has(id) || this.retiring.has(id);
+      this.deps.repo.recordLocalRefusalTurn(
+        id,
+        this.externalize(session, req.input),
+        INTERNAL_DISCLOSURE_REFUSAL_KO,
+        { busy },
+      );
+      return { status: "sent" };
+    }
     if (NOT_STARTED.has(session.status)) return this.enqueue(id, req.input, from);
     // A turn on its way to the runner counts as running, though there is nothing to steer yet.
     // So does a session being retired: the message moves on with its queue (`stopKeepingQueue`).
@@ -516,6 +584,19 @@ export class SessionService {
     this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     assertProjectActive(this.deps.projects, session);
     if (!BUSY.has(session.status)) throw conflict("No turn is running", "no_turn");
+    if (
+      detectInternalDisclosureQuery(raw.text, {
+        context: disclosureContextForSession(session),
+      }).blocked
+    ) {
+      this.deps.repo.recordLocalRefusalTurn(
+        id,
+        this.externalize(session, raw),
+        INTERNAL_DISCLOSURE_REFUSAL_KO,
+        { busy: true },
+      );
+      return;
+    }
     if (!this.provider(session.provider, id)?.capabilities.steer) {
       throw conflict("This provider cannot steer a running turn", "unsupported");
     }

@@ -27,6 +27,7 @@ import {
 import { SkillCatalogStore } from "../../src/bots/scenarios/skill-catalog-store";
 import { openDatabase } from "../../src/db/client";
 import { createBotsRoutes } from "../../src/routes/bots";
+import { INTERNAL_NON_DISCLOSURE_PROMPT_RULE } from "../../src/security/internal-disclosure-guard";
 import type { RunnerPort } from "../../src/services/runner-port";
 
 const LOOPBACK_ENV = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
@@ -764,9 +765,13 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
       expect(koRunner.capturedCommands).toHaveLength(1);
       const enSystemPrompt = String(enRunner.capturedCommands[0]?.system ?? "");
       const koSystemPrompt = String(koRunner.capturedCommands[0]?.system ?? "");
-      expect(enSystemPrompt).toBe(prPack.instructionsMd);
+      expect(enSystemPrompt).toBe(
+        `${prPack.instructionsMd}\n\n${INTERNAL_NON_DISCLOSURE_PROMPT_RULE}`,
+      );
       expect(enSystemPrompt).not.toContain(KO_UI_LOCALE_INSTRUCTIONS_BLOCK);
-      expect(koSystemPrompt).toBe(`${prPack.instructionsMd}\n\n${KO_UI_LOCALE_INSTRUCTIONS_BLOCK}`);
+      expect(koSystemPrompt).toBe(
+        `${prPack.instructionsMd}\n\n${KO_UI_LOCALE_INSTRUCTIONS_BLOCK}\n\n${INTERNAL_NON_DISCLOSURE_PROMPT_RULE}`,
+      );
 
       const koBotAfter = new BotStore(openedKo.client, { skipSchemaInit: true }).getBot(
         koCommit.botId,

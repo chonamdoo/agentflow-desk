@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRecord } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
+import {
+  detectInternalDisclosureQuery,
+  INTERNAL_DISCLOSURE_REFUSAL_KO,
+} from "../../security/internal-disclosure-guard";
 import { loadBotCapabilities } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
@@ -678,6 +682,7 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
   const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
   const preview = buildPromptPreview(prompt);
 
+  const disclosureRefused = detectInternalDisclosureQuery(prompt, { context: "bot" }).blocked;
   const stepId = `step_${randomUUID().replaceAll("-", "")}`;
   const outcome = runInSavepointTx(db, () => {
     startBotRunWithStep({
@@ -691,11 +696,13 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
       actorId,
       prompt,
       projectId,
-      reasonCode: "direct_run_started",
+      reasonCode: disclosureRefused ? "internal_disclosure_blocked" : "direct_run_started",
     });
 
-    const summary = `Completed (${bot.displayName}): ${preview}${projectId ? ` [project: ${projectId}]` : ""}`;
-    const sourceText = prompt;
+    const summary = disclosureRefused
+      ? INTERNAL_DISCLOSURE_REFUSAL_KO
+      : `Completed (${bot.displayName}): ${preview}${projectId ? ` [project: ${projectId}]` : ""}`;
+    const sourceText = disclosureRefused ? summary : prompt;
     const sourceSha256 = sha256Hex(sourceText);
     const quote = sourceText.slice(0, Math.min(sourceText.length, 160));
     const reportPayload = JSON.stringify({

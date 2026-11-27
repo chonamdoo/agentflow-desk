@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   type AfScope,
   agentEventToNewEvent,
@@ -660,5 +661,68 @@ export class SessionRepo {
       .limit(1)
       .get();
     return row?.data.kind === "followups" ? row.data : null;
+  }
+
+  recordLocalRefusalTurn(
+    sessionId: string,
+    input: UserInput,
+    refusalText: string,
+    opts?: { readonly busy?: boolean },
+  ): void {
+    const session = this.get(sessionId);
+    const threadId = session.rootThreadId ?? `thread_${randomUUID()}`;
+    const turnId = `turn_refusal_${randomUUID()}`;
+    const events: NewEvent[] = [];
+    if (!session.rootThreadId) {
+      events.push(
+        agentEventToNewEvent(sessionId, {
+          type: "thread.started",
+          thread: { id: threadId },
+        }),
+      );
+    }
+    if (!opts?.busy) {
+      events.push(
+        agentEventToNewEvent(sessionId, {
+          type: "turn.started",
+          threadId,
+          turnId,
+        }),
+      );
+    }
+    events.push(
+      agentEventToNewEvent(sessionId, {
+        type: "item.completed",
+        threadId,
+        turnId,
+        item: {
+          id: `item_user_${randomUUID()}`,
+          kind: "user_message",
+          status: "completed",
+          input,
+        },
+      }),
+      agentEventToNewEvent(sessionId, {
+        type: "item.completed",
+        threadId,
+        turnId,
+        item: {
+          id: `item_refusal_${randomUUID()}`,
+          kind: "assistant_message",
+          status: "completed",
+          text: refusalText,
+        },
+      }),
+    );
+    if (!opts?.busy) {
+      events.push(
+        agentEventToNewEvent(sessionId, {
+          type: "turn.completed",
+          threadId,
+          turnId,
+        }),
+      );
+    }
+    this.store.append(events);
   }
 }

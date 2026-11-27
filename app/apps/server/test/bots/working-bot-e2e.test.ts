@@ -42,6 +42,7 @@ import { SubscriptionManager } from "../../src/bots/subscriptions";
 import { OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
 import { WatchEvaluator } from "../../src/bots/watches/watch-evaluator";
 import { openDatabase } from "../../src/db/client";
+import { INTERNAL_NON_DISCLOSURE_PROMPT_RULE } from "../../src/security/internal-disclosure-guard";
 import { acquireDeskServerLock, startServer } from "../../src/server";
 import type { RunnerPort } from "../../src/services/runner-port";
 import { removeTree } from "../support/remove-tree";
@@ -203,7 +204,9 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       expect(events).toContain("deliverable.sealed");
 
       expect(capturedRequests).toHaveLength(1);
-      expect(capturedRequests[0]?.instructionsMd).toBe(fullInstructions);
+      expect(capturedRequests[0]?.instructionsMd).toBe(
+        `${fullInstructions}\n\n${INTERNAL_NON_DISCLOSURE_PROMPT_RULE}`,
+      );
       expect(capturedRequests[0]?.binding?.model).toBe("claude-sonnet-4-5");
       expect(capturedRequests[0]?.allowedMcpTools).toEqual(["logs.read", "metrics.query"]);
       expect(calledTools).toEqual(["metrics.query"]);
@@ -1218,7 +1221,9 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
 
       await botRunDriver.drainOnce();
 
-      expect(capturedInstructions[0]).toBe(soulInstructions);
+      expect(capturedInstructions[0]).toBe(
+        `${soulInstructions}\n\n${INTERNAL_NON_DISCLOSURE_PROMPT_RULE}`,
+      );
       expect(capturedPrompts[0]).toContain("item_2");
 
       const boardRes = await fetch(`${server.url}/api/bots/bot_o10_prod`, {
