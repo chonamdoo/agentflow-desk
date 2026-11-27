@@ -958,7 +958,22 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(cand_early_1, Err(ReplayError::Transport { .. })));
+        match cand_early_1 {
+            Err(ReplayError::Transport {
+                target,
+                case_id,
+                message,
+            }) => {
+                assert_eq!(target, ws_early_close_1.to_string());
+                assert_eq!(case_id, "ws-expected");
+                assert!(
+                    message.contains("closed early after 1 data frames (expected 3)"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected candidate early close transport error, got {other:?}"),
+        }
+
         let cand_early_2 = replay_cases(
             &format!("http://{ws_three_legacy}"),
             &format!("http://{ws_early_close_2}"),
@@ -966,7 +981,22 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(cand_early_2, Err(ReplayError::Transport { .. })));
+        match cand_early_2 {
+            Err(ReplayError::Transport {
+                target,
+                case_id,
+                message,
+            }) => {
+                assert_eq!(target, ws_early_close_2.to_string());
+                assert_eq!(case_id, "ws-expected");
+                assert!(
+                    message.contains("closed early after 2 data frames (expected 3)"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected candidate early close transport error, got {other:?}"),
+        }
+
         let cand_ping_not_counted = replay_cases(
             &format!("http://{ws_three_legacy}"),
             &format!("http://{ws_ping_pong_1_text}"),
@@ -974,10 +1004,22 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(
-            cand_ping_not_counted,
-            Err(ReplayError::Transport { .. })
-        ));
+        match cand_ping_not_counted {
+            Err(ReplayError::Transport {
+                target,
+                case_id,
+                message,
+            }) => {
+                assert_eq!(target, ws_ping_pong_1_text.to_string());
+                assert_eq!(case_id, "ws-expected");
+                assert!(
+                    message.contains("closed early after 1 data frames (expected 3)"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected ping-not-counted early close error, got {other:?}"),
+        }
+
         let legacy_early = replay_cases(
             &format!("http://{ws_early_close_1}"),
             &format!("http://{ws_three_legacy}"),
@@ -985,6 +1027,20 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(legacy_early, Err(ReplayError::Transport { .. })));
+        match legacy_early {
+            Err(ReplayError::Transport {
+                target,
+                case_id,
+                message,
+            }) => {
+                assert_eq!(target, ws_early_close_1.to_string());
+                assert_eq!(case_id, "ws-expected");
+                assert!(
+                    message.contains("closed early after 1 data frames (expected 3)"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected legacy early close transport error, got {other:?}"),
+        }
     }
 }

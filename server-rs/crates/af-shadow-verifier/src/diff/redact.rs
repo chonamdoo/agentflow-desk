@@ -123,7 +123,7 @@ pub fn redact_query_string(query: &str) -> String {
 }
 
 fn is_plain_query_boundary(ch: char) -> bool {
-    ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'')
+    ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"')
 }
 
 fn is_json_string_query_boundary(ch: char) -> bool {
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn redacts_query_values_containing_parens_brackets_and_braces() {
+    fn redacts_query_values_containing_parens_brackets_braces_and_apostrophes() {
         let plain = "https://cb.example/hook?token=sec)ret]val}tail&ok=1";
         let redacted_plain = redact_sensitive_text(plain);
         for leak in ["sec)", "ret]", "val}", "tail"] {
@@ -326,6 +326,16 @@ mod tests {
             );
         }
         assert!(redacted_plain.contains("ok=1"));
+
+        let apos_plain = "https://cb.example/hook?token=sec'ret_tail&ok=1";
+        let redacted_apos = redact_sensitive_text(apos_plain);
+        for leak in ["sec'", "ret_tail"] {
+            assert!(
+                !redacted_apos.contains(leak),
+                "leaked {leak} in {redacted_apos}"
+            );
+        }
+        assert!(redacted_apos.contains("ok=1"));
 
         let obj = json!({
             "redirect": "https://cb.example/hook?token=sec)ret]val}tail&ok=1"
