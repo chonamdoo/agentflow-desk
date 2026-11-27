@@ -211,8 +211,7 @@ pub fn authorize_request(
     let raw_host = raw_host_header.unwrap_or("");
     let normalized_host = normalize_host_header(raw_host);
     let host_name = hostname_of(&normalized_host);
-    if normalized_host.is_empty() || normalized_host.contains(',') || !is_loopback_host(&host_name)
-    {
+    if normalized_host.is_empty() || !is_loopback_host(&host_name) {
         return AuthDecision::Respond(text_response(
             StatusCode::FORBIDDEN,
             "Forbidden host",
@@ -540,6 +539,15 @@ fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
     None
 }
 
+fn try_decode_query_component(input: &str) -> String {
+    if input.contains('+') {
+        let replaced = input.replace('+', " ");
+        try_decode_uri_component(&replaced)
+    } else {
+        try_decode_uri_component(input)
+    }
+}
+
 fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
     let query = query?;
     for pair in query.split('&') {
@@ -547,8 +555,8 @@ fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> 
             continue;
         }
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(key) == target_key {
-            return Some(percent_decode(val));
+        if try_decode_query_component(key) == target_key {
+            return Some(try_decode_query_component(val));
         }
     }
     None
@@ -564,7 +572,7 @@ pub fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> S
             continue;
         }
         let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_key = percent_decode(raw_key);
+        let decoded_key = try_decode_query_component(raw_key);
         if decoded_key == target_key {
             continue;
         }

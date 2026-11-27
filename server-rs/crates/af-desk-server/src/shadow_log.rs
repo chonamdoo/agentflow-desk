@@ -178,39 +178,41 @@ fn redact_path_portion_fail_closed(raw: &str, depth: usize) -> String {
     if raw.contains('#') {
         return redact_url_value_with_depth(raw, depth + 1);
     }
-    let direct = redact_url_path_portion(raw);
-    if direct != raw {
-        return direct;
+    let mut cur = redact_url_path_portion(raw);
+    let mut any_changed = cur != raw;
+    if !cur.contains('%') {
+        return cur;
     }
-    if !raw.contains('%') {
-        return raw.to_string();
-    }
-    let mut cur = std::borrow::Cow::Borrowed(raw);
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         if !cur.contains('%') {
-            return raw.to_string();
+            return if any_changed { cur } else { raw.to_string() };
         }
         let decoded = crate::auth::percent_decode_strict(&cur);
         if decoded == cur {
-            return raw.to_string();
+            return if any_changed { cur } else { raw.to_string() };
         }
         if contains_bearer_or_cookie_token(&decoded) {
             return "[REDACTED]".to_string();
         }
-        if decoded.contains('#') || decoded.contains('?') {
-            let r = redact_url_value_with_depth(&decoded, depth + 1);
-            if r != decoded {
-                return r;
-            }
+        let next = if decoded.contains('#') || decoded.contains('?') {
+            redact_url_value_with_depth(&decoded, depth + 1)
         } else {
-            let r = redact_url_path_portion(&decoded);
-            if r != decoded {
-                return r;
-            }
+            redact_url_path_portion(&decoded)
+        };
+        if next != decoded {
+            any_changed = true;
+            cur = next;
+        } else {
+            cur = decoded;
         }
-        cur = std::borrow::Cow::Owned(decoded);
     }
-    "[REDACTED]".to_string()
+    if cur.contains('%') && crate::auth::percent_decode_strict(&cur) != cur {
+        "[REDACTED]".to_string()
+    } else if any_changed {
+        cur
+    } else {
+        raw.to_string()
+    }
 }
 
 fn redact_url_path_portion(base: &str) -> String {
@@ -394,7 +396,11 @@ fn redact_kv_pair(raw_k: &str, raw_v: &str, depth: usize) -> String {
     let out_k = if contains_bearer_or_cookie_token(raw_k) {
         "[REDACTED]".to_string()
     } else if let Some((kb, ka)) = raw_k.split_once('?') {
-        format!("{}?{}", redact_path_portion_fail_closed(kb, depth + 1), ka)
+        format!(
+            "{}?{}",
+            redact_path_portion_fail_closed(kb, depth + 1),
+            redact_query_string_with_depth(ka, depth + 1)
+        )
     } else {
         redact_path_portion_fail_closed(raw_k, depth + 1)
     };
@@ -506,18 +512,34 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
     redacted_pairs.join("&")
 }
 
-fn redact_path_segments(path: &str) -> String {
-    let resolved = crate::auth::resolve_pathname(path);
-    let decoded = crate::auth::decode_hono_path(&resolved);
-    let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
+fn is_redacted_sha_marker(seg: &str) -> bool {
+    seg.len() == 30
+        && seg.starts_with("[REDACTED sha256:")
+        && seg.ends_with(']')
+        && seg[17..29].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    seg == "."
+        || seg == ".."
+        || seg.eq_ignore_ascii_case("%2e")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (String, bool) {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
     let mut changed = false;
     let mut prev_remote_image = false;
     for seg in segments {
         if prev_remote_image {
-            let digest = sha256_hex(seg.as_bytes());
-            out_segments.push(format!("[REDACTED sha256:{}]", &digest[..12]));
-            changed = true;
+            if is_redacted_sha_marker(seg) || is_dot_segment(seg) {
+                out_segments.push(seg.to_string());
+            } else {
+                let digest = sha256_hex(seg.as_bytes());
+                out_segments.push(format!("[REDACTED sha256:{}]", &digest[..12]));
+                changed = true;
+            }
             prev_remote_image = false;
         } else {
             prev_remote_image = seg == "remote-image";
@@ -525,17 +547,45 @@ fn redact_path_segments(path: &str) -> String {
         }
     }
     if !changed {
-        return path.to_string();
+        return (path.to_string(), false);
     }
-    let mut out = if path.starts_with('/') {
+    let mut out = if preserve_leading_slash {
         format!("/{}", out_segments.join("/"))
     } else {
         out_segments.join("/")
     };
-    if decoded.ends_with('/') {
+    if path.ends_with('/') && !out.ends_with('/') {
         out.push('/');
     }
-    out
+    (out, true)
+}
+
+fn redact_path_segments(path: &str) -> String {
+    let raw_decoded = crate::auth::decode_hono_path(path);
+    let (step1_path, step1_changed) =
+        redact_decoded_path_segments(&raw_decoded, path.starts_with('/'));
+    let resolved = crate::auth::resolve_pathname(&step1_path);
+    let resolved_decoded = crate::auth::decode_hono_path(&resolved);
+    let (step2_path, step2_changed) =
+        redact_decoded_path_segments(&resolved_decoded, path.starts_with('/'));
+    if step2_changed {
+        step2_path
+    } else if step1_changed {
+        if resolved_decoded.contains("[REDACTED sha256:") {
+            if path.starts_with('/') {
+                resolved_decoded
+            } else {
+                resolved_decoded
+                    .strip_prefix('/')
+                    .unwrap_or(&resolved_decoded)
+                    .to_string()
+            }
+        } else {
+            step1_path
+        }
+    } else {
+        path.to_string()
+    }
 }
 
 pub fn redact_uri_path(uri: &http::Uri) -> String {

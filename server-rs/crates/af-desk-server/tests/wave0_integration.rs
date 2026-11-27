@@ -32,8 +32,7 @@ use af_desk_server::config::{
     Config, ConfigError, HostMode, UserHomeResolution, parse_dscl_nfs_home, parse_env_bool_flag,
     parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_host_mode_file_path,
     resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_home_resolution,
-    resolve_lock_home_with_ts_home_bases, resolve_os_home_without_env, resolve_startup_host_mode,
-    suffixes_equal_with_case_fold,
+    resolve_os_home_without_env, resolve_startup_host_mode, suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -446,10 +445,12 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             "/api/health?next=%2Fapi%2Fremote-image%2Fgrant-nq?foo=bar",
             "grant-nq",
         ),
-        (
-            "/api/health?next=%2Fapi%2Fremote-image%2Fgrant-nq2%3Ftoken%3Dsec",
-            "grant-nq2",
-        ),
+        ("/api/health?a?/api/remote-image/GRANT=1", "GRANT"),
+        ("/api/health?a?%2Fapi%2Fremote-image%2FGRANT=1", "GRANT"),
+        ("/api/remote-image/grant-dotdot/..", "grant-dotdot"),
+        ("/api/remote-image/grant-dotdot/../..", "grant-dotdot"),
+        ("/api/remote-image/./grant-dot", "grant-dot"),
+        ("/api/remote-image/foo/../grant-after", "grant-after"),
     ] {
         let parsed: http::Uri = nested_grant_uri.parse().expect("parse nested grant query");
         let redacted = redact_uri_path(&parsed);
@@ -458,12 +459,44 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             "leaked {grant_needle} in {redacted}"
         );
         assert!(
-            !redacted.contains("sec"),
-            "leaked nested secret in {redacted}"
+            redacted.contains("[REDACTED sha256:"),
+            "missing sha256 marker in {redacted}"
+        );
+    }
+
+    let encoded_grant_q_uri: http::Uri =
+        "/api/health?next=%2Fapi%2Fremote-image%2Fgrant-nq2%3Ftoken%3Dsec"
+            .parse()
+            .expect("parse encoded grant query");
+    let redacted_encoded_q = redact_uri_path(&encoded_grant_q_uri);
+    assert!(
+        !redacted_encoded_q.contains("grant-nq2"),
+        "leaked in {redacted_encoded_q}"
+    );
+    assert!(
+        !redacted_encoded_q.contains("sec"),
+        "leaked sec in {redacted_encoded_q}"
+    );
+    assert_eq!(redacted_encoded_q, "/api/health?next=[REDACTED]");
+
+    for dual_grant_path in [
+        "/api/remote-image/grant-a/%2Fremote-image%2Fgrant-b",
+        "/api/remote-image/grant-a/%252Fremote-image%252Fgrant-b",
+    ] {
+        let parsed: http::Uri = dual_grant_path.parse().expect("parse dual grant path");
+        let redacted = redact_uri_path(&parsed);
+        assert!(
+            !redacted.contains("grant-a"),
+            "leaked grant-a in {redacted}"
         );
         assert!(
-            redacted.contains("[REDACTED"),
-            "missing redaction marker in {redacted}"
+            !redacted.contains("grant-b"),
+            "leaked grant-b in {redacted}"
+        );
+        assert_eq!(
+            redacted.matches("[REDACTED sha256:").count(),
+            2,
+            "expected two redacted markers in {redacted}"
         );
     }
 
@@ -502,7 +535,7 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             "leaked {frag_needle} in {frag_ref}"
         );
         assert!(
-            frag_ref.contains("/remote-image/[REDACTED sha256:"),
+            frag_ref.contains("#/remote-image/[REDACTED sha256:"),
             "unexpected frag grant redaction: {frag_ref}"
         );
     }
@@ -854,75 +887,83 @@ fn config_startup_guards_and_token_file() {
         .expect("standalone permits sharing AFDESK_HOME"),
         PathBuf::from("/tmp/afdesk-home")
     );
+    let empty_home_res = UserHomeResolution {
+        dirs: Vec::new(),
+        account_home_resolved: false,
+    };
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(PathBuf::from("/tmp/custom-legacy/./")),
             None,
             None,
             None,
             &[PathBuf::from("/tmp/custom-legacy")],
-            &[],
+            &empty_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     let fake_user_home = PathBuf::from("/tmp/fake-user-home");
+    let fake_home_res = UserHomeResolution {
+        dirs: vec![fake_user_home.clone()],
+        account_home_resolved: true,
+    };
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(fake_user_home.join(".agentflow-desk")),
             None,
             None,
             None,
             &[],
-            std::slice::from_ref(&fake_user_home),
+            &fake_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             None,
             fake_user_home.join(".codeden").to_str(),
             None,
             None,
             &[],
-            std::slice::from_ref(&fake_user_home),
+            &fake_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(PathBuf::from("/tmp/unknown-user/.agentflow-desk/.")),
             None,
             None,
             None,
             &[],
-            &[],
+            &empty_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(PathBuf::from("/tmp/unknown-user/.codeden")),
             None,
             None,
             None,
             &[],
-            &[],
+            &empty_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     assert_eq!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(PathBuf::from("/tmp/dedicated-lock")),
             None,
             None,
             None,
             &[],
-            &[],
+            &empty_home_res,
             true
         )
         .expect("empty user_homes permits dedicated lock dir"),
@@ -1449,6 +1490,38 @@ fn config_startup_guards_and_token_file() {
     assert_eq!(bom_tok_cfg.token, TEST_TOKEN);
     let _ = std::fs::remove_file(bom_tok_path);
 
+    let utf16_ok_path = temp_path("utf16-ok-tok", "txt");
+    let utf16_ok = "\u{10000}".repeat(16);
+    write_token_file(&utf16_ok_path, &utf16_ok);
+    let utf16_lock = temp_path("utf16-tok-lock", "dir");
+    let utf16_cfg = Config::from_args(vec![
+        "af-desk-server".into(),
+        "--port".into(),
+        "0".into(),
+        "--token-file".into(),
+        utf16_ok_path.display().to_string(),
+        "--lock-home".into(),
+        utf16_lock.display().to_string(),
+    ])
+    .expect("accept 16 astral chars (32 UTF-16 code units)");
+    assert_eq!(utf16_cfg.token, utf16_ok);
+    let utf16_short_path = temp_path("utf16-short-tok", "txt");
+    write_token_file(&utf16_short_path, &"\u{10000}".repeat(15));
+    assert!(matches!(
+        Config::from_args(vec![
+            "af-desk-server".into(),
+            "--port".into(),
+            "0".into(),
+            "--token-file".into(),
+            utf16_short_path.display().to_string(),
+            "--lock-home".into(),
+            utf16_lock.display().to_string(),
+        ]),
+        Err(ConfigError::TokenTooShort)
+    ));
+    let _ = std::fs::remove_file(utf16_ok_path);
+    let _ = std::fs::remove_file(utf16_short_path);
+
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
 }
@@ -1551,21 +1624,52 @@ async fn auth_csp_redirect_and_security_match_ts() {
     assert_eq!(try_decode_uri_component("abc%FFxyz"), "abc%FFxyz");
     assert_eq!(try_decode_uri_component("a%20b%2Fc"), "a b/c");
 
-    let dup_host_req = format!(
+    let dup_host_ok_req = format!(
         "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
     );
-    let dup_host_resp = send_raw_http(port, dup_host_req.as_bytes()).await;
+    let dup_host_ok_resp = send_raw_http(port, dup_host_ok_req.as_bytes()).await;
     assert!(
-        dup_host_resp.starts_with("HTTP/1.1 403"),
-        "expected 403 for duplicate Host header, got: {dup_host_resp}"
+        dup_host_ok_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 for Host 127.0.0.1:{port} + evil.example matching TS, got: {dup_host_ok_resp}"
     );
-    assert!(dup_host_resp.contains("Forbidden host"));
     assert!(
-        dup_host_resp
+        dup_host_ok_resp
             .to_ascii_lowercase()
             .contains("connect-src 'self';"),
-        "expected fallback connect-src 'self' CSP on duplicate Host, got: {dup_host_resp}"
+        "expected fallback connect-src 'self' CSP on joined Host, got: {dup_host_ok_resp}"
     );
+
+    for (h1, h2) in [
+        (format!("127.0.0.1:{port}"), "evil.example:8080".to_string()),
+        ("127.0.0.1".to_string(), "evil.example".to_string()),
+        ("evil.example".to_string(), format!("127.0.0.1:{port}")),
+    ] {
+        let dup_host_rej_req = format!(
+            "GET /api/host/status HTTP/1.1\r\nHost: {h1}\r\nHost: {h2}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+        );
+        let dup_host_rej_resp = send_raw_http(port, dup_host_rej_req.as_bytes()).await;
+        assert!(
+            dup_host_rej_resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for Host {h1} + {h2}, got: {dup_host_rej_resp}"
+        );
+        assert!(dup_host_rej_resp.contains("Forbidden host"));
+    }
+
+    let mut pct_ff_cfg = test_config(0, HostMode::Normal);
+    pct_ff_cfg.token = format!("tok%FF_{TEST_TOKEN}");
+    let pct_ff_server = spawn_server(pct_ff_cfg, None)
+        .await
+        .expect("spawn %FF server");
+    let pct_ff_resp = send_http(
+        pct_ff_server.port(),
+        Method::GET,
+        &format!("/api/host/status?token=tok%FF_{TEST_TOKEN}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(pct_ff_resp.status, 200);
+    pct_ff_server.shutdown().await;
 
     let reply = send_http(port, Method::GET, "/api/host/status", &[], None).await;
     assert_eq!(reply.status, 401);
@@ -5736,14 +5840,18 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &abs_dangling_link.join("sub"),
         &abs_dangling_target.join("sub")
     ));
+    let empty_home_res = UserHomeResolution {
+        dirs: Vec::new(),
+        account_home_resolved: false,
+    };
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(abs_dangling_link.clone()),
             None,
             abs_dangling_target.to_str(),
             None,
             &[],
-            &[],
+            &empty_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
@@ -5762,13 +5870,13 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &rel_dangling_target.join("sub")
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_home_bases(
+        resolve_lock_home_with_home_resolution(
             Some(rel_dangling_link.join("sub")),
             None,
             None,
             None,
             &[rel_dangling_target.join("sub")],
-            &[],
+            &empty_home_res,
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)

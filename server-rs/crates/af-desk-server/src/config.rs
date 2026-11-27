@@ -464,10 +464,6 @@ pub fn resolve_user_home_resolution() -> UserHomeResolution {
     }
 }
 
-pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
-    resolve_user_home_resolution().dirs
-}
-
 fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
 
@@ -742,30 +738,6 @@ pub fn resolve_lock_home_for_mode(
     )
 }
 
-pub fn resolve_lock_home_with_ts_home_bases(
-    cli_lock_home: Option<PathBuf>,
-    env_lock_home: Option<&str>,
-    env_afdesk_home: Option<&str>,
-    env_codeden_home: Option<&str>,
-    legacy_homes: &[PathBuf],
-    user_homes: &[PathBuf],
-    requires_dedicated: bool,
-) -> Result<PathBuf, ConfigError> {
-    let home_res = UserHomeResolution {
-        dirs: user_homes.to_vec(),
-        account_home_resolved: !user_homes.iter().all(|p| p.as_os_str().is_empty()),
-    };
-    resolve_lock_home_with_home_resolution(
-        cli_lock_home,
-        env_lock_home,
-        env_afdesk_home,
-        env_codeden_home,
-        legacy_homes,
-        &home_res,
-        requires_dedicated,
-    )
-}
-
 pub fn resolve_lock_home_with_home_resolution(
     cli_lock_home: Option<PathBuf>,
     env_lock_home: Option<&str>,
@@ -831,7 +803,7 @@ fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
         return Err(ConfigError::MissingRequired("--token-file or AFDESK_TOKEN"));
     };
 
-    if raw.chars().count() < MIN_TOKEN_CHARS {
+    if raw.encode_utf16().count() < MIN_TOKEN_CHARS {
         return Err(ConfigError::TokenTooShort);
     }
     if raw.starts_with("cds_") {
