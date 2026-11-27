@@ -1,0 +1,597 @@
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
+use http::request::Parts;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
+use http_body_util::{BodyExt, Full};
+use hyper::Response;
+use hyper::body::Incoming;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::proxy::parse_connection_headers;
+use crate::routes_wave0::json_error;
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub enum BodyFraming {
+    Empty,
+    ContentLength(usize),
+    Chunked,
+}
+
+pub struct ParsedHttp1Head {
+    pub parts: Parts,
+    pub framing: BodyFraming,
+    pub keep_alive: bool,
+}
+
+pub async fn read_http1_head(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<Option<ParsedHttp1Head>, Response<Full<Bytes>>> {
+    let (head_len, method_str, uri_str, minor_version, header_pairs) = loop {
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(buf) {
+            Ok(httparse::Status::Complete(len)) => {
+                let Some(method) = req.method else {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Missing HTTP method",
+                        None,
+                    ));
+                };
+                let Some(path) = req.path else {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Missing HTTP path",
+                        None,
+                    ));
+                };
+                let minor = req.version.unwrap_or(1);
+                let mut pairs = Vec::with_capacity(req.headers.len());
+                for h in req.headers {
+                    pairs.push((h.name.to_string(), h.value.to_vec()));
+                }
+                break (len, method.to_string(), path.to_string(), minor, pairs);
+            }
+            Ok(httparse::Status::Partial) => {
+                if buf.len() >= MAX_HEADER_BYTES {
+                    return Err(json_error(
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        "bad_request",
+                        "HTTP headers exceed maximum size",
+                        None,
+                    ));
+                }
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.map_err(|_| {
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Socket read failed",
+                        None,
+                    )
+                })?;
+                if n == 0 {
+                    if buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Unexpected EOF while reading HTTP headers",
+                        None,
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Malformed HTTP request",
+                    None,
+                ));
+            }
+        }
+    };
+
+    buf.drain(..head_len);
+
+    let mut header_map = HeaderMap::new();
+    for (name, val) in header_pairs {
+        let Ok(h_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid HTTP header name",
+                None,
+            ));
+        };
+        let Ok(h_val) = HeaderValue::from_bytes(&val) else {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid HTTP header value",
+                None,
+            ));
+        };
+        header_map.append(h_name, h_val);
+    }
+
+    let framing = determine_body_framing(&header_map).map_err(|err| *err)?;
+    let keep_alive = determine_keep_alive(minor_version, &header_map);
+
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Invalid HTTP method",
+            None,
+        )
+    })?;
+    let uri: http::Uri = uri_str.parse().map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Invalid request URI",
+            None,
+        )
+    })?;
+
+    let mut builder = Request::builder().method(method).uri(uri).version(
+        if minor_version == 0 {
+            Version::HTTP_10
+        } else {
+            Version::HTTP_11
+        },
+    );
+    if let Some(headers_mut) = builder.headers_mut() {
+        *headers_mut = header_map;
+    }
+    let req = builder.body(()).map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Failed to build request",
+            None,
+        )
+    })?;
+    let (parts, _) = req.into_parts();
+
+    Ok(Some(ParsedHttp1Head {
+        parts,
+        framing,
+        keep_alive,
+    }))
+}
+
+fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Response<Full<Bytes>>>> {
+    let mut te_tokens: Vec<String> = Vec::new();
+    for val in headers.get_all(TRANSFER_ENCODING) {
+        let raw = val.to_str().map_err(|_| {
+            Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid Transfer-Encoding header",
+                None,
+            ))
+        })?;
+        for tok in raw.split(',') {
+            let normalized = tok.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                te_tokens.push(normalized);
+            }
+        }
+    }
+
+    let mut content_length: Option<usize> = None;
+    for val in headers.get_all(CONTENT_LENGTH) {
+        let raw = val.to_str().map_err(|_| {
+            Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid Content-Length",
+                None,
+            ))
+        })?;
+        let parsed = raw.trim().parse::<usize>().map_err(|_| {
+            Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid Content-Length",
+                None,
+            ))
+        })?;
+        if let Some(prev) = content_length
+            && prev != parsed
+        {
+            return Err(Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Conflicting Content-Length headers",
+                None,
+            )));
+        }
+        content_length = Some(parsed);
+    }
+
+    if !te_tokens.is_empty() {
+        if content_length.is_some() {
+            return Err(Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Conflicting Transfer-Encoding and Content-Length headers",
+                None,
+            )));
+        }
+        if te_tokens.as_slice() != ["chunked"] {
+            return Err(Box::new(json_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                "Unsupported Transfer-Encoding",
+                None,
+            )));
+        }
+        return Ok(BodyFraming::Chunked);
+    }
+
+    match content_length {
+        Some(0) | None => Ok(BodyFraming::Empty),
+        Some(len) => Ok(BodyFraming::ContentLength(len)),
+    }
+}
+
+fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
+    let mut wants_close = false;
+    let mut wants_keep_alive = false;
+    for val in headers.get_all(CONNECTION) {
+        if let Ok(raw) = val.to_str() {
+            for token in raw.split(',') {
+                let lower = token.trim().to_ascii_lowercase();
+                if lower == "close" {
+                    wants_close = true;
+                } else if lower == "keep-alive" {
+                    wants_keep_alive = true;
+                }
+            }
+        }
+    }
+    if wants_close {
+        false
+    } else if minor_version == 0 {
+        wants_keep_alive
+    } else {
+        true
+    }
+}
+
+pub async fn read_http1_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    framing: BodyFraming,
+    max_body_bytes: usize,
+    csp_host: Option<&str>,
+) -> Result<Bytes, Response<Full<Bytes>>> {
+    match framing {
+        BodyFraming::Empty => Ok(Bytes::new()),
+        BodyFraming::ContentLength(len) => {
+            if len > max_body_bytes {
+                return Err(payload_too_large(max_body_bytes, csp_host));
+            }
+            while buf.len() < len {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.map_err(|_| {
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Failed to read body",
+                        csp_host,
+                    )
+                })?;
+                if n == 0 {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Unexpected EOF while reading body",
+                        csp_host,
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Vec<u8> = buf.drain(..len).collect();
+            Ok(Bytes::from(body))
+        }
+        BodyFraming::Chunked => read_chunked_body(stream, buf, max_body_bytes, csp_host).await,
+    }
+}
+
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_body_bytes: usize,
+    csp_host: Option<&str>,
+) -> Result<Bytes, Response<Full<Bytes>>> {
+    let mut out = Vec::new();
+    loop {
+        let (consumed, chunk_size) = loop {
+            match httparse::parse_chunk_size(buf) {
+                Ok(httparse::Status::Complete((idx, size))) => {
+                    let size_usize = usize::try_from(size)
+                        .map_err(|_| payload_too_large(max_body_bytes, csp_host))?;
+                    break (idx, size_usize);
+                }
+                Ok(httparse::Status::Partial) => {
+                    if buf.len() >= MAX_HEADER_BYTES {
+                        return Err(json_error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "Chunk header exceeds maximum size",
+                            csp_host,
+                        ));
+                    }
+                    let mut tmp = [0u8; 4096];
+                    let n = stream.read(&mut tmp).await.map_err(|_| {
+                        json_error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "Failed to read chunked body",
+                            csp_host,
+                        )
+                    })?;
+                    if n == 0 {
+                        return Err(json_error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "Unexpected EOF in chunked body",
+                            csp_host,
+                        ));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(_) => {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Malformed chunked body",
+                        csp_host,
+                    ));
+                }
+            }
+        };
+        buf.drain(..consumed);
+
+        if chunk_size == 0 {
+            drain_chunk_trailers(stream, buf, csp_host).await?;
+            break;
+        }
+
+        if out.len().saturating_add(chunk_size) > max_body_bytes {
+            return Err(payload_too_large(max_body_bytes, csp_host));
+        }
+
+        let need = chunk_size + 2;
+        while buf.len() < need {
+            let mut tmp = [0u8; 4096];
+            let n = stream.read(&mut tmp).await.map_err(|_| {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Failed to read chunk data",
+                    csp_host,
+                )
+            })?;
+            if n == 0 {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Unexpected EOF in chunk data",
+                    csp_host,
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&buf[..chunk_size]);
+        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Missing CRLF after chunk",
+                csp_host,
+            ));
+        }
+        buf.drain(..need);
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn drain_chunk_trailers(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    csp_host: Option<&str>,
+) -> Result<(), Response<Full<Bytes>>> {
+    loop {
+        if buf.starts_with(b"\r\n") {
+            buf.drain(..2);
+            return Ok(());
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            buf.drain(..pos + 4);
+            return Ok(());
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(json_error(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "bad_request",
+                "Chunk trailers exceed maximum size",
+                csp_host,
+            ));
+        }
+        let mut tmp = [0u8; 1024];
+        let n = stream.read(&mut tmp).await.map_err(|_| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Failed to read chunk trailer",
+                csp_host,
+            )
+        })?;
+        if n == 0 {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Unexpected EOF in chunk trailers",
+                csp_host,
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn payload_too_large(max_size: usize, csp_host: Option<&str>) -> Response<Full<Bytes>> {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        &format!("Request body exceeds maximum size of {max_size} bytes"),
+        csp_host,
+    )
+}
+
+pub async fn finish_early_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown().await;
+    let mut drain = [0u8; 4096];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+        let mut total = 0usize;
+        while total < 2 * 1024 * 1024 {
+            match stream.read(&mut drain).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+    })
+    .await;
+}
+
+pub async fn write_buffered_response(
+    stream: &mut TcpStream,
+    response: Response<Full<Bytes>>,
+    is_head: bool,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let (parts, body) = response.into_parts();
+    let body_bytes = body.into_inner().unwrap_or_default();
+    let reason = parts.status.canonical_reason().unwrap_or("");
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16());
+    for (name, value) in &parts.headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+            continue;
+        }
+        if let Ok(val_str) = value.to_str() {
+            head.push_str(name.as_str());
+            head.push_str(": ");
+            head.push_str(val_str);
+            head.push_str("\r\n");
+        }
+    }
+    head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
+    head.push_str(if keep_alive {
+        "connection: keep-alive\r\n\r\n"
+    } else {
+        "connection: close\r\n\r\n"
+    });
+
+    stream.write_all(head.as_bytes()).await?;
+    if !is_head && !body_bytes.is_empty() {
+        stream.write_all(&body_bytes).await?;
+    }
+    stream.flush().await
+}
+
+pub async fn write_streamed_response(
+    stream: &mut TcpStream,
+    response: Response<Incoming>,
+    is_head: bool,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    let (parts, mut body) = response.into_parts();
+    let hop_headers = parse_connection_headers(&parts.headers);
+    let upstream_cl = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let use_chunked = !is_head && upstream_cl.is_none();
+    let reason = parts.status.canonical_reason().unwrap_or("");
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16());
+    for (name, value) in &parts.headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "content-length"
+            || lower == "transfer-encoding"
+            || lower == "connection"
+            || hop_headers.contains(&lower)
+            || matches!(
+                lower.as_str(),
+                "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "upgrade"
+            )
+        {
+            continue;
+        }
+        if let Ok(val_str) = value.to_str() {
+            head.push_str(name.as_str());
+            head.push_str(": ");
+            head.push_str(val_str);
+            head.push_str("\r\n");
+        }
+    }
+
+    if let Some(cl) = upstream_cl {
+        head.push_str(&format!("content-length: {cl}\r\n"));
+    } else if use_chunked {
+        head.push_str("transfer-encoding: chunked\r\n");
+    }
+
+    head.push_str(if keep_alive {
+        "connection: keep-alive\r\n\r\n"
+    } else {
+        "connection: close\r\n\r\n"
+    });
+
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    if is_head {
+        return Ok(keep_alive);
+    }
+
+    while let Some(frame_res) = body.frame().await {
+        let Ok(frame) = frame_res else {
+            return Ok(false);
+        };
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            if use_chunked {
+                let prefix = format!("{:x}\r\n", data.len());
+                stream.write_all(prefix.as_bytes()).await?;
+                stream.write_all(&data).await?;
+                stream.write_all(b"\r\n").await?;
+            } else {
+                stream.write_all(&data).await?;
+            }
+            stream.flush().await?;
+        }
+    }
+
+    if use_chunked {
+        stream.write_all(b"0\r\n\r\n").await?;
+        stream.flush().await?;
+    }
+
+    Ok(keep_alive)
+}

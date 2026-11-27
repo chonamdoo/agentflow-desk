@@ -56,10 +56,11 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     )
 }
 
-pub fn boot_hold_response() -> Response<Full<Bytes>> {
+pub fn boot_hold_response(csp_host: Option<&str>) -> Response<Full<Bytes>> {
     json_error(
         StatusCode::CONFLICT,
         "host_boot_hold",
         "Host is in boot-hold mode; resume the host before starting new work.",
+        csp_host,
     )
 }

@@ -1,11 +1,13 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
 use http::request::Parts;
-use http::{Method, StatusCode};
+use http::{HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
+use subtle::ConstantTimeEq;
 
 use crate::routes_wave0::json_error;
 
@@ -42,14 +44,20 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
-    pub fn new(token: String, port: u16) -> Self {
-        let allowed_origins = [
+    pub fn new(token: String, port: u16, extra_origins: &[String]) -> Self {
+        let mut allowed_origins: HashSet<String> = [
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
             format!("http://[::1]:{port}"),
         ]
         .into_iter()
         .collect();
+        for origin in extra_origins {
+            let trimmed = origin.trim();
+            if !trimmed.is_empty() {
+                allowed_origins.insert(trimmed.to_string());
+            }
+        }
         Self {
             token,
             port,
@@ -63,79 +71,201 @@ impl AuthConfig {
 }
 
 pub enum AuthDecision {
-    Allow { set_cookie: Option<String> },
+    Allow {
+        set_cookie: Option<String>,
+        decoded_path: String,
+    },
     Respond(Response<Full<Bytes>>),
 }
 
-pub fn authorize_request(parts: &Parts, config: &AuthConfig) -> AuthDecision {
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback();
+            }
+            let segments = v6.segments();
+            segments[..6] == [0, 0, 0, 0, 0, 0]
+                && Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7])).is_loopback()
+                && !v6.is_unspecified()
+        }
+    }
+}
+
+pub fn ui_content_security_policy(host: Option<&str>) -> String {
+    let sockets = match host {
+        Some(h) if !h.is_empty() && is_valid_csp_host(h) => format!(" ws://{h} wss://{h}"),
+        _ => String::new(),
+    };
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'{sockets}; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
+}
+
+fn is_valid_csp_host(host: &str) -> bool {
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+}
+
+pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> Response<B> {
+    let csp_name = HeaderName::from_static("content-security-policy");
+    if !response.headers().contains_key(&csp_name) {
+        let csp = ui_content_security_policy(raw_host);
+        if let Ok(val) = HeaderValue::from_str(&csp) {
+            response.headers_mut().insert(csp_name, val);
+        }
+    }
+    response
+}
+
+pub fn authorize_request(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+) -> AuthDecision {
+    let raw_host_header = parts
+        .headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok());
+
+    if !is_loopback_ip(peer_ip) {
+        return AuthDecision::Respond(text_response(
+            StatusCode::FORBIDDEN,
+            "Network access is off",
+            raw_host_header,
+        ));
+    }
+
     for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
         if parts.headers.contains_key(*name) {
             return AuthDecision::Respond(text_response(
                 StatusCode::FORBIDDEN,
                 "Forbidden proxy header",
+                raw_host_header,
             ));
         }
     }
 
-    let raw_host = parts
-        .headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let raw_host = raw_host_header.unwrap_or("");
     let normalized_host = normalize_host_header(raw_host);
     let host_name = hostname_of(&normalized_host);
     if normalized_host.is_empty() || !is_loopback_host(&host_name) {
-        return AuthDecision::Respond(text_response(StatusCode::FORBIDDEN, "Forbidden host"));
+        return AuthDecision::Respond(text_response(
+            StatusCode::FORBIDDEN,
+            "Forbidden host",
+            raw_host_header,
+        ));
     }
 
     if let Some(origin_val) = parts.headers.get(ORIGIN) {
-        let origin = origin_val.to_str().unwrap_or("");
+        let Ok(origin) = origin_val.to_str() else {
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden origin",
+                raw_host_header,
+            ));
+        };
         if !origin.is_empty() && !config.allowed_origins.contains(origin) {
-            return AuthDecision::Respond(text_response(StatusCode::FORBIDDEN, "Forbidden origin"));
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden origin",
+                raw_host_header,
+            ));
         }
     }
 
-    let path = parts.uri.path();
-    if PUBLIC_PATHS.contains(&path) || PWA_FILES.contains(&path) || AUTH_PATHS.contains(&path) {
-        return AuthDecision::Allow { set_cookie: None };
+    let decoded_path = decode_uri_path(parts.uri.path());
+    if PUBLIC_PATHS.contains(&decoded_path.as_str())
+        || PWA_FILES.contains(&decoded_path.as_str())
+        || AUTH_PATHS.contains(&decoded_path.as_str())
+    {
+        return AuthDecision::Allow {
+            set_cookie: None,
+            decoded_path,
+        };
     }
 
-    if let Some(query_token) = extract_query_token(parts.uri.query()) {
+    if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
+        if has_upstream {
+            return AuthDecision::Allow {
+                set_cookie: None,
+                decoded_path,
+            };
+        }
+        return AuthDecision::Respond(json_error(
+            StatusCode::UNAUTHORIZED,
+            "sign_in_required",
+            "Missing or invalid WebSocket ticket.",
+            raw_host_header,
+        ));
+    }
+
+    if let Some(query_token) = extract_query_param(parts.uri.query(), "token") {
         if !tokens_equal(&query_token, &config.token) {
-            return AuthDecision::Respond(text_response(StatusCode::UNAUTHORIZED, "Invalid token"));
+            return AuthDecision::Respond(text_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid token",
+                raw_host_header,
+            ));
         }
         let cookie_header = format!(
             "{}={}; Path=/; HttpOnly; SameSite=Strict",
             config.cookie_name(),
             config.token
         );
-        if parts.method == Method::GET && !path.starts_with("/api/") && path != "/ws" {
-            let location = strip_query_param(path, parts.uri.query(), "token");
+        if parts.method == Method::GET && !decoded_path.starts_with("/api/") && decoded_path != "/ws"
+        {
+            let location = strip_query_param(parts.uri.path(), parts.uri.query(), "token");
             let builder = Response::builder()
                 .status(StatusCode::FOUND)
                 .header(LOCATION, location)
                 .header(SET_COOKIE, cookie_header);
             if let Ok(resp) = builder.body(Full::new(Bytes::new())) {
-                return AuthDecision::Respond(resp);
+                return AuthDecision::Respond(with_csp_header(resp, raw_host_header));
             }
             return AuthDecision::Respond(text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",
+                raw_host_header,
             ));
         }
         return AuthDecision::Allow {
             set_cookie: Some(cookie_header),
+            decoded_path,
         };
     }
 
-    if let Some(bearer) = extract_bearer_token(parts) {
-        if tokens_equal(bearer, &config.token) {
-            return AuthDecision::Allow { set_cookie: None };
+    match extract_bearer_header(parts) {
+        BearerHeader::Present(Some(bearer)) => {
+            if tokens_equal(bearer, &config.token) {
+                return AuthDecision::Allow {
+                    set_cookie: None,
+                    decoded_path,
+                };
+            }
+            if bearer.starts_with("cds_") && has_upstream {
+                return AuthDecision::Allow {
+                    set_cookie: None,
+                    decoded_path,
+                };
+            }
         }
-    } else if let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
-        && tokens_equal(cookie_token, &config.token)
-    {
-        return AuthDecision::Allow { set_cookie: None };
+        BearerHeader::Present(None) => {}
+        BearerHeader::Absent => {
+            if let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
+                && tokens_equal(cookie_token, &config.token)
+            {
+                return AuthDecision::Allow {
+                    set_cookie: None,
+                    decoded_path,
+                };
+            }
+        }
     }
 
     if parts
@@ -144,13 +274,18 @@ pub fn authorize_request(parts: &Parts, config: &AuthConfig) -> AuthDecision {
         .and_then(|value| value.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"))
     {
-        return AuthDecision::Respond(html_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_PAGE));
+        return AuthDecision::Respond(html_response(
+            StatusCode::UNAUTHORIZED,
+            UNAUTHORIZED_PAGE,
+            raw_host_header,
+        ));
     }
 
     AuthDecision::Respond(json_error(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Missing or invalid token",
+        raw_host_header,
     ))
 }
 
@@ -214,13 +349,22 @@ fn hostname_of(host: &str) -> String {
     }
 }
 
-fn extract_bearer_token(parts: &Parts) -> Option<&str> {
-    let auth = parts.headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let prefix = auth.get(..7)?;
-    if prefix.eq_ignore_ascii_case("bearer ") {
-        Some(auth[7..].trim())
-    } else {
-        None
+enum BearerHeader<'a> {
+    Absent,
+    Present(Option<&'a str>),
+}
+
+fn extract_bearer_header(parts: &Parts) -> BearerHeader<'_> {
+    let Some(auth_val) = parts.headers.get(AUTHORIZATION) else {
+        return BearerHeader::Absent;
+    };
+    let bytes = auth_val.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+        return BearerHeader::Absent;
+    }
+    match std::str::from_utf8(&bytes[7..]) {
+        Ok(rest) => BearerHeader::Present(Some(rest.trim())),
+        Err(_) => BearerHeader::Present(None),
     }
 }
 
@@ -241,11 +385,14 @@ fn extract_cookie_token<'a>(parts: &'a Parts, cookie_name: &str) -> Option<&'a s
     None
 }
 
-fn extract_query_token(query: Option<&str>) -> Option<String> {
+fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
     let query = query?;
     for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "token" {
+        if percent_decode(key) == target_key {
             return Some(percent_decode(val));
         }
     }
@@ -256,13 +403,23 @@ fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> Strin
     let Some(query) = query else {
         return path.to_string();
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
-            key != target_key
-        })
-        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode(raw_key);
+        if decoded_key == target_key {
+            continue;
+        }
+        let decoded_val = percent_decode(raw_val);
+        kept.push(format!(
+            "{}={}",
+            form_urlencode(&decoded_key),
+            form_urlencode(&decoded_val)
+        ));
+    }
     if kept.is_empty() {
         path.to_string()
     } else {
@@ -270,7 +427,56 @@ fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> Strin
     }
 }
 
-fn percent_decode(input: &str) -> String {
+fn form_urlencode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+pub fn decode_uri_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if matches!(decoded, b'/' | b'?' | b'#') {
+                out.extend_from_slice(&bytes[idx..idx + 3]);
+            } else {
+                out.push(decoded);
+            }
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(valid) => valid,
+        Err(_) => raw.to_string(),
+    }
+}
+
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -308,25 +514,31 @@ pub fn tokens_equal(candidate: &str, expected: &str) -> bool {
     if a.is_empty() || a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
-fn text_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+fn text_response(
+    status: StatusCode,
+    body: &str,
+    csp_host: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=UTF-8")
         .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
+    with_csp_header(resp, csp_host)
 }
 
-fn html_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+fn html_response(
+    status: StatusCode,
+    body: &str,
+    csp_host: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/html; charset=UTF-8")
         .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
+    with_csp_header(resp, csp_host)
 }
