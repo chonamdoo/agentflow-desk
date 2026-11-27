@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AfToolsError,
   markLoginShellPathApplied,
+  parseV1RegistrationRefusal,
   readToolsLock,
   resetLoginShellPathApplied,
   resolveLockedAfPath,
@@ -90,5 +91,47 @@ describe("apps/server/src/af/tools.ts", () => {
 
     markLoginShellPathApplied();
     expect(() => resolveLockedAfPath(stateRoot)).toThrowError(AfToolsError);
+  });
+
+  it("parses v1 registration refusals and deduplicates macOS .Codex/.codex paths", () => {
+    const stderr = [
+      "af install: v1 registration: .claude/settings.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+      "af install: v1 registration: .claude/settings.json Stop: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/show-phase-status.sh'",
+      "af install: v1 registration: .Codex/hooks.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+      "af install: v1 registration: .codex/hooks.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+      "af: v1 registrations are present — nothing was written; remove the v1 kit (.agent-flow/) first, then `af install --remove-v1-registrations` removes exactly these entries (a byte-exact copy is kept under .agent-flow/backups/)",
+    ].join("\n");
+
+    expect(parseV1RegistrationRefusal(stderr)).toEqual({
+      files: [".claude/settings.json", ".codex/hooks.json"],
+      entryCount: 3,
+      hasV1Kit: false,
+      hasInexactEntries: false,
+      canAutoCleanup: true,
+    });
+
+    const inexactStderr = [
+      "af install: v1 registration: .claude/settings.json Stop: '/other/.agent-flow/bin/agent-flow-hook' '/other/.agent-flow/scripts/hooks/show-phase-status.sh' (not an exact v1 registration of this checkout — remove it yourself)",
+      "af: v1 registrations are present — nothing was written",
+    ].join("\n");
+    expect(parseV1RegistrationRefusal(inexactStderr)).toEqual({
+      files: [".claude/settings.json"],
+      entryCount: 1,
+      hasV1Kit: false,
+      hasInexactEntries: true,
+      canAutoCleanup: false,
+    });
+
+    const v1KitStderr =
+      "af: a v1 installation (.agent-flow/kit.json) is present; this release installs only into projects without a v1 kit — nothing was written";
+    expect(parseV1RegistrationRefusal(v1KitStderr)).toEqual({
+      files: [],
+      entryCount: 0,
+      hasV1Kit: true,
+      hasInexactEntries: false,
+      canAutoCleanup: false,
+    });
+
+    expect(parseV1RegistrationRefusal("af: project_moved: moved")).toBeNull();
   });
 });

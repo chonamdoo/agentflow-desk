@@ -893,6 +893,13 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       },
       { op: "project-add", body: { path: "--rebind" } },
       { op: "project-remove", body: { id: "--all" } },
+      { op: "install", body: { path: "/tmp/af-repos/v1-repo" } },
+      { op: "install", body: { path: "/tmp/af-repos/v1-repo", removeV1Registrations: false } },
+      { op: "install", body: { path: "--root", removeV1Registrations: true } },
+      {
+        op: "install",
+        body: { project: "proj-1", path: "/tmp/af-repos/v1-repo", removeV1Registrations: true },
+      },
       { op: "merge", body: { project: "proj-1", run: "run-1" } },
       { op: "merge", body: { project: "proj-1", run: "run-1", sha: "abc123" } },
       { op: "merge", body: { project: "proj-1", run: "run-1", expect: "--flag" } },
@@ -1249,6 +1256,20 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     });
     expect(homeAddWhileUnready.status).toBe(200);
     expect(unreadyCalls).toHaveLength(1);
+
+    const homeInstallV1Cleanup = await postOp(unreadyApp, "install", {
+      path: "/tmp/af-repos/legacy-v1",
+      removeV1Registrations: true,
+    });
+    expect(homeInstallV1Cleanup.status).toBe(200);
+    expect(unreadyCalls).toHaveLength(2);
+    expect(unreadyCalls[1]).toMatchObject({
+      argv: ["install", "--root", "/tmp/af-repos/legacy-v1", "--remove-v1-registrations"],
+      cwd: "/tmp/af-home",
+      kind: "write",
+      human: true,
+      timeoutMs: 60_000,
+    });
 
     const staleFallbackHarness = createHarness({
       projects: [{ id: "af-b", path: "/tmp/af-repos/old-path" }],

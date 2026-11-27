@@ -18,6 +18,7 @@ import {
   GlobalHoldSchema,
   type HoldMode,
   HoldSchema,
+  InstallSchema,
   MergeSchema,
   type PmStartInput,
   PmStartSchema,
@@ -106,6 +107,7 @@ export interface ProjectionReader {
 }
 
 export type AfCwdScope = "project" | "home";
+export type AfCwdScopeResolver<TInput = unknown> = AfCwdScope | ((input: TInput) => AfCwdScope);
 export type AfResponseMode = "on_requested_line" | "exit";
 
 export interface AfStartTarget {
@@ -124,7 +126,7 @@ export interface AfBuildContext {
 
 export interface AfRouteEntry<TInput = unknown> {
   readonly schema: z.ZodType<TInput>;
-  readonly cwdScope: AfCwdScope;
+  readonly cwdScope: AfCwdScopeResolver<TInput>;
   readonly responseMode: AfResponseMode;
   readonly mapResult?: (result: AfOperationResult, call: AfCall) => AfOperationResult;
   readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
@@ -273,7 +275,7 @@ function mapActionResult(result: AfOperationResult, call: AfCall): AfOperationRe
 
 function defineRoute<TSchema extends z.ZodType>(entry: {
   readonly schema: TSchema;
-  readonly cwdScope: AfCwdScope;
+  readonly cwdScope: AfCwdScopeResolver<z.infer<TSchema>>;
   readonly responseMode: AfResponseMode;
   readonly mapResult?: AfRouteEntry["mapResult"];
   readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
@@ -285,7 +287,7 @@ function defineRoute<TSchema extends z.ZodType>(entry: {
 }): AfRouteEntry {
   return Object.freeze({
     schema: entry.schema,
-    cwdScope: entry.cwdScope,
+    cwdScope: entry.cwdScope as AfCwdScopeResolver,
     responseMode: entry.responseMode,
     mapResult: entry.mapResult,
     buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
@@ -477,11 +479,14 @@ const ROUTE_DEFINITIONS = {
     }),
   }),
   install: defineRoute({
-    schema: ProjectScopedSchema,
-    cwdScope: "project",
+    schema: InstallSchema,
+    cwdScope: (input) => ("path" in input ? "home" : "project"),
     responseMode: "exit",
     buildCall: (input, ctx) => ({
-      argv: ["install", "--project", input.project],
+      argv:
+        "path" in input
+          ? ["install", "--root", input.path, "--remove-v1-registrations"]
+          : ["install", "--project", input.project],
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,

@@ -314,7 +314,9 @@ export function afRoutes(deps: AfRouteDeps) {
         throw badRequest(z.prettifyError(parsed.error));
       }
       const inputRecord = parsed.data as Record<string, unknown>;
-      const cwd = await resolveProjectTarget(entry.cwdScope, inputRecord, deps);
+      const resolvedScope =
+        typeof entry.cwdScope === "function" ? entry.cwdScope(parsed.data) : entry.cwdScope;
+      const cwd = await resolveProjectTarget(resolvedScope, inputRecord, deps);
       let expectedStartTarget: AfStartTarget | undefined;
       const ctx: AfBuildContext = {
         cwd,

@@ -1,11 +1,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::ProjectAddFailure;
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::AddProjectSource;
@@ -127,11 +128,58 @@ pub struct AddProjectModalState {
     pub url_composer: ComposerBuffer,
     pub active_field: AddProjectField,
     pub submitting: bool,
+    pub cleaning_v1: bool,
     pub picking_folder: bool,
-    pub error_message: Option<String>,
+    pub error: Option<ProjectAddFailure>,
+    pub show_raw_details: bool,
 }
 
 impl AddProjectModalState {
+    pub fn clear_error(&mut self) {
+        self.error = None;
+        self.show_raw_details = false;
+        self.cleaning_v1 = false;
+    }
+
+    pub fn set_error(&mut self, error: Option<ProjectAddFailure>) {
+        self.submitting = false;
+        self.cleaning_v1 = false;
+        self.show_raw_details = false;
+        self.error = error;
+    }
+
+    pub fn set_validation_error(&mut self, message: String) {
+        self.set_error(Some(ProjectAddFailure::plain(message)));
+    }
+
+    pub fn toggle_raw_details(&mut self) {
+        if self
+            .error
+            .as_ref()
+            .and_then(|err| err.raw_detail.as_ref())
+            .is_some()
+        {
+            self.show_raw_details = !self.show_raw_details;
+        }
+    }
+
+    pub fn can_cleanup_v1_path(&self) -> Option<&str> {
+        let err = self.error.as_ref()?;
+        let v1 = err.v1_registration.as_ref()?;
+        if !v1.can_auto_cleanup {
+            return None;
+        }
+        err.retry_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    }
+
+    pub fn build_v1_cleanup_source(&self) -> Option<AddProjectSource> {
+        self.can_cleanup_v1_path()
+            .map(|path| AddProjectSource::CleanupV1AndAdd(path.to_string()))
+    }
+
     pub fn switch_tab(&mut self, tab: AddProjectTab) {
         if self.source_tab == tab {
             return;
@@ -142,7 +190,7 @@ impl AddProjectModalState {
             AddProjectTab::LocalFolder => AddProjectField::LocalPath,
             AddProjectTab::GitClone => AddProjectField::GitUrl,
         };
-        self.error_message = None;
+        self.clear_error();
     }
 
     pub fn set_local_folder_path(&mut self, path: &str) {
@@ -150,7 +198,7 @@ impl AddProjectModalState {
         self.active_field = AddProjectField::LocalPath;
         self.path_composer.clear();
         self.path_composer.replace_text_in_range(None, path);
-        self.error_message = None;
+        self.clear_error();
     }
 
     pub fn active_composer(&self) -> &ComposerBuffer {
@@ -197,8 +245,10 @@ impl AddProjectModalState {
         self.url_composer.clear();
         self.active_field = AddProjectField::LocalPath;
         self.submitting = false;
+        self.cleaning_v1 = false;
         self.picking_folder = false;
-        self.error_message = None;
+        self.error = None;
+        self.show_raw_details = false;
     }
 }
 
@@ -210,6 +260,8 @@ pub struct AddProjectModal {
     pub theme_mode: ThemeMode,
     pub state: AddProjectModalState,
     cursor_blink: CursorBlink,
+    body_scroll: ScrollHandle,
+    error_scroll: ScrollHandle,
     path_bounds: Option<Bounds<Pixels>>,
     path_caret_x: Option<Pixels>,
     url_bounds: Option<Bounds<Pixels>>,
@@ -229,6 +281,8 @@ impl AddProjectModal {
             theme_mode: ThemeMode::Dark,
             state: AddProjectModalState::default(),
             cursor_blink: CursorBlink::default(),
+            body_scroll: ScrollHandle::new(),
+            error_scroll: ScrollHandle::new(),
             path_bounds: None,
             path_caret_x: None,
             url_bounds: None,
@@ -250,14 +304,15 @@ impl AddProjectModal {
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.state.submitting = busy;
         if busy {
-            self.state.error_message = None;
+            self.state.clear_error();
+        } else {
+            self.state.cleaning_v1 = false;
         }
         cx.notify();
     }
 
-    pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        self.state.submitting = false;
-        self.state.error_message = error;
+    pub fn set_error(&mut self, error: Option<Box<ProjectAddFailure>>, cx: &mut Context<Self>) {
+        self.state.set_error(error.map(|failure| *failure));
         cx.notify();
     }
 
@@ -273,7 +328,7 @@ impl AddProjectModal {
             return;
         }
         self.state.picking_folder = true;
-        self.state.error_message = None;
+        self.state.clear_error();
         cx.notify();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
@@ -306,15 +361,29 @@ impl AddProjectModal {
         match self.state.build_source() {
             Ok(source) => {
                 self.state.submitting = true;
-                self.state.error_message = None;
+                self.state.clear_error();
                 (self.on_submit)(source);
                 cx.notify();
             }
             Err(err) => {
-                self.state.error_message = Some(err);
+                self.state.set_validation_error(err);
                 cx.notify();
             }
         }
+    }
+
+    fn submit_v1_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        let Some(source) = self.state.build_v1_cleanup_source() else {
+            return;
+        };
+        self.state.submitting = true;
+        self.state.cleaning_v1 = true;
+        self.state.show_raw_details = false;
+        (self.on_submit)(source);
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +425,7 @@ impl AddProjectModal {
                     return;
                 }
                 if self.state.active_composer_mut().backspace() {
-                    self.state.error_message = None;
+                    self.state.clear_error();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -367,7 +436,7 @@ impl AddProjectModal {
                     return;
                 }
                 if self.state.active_composer_mut().delete() {
-                    self.state.error_message = None;
+                    self.state.clear_error();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -415,7 +484,7 @@ impl AddProjectModal {
             self.state
                 .active_composer_mut()
                 .replace_text_in_range(None, &single);
-            self.state.error_message = None;
+            self.state.clear_error();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -483,7 +552,7 @@ impl EntityInputHandler for AddProjectModal {
         self.state
             .active_composer_mut()
             .replace_text_in_range(range_utf16, text);
-        self.state.error_message = None;
+        self.state.clear_error();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -499,7 +568,7 @@ impl EntityInputHandler for AddProjectModal {
         self.state
             .active_composer_mut()
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
-        self.state.error_message = None;
+        self.state.clear_error();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -788,15 +857,19 @@ impl Render for AddProjectModal {
         let active_tab = self.state.source_tab;
 
         let submit_label = if submitting {
-            match active_tab {
-                AddProjectTab::LocalFolder => "추가 중…",
-                AddProjectTab::GitClone => "클론 중…",
+            if self.state.cleaning_v1 {
+                "정리 후 다시 추가 중…"
+            } else {
+                match active_tab {
+                    AddProjectTab::LocalFolder => "추가 중…",
+                    AddProjectTab::GitClone => "클론 중…",
+                }
             }
         } else {
             "프로젝트 추가"
         };
 
-        let mut card = div()
+        let card = div()
             .id("add-project-modal")
             .relative()
             .overflow_hidden()
@@ -806,6 +879,7 @@ impl Render for AddProjectModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(580.0))
+            .max_h(px(600.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -818,6 +892,7 @@ impl Render for AddProjectModal {
             .child(top_highlight_hairline(palette, true))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_start()
                     .justify_between()
@@ -857,7 +932,17 @@ impl Render for AddProjectModal {
                             .on_click(move |_, _, _| on_close_header())
                             .child("✕"),
                     ),
-            )
+            );
+
+        let mut body = div()
+            .id("add-project-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .flex()
+            .flex_col()
+            .gap_3p5()
             .child(
                 div()
                     .flex()
@@ -893,7 +978,7 @@ impl Render for AddProjectModal {
         match active_tab {
             AddProjectTab::LocalFolder => {
                 let path_active = self.state.active_field == AddProjectField::LocalPath;
-                card = card.child(
+                body = body.child(
                     div()
                         .flex()
                         .flex_col()
@@ -978,7 +1063,7 @@ impl Render for AddProjectModal {
             }
             AddProjectTab::GitClone => {
                 let url_active = self.state.active_field == AddProjectField::GitUrl;
-                card = card.child(
+                body = body.child(
                     div()
                         .flex()
                         .flex_col()
@@ -1031,7 +1116,7 @@ impl Render for AddProjectModal {
             }
         }
 
-        card = card.child(
+        body = body.child(
             div()
                 .px_3()
                 .py_2p5()
@@ -1044,23 +1129,119 @@ impl Render for AddProjectModal {
                 .child("프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 안전하게 초기화·등록되며, 첫 메시지를 보낼 때 작업이 시작됩니다."),
         );
 
-        if let Some(err) = &self.state.error_message {
-            card = card.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_xs()
-                    .text_color(danger_fg)
-                    .child(err.clone()),
-            );
+        if let Some(err) = &self.state.error {
+            let can_cleanup_v1 = self.state.can_cleanup_v1_path().is_some();
+            let has_raw_detail = err.raw_detail.is_some();
+            let show_raw_details = self.state.show_raw_details;
+            let cleaning_v1 = self.state.cleaning_v1;
+            let (cleanup_bg, cleanup_fg) = primary_action_style(palette, !submitting);
+
+            let mut err_box = div()
+                .id("add-project-error-box")
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .child(err.summary_ko.clone()),
+                );
+
+            if let Some(guidance) = &err.guidance_ko {
+                err_box = err_box.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(guidance.clone()),
+                );
+            }
+
+            if can_cleanup_v1 || has_raw_detail {
+                let mut actions_row = div().flex().items_center().flex_wrap().gap_2();
+                if can_cleanup_v1 {
+                    actions_row = actions_row.child(
+                        div()
+                            .id("add-project-cleanup-v1")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(cleanup_bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cleanup_fg)
+                            .when(!submitting, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_v1_cleanup(cx);
+                                }))
+                            })
+                            .child(if cleaning_v1 && submitting {
+                                "정리 후 다시 추가 중…"
+                            } else {
+                                "기존 설정 백업·정리 후 다시 추가"
+                            }),
+                    );
+                }
+                if has_raw_detail {
+                    actions_row = actions_row.child(
+                        div()
+                            .id("add-project-toggle-diagnostics")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.toggle_raw_details();
+                                cx.notify();
+                            }))
+                            .child(if show_raw_details {
+                                "문제 해결 정보 접기"
+                            } else {
+                                "문제 해결 정보 보기"
+                            }),
+                    );
+                }
+                err_box = err_box.child(actions_row);
+            }
+
+            if show_raw_details && let Some(raw) = &err.raw_detail {
+                err_box = err_box.child(
+                    div()
+                        .id("add-project-raw-details")
+                        .max_h(px(120.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.error_scroll)
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(raw.clone()),
+                );
+            }
+
+            body = body.child(err_box);
         }
 
-        card.child(
+        card.child(body).child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_end()
@@ -1173,7 +1354,7 @@ mod tests {
             AddProjectSource::GitClone("https://github.com/agentflow/desk".to_string())
         );
 
-        state.error_message = Some("clone failed".to_string());
+        state.set_validation_error("clone failed".to_string());
         state.submitting = true;
         state.reset();
         assert_eq!(state.source_tab, AddProjectTab::LocalFolder);
@@ -1181,6 +1362,77 @@ mod tests {
         assert_eq!(state.path_composer.text(), "");
         assert_eq!(state.url_composer.text(), "");
         assert!(!state.submitting);
-        assert!(state.error_message.is_none());
+        assert!(!state.cleaning_v1);
+        assert!(state.error.is_none());
+        assert!(!state.show_raw_details);
+    }
+
+    #[test]
+    fn v1_refusal_state_gates_cleanup_and_keeps_diagnostics_collapsed() {
+        use desk_protocol::{AfOperationResult, af_ops::classify_project_add_op};
+
+        let stderr = [
+            "af install: v1 registration: .claude/settings.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+            "af install: v1 registration: .Codex/hooks.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+            "af install: v1 registration: .codex/hooks.json PostToolUse: '/repo/.agent-flow/bin/agent-flow-hook' '/repo/.agent-flow/scripts/hooks/comment-checker.py'",
+            "af: v1 registrations are present — nothing was written",
+        ]
+        .join("\n");
+        let failure = classify_project_add_op(
+            AfOperationResult {
+                code: 2,
+                stdout: String::new(),
+                stderr,
+                timed_out: false,
+                requested: None,
+                origin: None,
+                run: None,
+                registration: None,
+            },
+            "/Users/dev/ai_bot_trading",
+        )
+        .unwrap_err();
+
+        let mut state = AddProjectModalState::default();
+        state.set_error(Some(*failure));
+        assert!(!state.show_raw_details);
+        assert_eq!(
+            state.can_cleanup_v1_path(),
+            Some("/Users/dev/ai_bot_trading")
+        );
+        assert_eq!(
+            state.build_v1_cleanup_source(),
+            Some(AddProjectSource::CleanupV1AndAdd(
+                "/Users/dev/ai_bot_trading".to_string()
+            ))
+        );
+
+        state.toggle_raw_details();
+        assert!(state.show_raw_details);
+        state.toggle_raw_details();
+        assert!(!state.show_raw_details);
+
+        state.set_local_folder_path("/Users/dev/other-repo");
+        assert!(state.error.is_none());
+        assert!(state.can_cleanup_v1_path().is_none());
+        assert!(!state.show_raw_details);
+
+        let inexact = classify_project_add_op(
+            AfOperationResult {
+                code: 2,
+                stdout: String::new(),
+                stderr: "af install: v1 registration: .claude/settings.json Stop: '/other/.agent-flow/bin/agent-flow-hook' '/other/.agent-flow/scripts/hooks/show-phase-status.sh' (not an exact v1 registration of this checkout — remove it yourself)\naf: v1 registrations are present".to_string(),
+                timed_out: false,
+                requested: None,
+                origin: None,
+                run: None,
+                registration: None,
+            },
+            "/Users/dev/ai_bot_trading",
+        )
+        .unwrap_err();
+        state.set_error(Some(*inexact));
+        assert!(state.can_cleanup_v1_path().is_none());
+        assert!(state.build_v1_cleanup_source().is_none());
     }
 }

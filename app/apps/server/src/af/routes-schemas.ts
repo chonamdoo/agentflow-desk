@@ -57,6 +57,18 @@ export const ProjectAddSchema = z
   })
   .strict();
 
+export const InstallSchema = z.union([
+  ProjectScopedSchema,
+  z
+    .object({
+      path: SafeNonFlagTextSchema,
+      removeV1Registrations: z.literal(true),
+    })
+    .strict(),
+]);
+
+export type InstallInput = z.infer<typeof InstallSchema>;
+
 export const ProjectRemoveSchema = z
   .object({
     id: SafeIdSchema,

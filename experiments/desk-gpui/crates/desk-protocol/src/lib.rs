@@ -46,7 +46,8 @@ pub mod workflows;
 
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfKitSummary, AfOperationResult, AfProjectRef,
-    AfProjectRegistration, CloneProjectResponse, parse_af_abort_outcome,
+    AfProjectRegistration, CloneProjectResponse, ProjectAddFailure, V1RegistrationDiagnostic,
+    parse_af_abort_outcome, parse_v1_registration_refusal,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,

@@ -296,6 +296,119 @@ export function diagnoseAfExit(result: {
   };
 }
 
+export interface V1RegistrationRefusal {
+  files: string[];
+  entryCount: number;
+  hasV1Kit: boolean;
+  hasInexactEntries: boolean;
+  canAutoCleanup: boolean;
+}
+
+const V1_KIT_MARKER = "a v1 installation (.agent-flow/kit.json) is present";
+const V1_REGISTRATIONS_BANNER = "v1 registrations are present";
+const V1_INEXACT_MARKER = "not an exact v1 registration of this checkout";
+const V1_INEXACT_SUFFIX = " (not an exact v1 registration of this checkout — remove it yourself)";
+const V1_ENTRY_PREFIX = "af install: v1 registration: ";
+const V1_NOT_REMOVED_PREFIX = "af install: v1 registration not removed (";
+
+function countAsciiLowercase(value: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 97 && code <= 122) count += 1;
+  }
+  return count;
+}
+
+function parseV1EntryBody(body: string): { file: string; event: string; command: string } | null {
+  const spaceIdx = body.indexOf(" ");
+  if (spaceIdx <= 0) return null;
+  const file = body.slice(0, spaceIdx).trim();
+  const rest = body.slice(spaceIdx + 1);
+  const colonIdx = rest.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const event = rest.slice(0, colonIdx).trim();
+  const command = rest.slice(colonIdx + 1).trim();
+  if (!file || !event) return null;
+  return { file, event, command };
+}
+
+export function parseV1RegistrationRefusal(stderr: string): V1RegistrationRefusal | null {
+  let hasV1Kit = false;
+  let hasInexactEntries = false;
+  let sawBanner = false;
+  const fileOrder: string[] = [];
+  const preferredFileByLower = new Map<string, string>();
+  const uniqueEntries = new Set<string>();
+
+  const recordFile = (file: string): string => {
+    const lower = file.toLowerCase();
+    const existing = preferredFileByLower.get(lower);
+    if (!existing) {
+      fileOrder.push(lower);
+      preferredFileByLower.set(lower, file);
+    } else if (countAsciiLowercase(file) > countAsciiLowercase(existing)) {
+      preferredFileByLower.set(lower, file);
+    }
+    return lower;
+  };
+
+  for (const rawLine of stderr.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.includes(V1_KIT_MARKER)) {
+      hasV1Kit = true;
+      continue;
+    }
+    if (line.includes(V1_REGISTRATIONS_BANNER)) {
+      sawBanner = true;
+      continue;
+    }
+    if (line.startsWith(V1_NOT_REMOVED_PREFIX)) {
+      hasInexactEntries = true;
+      const bodyStart = line.indexOf("): ");
+      if (bodyStart !== -1) {
+        const parsed = parseV1EntryBody(line.slice(bodyStart + 3));
+        if (parsed) {
+          const fileLower = recordFile(parsed.file);
+          uniqueEntries.add(`${fileLower}\0${parsed.event}\0${parsed.command}`);
+        }
+      }
+      continue;
+    }
+    if (line.startsWith(V1_ENTRY_PREFIX)) {
+      let body = line.slice(V1_ENTRY_PREFIX.length);
+      if (body.includes(V1_INEXACT_MARKER)) {
+        hasInexactEntries = true;
+        if (body.endsWith(V1_INEXACT_SUFFIX)) {
+          body = body.slice(0, -V1_INEXACT_SUFFIX.length);
+        }
+      }
+      const parsed = parseV1EntryBody(body);
+      if (parsed) {
+        const fileLower = recordFile(parsed.file);
+        uniqueEntries.add(`${fileLower}\0${parsed.event}\0${parsed.command}`);
+      }
+    }
+  }
+
+  if (!hasV1Kit && !sawBanner && uniqueEntries.size === 0 && !hasInexactEntries) {
+    return null;
+  }
+
+  const files = fileOrder
+    .map((lower) => preferredFileByLower.get(lower))
+    .filter((file): file is string => file !== undefined);
+  const entryCount = uniqueEntries.size;
+  return {
+    files,
+    entryCount,
+    hasV1Kit,
+    hasInexactEntries,
+    canAutoCleanup: !hasV1Kit && !hasInexactEntries && (entryCount > 0 || sawBanner),
+  };
+}
+
 export type ProjectAddOutcome =
   | ({ ok: true } & AfProjectRegistration)
   | {

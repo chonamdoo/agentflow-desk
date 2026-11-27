@@ -21,7 +21,8 @@ use desk_protocol::{
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
     McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
     OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
-    ProviderAccountsListResponse, ProviderFailoverEvent, PtyBinding, PtyBindingStore, PtyClient,
+    ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, PtyBinding,
+    PtyBindingStore, PtyClient,
     PtyEvent, QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle,
     RealtimeNotice, RuntimeResponse, SendExecuteRequest, SessionSnapshot, StartSessionOutcome,
     StartSessionRequest, ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse,
@@ -70,6 +71,7 @@ impl ConnectionMode {
 pub enum AddProjectSource {
     LocalFolder(String),
     GitClone(String),
+    CleanupV1AndAdd(String),
 }
 
 pub enum BackendMsg {
@@ -142,7 +144,7 @@ pub enum BackendMsg {
     OpenNewSessionModal,
     OpenAddProjectModal,
     CloseAddProjectModal,
-    AddProjectResult(Result<Option<String>, String>),
+    AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
     OpenAddBotModal,
     CloseAddBotModal,
     BotCreated(Result<Box<BotSummary>, String>),
@@ -932,9 +934,9 @@ impl BackendController {
 
     pub fn add_project(&self, source: AddProjectSource) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult(Err(Box::new(
+                ProjectAddFailure::plain("Desk 서버에 연결되지 않았습니다."),
+            ))));
             return;
         };
         let tx = self.ui_tx.clone();
@@ -946,18 +948,27 @@ impl BackendController {
                     Ok(cloned_path) => cloned_path,
                     Err(err) => {
                         let _ = tx
-                            .send(BackendMsg::AddProjectResult(Err(err.to_string())))
+                            .send(BackendMsg::AddProjectResult(Err(Box::new(
+                                ProjectAddFailure::from_desk_error(err, None),
+                            ))))
                             .await;
                         return;
                     }
                 },
+                AddProjectSource::CleanupV1AndAdd(path) => {
+                    if let Err(failure) = client.install_remove_v1_registrations(&path).await {
+                        let _ = tx.send(BackendMsg::AddProjectResult(Err(failure))).await;
+                        return;
+                    }
+                    path
+                }
             };
-            let result = match client.add_project_by_path(&path).await {
+            let result = match client.add_project_by_path_detailed(&path).await {
                 Ok(project_id) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(project_id)
                 }
-                Err(err) => Err(err.to_string()),
+                Err(failure) => Err(failure),
             };
             let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
         });

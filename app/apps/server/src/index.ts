@@ -62,11 +62,13 @@ export {
   type OptionalProviderEntry,
   type ProjectAddOutcome,
   parseProjectAddOutput,
+  parseV1RegistrationRefusal,
   type ReadToolsLockOptions,
   readToolsLock,
   resetLoginShellPathApplied,
   resolveLockedAfPath,
   type ToolsLock,
+  type V1RegistrationRefusal,
 } from "./af/tools";
 export {
   AFDESK_AUTOMATIONS_ENV,
