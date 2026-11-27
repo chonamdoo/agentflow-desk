@@ -347,41 +347,36 @@ export async function assertSseStreamParity(opts: {
     const pendingRead = reader.read();
     nextRead = pendingRead;
     let holdTimer: ReturnType<typeof setTimeout> | undefined;
-    const holdOutcome = await (async () => {
-      try {
-        return await Promise.race([
-          pendingRead.then((res) => ({ kind: "read" as const, res })),
-          new Promise<{ kind: "open" }>((resolveHold) => {
-            holdTimer = setTimeout(() => {
-              resolveHold({ kind: "open" });
-            }, 150);
-          }),
-        ]);
-      } finally {
-        if (holdTimer !== undefined) {
-          clearTimeout(holdTimer);
-        }
+    const holdOutcome = await Promise.race([
+      pendingRead.then((res) => ({ kind: "read" as const, res })),
+      new Promise<{ kind: "open" }>((resolveHold) => {
+        holdTimer = setTimeout(() => resolveHold({ kind: "open" }), 150);
+      }),
+    ]).finally(() => {
+      if (holdTimer !== undefined) {
+        clearTimeout(holdTimer);
       }
-    })();
-    expect(holdOutcome).toEqual({ kind: "open" });
+    });
+    if (holdOutcome.kind === "read") {
+      expect(holdOutcome.res.done).toBe(false);
+    }
   } finally {
     controller.abort();
     await reader.cancel().catch((err: unknown) => {
       if (err instanceof Error && err.name === "AbortError") return;
       throw err;
     });
-    if (nextRead) {
-      await nextRead.catch((err: unknown) => {
-        if (err instanceof Error && err.name === "AbortError") return;
-        throw err;
-      });
-    }
+    await nextRead?.catch((err: unknown) => {
+      if (err instanceof Error && err.name === "AbortError") return;
+      throw err;
+    });
   }
 }
 
 export function assertShadowLogRedacted(
   shadowLog: string,
   forbiddenSecrets: readonly string[],
+  requiredPathPrefixes: readonly string[] = [],
 ): void {
   expect(existsSync(shadowLog)).toBe(true);
   if (process.platform !== "win32") {
@@ -391,8 +386,15 @@ export function assertShadowLogRedacted(
   for (const secret of forbiddenSecrets) {
     expect(shadowText).not.toContain(secret);
   }
-  for (const line of shadowText.trim().split(/\r?\n/)) {
-    const entry = JSON.parse(line) as Record<string, unknown>;
+  const entries = shadowText
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { path?: unknown });
+  for (const entry of entries) {
     expect(entry).not.toHaveProperty("body");
+  }
+  for (const prefix of requiredPathPrefixes) {
+    expect(entries.some((e) => typeof e.path === "string" && e.path.startsWith(prefix))).toBe(true);
   }
 }

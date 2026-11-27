@@ -251,12 +251,11 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       );
       expect(secretQueryRes.status).toBe(200);
 
-      assertShadowLogRedacted(shadowLog, [
-        TOKEN,
-        "cds_unverified",
-        "NESTED_SECRET",
-        "BRACKET_SECRET",
-      ]);
+      assertShadowLogRedacted(
+        shadowLog,
+        [TOKEN, "cds_unverified", "NESTED_SECRET", "BRACKET_SECRET"],
+        ["/api/host/status?"],
+      );
     } finally {
       rmSync(guardDir, { recursive: true, force: true });
     }
