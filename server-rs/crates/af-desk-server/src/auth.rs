@@ -361,8 +361,7 @@ fn unauthorized_response(
         .headers
         .get_all(ACCEPT)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|accept| accept.contains("text/html"))
+        .any(|v| v.as_bytes().windows(b"text/html".len()).any(|w| w == b"text/html"))
     {
         return html_response(
             StatusCode::UNAUTHORIZED,

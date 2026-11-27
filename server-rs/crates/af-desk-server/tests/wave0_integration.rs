@@ -2922,11 +2922,11 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
 
     assert_eq!(
         rewrite_csp_host(
-            "connect-src 'self' ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:300",
+            "connect-src 'self' https://example.test/ws://127.0.0.1:300 xws://127.0.0.1:300 ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:300",
             "127.0.0.1:300",
             Some("127.0.0.1:3001"),
         ),
-        "connect-src 'self' ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:3001"
+        "connect-src 'self' https://example.test/ws://127.0.0.1:300 xws://127.0.0.1:300 ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:3001"
     );
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2989,8 +2989,10 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
                             origin: origin_hdr,
                         });
                         if req_path == "/ws?reject_csp=1" {
+                            let body = "forbidden";
                             let resp = format!(
-                                "HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: connect-src 'self' ws://127.0.0.1:{upstream_port}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
+                                "HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: default-src 'self'; connect-src 'self' ws://localhost:{upstream_port} wss://localhost:{upstream_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                             let _ = stream.flush().await;
@@ -3001,7 +3003,7 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
                             let _ = stream.flush().await;
                         } else if req_path == "/api/prefix-test" {
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Security-Policy: connect-src 'self' ws://127.0.0.1:{upstream_port} ws://127.0.0.1:{upstream_port}0\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                "HTTP/1.1 200 OK\r\nContent-Security-Policy: connect-src 'self' https://example.test/ws://127.0.0.1:{upstream_port} ws://127.0.0.1:{upstream_port} ws://127.0.0.1:{upstream_port}0\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                             let _ = stream.flush().await;
@@ -3102,30 +3104,34 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
     assert!(prefix_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(
         prefix_resp.contains(&format!(
-            "connect-src 'self' ws://127.0.0.1:{port} ws://127.0.0.1:{upstream_port}0"
+            "connect-src 'self' https://example.test/ws://127.0.0.1:{upstream_port} ws://127.0.0.1:{port} ws://127.0.0.1:{upstream_port}0"
         )),
         "expected boundary-safe CSP port rewrite in: {prefix_resp}"
     );
 
     let ws_reject_resp = send_raw(format!(
-        "GET /ws?reject_csp=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        "GET /ws?reject_csp=1 HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
     ))
     .await;
     assert!(ws_reject_resp.starts_with("HTTP/1.1 403 Forbidden"));
     assert!(
-        ws_reject_resp.contains(&format!("ws://127.0.0.1:{port}")),
-        "expected non-101 WS CSP rewrite in: {ws_reject_resp}"
+        ws_reject_resp.contains(&format!("ws://localhost:{port} wss://localhost:{port}")),
+        "expected non-101 WS CSP rewrite for localhost in: {ws_reject_resp}"
     );
-    assert!(!ws_reject_resp.contains(&format!("ws://127.0.0.1:{upstream_port}")));
+    assert!(!ws_reject_resp.contains(&upstream_port.to_string()));
 
-    for ws_host in [
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-        format!("10.0.2.2:{port}"),
+    for (ws_host, opt_origin) in [
+        (format!("localhost:{port}"), None),
+        (format!("[::1]:{port}"), None),
+        (format!("10.0.2.2:{port}"), Some(format!("http://10.0.2.2:{port}"))),
     ] {
         let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
+        let origin_line = match opt_origin {
+            Some(orig) => format!("Origin: {orig}\r\n"),
+            None => String::new(),
+        };
         let ws_req = format!(
-            "GET /ws HTTP/1.1\r\nHost: {ws_host}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            "GET /ws HTTP/1.1\r\nHost: {ws_host}\r\n{origin_line}Authorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
         );
         ws.write_all(ws_req.as_bytes()).await.expect("write ws");
         ws.flush().await.expect("flush ws");
@@ -3163,7 +3169,7 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
             },
             SeenReq {
                 path: "/ws?reject_csp=1".to_string(),
-                host: Some(format!("127.0.0.1:{upstream_port}")),
+                host: Some(format!("localhost:{upstream_port}")),
                 origin: None,
             },
             SeenReq {
@@ -3179,7 +3185,7 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
             SeenReq {
                 path: "/ws".to_string(),
                 host: Some(format!("10.0.2.2:{upstream_port}")),
-                origin: None,
+                origin: Some(format!("http://10.0.2.2:{upstream_port}")),
             },
         ]
     );
@@ -3297,6 +3303,27 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
         "expected HTML lock page content-type in: {acc_head}"
     );
     assert!(acc_body.contains("AgentFlow is locked"));
+
+    let mut non_ascii_req = format!("GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")
+        .into_bytes();
+    non_ascii_req.extend_from_slice(b"Accept: text/html; x=\xff\r\nConnection: close\r\n\r\n");
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect non-ascii accept");
+    s.write_all(&non_ascii_req).await.expect("write non-ascii accept");
+    s.flush().await.expect("flush non-ascii accept");
+    let mut non_ascii_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut non_ascii_buf)).await;
+    let non_ascii_resp = String::from_utf8_lossy(&non_ascii_buf);
+    let (na_head, na_body) = non_ascii_resp
+        .split_once("\r\n\r\n")
+        .expect("split non-ascii accept 401");
+    assert!(na_head.starts_with("HTTP/1.1 401 "), "expected 401: {na_head}");
+    assert!(
+        na_head.to_ascii_lowercase().contains("content-type: text/html"),
+        "expected HTML lock page on non-ascii Accept in: {na_head}"
+    );
+    assert!(na_body.contains("AgentFlow is locked"));
 
     server.shutdown().await;
 }

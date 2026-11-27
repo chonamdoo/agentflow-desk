@@ -747,34 +747,40 @@ pub fn translate_set_cookie_bytes(raw: &[u8], from_port: u16, to_port: u16) -> V
     raw.to_vec()
 }
 
-fn is_csp_authority_boundary(byte: u8) -> bool {
+fn is_csp_left_boundary(byte: u8) -> bool {
     matches!(
         byte,
-        b' ' | b'\t' | b';' | b',' | b'/' | b'\'' | b'"' | b'\r' | b'\n'
+        b' ' | b'\t' | b';' | b',' | b'\'' | b'"' | b'\r' | b'\n'
     )
+}
+
+fn is_csp_right_boundary(byte: u8) -> bool {
+    byte == b'/' || is_csp_left_boundary(byte)
 }
 
 fn replace_authority_bounded(input: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
         return input.to_string();
     }
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(from) {
-        out.push_str(&rest[..pos]);
-        let after_idx = pos + from.len();
-        let at_boundary = rest
-            .as_bytes()
-            .get(after_idx)
-            .is_none_or(|b| is_csp_authority_boundary(*b));
-        if at_boundary {
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(from) {
+        let start = cursor + rel;
+        let end = start + from.len();
+        let left_ok = start == 0 || is_csp_left_boundary(bytes[start - 1]);
+        let right_ok = bytes
+            .get(end)
+            .is_none_or(|b| is_csp_right_boundary(*b));
+        out.push_str(&input[cursor..start]);
+        if left_ok && right_ok {
             out.push_str(to);
         } else {
             out.push_str(from);
         }
-        rest = &rest[after_idx..];
+        cursor = end;
     }
-    out.push_str(rest);
+    out.push_str(&input[cursor..]);
     out
 }
 
