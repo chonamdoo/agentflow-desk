@@ -1,5 +1,7 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import type { Snapshot } from "@codeden/contracts";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { TimelineRowView } from "@/components/thread/timeline-row";
 import { Transcript } from "@/components/thread/transcript";
 import { WorkGroup } from "@/components/thread/work/work-group";
@@ -11,6 +13,8 @@ import {
   type WorkingRoomItem,
   type WorkingStep,
 } from "@/components/thread/working-card";
+import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { applyAgentEvent, emptyTranscript } from "@/lib/transcript/reducer";
 import { renderWithClient } from "./utils";
 
@@ -600,5 +604,196 @@ describe("WorkingCard", () => {
     );
     expect(transcriptEl.textContent).not.toContain("lint-check");
     expect(transcriptEl.textContent).not.toContain("guard-hook");
+  });
+
+  it("hides internal orchestration MCP calls in WorkGroup and Transcript, keeps WorkingCard <=3 deduplicated steps without inline Stop", () => {
+    const mcpPmCall = {
+      id: "mcp-1",
+      kind: "tool_call" as const,
+      toolKind: "mcp" as const,
+      status: "completed" as const,
+      toolName: "mcp__agentflow__message_pm",
+      server: "agentflow",
+      tool: "message_pm",
+    };
+    const mcpStatusCall = {
+      id: "mcp-2",
+      kind: "tool_call" as const,
+      toolKind: "mcp" as const,
+      status: "completed" as const,
+      toolName: "get_all_status",
+      server: "codeden",
+      tool: "get_all_status",
+    };
+    const cmdCall1 = {
+      id: "cmd-1",
+      kind: "tool_call" as const,
+      toolKind: "command" as const,
+      status: "completed" as const,
+      toolName: "Bash",
+      command: "git status --short && git diff --stat",
+    };
+    const cmdCall2 = {
+      id: "cmd-2",
+      kind: "tool_call" as const,
+      toolKind: "command" as const,
+      status: "completed" as const,
+      toolName: "Bash",
+      command: "pnpm test",
+    };
+    const readCall = {
+      id: "read-1",
+      kind: "tool_call" as const,
+      toolKind: "file_read" as const,
+      status: "completed" as const,
+      toolName: "Read",
+      path: "src/app.ts",
+    };
+    const editCall = {
+      id: "edit-1",
+      kind: "tool_call" as const,
+      toolKind: "file_edit" as const,
+      status: "in_progress" as const,
+      toolName: "Edit",
+      changes: [{ path: "src/app.ts", change: "modify" as const }],
+    };
+
+    const { container: mcpOnlyGroup } = renderWithClient(
+      <WorkGroup sessionId="s-1" entries={[mcpPmCall, mcpStatusCall]} live={false} />,
+    );
+    expect(mcpOnlyGroup.innerHTML).toBe("");
+
+    let transcript = emptyTranscript("s-orch");
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "thread.started", thread: { id: "th-orch" } },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "turn.started", threadId: "th-orch", turnId: "t-orch" },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    for (const [idx, item] of [
+      mcpStatusCall,
+      mcpPmCall,
+      cmdCall1,
+      cmdCall2,
+      readCall,
+      editCall,
+    ].entries()) {
+      transcript = applyAgentEvent(
+        transcript,
+        {
+          type: item.status === "in_progress" ? "item.started" : "item.completed",
+          threadId: "th-orch",
+          turnId: "t-orch",
+          item,
+        },
+        { ts: `2026-11-27T06:00:0${idx + 1}.000Z` },
+      );
+    }
+
+    const turn = transcript.turns["t-orch"];
+    if (!turn) throw new Error("expected turn t-orch");
+    const derived = deriveWorkingTurn(transcript, "th-orch", turn);
+    expect(derived.steps.length).toBeLessThanOrEqual(3);
+    expect(derived.steps.map((s) => s.label)).toEqual([
+      "명령 실행함",
+      "파일 읽음",
+      "파일 고치는 중",
+    ]);
+    for (const step of derived.steps) {
+      expect(step.label).not.toContain("mcp__agentflow__");
+      expect(step.detail ?? "").not.toContain("git status --short");
+    }
+
+    renderWithClient(
+      <TimelineRowView
+        row={{ key: "working:t-orch", type: "working", turn }}
+        sessionId="s-orch"
+        transcript={transcript}
+        threadId="th-orch"
+      />,
+    );
+    const card = screen.getByTestId("working-turn-t-orch");
+    expect(within(card).queryByRole("button", { name: "멈추기" })).toBeNull();
+
+    const { container: transcriptEl } = renderWithClient(
+      <Transcript transcript={transcript} threadId="th-orch" sessionId="s-orch" />,
+    );
+    expect(transcriptEl.textContent).not.toContain("mcp__agentflow__message_pm");
+    expect(transcriptEl.textContent).not.toContain("get_all_status");
+  });
+
+  it("synchronizes snapshot inbox state immediately when approving an inline ApprovalCard", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const respond = vi.fn(async () => undefined);
+    const openApprovalItem = {
+      id: "inbox-app-1",
+      kind: "approval" as const,
+      status: "open" as const,
+      priority: "high" as const,
+      notify: "needs_you" as const,
+      title: "Run check",
+      body: null,
+      projectId: "p-1",
+      sessionId: "sess-1",
+      threadId: "th-1",
+      itemId: "item-1",
+      requestId: "req-sync-1",
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      createdAt: "2026-11-27T06:00:00Z",
+      updatedAt: "2026-11-27T06:00:00Z",
+      resolvedAt: null,
+      resolution: null,
+    };
+
+    const client = {
+      ...baseClient,
+      respond,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        inbox: [openApprovalItem],
+      }),
+    };
+
+    const { queryClient } = renderWithClient(
+      <ApprovalCard
+        sessionId="sess-1"
+        item={{
+          id: "item-1",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-sync-1",
+          action: "command",
+          title: "Run check",
+          options: ["allow_once", "deny"],
+        }}
+      />,
+      client,
+    );
+    queryClient.setQueryData<Snapshot>(snapshotKey, {
+      ...baseSnap,
+      inbox: [openApprovalItem],
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    fireEvent.click(screen.getByRole("button", { name: /Approve/i }));
+
+    await waitFor(() => {
+      expect(respond).toHaveBeenCalledWith("sess-1", "req-sync-1", {
+        kind: "approval",
+        decision: "allow_once",
+      });
+    });
+    await waitFor(() => {
+      const updated = queryClient.getQueryData<Snapshot>(snapshotKey);
+      expect(updated?.inbox.find((i) => i.id === "inbox-app-1")?.status).toBe("resolved");
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
   });
 });

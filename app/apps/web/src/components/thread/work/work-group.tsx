@@ -5,10 +5,12 @@ import { useClient } from "@/lib/api";
 import { duration, plural } from "@/lib/format";
 import { summarizeWork, type WorkEntry, type WorkStep } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
+import { isInternalOrchestrationTool } from "../working-card";
 import { entryLabel, imageArtifacts } from "./tool-meta";
 import { ToolRow } from "./tool-row";
 
-const isEntry = (s: WorkStep): s is WorkEntry => s.kind !== "hook_run";
+const isEntry = (s: WorkStep): s is WorkEntry =>
+  s.kind !== "hook_run" && !isInternalOrchestrationTool(s);
 
 /** Images produced by `generate_image` calls stay visible even when the group is collapsed. */
 function GeneratedImages({ entries }: { entries: WorkEntry[] }) {

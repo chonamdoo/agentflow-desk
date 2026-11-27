@@ -7,6 +7,7 @@ import type { TranscriptState } from "@/lib/transcript/reducer";
 import { buildTimeline, rowIndexOfItem, type TimelineRow } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 import { TimelineRowView } from "./timeline-row";
+import { isInternalOrchestrationTool } from "./working-card";
 
 const gapAfter = (row: TimelineRow, next: TimelineRow | undefined): number => {
   if (!next) return 0;
@@ -66,7 +67,10 @@ export function Transcript({
       buildTimeline(transcript, threadId).filter(
         (row) =>
           row.type !== "hook" &&
-          !(row.type === "work" && row.entries.every((e) => e.kind === "hook_run")),
+          !(
+            row.type === "work" &&
+            row.entries.every((e) => e.kind === "hook_run" || isInternalOrchestrationTool(e))
+          ),
       ),
     [transcript, threadId],
   );

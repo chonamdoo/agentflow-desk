@@ -1,4 +1,9 @@
-import { AfActionChoice, afActionChoiceKey, type InboxItem } from "@codeden/contracts";
+import {
+  AfActionChoice,
+  afActionChoiceKey,
+  type InboxItem,
+  type Snapshot,
+} from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -91,6 +96,18 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     setBusy(true);
     try {
       const result = await client.afOp(op, overrideBody ?? body);
+      if (result.code !== 4) {
+        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+          s
+            ? {
+                ...s,
+                inbox: s.inbox.map((entry) =>
+                  entry.id === item.id ? { ...entry, status: "resolved" } : entry,
+                ),
+              }
+            : s,
+        );
+      }
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
       if (
         (op === "abort" || op === "abort-run") &&

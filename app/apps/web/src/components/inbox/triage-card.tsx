@@ -1,4 +1,4 @@
-import type { InboxItem, TriageDecisionResponse } from "@codeden/contracts";
+import type { InboxItem, Snapshot, TriageDecisionResponse } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, CircleDot, ExternalLink, Filter, X } from "lucide-react";
@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
+import { snapshotKey } from "@/lib/queries";
 
 function questionOf(item: InboxItem): string {
   return item.title.replace(/^Should I take this on\?\s*/, "") || item.title;
@@ -23,7 +24,20 @@ export function TriageCard({ item }: { item: InboxItem }) {
   const fail = (e: Error) =>
     toast.error("Couldn't record the decision", { description: e.message });
 
+  const settleItem = (status: "resolved" | "dismissed") => {
+    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+      s
+        ? {
+            ...s,
+            inbox: s.inbox.map((entry) => (entry.id === item.id ? { ...entry, status } : entry)),
+          }
+        : s,
+    );
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+  };
+
   const onAccepted = (res: TriageDecisionResponse) => {
+    settleItem("resolved");
     const start = res.start;
     if (start?.status === "conflict") {
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
@@ -50,7 +64,10 @@ export function TriageCard({ item }: { item: InboxItem }) {
   const decline = useMutation({
     mutationFn: () =>
       client.automations.declineTriage(item.id, reason.trim() ? { reason: reason.trim() } : {}),
-    onSuccess: () => toast.success("Declined; the issue keeps its triage labels"),
+    onSuccess: () => {
+      settleItem("dismissed");
+      toast.success("Declined; the issue keeps its triage labels");
+    },
     onError: fail,
   });
   const busy = accept.isPending || decline.isPending;

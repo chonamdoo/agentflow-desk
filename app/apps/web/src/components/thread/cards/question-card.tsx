@@ -4,15 +4,17 @@ import {
   type ItemStatus,
   parseNumberAnswer,
   type RuntimeResponse,
+  type Snapshot,
   type UserQuestion,
 } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, MessageCircleQuestion, Minus, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 type Answers = Record<string, string[]>;
@@ -31,12 +33,31 @@ export function QuestionCard({
   sessionId: string;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const errorId = useId();
   const [answers, setAnswers] = useState<Answers>({});
   const [freeText, setFreeText] = useState<Record<string, string>>({});
   const pending = item.status === "in_progress";
   const submit = useMutation({
     mutationFn: (response: RuntimeResponse) => client.respond(sessionId, item.requestId, response),
+    onSuccess: () => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s
+          ? {
+              ...s,
+              inbox: s.inbox.map((entry) =>
+                entry.sessionId === sessionId &&
+                entry.requestId === item.requestId &&
+                entry.status === "open"
+                  ? { ...entry, status: "resolved" }
+                  : entry,
+              ),
+            }
+          : s,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    },
     onError: (e) => toast.error("Couldn't send your answer", { description: e.message }),
   });
 

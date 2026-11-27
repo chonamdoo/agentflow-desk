@@ -1,5 +1,5 @@
-import type { InboxItem } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import type { InboxItem, Snapshot } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Factory, FileCheck, Newspaper, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -7,6 +7,7 @@ import { SpecDecision } from "@/components/factory/spec-approval";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { snapshotKey } from "@/lib/queries";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
 
 const DIGEST = "inbox:factory-digest:";
@@ -33,10 +34,24 @@ function Header({ icon, label, tone }: { icon: React.ReactNode; label: string; t
 /** The daily factory digest: shipped, rejected, spend against budget and what waits on you. */
 function DigestCard({ item }: { item: InboxItem }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const open = item.status === "open";
   const done = useMutation({
     mutationFn: () => client.resolveInbox(item.id, { status: "resolved" }),
-    onSuccess: () => toast.success("Digest read"),
+    onSuccess: () => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s
+          ? {
+              ...s,
+              inbox: s.inbox.map((entry) =>
+                entry.id === item.id ? { ...entry, status: "resolved" } : entry,
+              ),
+            }
+          : s,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      toast.success("Digest read");
+    },
   });
   return (
     <div

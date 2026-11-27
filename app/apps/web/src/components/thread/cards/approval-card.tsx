@@ -1,9 +1,10 @@
-import type { ApprovalDecision, ItemOf } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import type { ApprovalDecision, ItemOf, Snapshot } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ShieldAlert, ShieldCheck, ShieldX } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { PlanApprovalCard } from "./plan-approval-card";
 
@@ -56,10 +57,30 @@ function ActionApprovalCard({
   compact: boolean;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const pending = item.status === "in_progress";
   const decide = useMutation({
     mutationFn: (decision: ApprovalDecision) =>
       client.respond(sessionId, item.requestId, { kind: "approval", decision }),
+    onSuccess: (_data, decision) => {
+      const nextStatus = decision === "deny" ? "dismissed" : "resolved";
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s
+          ? {
+              ...s,
+              inbox: s.inbox.map((entry) =>
+                entry.sessionId === sessionId &&
+                entry.requestId === item.requestId &&
+                entry.status === "open"
+                  ? { ...entry, status: nextStatus }
+                  : entry,
+              ),
+            }
+          : s,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    },
     onError: (e) => toast.error("Couldn't send the decision", { description: e.message }),
   });
 

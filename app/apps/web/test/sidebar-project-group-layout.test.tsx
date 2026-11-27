@@ -9,9 +9,10 @@ import {
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { ApiRequestError, ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useLayoutStore } from "@/stores/layout";
 import { renderWithClient } from "./utils";
@@ -599,5 +600,239 @@ describe("ProjectGroup sidebar narrow layout", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
     });
+  });
+
+  it("deletes a PM child row via orchestration.startFresh instead of archiveSession and surfaces turn_running feedback", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const projectTemplate = baseSnap.projects[0] as Project;
+    const sessionTemplate = baseSnap.sessions[0] as Session;
+
+    const project: Project = {
+      ...projectTemplate,
+      id: "proj-pm-del",
+      name: "Control Plane",
+      slug: "control-plane",
+      archivedAt: null,
+      pinned: false,
+    };
+
+    const pmSession: Session = {
+      ...sessionTemplate,
+      id: "sess-pm-del-1",
+      projectId: project.id,
+      role: "pm",
+      title: "Control Plane 대화",
+      status: "idle",
+      archivedAt: null,
+      updatedAt: "2026-11-27T06:00:00Z",
+    };
+
+    const nextPmSession: Session = {
+      ...pmSession,
+      id: "sess-pm-del-2",
+      updatedAt: "2026-11-27T06:05:00Z",
+    };
+
+    const archiveSession = vi.fn(baseClient.archiveSession);
+    const startFresh = vi.fn(async () => ({
+      session: nextPmSession,
+      archivedSessionId: pmSession.id,
+    }));
+
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        projects: [project],
+        sessions: [pmSession],
+        roleSessions: { orchestrator: null, pms: { [project.id]: pmSession.id } },
+        inbox: [],
+        af: undefined,
+      }),
+      archiveSession,
+      orchestration: {
+        ...baseClient.orchestration,
+        startFresh,
+      },
+    };
+
+    const { router } = renderAtPath(
+      <ChildTaskRow
+        task={{
+          kind: "session",
+          id: pmSession.id,
+          sessionId: pmSession.id,
+          projectId: project.id,
+          role: "pm",
+          title: "Control Plane 대화",
+          tooltip: "Control Plane 대화",
+          tone: "idle",
+          priority: 4,
+          updatedAtMs: Date.parse(pmSession.updatedAt),
+          href: `/sessions/${pmSession.id}`,
+        }}
+      />,
+      client,
+      `/sessions/${pmSession.id}`,
+    );
+
+    const deleteBtn = await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`);
+    fireEvent.click(deleteBtn);
+    fireEvent.click(screen.getByTestId(`sidebar-project-task-delete-${pmSession.id}`));
+
+    await waitFor(() => {
+      expect(startFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
+    });
+    expect(archiveSession).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${project.id}`);
+    });
+
+    const busyStartFresh = vi.fn(async () => {
+      throw new ApiRequestError(409, "turn_running", "The PM is in the middle of a turn.");
+    });
+    const busyClient: CodeDenClient = {
+      ...client,
+      orchestration: {
+        ...client.orchestration,
+        startFresh: busyStartFresh,
+      },
+    };
+
+    cleanup();
+    renderAtPath(
+      <ChildTaskRow
+        task={{
+          kind: "session",
+          id: pmSession.id,
+          sessionId: pmSession.id,
+          projectId: project.id,
+          role: "pm",
+          title: "Control Plane 대화",
+          tooltip: "Control Plane 대화",
+          tone: "running",
+          priority: 1,
+          updatedAtMs: Date.parse(pmSession.updatedAt),
+          href: `/sessions/${pmSession.id}`,
+        }}
+      />,
+      busyClient,
+      `/projects/${project.id}`,
+    );
+
+    fireEvent.click(await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`));
+    fireEvent.click(screen.getByTestId(`sidebar-project-task-delete-${pmSession.id}`));
+
+    await waitFor(() => {
+      expect(busyStartFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
+    });
+    expect(archiveSession).not.toHaveBeenCalled();
+  });
+
+  it("auto-ensures missing PMs once per active project when runner is connected in Sidebar", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const projectTemplate = baseSnap.projects[0] as Project;
+    const sessionTemplate = baseSnap.sessions[0] as Session;
+
+    const projectMissingPm: Project = {
+      ...projectTemplate,
+      id: "proj-missing-pm",
+      name: "Missing PM Project",
+      slug: "missing-pm",
+      archivedAt: null,
+      pinned: false,
+    };
+    const projectWithPm: Project = {
+      ...projectTemplate,
+      id: "proj-has-pm",
+      name: "Has PM Project",
+      slug: "has-pm",
+      archivedAt: null,
+      pinned: false,
+    };
+    const archivedProject: Project = {
+      ...projectTemplate,
+      id: "proj-archived-pm",
+      name: "Archived Project",
+      slug: "archived-pm",
+      archivedAt: "2026-11-26T00:00:00Z",
+      pinned: false,
+    };
+    const existingPm: Session = {
+      ...sessionTemplate,
+      id: "sess-existing-pm",
+      projectId: projectWithPm.id,
+      role: "pm",
+      title: "Existing PM",
+      status: "idle",
+      archivedAt: null,
+    };
+
+    const ensure = vi.fn(async (_role: "orchestrator" | "pm", projectId: string | null) => ({
+      ...existingPm,
+      id: `sess-ensured-${projectId}`,
+      projectId,
+    }));
+
+    const snapshot: Snapshot = {
+      ...baseSnap,
+      projects: [projectMissingPm, projectWithPm, archivedProject],
+      sessions: [existingPm],
+      roleSessions: {
+        orchestrator: null,
+        pms: { [projectWithPm.id]: existingPm.id },
+      },
+      runner: {
+        ...baseSnap.runner,
+        state: "connected",
+      },
+      inbox: [],
+      af: undefined,
+    };
+
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => snapshot,
+      orchestration: {
+        ...baseClient.orchestration,
+        ensure,
+      },
+    };
+
+    const view = renderWithClient(<Sidebar width={260} />, client, { withRouter: true });
+    await screen.findByText("Missing PM Project");
+
+    await waitFor(() => {
+      expect(ensure).toHaveBeenCalledTimes(1);
+    });
+    expect(ensure).toHaveBeenCalledWith("pm", projectMissingPm.id);
+    view.unmount();
+
+    const disconnectedEnsure = vi.fn(
+      async (_role: "orchestrator" | "pm", projectId: string | null) => ({
+        ...existingPm,
+        id: `sess-disconnected-${projectId}`,
+        projectId,
+      }),
+    );
+    renderWithClient(
+      <Sidebar width={260} />,
+      {
+        ...client,
+        getSnapshot: async () => ({
+          ...snapshot,
+          runner: { ...snapshot.runner, state: "disconnected" },
+        }),
+        orchestration: {
+          ...baseClient.orchestration,
+          ensure: disconnectedEnsure,
+        },
+      },
+      { withRouter: true },
+    );
+    await screen.findByText("Missing PM Project");
+    expect(disconnectedEnsure).not.toHaveBeenCalled();
   });
 });

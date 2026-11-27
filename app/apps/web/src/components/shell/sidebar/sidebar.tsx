@@ -17,7 +17,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { isMockMode, serverOrigin } from "@/lib/api";
+import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
@@ -156,17 +156,43 @@ export function Sidebar({
   enableLiveBots?: boolean;
 }) {
   const { data } = useSnapshot();
+  const client = useClient();
   const { t } = useI18n();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const [botCtxMenu, setBotCtxMenu] = useState<{
     bot: BotApiSummaryRow;
     x: number;
     y: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (data?.runner.state !== "connected") return;
+    const ensurePm = client.orchestration?.ensure;
+    if (!ensurePm) return;
+    const pms = data.roleSessions?.pms ?? {};
+    const livePmProjects = new Set(
+      data.sessions
+        .filter((s) => s.role === "pm" && !s.archivedAt && s.projectId)
+        .map((s) => s.projectId as string),
+    );
+    for (const project of data.projects) {
+      if (project.archivedAt) continue;
+      if (pms[project.id] || livePmProjects.has(project.id)) {
+        attemptedPmEnsureRef.current.add(project.id);
+        continue;
+      }
+      if (attemptedPmEnsureRef.current.has(project.id)) continue;
+      attemptedPmEnsureRef.current.add(project.id);
+      void ensurePm("pm", project.id).catch((error: unknown) => {
+        console.warn("Failed to ensure PM for project", project.id, error);
+      });
+    }
+  }, [client, data]);
 
   const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
     try {

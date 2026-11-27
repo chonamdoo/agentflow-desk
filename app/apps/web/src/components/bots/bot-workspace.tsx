@@ -2053,11 +2053,6 @@ export function BotWorkspace({
                           Date.now()
                         }
                         streamingText={streamingChatMessage.content}
-                        onStop={
-                          onToggleBotState
-                            ? () => onToggleBotState(activeBot.botId, "paused")
-                            : undefined
-                        }
                         testId="bot-chat-streaming-card"
                       />
                     </li>
@@ -2071,11 +2066,6 @@ export function BotWorkspace({
                         bot={{ id: activeBot.botId, name: activeBot.name }}
                         stage="thinking"
                         startedAt={runBusyStartedAt ?? Date.now()}
-                        onStop={
-                          onToggleBotState
-                            ? () => onToggleBotState(activeBot.botId, "paused")
-                            : undefined
-                        }
                         testId="bot-chat-working-card"
                       />
                     </li>

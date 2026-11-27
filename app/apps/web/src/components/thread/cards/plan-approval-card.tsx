@@ -1,11 +1,12 @@
-import type { ItemOf } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import type { ItemOf, Snapshot } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ClipboardCheck, ClipboardList, PencilLine } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { Markdown } from "../markdown";
 
@@ -28,6 +29,7 @@ export function PlanApprovalCard({
   plan?: string;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   /** Feedback being written for "Keep planning"; null while the box is closed. */
   const [feedback, setFeedback] = useState<string | null>(null);
   const decide = useMutation({
@@ -37,6 +39,25 @@ export function PlanApprovalCard({
         decision,
         ...(message ? { message } : {}),
       }),
+    onSuccess: (_data, vars) => {
+      const nextStatus = vars.decision === "deny" ? "dismissed" : "resolved";
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s
+          ? {
+              ...s,
+              inbox: s.inbox.map((entry) =>
+                entry.sessionId === sessionId &&
+                entry.requestId === item.requestId &&
+                entry.status === "open"
+                  ? { ...entry, status: nextStatus }
+                  : entry,
+              ),
+            }
+          : s,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    },
     onError: (e) => toast.error("Couldn't send the decision", { description: e.message }),
   });
 

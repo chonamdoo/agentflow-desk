@@ -1,5 +1,5 @@
-import { INBOX_BULK_MAX, type InboxItem } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { INBOX_BULK_MAX, type InboxItem, type Snapshot } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCheck } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { type CodeDenClient, useClient } from "@/lib/api";
 import { splitForDismiss } from "@/lib/inbox";
+import { snapshotKey } from "@/lib/queries";
 
 /** How long a bulk dismiss can be undone from its toast. */
 export const UNDO_MS = 10_000;
@@ -82,6 +83,7 @@ interface BulkResult {
  */
 export function useBulkDismiss(what: (n: number) => string) {
   const client = useClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (items: InboxItem[]): Promise<BulkResult> => {
       const total: BulkResult = { dismissed: 0, ids: [], kept: 0 };
@@ -101,6 +103,20 @@ export function useBulkDismiss(what: (n: number) => string) {
     },
     onError: (e: Error) => toast.error("Couldn't dismiss them", { description: e.message }),
     onSuccess: (res) => {
+      if (res.ids.length > 0) {
+        const dismissedIds = new Set(res.ids);
+        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+          s
+            ? {
+                ...s,
+                inbox: s.inbox.map((entry) =>
+                  dismissedIds.has(entry.id) ? { ...entry, status: "dismissed" } : entry,
+                ),
+              }
+            : s,
+        );
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      }
       const kept = keptLine(res.kept);
       if (res.dismissed === 0) {
         toast.warning("Nothing was dismissed", { description: kept });

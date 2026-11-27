@@ -1,4 +1,4 @@
-import { githubPrId, type InboxItem } from "@codeden/contracts";
+import { githubPrId, type InboxItem, type Snapshot } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLink, Eye, GitMerge, GitPullRequest, Play, RotateCcw } from "lucide-react";
@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
+import { snapshotKey } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { RunFailedActions } from "./run-failed-actions";
 
@@ -67,16 +68,33 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const openTab = useLayoutStore((s) => s.openRightTab);
   const prId = prIdOf(item);
   const fail = (e: Error) => toast.error("Couldn't update the item", { description: e.message });
+  const settleItem = (status: "resolved" | "dismissed") => {
+    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+      s
+        ? {
+            ...s,
+            inbox: s.inbox.map((entry) => (entry.id === item.id ? { ...entry, status } : entry)),
+          }
+        : s,
+    );
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+  };
   const dismiss = useMutation({
     mutationFn: () => client.resolveInbox(item.id, { status: "dismissed" }),
     onError: fail,
-    onSuccess: () => toast.success("Dismissed"),
+    onSuccess: () => {
+      settleItem("dismissed");
+      toast.success("Dismissed");
+    },
   });
   // Changed setup commands (#390): resolving allows them in new worktrees from then on.
   const allowSetup = useMutation({
     mutationFn: () => client.resolveInbox(item.id, { status: "resolved" }),
     onError: fail,
-    onSuccess: () => toast.success("New worktrees run these setup commands from now on"),
+    onSuccess: () => {
+      settleItem("resolved");
+      toast.success("New worktrees run these setup commands from now on");
+    },
   });
   const merge = useMutation({
     mutationFn: async () => {
@@ -87,6 +105,7 @@ export function InboxActions({ item }: { item: InboxItem }) {
     },
     onError: (e) => toast.error("Couldn't merge", { description: e.message }),
     onSuccess: () => {
+      settleItem("resolved");
       toast.success(`Merged #${item.pr?.number}`);
       void queryClient.invalidateQueries({ queryKey: ["github"] });
     },

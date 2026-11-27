@@ -128,7 +128,37 @@ export class RoleSessions {
       return undefined;
     }
     if (this.retirement(existing) !== null) return undefined;
+    if (existing.autonomy === "supervised") {
+      const normalized = this.normalizeAutonomy(existing);
+      void this.configureReadOnlyIfLive(normalized);
+      return normalized;
+    }
     return existing;
+  }
+
+  private normalizeAutonomy(session: Session): Session {
+    if (session.autonomy !== "supervised" || session.archivedAt !== null) return session;
+    return this.deps.repo.update(session.id, (s) =>
+      s.autonomy === "supervised" ? { ...s, autonomy: "read_only" } : s,
+    );
+  }
+
+  private configureReadOnlyIfLive(session: Session): Promise<void> {
+    if (
+      !this.deps.runner.isConnected() ||
+      session.endedAt !== null ||
+      NON_LIVE_ROLE_STATUSES.has(session.status)
+    ) {
+      return Promise.resolve();
+    }
+    const update = this.deps.sessions.update;
+    if (!update) return Promise.resolve();
+    return Promise.resolve(
+      update.call(this.deps.sessions, session.id, { autonomy: "read_only" }),
+    ).then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   /** Ids of every orchestrator and PM session (to keep them out of work digests). */
@@ -422,7 +452,14 @@ export class RoleSessions {
       }
       const existing = this.find(role, projectId);
       const plan = existing && this.retirement(existing);
-      if (existing && !plan) return existing;
+      if (existing && !plan) {
+        if (existing.autonomy === "supervised") {
+          const normalized = this.normalizeAutonomy(existing);
+          await this.configureReadOnlyIfLive(normalized);
+          return normalized;
+        }
+        return existing;
+      }
       const session = await this.exclusive(key, () =>
         this.replace(existing, role, projectId, true, plan ?? MOVED),
       );
@@ -506,7 +543,7 @@ export class RoleSessions {
       workKey: project ? `pm:${project.slug}` : "orchestrator:main",
       startedBy: { kind: "user" },
       title: project ? `PM · ${project.name}` : "Orchestrator",
-      autonomy: "supervised",
+      autonomy: "read_only",
       ...(plan.provider &&
         this.loaded(plan.provider) &&
         !this.deps.settings.get().providers.disabled.includes(plan.provider) && {

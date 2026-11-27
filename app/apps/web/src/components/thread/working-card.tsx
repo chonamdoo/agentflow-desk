@@ -886,6 +886,51 @@ export function WorkingRoom({
   );
 }
 
+const INTERNAL_ORCHESTRATION_TOOLS = new Set([
+  "message_pm",
+  "get_all_status",
+  "dispatch_bot",
+  "list_bots",
+  "get_project_status",
+]);
+
+export function isInternalOrchestrationTool(entry: {
+  readonly kind: string;
+  readonly toolKind?: string;
+  readonly toolName?: string;
+  readonly server?: string;
+  readonly tool?: string;
+}): boolean {
+  if (entry.kind !== "tool_call") return false;
+  const toolName = entry.toolName ?? "";
+  if (toolName.startsWith("mcp__agentflow__")) return true;
+  if (entry.toolKind === "mcp") {
+    if (entry.server === "agentflow") return true;
+    if (entry.tool && INTERNAL_ORCHESTRATION_TOOLS.has(entry.tool)) return true;
+  }
+  return INTERNAL_ORCHESTRATION_TOOLS.has(toolName);
+}
+
+function internalOrchestrationLabel(
+  toolName: string,
+  tool: string | undefined,
+  running: boolean,
+  failed: boolean,
+): string {
+  const name = tool ?? toolName.replace(/^mcp__[^_]+__/, "");
+  if (name === "message_pm" || name === "dispatch_bot") {
+    return running
+      ? "프로젝트 담당자에게 전달 중"
+      : failed
+        ? "전달 실패"
+        : "프로젝트 담당자에게 전달함";
+  }
+  if (name === "get_all_status" || name === "get_project_status" || name === "list_bots") {
+    return running ? "프로젝트 상태 확인 중" : failed ? "상태 확인 실패" : "프로젝트 상태 확인함";
+  }
+  return running ? "작업 확인 중" : failed ? "작업 확인 실패" : "작업 확인함";
+}
+
 export interface DerivedWorkingTurn {
   readonly stage: WorkingStage;
   readonly steps: readonly WorkingStep[];
@@ -931,7 +976,6 @@ export function deriveWorkingTurn(
       steps.push({
         id: item.id,
         label: running ? "무엇을 할지 고르는 중" : "무엇을 할지 고름",
-        detail: item.summary,
         status: running ? "running" : "done",
         icon: "think",
       });
@@ -940,12 +984,24 @@ export function deriveWorkingTurn(
       const running = item.status === "in_progress";
       const failed = item.status === "failed";
       const stepStatus: WorkingStepStatus = running ? "running" : failed ? "failed" : "done";
-      if (item.toolKind === "command") {
+      if (isInternalOrchestrationTool(item)) {
+        steps.push({
+          id: item.id,
+          label: internalOrchestrationLabel(
+            item.toolName,
+            item.toolKind === "mcp" ? item.tool : undefined,
+            running,
+            failed,
+          ),
+          status: stepStatus,
+          icon: "tool",
+        });
+        if (running) stage = "running_command";
+      } else if (item.toolKind === "command") {
         if (item.command) commands.push(item.command);
         steps.push({
           id: item.id,
           label: running ? "명령 실행 중" : failed ? "명령 실패" : "명령 실행함",
-          detail: item.command,
           status: stepStatus,
           icon: "command",
         });
@@ -954,7 +1010,7 @@ export function deriveWorkingTurn(
         files.push({ path: item.path });
         steps.push({
           id: item.id,
-          label: running ? "파일 읽는 중" : "파일 읽음",
+          label: running ? "파일 읽는 중" : failed ? "파일 읽기 실패" : "파일 읽음",
           detail: item.path,
           status: stepStatus,
           icon: "file",
@@ -967,7 +1023,11 @@ export function deriveWorkingTurn(
         }
         steps.push({
           id: item.id,
-          label: running ? "파일 고치는 중" : `파일 ${item.changes.length || 1}개 고침`,
+          label: running
+            ? "파일 고치는 중"
+            : failed
+              ? "파일 수정 실패"
+              : `파일 ${item.changes.length || 1}개 고침`,
           detail: firstPath,
           status: stepStatus,
           icon: "file",
@@ -991,7 +1051,7 @@ export function deriveWorkingTurn(
             ? item.query
             : item.toolKind === "web"
               ? (item.url ?? item.query)
-              : item.toolName;
+              : undefined;
         steps.push({
           id: item.id,
           label,
@@ -1015,6 +1075,21 @@ export function deriveWorkingTurn(
     });
   }
 
+  const compactSteps: WorkingStep[] = [];
+  for (const step of steps) {
+    const prev = compactSteps.at(-1);
+    if (
+      prev &&
+      prev.label === step.label &&
+      prev.status === step.status &&
+      prev.icon === step.icon
+    ) {
+      compactSteps[compactSteps.length - 1] = step;
+    } else {
+      compactSteps.push(step);
+    }
+  }
+
   const details: WorkingDetails | null =
     commands.length > 0 || files.length > 0
       ? {
@@ -1023,5 +1098,5 @@ export function deriveWorkingTurn(
         }
       : null;
 
-  return { stage, steps, details, lastActivityAt };
+  return { stage, steps: compactSteps.slice(-3), details, lastActivityAt };
 }

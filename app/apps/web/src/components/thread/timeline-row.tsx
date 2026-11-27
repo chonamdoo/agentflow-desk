@@ -1,8 +1,6 @@
-import { useMutation } from "@tanstack/react-query";
 import { CircleSlash, OctagonX } from "lucide-react";
 import { useMemo } from "react";
 import { useTurnCostText } from "@/components/usage/session-cost";
-import { useClient } from "@/lib/api";
 import { duration, plural } from "@/lib/format";
 import { checkRunOf } from "@/lib/transcript/checks";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
@@ -21,19 +19,13 @@ import { deriveWorkingTurn, WorkingCard } from "./working-card";
 
 function Working({
   turn,
-  sessionId,
   transcript,
   threadId,
 }: {
   turn: TurnState;
-  sessionId: string;
   transcript?: TranscriptState;
   threadId?: string;
 }) {
-  const client = useClient();
-  const stopTurn = useMutation({
-    mutationFn: () => client.interrupt(sessionId),
-  });
   const derived = useMemo(
     () => deriveWorkingTurn(transcript, threadId, turn),
     [transcript, threadId, turn],
@@ -45,8 +37,6 @@ function Working({
       lastActivityAt={derived.lastActivityAt}
       steps={derived.steps}
       details={derived.details}
-      stopDisabled={stopTurn.isPending}
-      onStop={() => stopTurn.mutate()}
       testId={`working-turn-${turn.id}`}
     />
   );
@@ -127,14 +117,7 @@ export function TimelineRowView({
     case "hook":
       return null;
     case "working":
-      return (
-        <Working
-          turn={row.turn}
-          sessionId={sessionId}
-          transcript={transcript}
-          threadId={threadId}
-        />
-      );
+      return <Working turn={row.turn} transcript={transcript} threadId={threadId} />;
     case "turn-end":
       return <TurnFooter row={row} sessionId={sessionId} />;
     case "card": {

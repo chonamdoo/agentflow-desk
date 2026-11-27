@@ -6,7 +6,7 @@ import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2, X } from "lucide
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -23,12 +23,13 @@ const INITIAL_VISIBLE_TASKS = 5;
 
 type SidebarTaskTone = "running" | "needs" | "done" | "failed" | "idle";
 
-type SidebarTaskItem =
+export type SidebarTaskItem =
   | {
       kind: "session";
       id: string;
       sessionId: string;
       projectId: string;
+      role: Session["role"];
       title: string;
       tooltip: string;
       tone: SidebarTaskTone;
@@ -113,6 +114,7 @@ function buildChildTasks(
       id: session.id,
       sessionId: session.id,
       projectId,
+      role: session.role,
       title,
       tooltip: session.progress?.text ?? title,
       tone: sessionTaskTone(session.status),
@@ -142,7 +144,16 @@ function buildChildTasks(
   return items.sort((a, b) => a.priority - b.priority || b.updatedAtMs - a.updatedAtMs);
 }
 
-function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
+function errorCodeOf(error: unknown): string | undefined {
+  if (error instanceof ApiRequestError) return error.code;
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -153,11 +164,43 @@ function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const rowClassName = cn(rowBase, "h-7 gap-2 px-2 text-xs", active && rowActive);
 
   if (task.kind === "session") {
-    const { sessionId, projectId } = task;
+    const { sessionId, projectId, role } = task;
     async function handleDelete() {
       if (deleting) return;
       setDeleting(true);
       try {
+        if (role === "pm") {
+          const fresh = await client.orchestration.startFresh("pm", projectId, sessionId);
+          const archivedAt = new Date().toISOString();
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+            s
+              ? {
+                  ...s,
+                  sessions: [
+                    ...s.sessions.map((item) =>
+                      item.id === fresh.archivedSessionId ? { ...item, archivedAt } : item,
+                    ),
+                    ...(s.sessions.some((item) => item.id === fresh.session.id)
+                      ? []
+                      : [fresh.session]),
+                  ],
+                  roleSessions: s.roleSessions
+                    ? {
+                        ...s.roleSessions,
+                        pms: { ...s.roleSessions.pms, [projectId]: fresh.session.id },
+                      }
+                    : s.roleSessions,
+                }
+              : s,
+          );
+          await queryClient.invalidateQueries({ queryKey: snapshotKey });
+          setConfirming(false);
+          toast.success("새 대화가 시작되었습니다");
+          if (active) {
+            void navigate({ to: "/projects/$projectId", params: { projectId } });
+          }
+          return;
+        }
         await client.archiveSession(sessionId, { force: false });
         const archivedAt = new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -177,9 +220,20 @@ function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           void navigate({ to: "/projects/$projectId", params: { projectId } });
         }
       } catch (error) {
-        toast.error("대화를 삭제하지 못했습니다", {
-          description: error instanceof Error ? error.message : String(error),
-        });
+        const code = errorCodeOf(error);
+        if (code === "turn_running") {
+          toast.error("대화를 새로 시작할 수 없습니다", {
+            description: "현재 대화가 진행 중입니다. 완료되거나 중지된 후 다시 시도하세요.",
+          });
+        } else if (code === "request_open") {
+          toast.error("대화를 새로 시작할 수 없습니다", {
+            description: "대기 중인 질문이나 승인 요청에 먼저 응답하세요.",
+          });
+        } else {
+          toast.error("대화를 삭제하지 못했습니다", {
+            description: error instanceof Error ? error.message : String(error),
+          });
+        }
         setConfirming(false);
       } finally {
         setDeleting(false);

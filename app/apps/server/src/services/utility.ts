@@ -203,7 +203,12 @@ export class ProviderUtilityService implements UtilityService {
     if (!source) return null;
     const out = await this.run(
       "session title",
-      "Write a title of 3 to 6 words for a coding session that starts with the request below. Reply with the title only: no quotes, no trailing punctuation.",
+      [
+        "Write a concise title (3 to 6 words) for a coding session that starts with the request below.",
+        "Write the title strictly in the same language as the user's request (for example, write in Korean when the request is in Korean).",
+        "If the request is gibberish, random keystrokes, or too short to summarize, reply with a brief neutral phrase in that same language (such as '새 대화' for Korean) instead of English meta-descriptions like 'Keyboard mash in Korean'.",
+        "Reply with the title only: no quotes, no trailing punctuation.",
+      ].join(" "),
       `Request:\n${clip(source, 4_000)}`,
       { sessionId: ctx.session.id },
     );
