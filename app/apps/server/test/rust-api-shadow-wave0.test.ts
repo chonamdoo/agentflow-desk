@@ -8,19 +8,22 @@ import type { RunningServer } from "../src/server-types";
 import {
   BOOTHOLD_CASSETTE_PATH,
   buildNonAsciiOriginRequest,
-  buildRustWorkspace,
   countCassetteCases,
-  createTokenFile,
   loadBootHoldBlockedCases,
   runShadowVerifier,
-  type ServerProcessHandle,
   sendRawRequest,
-  spawnRustCandidate,
-  spawnTsBootHoldChild,
-  TOKEN,
   WAVE0_CASSETTE_PATH,
   writeCassetteLines,
 } from "./helpers/rust-api-shadow-harness";
+import {
+  buildRustWorkspace,
+  createTokenFile,
+  execFileAsync,
+  type ServerProcessHandle,
+  spawnRustCandidate,
+  spawnTsBootHoldChild,
+  TOKEN,
+} from "./helpers/rust-api-shadow-process";
 
 describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   const processHandles: ServerProcessHandle[] = [];
@@ -250,7 +253,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
     let failingTs: RunningServer | undefined;
     try {
-      const failureDetail = "resume helper failed deterministically";
+      const failCmd = "echo 'hostctl resume boom' >&2; exit 7";
       failingTs = await startServer({
         port: 0,
         dataDir: join(bootHoldDir, "ts-fail"),
@@ -262,7 +265,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         host: {
           modeFile,
           resumeHelper: async () => {
-            throw new Error(failureDetail);
+            await execFileAsync("/bin/sh", ["-c", failCmd], { encoding: "utf8" });
           },
         },
       });
@@ -272,7 +275,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         tokenFile,
         hostModeFile: modeFile,
         headlessHost: true,
-        resumeCmd: `printf '%s' ${JSON.stringify(failureDetail)} >&2; exit 1`,
+        resumeCmd: failCmd,
         handles: processHandles,
       });
 
@@ -300,20 +303,23 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       expect(resume502Diff.report.matched).toBe(1);
       expect(resume502Diff.report.mismatched).toBe(0);
 
+      const ts502 = await fetch(`${failingTs.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
       const rust502 = await fetch(`${failingRust.url}/api/host/resume`, {
         method: "POST",
         headers: { authorization: `Bearer ${TOKEN}` },
       });
+      expect(ts502.status).toBe(502);
       expect(rust502.status).toBe(502);
-      const rust502Body = (await rust502.json()) as {
-        error: { code: string; message: string };
-      };
-      expect(rust502Body).toEqual({
-        error: {
-          code: "host_resume_failed",
-          message: `Failed to invoke host resume helper: ${failureDetail}`,
-        },
-      });
+      const ts502Body = (await ts502.json()) as { error: { code: string; message: string } };
+      const rust502Body = (await rust502.json()) as { error: { code: string; message: string } };
+      expect(rust502Body).toEqual(ts502Body);
+      expect(rust502Body.error.code).toBe("host_resume_failed");
+      expect(rust502Body.error.message).toBe(
+        `Failed to invoke host resume helper: Command failed: /bin/sh -c ${failCmd}\nhostctl resume boom\n`,
+      );
       await failingRust.stop();
       await failingTs.close({ stopRunner: false });
       failingTs = undefined;
