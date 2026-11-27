@@ -128,44 +128,61 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
 
 const MAX_QUERY_REDACT_DEPTH: usize = 8;
 
-fn extract_trailing_key(decoded_k: &str) -> &str {
-    let trimmed = decoded_k.trim();
-    let bytes = trimmed.as_bytes();
-    let mut start = bytes.len();
-    while start > 0 {
-        let b = bytes[start - 1];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
-            start -= 1;
-        } else {
-            break;
-        }
-    }
-    &trimmed[start..]
-}
-
-fn is_sensitive_query_param(decoded_key: &str) -> bool {
-    let normalized = extract_trailing_key(decoded_key);
-    let lower = normalized.to_ascii_lowercase();
+fn token_matches_sensitive(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
     !lower.is_empty()
         && SENSITIVE_QUERY_TOKENS
             .iter()
             .any(|needle| lower == *needle || lower.contains(needle))
 }
 
+fn is_sensitive_query_param(decoded_key: &str) -> bool {
+    let trimmed = decoded_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+            let start = i;
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'-' || nb == b'.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if token_matches_sensitive(&trimmed[start..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_assignment_hint(input: &str) -> bool {
+    input.contains('=')
+        || input.contains("%3d")
+        || input.contains("%3D")
+        || input.contains("%25")
+}
+
 fn next_subpair_delim(input: &str) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b';' || bytes[i] == b',' {
+        if bytes[i] == b';' || bytes[i] == b',' || bytes[i] == b'&' {
             let rest = &input[i + 1..];
-            let next_seg = match rest.find([';', ',']) {
+            let next_seg = match rest.find([';', ',', '&']) {
                 Some(end) => &rest[..end],
                 None => rest,
             };
-            if next_seg.contains('=')
-                || next_seg.contains("%3d")
-                || next_seg.contains("%3D")
-            {
+            if contains_assignment_hint(next_seg) {
                 return Some(i);
             }
         }
@@ -195,9 +212,9 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
                 out.push('=');
                 out.push_str(&redact_non_sensitive_value(raw_v, depth + 1));
             }
-        } else {
+        } else if contains_assignment_hint(seg) {
             let decoded_seg = crate::auth::percent_decode_strict(seg);
-            if decoded_seg.contains('=') {
+            if decoded_seg != seg {
                 let redacted = redact_non_sensitive_value(&decoded_seg, depth + 1);
                 if redacted != decoded_seg {
                     out.push_str("[REDACTED]");
@@ -207,6 +224,8 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
             } else {
                 out.push_str(seg);
             }
+        } else {
+            out.push_str(seg);
         }
         match sep {
             Some(ch) => {
@@ -231,11 +250,13 @@ fn redact_non_sensitive_value(raw_v: &str, depth: usize) -> String {
     if raw_v.contains('=') {
         return redact_delimited_subpairs(raw_v, depth + 1);
     }
-    let decoded_v = crate::auth::percent_decode_strict(raw_v);
-    if decoded_v.contains('=') {
-        let redacted = redact_non_sensitive_value(&decoded_v, depth + 1);
-        if redacted != decoded_v {
-            return "[REDACTED]".to_string();
+    if contains_assignment_hint(raw_v) {
+        let decoded_v = crate::auth::percent_decode_strict(raw_v);
+        if decoded_v != raw_v {
+            let redacted = redact_non_sensitive_value(&decoded_v, depth + 1);
+            if redacted != decoded_v {
+                return "[REDACTED]".to_string();
+            }
         }
     }
     raw_v.to_string()
@@ -249,11 +270,13 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
         .split('&')
         .map(|pair| {
             let Some((raw_k, raw_v)) = pair.split_once('=') else {
-                let decoded_pair = crate::auth::percent_decode_strict(pair);
-                if decoded_pair.contains('=') {
-                    let redacted = redact_query_string_with_depth(&decoded_pair, depth + 1);
-                    if redacted != decoded_pair {
-                        return "[REDACTED]".to_string();
+                if contains_assignment_hint(pair) {
+                    let decoded_pair = crate::auth::percent_decode_strict(pair);
+                    if decoded_pair != pair {
+                        let redacted = redact_query_string_with_depth(&decoded_pair, depth + 1);
+                        if redacted != decoded_pair {
+                            return "[REDACTED]".to_string();
+                        }
                     }
                 }
                 return pair.to_string();

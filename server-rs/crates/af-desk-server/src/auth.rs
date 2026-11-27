@@ -258,7 +258,7 @@ pub fn authorize_request(
         let cookie_header = format!(
             "{}={}; Path=/; HttpOnly; SameSite=Strict",
             config.cookie_name(),
-            config.token
+            encode_uri_component(&config.token)
         );
         if parts.method == Method::GET && !decoded_path.starts_with("/api/") && decoded_path != "/ws"
         {
@@ -503,8 +503,36 @@ pub fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> S
     }
 }
 
-fn form_urlencode(input: &str) -> String {
+fn push_percent_encoded_byte(out: &mut String, byte: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
+}
+
+pub fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            other => push_percent_encoded_byte(&mut out, other),
+        }
+    }
+    out
+}
+
+fn form_urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
@@ -512,11 +540,7 @@ fn form_urlencode(input: &str) -> String {
                 out.push(byte as char);
             }
             b' ' => out.push('+'),
-            other => {
-                out.push('%');
-                out.push(HEX[(other >> 4) as usize] as char);
-                out.push(HEX[(other & 0x0f) as usize] as char);
-            }
+            other => push_percent_encoded_byte(&mut out, other),
         }
     }
     out

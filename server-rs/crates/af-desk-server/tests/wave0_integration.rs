@@ -22,7 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
-use af_desk_server::auth::{decode_hono_path, resolve_pathname, ui_content_security_policy};
+use af_desk_server::auth::{
+    decode_hono_path, encode_uri_component, resolve_pathname, ui_content_security_policy,
+};
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{Config, ConfigError, HostMode, resolve_lock_home};
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
@@ -171,6 +173,11 @@ fn path_resolution_and_hono_decoding_match_ts() {
 
 #[test]
 fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
+    let mut deep10_payload = "token=DEEP10SEC".to_string();
+    for _ in 0..10 {
+        deep10_payload = encode_uri_component(&deep10_payload);
+    }
+    let deep10_uri = format!("/api/bots/status?payload={deep10_payload}");
     let cases = [
         (
             "/api/bots/status?redirect=https://example.test/cb?token=SECRET1",
@@ -180,11 +187,23 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             "/api/bots/status?redirect=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET2",
             "SECRET2",
         ),
+        (
+            "/api/bots/status?redirect=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253DSECRET_DBL",
+            "SECRET_DBL",
+        ),
         ("/api/bots/status?a=1,token=part3,tail3", "tail3"),
         (
             "/api/bots/status?a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=DEEPSEC",
             "DEEPSEC",
         ),
+        ("/api/bots/status?token[]=SEC_BRK1", "SEC_BRK1"),
+        ("/api/bots/status?user[token]=SEC_BRK2", "SEC_BRK2"),
+        ("/api/bots/status?user[key]=SEC_BRK3", "SEC_BRK3"),
+        ("/api/bots/status?token%5B%5D=SEC_BRK4", "SEC_BRK4"),
+        ("/api/bots/status?token%C3%BC=SEC_UNI", "SEC_UNI"),
+        ("/api/bots/status?token%3DSEC_NOEQ", "SEC_NOEQ"),
+        ("/api/bots/status?a=1%3Btoken%3DSEC_SEMI", "SEC_SEMI"),
+        (deep10_uri.as_str(), "DEEP10SEC"),
     ];
     for (raw_uri, secret) in cases {
         let uri: http::Uri = raw_uri.parse().expect("parse test uri");
@@ -197,10 +216,35 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             .parse()
             .expect("parse nested pct");
     assert_eq!(redact_uri_path(&nested_pct), "/api/bots/status?redirect=[REDACTED]");
+    let nested_double_pct: http::Uri =
+        "/api/bots/status?redirect=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253DSECRET_DBL"
+            .parse()
+            .expect("parse nested double pct");
+    assert_eq!(
+        redact_uri_path(&nested_double_pct),
+        "/api/bots/status?redirect=[REDACTED]"
+    );
     let comma_keep: http::Uri = "/api/bots/status?a=1,token=part3,tail3"
         .parse()
         .expect("parse comma keep");
     assert_eq!(redact_uri_path(&comma_keep), "/api/bots/status?a=1,token=[REDACTED]");
+    let safe_pct: http::Uri = "/api/bots/status?msg=100%25ok"
+        .parse()
+        .expect("parse safe pct");
+    assert_eq!(redact_uri_path(&safe_pct), "/api/bots/status?msg=100%25ok");
+}
+
+#[test]
+fn encode_uri_component_matches_js_semantics() {
+    assert_eq!(
+        encode_uri_component("tok%20with%25pct_0123456789abcdef"),
+        "tok%2520with%2525pct_0123456789abcdef"
+    );
+    assert_eq!(
+        encode_uri_component("AZaz09-_.!~*'()"),
+        "AZaz09-_.!~*'()"
+    );
+    assert_eq!(encode_uri_component("a b/c=d?e#f;ü"), "a%20b%2Fc%3Dd%3Fe%23f%3B%C3%BC");
 }
 
 #[test]
@@ -1471,7 +1515,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     let nested_shadow_req = send_http(
         port,
         Method::GET,
-        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&a=1,token=part-sec3,tail-sec4&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
+        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&dbl=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253Dnested-dbl-sec6&user[token]=brk-sec7&token%C3%BC=uni-sec8&a=1,token=part-sec3,tail-sec4&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
         &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
         None,
     )
@@ -1712,6 +1756,9 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(!raw_log.contains("top-secret-pw"));
     assert!(!raw_log.contains("nested-sec1"));
     assert!(!raw_log.contains("nested-pct-sec2"));
+    assert!(!raw_log.contains("nested-dbl-sec6"));
+    assert!(!raw_log.contains("brk-sec7"));
+    assert!(!raw_log.contains("uni-sec8"));
     assert!(!raw_log.contains("part-sec3"));
     assert!(!raw_log.contains("tail-sec4"));
     assert!(!raw_log.contains("depth8-sec5"));
@@ -2015,4 +2062,49 @@ async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
     let _ = std::fs::remove_dir_all(lock_home);
+}
+
+#[tokio::test]
+async fn query_token_sets_uri_encoded_cookie_and_authenticates_non_unreserved_token() {
+    let raw_token = "tok%20with%25pct_0123456789abcdef";
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.token = raw_token.to_string();
+    let handle = spawn_server(cfg, None).await.expect("spawn server");
+    let port = handle.port();
+
+    let query_val = encode_uri_component(raw_token);
+    let login_res = send_http(
+        port,
+        Method::GET,
+        &format!("/?token={query_val}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(login_res.status, 302);
+    let set_cookie = login_res
+        .headers
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("set-cookie header")
+        .to_string();
+    let expected_prefix = format!(
+        "codeden_token_{port}={};",
+        encode_uri_component(raw_token)
+    );
+    assert!(
+        set_cookie.starts_with(&expected_prefix),
+        "unexpected set-cookie: {set_cookie}"
+    );
+    let cookie_pair = set_cookie.split(';').next().expect("cookie pair");
+
+    let authed_status = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(COOKIE.as_str(), cookie_pair)],
+        None,
+    )
+    .await;
+    assert_eq!(authed_status.status, 200);
 }
