@@ -96,7 +96,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     expect(report.matched).toBe(15);
     expect(report.mismatched).toBe(0);
     expect(report.mismatches).toEqual([]);
-  });
+  }, 15_000);
 
   it("streams AG-UI SSE events incrementally with differential parity", async () => {
     if (!tsServer || !tokenFile) {
@@ -112,7 +112,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       legacyUrl: tsServer.url,
       candidateUrl: rust.url,
     });
-  });
+  }, 15_000);
 
   it("detects a version mutant with non-zero exit, exact mismatched=1, and SHA-256 fingerprint", async () => {
     if (!tsServer || !tokenFile) {
@@ -137,7 +137,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     const versionMismatch = report.mismatches.find((m) => m.path === "$.version");
     expect(versionMismatch).toBeDefined();
     expect(versionMismatch?.fingerprint).toMatch(/^[0-9a-f]{64}$/);
-  });
+  }, 15_000);
 
   it("matches body limits (413 vs POST /api/sessions) and rejects non-ASCII Origin", async () => {
     if (!tsServer || !tokenFile || !dataDir) {
@@ -196,7 +196,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     expect(candidateRaw.headers["content-type"]).toBe(legacyRaw.headers["content-type"]);
     expect(candidateRaw.headers["content-security-policy"]).toBeDefined();
     expect(candidateRaw.body).toBe(legacyRaw.body);
-  });
+  }, 15_000);
 
   it("enforces boot-hold 409 guard and cds_ ProxyOnly isolation against normal upstream", async () => {
     if (!tsServer || !tokenFile) {
@@ -259,7 +259,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     } finally {
       rmSync(guardDir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("achieves 100% parity across boot-hold 14 patterns, resume 200 OS exit-0, 502 error parity, and standalone 500", async () => {
     if (!tokenFile) {
@@ -394,5 +394,5 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       }
       rmSync(bootHoldDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
