@@ -3,7 +3,7 @@ use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 
-use crate::routes_wave0::json_error;
+use crate::routes_wave0::json_error_opts;
 
 pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
@@ -56,11 +56,12 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     )
 }
 
-pub fn boot_hold_response(csp_host: Option<&str>) -> Response<Full<Bytes>> {
-    json_error(
+pub fn boot_hold_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+    json_error_opts(
         StatusCode::CONFLICT,
         "host_boot_hold",
         "Host is in boot-hold mode; resume the host before starting new work.",
         csp_host,
+        skip_csp,
     )
 }

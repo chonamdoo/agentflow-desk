@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE};
+use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::Response;
@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
-use crate::routes_wave0::json_error;
+use crate::routes_wave0::json_error_opts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,6 +49,23 @@ pub enum ProxyConfigError {
 pub enum ProxyOutcome {
     Streamed(Response<Incoming>),
     Buffered(Response<Full<Bytes>>),
+}
+
+pub struct ProxyForwardOpts<'a> {
+    pub rust_port: u16,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub strip_token: bool,
+    pub inject_bearer_token: Option<&'a str>,
+    pub dedup_set_cookie: bool,
+}
+
+pub struct WsUpgradeOpts<'a> {
+    pub rust_port: u16,
+    pub csp_host: Option<&'a str>,
+    pub strip_token: bool,
+    pub inject_bearer_token: Option<&'a str>,
+    pub rust_set_cookie: Option<&'a str>,
 }
 
 impl UpstreamTarget {
@@ -115,28 +132,28 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 pub async fn forward_request(
     upstream: &UpstreamTarget,
     req: Request<Full<Bytes>>,
-    rust_port: u16,
-    csp_host: Option<&str>,
-    strip_token: bool,
+    opts: ProxyForwardOpts<'_>,
 ) -> ProxyOutcome {
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
-            return ProxyOutcome::Buffered(json_error(
+            return ProxyOutcome::Buffered(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Failed to connect to legacy upstream: {err}"),
-                csp_host,
+                opts.csp_host,
+                opts.skip_csp,
             ));
         }
         Err(_) => {
-            return ProxyOutcome::Buffered(json_error(
+            return ProxyOutcome::Buffered(json_error_opts(
                 StatusCode::GATEWAY_TIMEOUT,
                 "gateway_timeout",
                 "Timed out connecting to legacy upstream",
-                csp_host,
+                opts.csp_host,
+                opts.skip_csp,
             ));
         }
     };
@@ -145,11 +162,12 @@ pub async fn forward_request(
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
         Err(err) => {
-            return ProxyOutcome::Buffered(json_error(
+            return ProxyOutcome::Buffered(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Upstream HTTP handshake failed: {err}"),
-                csp_host,
+                opts.csp_host,
+                opts.skip_csp,
             ));
         }
     };
@@ -158,19 +176,21 @@ pub async fn forward_request(
     });
 
     let (parts, body) = req.into_parts();
-    let target_uri = match upstream.target_uri(&parts.uri, strip_token) {
+    let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            return ProxyOutcome::Buffered(json_error(
+            return ProxyOutcome::Buffered(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 &format!("Invalid target URI: {err}"),
-                csp_host,
+                opts.csp_host,
+                opts.skip_csp,
             ));
         }
     };
 
     let dynamic_hop_headers = parse_connection_headers(&parts.headers);
+    let has_auth_header = parts.headers.contains_key(AUTHORIZATION);
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -184,29 +204,33 @@ pub async fn forward_request(
         if lower == "origin"
             && let Ok(origin_str) = value.to_str()
         {
-            let rewritten = rewrite_origin_for_upstream(origin_str, rust_port, upstream.port);
+            let rewritten = rewrite_origin_for_upstream(origin_str, opts.rust_port, upstream.port);
             outbound = outbound.header(ORIGIN, rewritten);
             continue;
         }
         if lower == "cookie"
             && let Ok(cookie_str) = value.to_str()
         {
-            let translated = translate_cookie_header(cookie_str, rust_port, upstream.port);
+            let translated = translate_cookie_header(cookie_str, opts.rust_port, upstream.port);
             outbound = outbound.header(COOKIE, translated);
             continue;
         }
         outbound = outbound.header(name, value);
+    }
+    if !has_auth_header && let Some(token) = opts.inject_bearer_token {
+        outbound = outbound.header(AUTHORIZATION, format!("Bearer {token}"));
     }
     outbound = outbound.header(HOST, &upstream.authority);
 
     let outbound_req = match outbound.body(body) {
         Ok(req) => req,
         Err(err) => {
-            return ProxyOutcome::Buffered(json_error(
+            return ProxyOutcome::Buffered(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Failed to build upstream request: {err}"),
-                csp_host,
+                opts.csp_host,
+                opts.skip_csp,
             ));
         }
     };
@@ -217,33 +241,42 @@ pub async fn forward_request(
         {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => {
-                return ProxyOutcome::Buffered(json_error(
+                return ProxyOutcome::Buffered(json_error_opts(
                     StatusCode::BAD_GATEWAY,
                     "bad_gateway",
                     &format!("Upstream request failed: {err}"),
-                    csp_host,
+                    opts.csp_host,
+                    opts.skip_csp,
                 ));
             }
             Err(_) => {
-                return ProxyOutcome::Buffered(json_error(
+                return ProxyOutcome::Buffered(json_error_opts(
                     StatusCode::GATEWAY_TIMEOUT,
                     "gateway_timeout",
                     "Upstream response timed out",
-                    csp_host,
+                    opts.csp_host,
+                    opts.skip_csp,
                 ));
             }
         };
 
     let (mut res_parts, res_body) = upstream_res.into_parts();
+    let omit_csp = opts.skip_csp || res_parts.status == StatusCode::SWITCHING_PROTOCOLS;
     translate_response_headers(
         &mut res_parts.headers,
         upstream.port,
-        rust_port,
+        opts.rust_port,
         &upstream.authority,
-        csp_host,
+        opts.csp_host,
+        opts.dedup_set_cookie,
+        omit_csp,
     );
     let rebuilt = Response::from_parts(res_parts, res_body);
-    ProxyOutcome::Streamed(with_csp_header(rebuilt, csp_host))
+    if omit_csp {
+        ProxyOutcome::Streamed(rebuilt)
+    } else {
+        ProxyOutcome::Streamed(with_csp_header(rebuilt, opts.csp_host))
+    }
 }
 
 pub async fn forward_websocket_upgrade(
@@ -251,20 +284,19 @@ pub async fn forward_websocket_upgrade(
     parts: &http::request::Parts,
     mut client_stream: TcpStream,
     client_leftover: &[u8],
-    rust_port: u16,
-    csp_host: Option<&str>,
-    strip_token: bool,
+    opts: WsUpgradeOpts<'_>,
 ) {
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
     let mut upstream_stream =
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                let err_resp = json_error(
+                let err_resp = json_error_opts(
                     StatusCode::BAD_GATEWAY,
                     "bad_gateway",
                     &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
-                    csp_host,
+                    opts.csp_host,
+                    true,
                 );
                 let _ = crate::http1::write_buffered_response(
                     &mut client_stream,
@@ -277,11 +309,12 @@ pub async fn forward_websocket_upgrade(
                 return;
             }
             Err(_) => {
-                let err_resp = json_error(
+                let err_resp = json_error_opts(
                     StatusCode::GATEWAY_TIMEOUT,
                     "gateway_timeout",
                     "Timed out connecting to legacy upstream for WebSocket",
-                    csp_host,
+                    opts.csp_host,
+                    true,
                 );
                 let _ = crate::http1::write_buffered_response(
                     &mut client_stream,
@@ -295,14 +328,15 @@ pub async fn forward_websocket_upgrade(
             }
         };
 
-    let target_uri = match upstream.target_uri(&parts.uri, strip_token) {
+    let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            let err_resp = json_error(
+            let err_resp = json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 &format!("Invalid target URI: {err}"),
-                csp_host,
+                opts.csp_host,
+                true,
             );
             let _ = crate::http1::write_buffered_response(
                 &mut client_stream,
@@ -316,6 +350,7 @@ pub async fn forward_websocket_upgrade(
         }
     };
 
+    let has_auth_header = parts.headers.contains_key(AUTHORIZATION);
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
@@ -331,9 +366,9 @@ pub async fn forward_websocket_upgrade(
             continue;
         };
         let mapped = if lower == "origin" {
-            rewrite_origin_for_upstream(val_str, rust_port, upstream.port)
+            rewrite_origin_for_upstream(val_str, opts.rust_port, upstream.port)
         } else if lower == "cookie" {
-            translate_cookie_header(val_str, rust_port, upstream.port)
+            translate_cookie_header(val_str, opts.rust_port, upstream.port)
         } else {
             val_str.to_string()
         };
@@ -341,6 +376,9 @@ pub async fn forward_websocket_upgrade(
         req_head.push_str(": ");
         req_head.push_str(&mapped);
         req_head.push_str("\r\n");
+    }
+    if !has_auth_header && let Some(token) = opts.inject_bearer_token {
+        req_head.push_str(&format!("authorization: Bearer {token}\r\n"));
     }
     req_head.push_str("\r\n");
 
@@ -388,7 +426,7 @@ pub async fn forward_websocket_upgrade(
     let (head_len, code, reason, pairs) = match read_res {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(msg)) => {
-            let err_resp = json_error(StatusCode::BAD_GATEWAY, "bad_gateway", msg, csp_host);
+            let err_resp = json_error_opts(StatusCode::BAD_GATEWAY, "bad_gateway", msg, opts.csp_host, true);
             let _ = crate::http1::write_buffered_response(
                 &mut client_stream,
                 err_resp,
@@ -400,11 +438,12 @@ pub async fn forward_websocket_upgrade(
             return;
         }
         Err(_) => {
-            let err_resp = json_error(
+            let err_resp = json_error_opts(
                 StatusCode::GATEWAY_TIMEOUT,
                 "gateway_timeout",
                 "Upstream WebSocket handshake timed out",
-                csp_host,
+                opts.csp_host,
+                true,
             );
             let _ = crate::http1::write_buffered_response(
                 &mut client_stream,
@@ -418,36 +457,36 @@ pub async fn forward_websocket_upgrade(
         }
     };
 
-    let mut resp_head = format!("HTTP/1.1 {code} {reason}\r\n");
+    let dedup_cookie = opts.rust_set_cookie.is_some();
+    let mut initial_out = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
     for (name, val) in pairs {
-        if name.eq_ignore_ascii_case("set-cookie") {
-            let translated = translate_set_cookie_bytes(&val, upstream.port, rust_port);
-            resp_head.push_str(&name);
-            resp_head.push_str(": ");
-            let _ = client_stream.write_all(resp_head.as_bytes()).await;
-            resp_head.clear();
-            let _ = client_stream.write_all(&translated).await;
-            resp_head.push_str("\r\n");
+        if name.eq_ignore_ascii_case("content-security-policy") {
             continue;
         }
-        let Ok(val_str) = std::str::from_utf8(&val) else {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            if dedup_cookie && is_install_token_set_cookie(&val) {
+                continue;
+            }
+            let translated = translate_set_cookie_bytes(&val, upstream.port, opts.rust_port);
+            initial_out.extend_from_slice(name.as_bytes());
+            initial_out.extend_from_slice(b": ");
+            initial_out.extend_from_slice(&translated);
+            initial_out.extend_from_slice(b"\r\n");
             continue;
-        };
-        let out_val = if name.eq_ignore_ascii_case("content-security-policy") {
-            rewrite_csp_host(val_str, &upstream.authority, csp_host)
-        } else {
-            val_str.to_string()
-        };
-        resp_head.push_str(&name);
-        resp_head.push_str(": ");
-        resp_head.push_str(&out_val);
-        resp_head.push_str("\r\n");
+        }
+        initial_out.extend_from_slice(name.as_bytes());
+        initial_out.extend_from_slice(b": ");
+        initial_out.extend_from_slice(&val);
+        initial_out.extend_from_slice(b"\r\n");
     }
-    resp_head.push_str("\r\n");
+    if code == 101
+        && let Some(cookie) = opts.rust_set_cookie
+    {
+        initial_out.extend_from_slice(format!("set-cookie: {cookie}\r\n").as_bytes());
+    }
+    initial_out.extend_from_slice(b"\r\n");
+    initial_out.extend_from_slice(&up_buf[head_len..]);
 
-    let upstream_leftover = &up_buf[head_len..];
-    let mut initial_out = resp_head.into_bytes();
-    initial_out.extend_from_slice(upstream_leftover);
     if client_stream.write_all(&initial_out).await.is_err() {
         return;
     }
@@ -462,8 +501,8 @@ pub async fn forward_websocket_upgrade(
     }
 }
 
-pub fn not_found_response(csp_host: Option<&str>) -> Response<Full<Bytes>> {
-    json_error(StatusCode::NOT_FOUND, "not_found", "Not found", csp_host)
+pub fn not_found_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+    json_error_opts(StatusCode::NOT_FOUND, "not_found", "Not found", csp_host, skip_csp)
 }
 
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
@@ -492,6 +531,10 @@ pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> Strin
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+fn is_install_token_set_cookie(raw: &[u8]) -> bool {
+    raw.starts_with(b"codeden_token_")
 }
 
 pub fn translate_set_cookie_bytes(raw: &[u8], from_port: u16, to_port: u16) -> Vec<u8> {
@@ -529,25 +572,41 @@ fn translate_response_headers(
     to_port: u16,
     upstream_authority: &str,
     csp_host: Option<&str>,
+    dedup_set_cookie: bool,
+    omit_csp: bool,
 ) {
     let mut updated_cookies = Vec::new();
     for value in headers.get_all(SET_COOKIE) {
-        updated_cookies.push(translate_set_cookie_bytes(value.as_bytes(), from_port, to_port));
+        let bytes = value.as_bytes();
+        if dedup_set_cookie && is_install_token_set_cookie(bytes) {
+            continue;
+        }
+        updated_cookies.push(translate_set_cookie_bytes(bytes, from_port, to_port));
     }
-    if !updated_cookies.is_empty() {
-        headers.remove(SET_COOKIE);
-        for cookie_bytes in updated_cookies {
-            if let Ok(val) = HeaderValue::from_bytes(&cookie_bytes) {
-                headers.append(SET_COOKIE, val);
-            }
+    headers.remove(SET_COOKIE);
+    for cookie_bytes in updated_cookies {
+        if let Ok(val) = HeaderValue::from_bytes(&cookie_bytes) {
+            headers.append(SET_COOKIE, val);
         }
     }
 
     let csp_name = HeaderName::from_static("content-security-policy");
-    if let Some(existing) = headers.get(&csp_name).and_then(|v| v.to_str().ok()) {
-        let rewritten = rewrite_csp_host(existing, upstream_authority, csp_host);
-        if let Ok(val) = HeaderValue::from_str(&rewritten) {
-            headers.insert(csp_name, val);
+    if omit_csp {
+        headers.remove(&csp_name);
+        return;
+    }
+
+    let rewritten_csps: Vec<HeaderValue> = headers
+        .get_all(&csp_name)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .map(|existing| rewrite_csp_host(existing, upstream_authority, csp_host))
+        .filter_map(|rewritten| HeaderValue::from_str(&rewritten).ok())
+        .collect();
+    if !rewritten_csps.is_empty() {
+        headers.remove(&csp_name);
+        for val in rewritten_csps {
+            headers.append(&csp_name, val);
         }
     }
 }

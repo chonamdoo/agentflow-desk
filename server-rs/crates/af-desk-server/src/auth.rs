@@ -2,14 +2,16 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
+};
 use http::request::Parts;
 use http::{HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use subtle::ConstantTimeEq;
 
-use crate::routes_wave0::json_error;
+use crate::routes_wave0::json_error_opts;
 
 const FORBIDDEN_LOCAL_PROXY_HEADERS: &[&str] = &[
     "tailscale-user-login",
@@ -74,10 +76,12 @@ pub enum AuthDecision {
     Allow {
         set_cookie: Option<String>,
         strip_query_token: bool,
+        resolved_path: String,
         decoded_path: String,
     },
     ProxyOnly {
-        decoded_path: String,
+        strip_query_token: bool,
+        resolved_path: String,
     },
     Respond(Response<Full<Bytes>>),
 }
@@ -128,11 +132,8 @@ pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> 
     response
 }
 
-fn has_upgrade_header(parts: &Parts) -> bool {
-    parts
-        .headers
-        .get(UPGRADE)
-        .is_some_and(|v| !v.as_bytes().is_empty())
+pub fn has_upgrade_header(parts: &Parts) -> bool {
+    parts.headers.contains_key(UPGRADE)
 }
 
 pub fn authorize_request(
@@ -145,14 +146,13 @@ pub fn authorize_request(
         .headers
         .get(HOST)
         .and_then(|value| value.to_str().ok());
-    let csp_arg = raw_host_header;
     let skip_csp = has_upgrade_header(parts);
 
     if !is_loopback_ip(peer_ip) {
         return AuthDecision::Respond(text_response(
             StatusCode::FORBIDDEN,
             "Network access is off",
-            csp_arg,
+            raw_host_header,
             skip_csp,
         ));
     }
@@ -162,7 +162,7 @@ pub fn authorize_request(
             return AuthDecision::Respond(text_response(
                 StatusCode::FORBIDDEN,
                 "Forbidden proxy header",
-                csp_arg,
+                raw_host_header,
                 skip_csp,
             ));
         }
@@ -175,31 +175,59 @@ pub fn authorize_request(
         return AuthDecision::Respond(text_response(
             StatusCode::FORBIDDEN,
             "Forbidden host",
-            csp_arg,
+            raw_host_header,
             skip_csp,
         ));
     }
 
+    let mut origin_values = Vec::new();
     for origin_val in parts.headers.get_all(ORIGIN) {
         let Ok(origin) = origin_val.to_str() else {
             return AuthDecision::Respond(text_response(
                 StatusCode::FORBIDDEN,
                 "Forbidden origin",
-                csp_arg,
+                raw_host_header,
                 skip_csp,
             ));
         };
-        if !origin.is_empty() && !config.allowed_origins.contains(origin) {
+        origin_values.push(origin);
+    }
+    if !origin_values.is_empty() {
+        let joined = origin_values.join(", ");
+        if !joined.is_empty() && !config.allowed_origins.contains(&joined) {
             return AuthDecision::Respond(text_response(
                 StatusCode::FORBIDDEN,
                 "Forbidden origin",
-                csp_arg,
+                raw_host_header,
                 skip_csp,
             ));
         }
     }
 
-    let decoded_path = normalize_and_decode_path(parts.uri.path());
+    let resolved_path = resolve_pathname(parts.uri.path());
+    let decoded_path = decode_hono_path(&resolved_path);
+    let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
+
+    let bearer_header = extract_bearer_header(parts);
+    if let BearerHeader::Present(Some(bearer)) = bearer_header
+        && bearer.starts_with("cds_")
+        && !tokens_equal(bearer, &config.token)
+    {
+        if has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: has_query_token,
+                resolved_path,
+            };
+        }
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing or invalid token",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
     if PUBLIC_PATHS.contains(&decoded_path.as_str())
         || PWA_FILES.contains(&decoded_path.as_str())
         || AUTH_PATHS.contains(&decoded_path.as_str())
@@ -207,19 +235,23 @@ pub fn authorize_request(
         return AuthDecision::Allow {
             set_cookie: None,
             strip_query_token: false,
+            resolved_path,
             decoded_path,
         };
     }
 
     if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
         if has_upstream {
-            return AuthDecision::ProxyOnly { decoded_path };
+            return AuthDecision::ProxyOnly {
+                strip_query_token: has_query_token,
+                resolved_path,
+            };
         }
-        return AuthDecision::Respond(error_response(
+        return AuthDecision::Respond(json_error_opts(
             StatusCode::UNAUTHORIZED,
             "sign_in_required",
             "Missing or invalid WebSocket ticket.",
-            csp_arg,
+            raw_host_header,
             skip_csp,
         ));
     }
@@ -229,7 +261,7 @@ pub fn authorize_request(
             return AuthDecision::Respond(text_response(
                 StatusCode::UNAUTHORIZED,
                 "Invalid token",
-                csp_arg,
+                raw_host_header,
                 skip_csp,
             ));
         }
@@ -255,28 +287,27 @@ pub fn authorize_request(
             return AuthDecision::Respond(text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",
-                csp_arg,
+                raw_host_header,
                 skip_csp,
             ));
         }
         return AuthDecision::Allow {
             set_cookie: Some(cookie_header),
             strip_query_token: true,
+            resolved_path,
             decoded_path,
         };
     }
 
-    match extract_bearer_header(parts) {
+    match bearer_header {
         BearerHeader::Present(Some(bearer)) => {
             if tokens_equal(bearer, &config.token) {
                 return AuthDecision::Allow {
                     set_cookie: None,
                     strip_query_token: false,
+                    resolved_path,
                     decoded_path,
                 };
-            }
-            if bearer.starts_with("cds_") && has_upstream {
-                return AuthDecision::ProxyOnly { decoded_path };
             }
         }
         BearerHeader::Present(None) => {}
@@ -287,6 +318,7 @@ pub fn authorize_request(
                 return AuthDecision::Allow {
                     set_cookie: None,
                     strip_query_token: false,
+                    resolved_path,
                     decoded_path,
                 };
             }
@@ -302,37 +334,18 @@ pub fn authorize_request(
         return AuthDecision::Respond(html_response(
             StatusCode::UNAUTHORIZED,
             UNAUTHORIZED_PAGE,
-            csp_arg,
+            raw_host_header,
             skip_csp,
         ));
     }
 
-    AuthDecision::Respond(error_response(
+    AuthDecision::Respond(json_error_opts(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Missing or invalid token",
-        csp_arg,
+        raw_host_header,
         skip_csp,
     ))
-}
-
-fn error_response(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    csp_host: Option<&str>,
-    skip_csp: bool,
-) -> Response<Full<Bytes>> {
-    if skip_csp {
-        let payload = serde_json::json!({ "error": { "code": code, "message": message } });
-        let encoded = serde_json::to_vec(&payload).unwrap_or_default();
-        return Response::builder()
-            .status(status)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(encoded)))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-    }
-    json_error(status, code, message, csp_host)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -503,11 +516,12 @@ fn is_double_dot(seg: &str) -> bool {
         || seg.eq_ignore_ascii_case("%2e%2e")
 }
 
-pub fn normalize_and_decode_path(raw: &str) -> String {
-    let has_trailing_slash = raw.ends_with('/')
-        || raw.rsplit('/').next().is_some_and(|s| is_single_dot(s) || is_double_dot(s));
+pub fn resolve_pathname(raw: &str) -> String {
+    let last_seg = raw.rsplit('/').next().unwrap_or("");
+    let ends_with_dot_or_slash =
+        raw.ends_with('/') || is_single_dot(last_seg) || is_double_dot(last_seg);
 
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<&str> = Vec::new();
     let trimmed = raw.strip_prefix('/').unwrap_or(raw);
     for seg in trimmed.split('/') {
         if is_single_dot(seg) {
@@ -517,17 +531,25 @@ pub fn normalize_and_decode_path(raw: &str) -> String {
             stack.pop();
             continue;
         }
-        stack.push(decode_uri_segment(seg));
+        stack.push(seg);
     }
 
     if stack.is_empty() {
         return "/".to_string();
     }
     let mut out = format!("/{}", stack.join("/"));
-    if has_trailing_slash && !out.ends_with('/') {
+    if ends_with_dot_or_slash && !out.ends_with('/') {
         out.push('/');
     }
     out
+}
+
+pub fn decode_hono_path(resolved: &str) -> String {
+    if !resolved.contains('%') {
+        return resolved.to_string();
+    }
+    let segments: Vec<String> = resolved.split('/').map(decode_uri_segment).collect();
+    segments.join("/")
 }
 
 fn decode_uri_segment(seg: &str) -> String {
@@ -543,7 +565,7 @@ fn decode_uri_segment(seg: &str) -> String {
             && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
         {
             let decoded = (hi << 4) | lo;
-            if matches!(decoded, b'/' | b'?' | b'#') {
+            if is_uri_reserved(decoded) {
                 out.extend_from_slice(&bytes[idx..idx + 3]);
             } else {
                 out.push(decoded);
@@ -558,6 +580,13 @@ fn decode_uri_segment(seg: &str) -> String {
         Ok(valid) => valid,
         Err(_) => seg.to_string(),
     }
+}
+
+fn is_uri_reserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+    )
 }
 
 pub fn percent_decode(input: &str) -> String {

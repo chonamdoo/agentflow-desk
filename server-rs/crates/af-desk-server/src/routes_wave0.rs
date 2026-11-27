@@ -12,11 +12,15 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
+use tokio::io::AsyncReadExt;
+use tokio::sync::Notify;
 
 use crate::auth::with_csp_header;
 use crate::config::HostMode;
 
 const RESUME_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RESUME_STDERR_BYTES: usize = 64 * 1024;
+const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +74,25 @@ pub type ResumeHandler = Arc<
         + Sync,
 >;
 
+async fn read_bounded_stderr(mut pipe: tokio::process::ChildStderr) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_RESUME_STDERR_BYTES.saturating_sub(out.len());
+                if remaining == 0 {
+                    continue;
+                }
+                let take = n.min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+            }
+        }
+    }
+    out
+}
+
 pub fn command_resume_handler(cmd: String) -> ResumeHandler {
     Arc::new(move || {
         let cmd = cmd.clone();
@@ -86,34 +109,43 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                     message: format!("Failed to invoke host resume helper: {err}"),
                 })?;
 
-            let mut stderr_pipe = child.stderr.take();
-            let status = match tokio::time::timeout(RESUME_HELPER_TIMEOUT, child.wait()).await {
-                Ok(Ok(status)) => status,
-                Ok(Err(err)) => {
-                    return Err(ResumeError {
-                        status: StatusCode::BAD_GATEWAY,
-                        code: "host_resume_failed".to_string(),
-                        message: format!("Failed to invoke host resume helper: {err}"),
-                    });
-                }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(ResumeError {
-                        status: StatusCode::BAD_GATEWAY,
-                        code: "host_resume_failed".to_string(),
-                        message: "Failed to invoke host resume helper: timed out after 15000ms"
-                            .to_string(),
-                    });
-                }
+            let stderr_task = child
+                .stderr
+                .take()
+                .map(|pipe| tokio::spawn(read_bounded_stderr(pipe)));
+
+            let wait_future = async {
+                let status = child.wait().await;
+                let err_bytes = match stderr_task {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                (status, err_bytes)
             };
 
+            let (status, err_bytes) =
+                match tokio::time::timeout(RESUME_HELPER_TIMEOUT, wait_future).await {
+                    Ok((Ok(status), bytes)) => (status, bytes),
+                    Ok((Err(err), _)) => {
+                        return Err(ResumeError {
+                            status: StatusCode::BAD_GATEWAY,
+                            code: "host_resume_failed".to_string(),
+                            message: format!("Failed to invoke host resume helper: {err}"),
+                        });
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(ResumeError {
+                            status: StatusCode::BAD_GATEWAY,
+                            code: "host_resume_failed".to_string(),
+                            message: "Failed to invoke host resume helper: timed out after 15000ms"
+                                .to_string(),
+                        });
+                    }
+                };
+
             if !status.success() {
-                let mut err_bytes = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    use tokio::io::AsyncReadExt;
-                    let _ = pipe.read_to_end(&mut err_bytes).await;
-                }
                 let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
                 let detail = if stderr.is_empty() {
                     format!("exit status {status}")
@@ -207,7 +239,9 @@ pub struct Wave0Context<'a> {
     pub host_state: &'a HostRuntimeState,
     pub headless_host: bool,
     pub resume_handler: Option<&'a ResumeHandler>,
+    pub shutdown_notify: Option<&'a Arc<Notify>>,
     pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
     pub proxy_only: bool,
 }
 
@@ -229,7 +263,12 @@ pub async fn try_handle_wave0(
             instance_id: ctx.instance_id.to_string(),
             host_mode: ctx.host_state.current_mode(),
         };
-        return Some(json_response(StatusCode::OK, &body, ctx.csp_host));
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &body,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if (*method == Method::GET || *method == Method::HEAD) && path == "/api/host/status" {
@@ -240,7 +279,12 @@ pub async fn try_handle_wave0(
             can_resume: mode == HostMode::BootHold,
             instance_id: ctx.instance_id.to_string(),
         };
-        return Some(json_response(StatusCode::OK, &body, ctx.csp_host));
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &body,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
 
     if *method == Method::POST && path == "/api/host/resume" {
@@ -248,40 +292,61 @@ pub async fn try_handle_wave0(
             Ok(guard) => guard,
             Err(mode) => {
                 let message = format!("Host cannot resume from mode \"{}\"", mode.as_str());
-                return Some(json_error(
+                return Some(json_error_opts(
                     StatusCode::CONFLICT,
                     "host_resume_forbidden",
                     &message,
                     ctx.csp_host,
+                    ctx.skip_csp,
                 ));
             }
         };
 
         let Some(handler) = ctx.resume_handler else {
-            return Some(json_error(
+            return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "host_resume_unavailable",
                 "Host resume handler is not configured",
                 ctx.csp_host,
+                ctx.skip_csp,
             ));
         };
 
         return match handler().await {
             Ok(resumed) => {
                 guard.complete(resumed.mode);
-                Some(json_response(StatusCode::OK, &resumed, ctx.csp_host))
+                if let Some(notify) = ctx.shutdown_notify {
+                    let trigger = Arc::clone(notify);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RESUME_SHUTDOWN_DELAY).await;
+                        trigger.notify_waiters();
+                    });
+                }
+                Some(json_response_opts(
+                    StatusCode::OK,
+                    &resumed,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ))
             }
-            Err(err) => Some(json_error(err.status, &err.code, &err.message, ctx.csp_host)),
+            Err(err) => Some(json_error_opts(
+                err.status,
+                &err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )),
         };
     }
 
     None
 }
 
-pub fn json_response<T: Serialize>(
+pub fn json_response_opts<T: Serialize>(
     status: StatusCode,
     payload: &T,
     csp_host: Option<&str>,
+    skip_csp: bool,
 ) -> Response<Full<Bytes>> {
     let encoded = serde_json::to_vec(payload).unwrap_or_else(|_| {
         b"{\"error\":{\"code\":\"internal\",\"message\":\"Serialization error\"}}".to_vec()
@@ -291,7 +356,28 @@ pub fn json_response<T: Serialize>(
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(encoded)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-    with_csp_header(resp, csp_host)
+    if skip_csp {
+        resp
+    } else {
+        with_csp_header(resp, csp_host)
+    }
+}
+
+pub fn json_error_opts(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        status,
+        &ErrorEnvelope {
+            error: ErrorBody { code, message },
+        },
+        csp_host,
+        skip_csp,
+    )
 }
 
 pub fn json_error(
@@ -300,11 +386,5 @@ pub fn json_error(
     message: &str,
     csp_host: Option<&str>,
 ) -> Response<Full<Bytes>> {
-    json_response(
-        status,
-        &ErrorEnvelope {
-            error: ErrorBody { code, message },
-        },
-        csp_host,
-    )
+    json_error_opts(status, code, message, csp_host, false)
 }

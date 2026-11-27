@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::proxy::parse_connection_headers;
-use crate::routes_wave0::json_error;
+use crate::routes_wave0::json_error_opts;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 2000;
@@ -37,6 +37,23 @@ pub async fn read_http1_head(
     buf: &mut Vec<u8>,
     is_keepalive_reuse: bool,
 ) -> Result<Option<ParsedHttp1Head>, Response<Full<Bytes>>> {
+    if is_keepalive_reuse && buf.is_empty() {
+        let mut first = [0u8; 4096];
+        match tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, stream.read(&mut first)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(None),
+            Ok(Ok(n)) => buf.extend_from_slice(&first[..n]),
+            Ok(Err(_)) => {
+                return Err(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Socket read failed",
+                    None,
+                    false,
+                ));
+            }
+        }
+    }
+
     let deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
     let (head_len, method_str, uri_str, minor_version, header_pairs) = loop {
         let mut headers = vec![httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
@@ -44,19 +61,21 @@ pub async fn read_http1_head(
         match req.parse(buf) {
             Ok(httparse::Status::Complete(len)) => {
                 let Some(method) = req.method else {
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Missing HTTP method",
                         None,
+                        false,
                     ));
                 };
                 let Some(path) = req.path else {
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Missing HTTP path",
                         None,
+                        false,
                     ));
                 };
                 let minor = req.version.unwrap_or(1);
@@ -68,49 +87,43 @@ pub async fn read_http1_head(
             }
             Ok(httparse::Status::Partial) => {
                 if buf.len() >= MAX_HEADER_BYTES {
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                         "bad_request",
                         "HTTP headers exceed maximum size",
                         None,
+                        false,
                     ));
                 }
-                let wait_duration = if is_keepalive_reuse && buf.is_empty() {
-                    KEEP_ALIVE_IDLE_TIMEOUT
-                } else {
-                    deadline.saturating_duration_since(tokio::time::Instant::now())
-                };
+                let wait_duration = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if wait_duration.is_zero() {
-                    if is_keepalive_reuse && buf.is_empty() {
-                        return Ok(None);
-                    }
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::REQUEST_TIMEOUT,
                         "request_timeout",
                         "Timed out waiting for HTTP headers",
                         None,
+                        false,
                     ));
                 }
                 let mut chunk = [0u8; 4096];
                 let n = match tokio::time::timeout(wait_duration, stream.read(&mut chunk)).await {
                     Ok(Ok(n)) => n,
                     Ok(Err(_)) => {
-                        return Err(json_error(
+                        return Err(json_error_opts(
                             StatusCode::BAD_REQUEST,
                             "bad_request",
                             "Socket read failed",
                             None,
+                            false,
                         ));
                     }
                     Err(_) => {
-                        if is_keepalive_reuse && buf.is_empty() {
-                            return Ok(None);
-                        }
-                        return Err(json_error(
+                        return Err(json_error_opts(
                             StatusCode::REQUEST_TIMEOUT,
                             "request_timeout",
                             "Timed out waiting for HTTP headers",
                             None,
+                            false,
                         ));
                     }
                 };
@@ -118,21 +131,23 @@ pub async fn read_http1_head(
                     if buf.is_empty() {
                         return Ok(None);
                     }
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Unexpected EOF while reading HTTP headers",
                         None,
+                        false,
                     ));
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
             Err(_) => {
-                return Err(json_error(
+                return Err(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "bad_request",
                     "Malformed HTTP request",
                     None,
+                    false,
                 ));
             }
         }
@@ -143,19 +158,21 @@ pub async fn read_http1_head(
     let mut header_map = HeaderMap::new();
     for (name, val) in header_pairs {
         let Ok(h_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            return Err(json_error(
+            return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid HTTP header name",
                 None,
+                false,
             ));
         };
         let Ok(h_val) = HeaderValue::from_bytes(&val) else {
-            return Err(json_error(
+            return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid HTTP header value",
                 None,
+                false,
             ));
         };
         header_map.append(h_name, h_val);
@@ -165,19 +182,21 @@ pub async fn read_http1_head(
     let keep_alive = determine_keep_alive(minor_version, &header_map);
 
     let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
-        json_error(
+        json_error_opts(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Invalid HTTP method",
             None,
+            false,
         )
     })?;
     let uri: http::Uri = uri_str.parse().map_err(|_| {
-        json_error(
+        json_error_opts(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Invalid request URI",
             None,
+            false,
         )
     })?;
 
@@ -192,11 +211,12 @@ pub async fn read_http1_head(
         *headers_mut = header_map;
     }
     let req = builder.body(()).map_err(|_| {
-        json_error(
+        json_error_opts(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Failed to build request",
             None,
+            false,
         )
     })?;
     let (parts, _) = req.into_parts();
@@ -209,80 +229,102 @@ pub async fn read_http1_head(
 }
 
 fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, Box<Response<Full<Bytes>>>> {
-    let has_te = headers.get_all(TRANSFER_ENCODING).iter().next().is_some();
+    let mut has_te = false;
     let mut te_tokens: Vec<String> = Vec::new();
     for val in headers.get_all(TRANSFER_ENCODING) {
+        has_te = true;
         let raw = val.to_str().map_err(|_| {
-            Box::new(json_error(
+            Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid Transfer-Encoding header",
                 None,
+                false,
             ))
         })?;
+        if raw.trim().is_empty() {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Empty Transfer-Encoding header",
+                None,
+                false,
+            )));
+        }
         for tok in raw.split(',') {
             let normalized = tok.trim().to_ascii_lowercase();
-            if !normalized.is_empty() {
-                te_tokens.push(normalized);
+            if normalized.is_empty() {
+                return Err(Box::new(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Empty Transfer-Encoding token",
+                    None,
+                    false,
+                )));
             }
+            te_tokens.push(normalized);
         }
     }
 
     let mut content_length: Option<usize> = None;
     for val in headers.get_all(CONTENT_LENGTH) {
+        if content_length.is_some() {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Duplicate Content-Length headers",
+                None,
+                false,
+            )));
+        }
         let raw = val.to_str().map_err(|_| {
-            Box::new(json_error(
+            Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid Content-Length",
                 None,
+                false,
             ))
         })?;
         let trimmed = raw.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Box::new(json_error(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid Content-Length",
                 None,
+                false,
             )));
         }
         let parsed = trimmed.parse::<usize>().map_err(|_| {
-            Box::new(json_error(
+            Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid Content-Length",
                 None,
+                false,
             ))
         })?;
-        if let Some(prev) = content_length
-            && prev != parsed
-        {
-            return Err(Box::new(json_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Conflicting Content-Length headers",
-                None,
-            )));
-        }
         content_length = Some(parsed);
     }
 
     if has_te {
         if te_tokens.is_empty() || content_length.is_some() {
-            return Err(Box::new(json_error(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Invalid or conflicting Transfer-Encoding header",
                 None,
+                false,
             )));
         }
         if te_tokens.as_slice() != ["chunked"] {
-            return Err(Box::new(json_error(
+            return Err(Box::new(json_error_opts(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",
                 "Unsupported Transfer-Encoding",
                 None,
+                false,
             )));
         }
         return Ok(BodyFraming::Chunked);
@@ -332,11 +374,12 @@ pub async fn read_http1_body(
     framing: BodyFraming,
     max_body_bytes: usize,
     csp_host: Option<&str>,
+    skip_csp: bool,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
     if let BodyFraming::ContentLength(len) = framing
         && len > max_body_bytes
     {
-        return Err(payload_too_large(max_body_bytes, csp_host));
+        return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
     }
 
     if framing != BodyFraming::Empty
@@ -351,16 +394,17 @@ pub async fn read_http1_body(
     let deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
     match tokio::time::timeout_at(
         deadline,
-        read_body_inner(stream, buf, framing, max_body_bytes, csp_host),
+        read_body_inner(stream, buf, framing, max_body_bytes, csp_host, skip_csp),
     )
     .await
     {
         Ok(res) => res,
-        Err(_) => Err(json_error(
+        Err(_) => Err(json_error_opts(
             StatusCode::REQUEST_TIMEOUT,
             "request_timeout",
             "Timed out reading request body",
             csp_host,
+            skip_csp,
         )),
     }
 }
@@ -371,6 +415,7 @@ async fn read_body_inner(
     framing: BodyFraming,
     max_body_bytes: usize,
     csp_host: Option<&str>,
+    skip_csp: bool,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
     match framing {
         BodyFraming::Empty => Ok(Bytes::new()),
@@ -378,19 +423,21 @@ async fn read_body_inner(
             while buf.len() < len {
                 let mut chunk = [0u8; 4096];
                 let n = stream.read(&mut chunk).await.map_err(|_| {
-                    json_error(
+                    json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Failed to read body",
                         csp_host,
+                        skip_csp,
                     )
                 })?;
                 if n == 0 {
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Unexpected EOF while reading body",
                         csp_host,
+                        skip_csp,
                     ));
                 }
                 buf.extend_from_slice(&chunk[..n]);
@@ -398,7 +445,9 @@ async fn read_body_inner(
             let body: Vec<u8> = buf.drain(..len).collect();
             Ok(Bytes::from(body))
         }
-        BodyFraming::Chunked => read_chunked_body(stream, buf, max_body_bytes, csp_host).await,
+        BodyFraming::Chunked => {
+            read_chunked_body(stream, buf, max_body_bytes, csp_host, skip_csp).await
+        }
     }
 }
 
@@ -407,6 +456,7 @@ async fn read_chunked_body(
     buf: &mut Vec<u8>,
     max_body_bytes: usize,
     csp_host: Option<&str>,
+    skip_csp: bool,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
     let mut out = Vec::new();
     loop {
@@ -414,43 +464,47 @@ async fn read_chunked_body(
             match httparse::parse_chunk_size(buf) {
                 Ok(httparse::Status::Complete((idx, size))) => {
                     let size_usize = usize::try_from(size)
-                        .map_err(|_| payload_too_large(max_body_bytes, csp_host))?;
+                        .map_err(|_| payload_too_large(max_body_bytes, csp_host, skip_csp))?;
                     break (idx, size_usize);
                 }
                 Ok(httparse::Status::Partial) => {
                     if buf.len() >= MAX_HEADER_BYTES {
-                        return Err(json_error(
+                        return Err(json_error_opts(
                             StatusCode::BAD_REQUEST,
                             "bad_request",
                             "Chunk header exceeds maximum size",
                             csp_host,
+                            skip_csp,
                         ));
                     }
                     let mut tmp = [0u8; 4096];
                     let n = stream.read(&mut tmp).await.map_err(|_| {
-                        json_error(
+                        json_error_opts(
                             StatusCode::BAD_REQUEST,
                             "bad_request",
                             "Failed to read chunked body",
                             csp_host,
+                            skip_csp,
                         )
                     })?;
                     if n == 0 {
-                        return Err(json_error(
+                        return Err(json_error_opts(
                             StatusCode::BAD_REQUEST,
                             "bad_request",
                             "Unexpected EOF in chunked body",
                             csp_host,
+                            skip_csp,
                         ));
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(_) => {
-                    return Err(json_error(
+                    return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
                         "Malformed chunked body",
                         csp_host,
+                        skip_csp,
                     ));
                 }
             }
@@ -458,42 +512,45 @@ async fn read_chunked_body(
         buf.drain(..consumed);
 
         if chunk_size == 0 {
-            drain_chunk_trailers(stream, buf, csp_host).await?;
+            drain_chunk_trailers(stream, buf, csp_host, skip_csp).await?;
             break;
         }
 
         if out.len().saturating_add(chunk_size) > max_body_bytes {
-            return Err(payload_too_large(max_body_bytes, csp_host));
+            return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
         }
 
         let need = chunk_size + 2;
         while buf.len() < need {
             let mut tmp = [0u8; 4096];
             let n = stream.read(&mut tmp).await.map_err(|_| {
-                json_error(
+                json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "bad_request",
                     "Failed to read chunk data",
                     csp_host,
+                    skip_csp,
                 )
             })?;
             if n == 0 {
-                return Err(json_error(
+                return Err(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "bad_request",
                     "Unexpected EOF in chunk data",
                     csp_host,
+                    skip_csp,
                 ));
             }
             buf.extend_from_slice(&tmp[..n]);
         }
         out.extend_from_slice(&buf[..chunk_size]);
         if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
-            return Err(json_error(
+            return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Missing CRLF after chunk",
                 csp_host,
+                skip_csp,
             ));
         }
         buf.drain(..need);
@@ -505,6 +562,7 @@ async fn drain_chunk_trailers(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     csp_host: Option<&str>,
+    skip_csp: bool,
 ) -> Result<(), Response<Full<Bytes>>> {
     loop {
         if buf.starts_with(b"\r\n") {
@@ -516,40 +574,44 @@ async fn drain_chunk_trailers(
             return Ok(());
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return Err(json_error(
+            return Err(json_error_opts(
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "bad_request",
                 "Chunk trailers exceed maximum size",
                 csp_host,
+                skip_csp,
             ));
         }
         let mut tmp = [0u8; 1024];
         let n = stream.read(&mut tmp).await.map_err(|_| {
-            json_error(
+            json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Failed to read chunk trailer",
                 csp_host,
+                skip_csp,
             )
         })?;
         if n == 0 {
-            return Err(json_error(
+            return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "Unexpected EOF in chunk trailers",
                 csp_host,
+                skip_csp,
             ));
         }
         buf.extend_from_slice(&tmp[..n]);
     }
 }
 
-fn payload_too_large(max_size: usize, csp_host: Option<&str>) -> Response<Full<Bytes>> {
-    json_error(
+fn payload_too_large(max_size: usize, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+    json_error_opts(
         StatusCode::PAYLOAD_TOO_LARGE,
         "payload_too_large",
         &format!("Request body exceeds maximum size of {max_size} bytes"),
         csp_host,
+        skip_csp,
     )
 }
 

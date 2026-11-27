@@ -9,9 +9,9 @@ use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::Full;
 use hyper::Response;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
-use crate::auth::{AuthConfig, AuthDecision, authorize_request, with_csp_header};
+use crate::auth::{AuthConfig, AuthDecision, authorize_request, has_upgrade_header, with_csp_header};
 use crate::body_limit::resolve_request_body_limit;
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
@@ -21,11 +21,11 @@ use crate::http1::{
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
-    ProxyOutcome, UpstreamTarget, forward_request, forward_websocket_upgrade, is_websocket_upgrade,
-    not_found_response,
+    ProxyForwardOpts, ProxyOutcome, UpstreamTarget, WsUpgradeOpts, forward_request,
+    forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
 use crate::routes_wave0::{
-    HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error,
+    HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
     try_handle_wave0,
 };
 use crate::shadow_log::ShadowLogger;
@@ -38,7 +38,8 @@ pub struct ServerState {
     pub upstream: Option<UpstreamTarget>,
     pub shadow_logger: Option<ShadowLogger>,
     pub resume_handler: Option<ResumeHandler>,
-    pub lock: Option<DeskServerLock>,
+    pub lock: std::sync::Mutex<Option<DeskServerLock>>,
+    pub shutdown_notify: Arc<Notify>,
 }
 
 impl ServerState {
@@ -77,8 +78,17 @@ impl ServerState {
             upstream,
             shadow_logger,
             resume_handler: effective_resume_handler,
-            lock,
+            lock: std::sync::Mutex::new(lock),
+            shutdown_notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub fn release_lock(&self) {
+        if let Ok(mut guard) = self.lock.lock()
+            && let Some(mut lock) = guard.take()
+        {
+            lock.release();
+        }
     }
 }
 
@@ -100,6 +110,10 @@ impl RunningServer {
         } else {
             format!("http://{ip}:{}", self.local_addr.port())
         }
+    }
+
+    pub async fn wait(self) {
+        let _ = self.task.await;
     }
 
     pub async fn shutdown(mut self) {
@@ -154,10 +168,14 @@ async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    let notify = Arc::clone(&state.shutdown_notify);
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                break;
+            }
+            _ = notify.notified() => {
                 break;
             }
             accepted = listener.accept() => {
@@ -172,7 +190,16 @@ where
             }
         }
     }
+    state.release_lock();
     Ok(())
+}
+
+struct AuthParts {
+    set_cookie: Option<String>,
+    strip_query_token: bool,
+    resolved_path: String,
+    decoded_path: String,
+    proxy_only: bool,
 }
 
 async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
@@ -199,8 +226,9 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
         let csp_host = raw_host.as_deref();
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;
+        let skip_csp = has_upgrade_header(&head.parts);
 
-        let (set_cookie, strip_query_token, decoded_path, proxy_only) = match authorize_request(
+        let auth_parts = match authorize_request(
             &head.parts,
             peer_ip,
             &state.auth,
@@ -209,9 +237,25 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
             AuthDecision::Allow {
                 set_cookie,
                 strip_query_token,
+                resolved_path,
                 decoded_path,
-            } => (set_cookie, strip_query_token, decoded_path, false),
-            AuthDecision::ProxyOnly { decoded_path } => (None, false, decoded_path, true),
+            } => AuthParts {
+                set_cookie,
+                strip_query_token,
+                resolved_path,
+                decoded_path,
+                proxy_only: false,
+            },
+            AuthDecision::ProxyOnly {
+                strip_query_token,
+                resolved_path,
+            } => AuthParts {
+                set_cookie: None,
+                strip_query_token,
+                resolved_path,
+                decoded_path: String::new(),
+                proxy_only: true,
+            },
             AuthDecision::Respond(resp) => {
                 let _ = write_buffered_response(&mut stream, resp, is_head, false, req_version)
                     .await;
@@ -220,37 +264,8 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
             }
         };
 
-        if is_websocket_upgrade(&head.parts.headers) {
-            if !proxy_only && let Some(logger) = &state.shadow_logger {
-                logger
-                    .log_request(
-                        head.parts.method.as_str(),
-                        &head.parts.uri,
-                        &head.parts.headers,
-                        &[],
-                    )
-                    .await;
-            }
-            if let Some(upstream) = &state.upstream {
-                forward_websocket_upgrade(
-                    upstream,
-                    &head.parts,
-                    stream,
-                    &buf,
-                    state.auth.port,
-                    csp_host,
-                    strip_query_token,
-                )
-                .await;
-            } else {
-                let resp = attach_cookie(not_found_response(csp_host), set_cookie);
-                let _ = write_buffered_response(&mut stream, resp, false, false, req_version)
-                    .await;
-            }
-            break;
-        }
-
-        let max_body_bytes = resolve_request_body_limit(&head.parts.method, head.parts.uri.path());
+        let max_body_bytes =
+            resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path);
         let body_bytes = match read_http1_body(
             &mut stream,
             &mut buf,
@@ -258,6 +273,7 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
             head.framing,
             max_body_bytes,
             csp_host,
+            skip_csp,
         )
         .await
         {
@@ -270,7 +286,50 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
             }
         };
 
-        if !proxy_only && let Some(logger) = &state.shadow_logger {
+        if is_websocket_upgrade(&head.parts.headers) {
+            if !auth_parts.proxy_only
+                && let Some(logger) = &state.shadow_logger
+            {
+                logger
+                    .log_request(
+                        head.parts.method.as_str(),
+                        &head.parts.uri,
+                        &head.parts.headers,
+                        &body_bytes,
+                    )
+                    .await;
+            }
+            if let Some(upstream) = &state.upstream {
+                let inject = if !auth_parts.proxy_only && auth_parts.strip_query_token {
+                    Some(state.config.token.as_str())
+                } else {
+                    None
+                };
+                forward_websocket_upgrade(
+                    upstream,
+                    &head.parts,
+                    stream,
+                    &buf,
+                    WsUpgradeOpts {
+                        rust_port: state.auth.port,
+                        csp_host,
+                        strip_token: auth_parts.strip_query_token,
+                        inject_bearer_token: inject,
+                        rust_set_cookie: auth_parts.set_cookie.as_deref(),
+                    },
+                )
+                .await;
+            } else {
+                let resp = attach_cookie(not_found_response(csp_host, skip_csp), auth_parts.set_cookie);
+                let _ = write_buffered_response(&mut stream, resp, false, false, req_version)
+                    .await;
+            }
+            break;
+        }
+
+        if !auth_parts.proxy_only
+            && let Some(logger) = &state.shadow_logger
+        {
             logger
                 .log_request(
                     head.parts.method.as_str(),
@@ -281,36 +340,45 @@ async fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Se
                 .await;
         }
 
+        let is_resume_call = !auth_parts.proxy_only
+            && head.parts.method == Method::POST
+            && auth_parts.decoded_path == "/api/host/resume";
+
         let outcome = dispatch_authenticated(
             DispatchArgs {
                 parts: head.parts,
                 body_bytes,
-                decoded_path: &decoded_path,
-                set_cookie,
-                strip_query_token,
-                proxy_only,
+                decoded_path: &auth_parts.decoded_path,
+                set_cookie: auth_parts.set_cookie,
+                strip_query_token: auth_parts.strip_query_token,
+                proxy_only: auth_parts.proxy_only,
                 csp_host,
+                skip_csp,
             },
             &state,
         )
         .await;
 
+        let conn_keep_alive = head.keep_alive
+            && !(is_resume_call
+                && matches!(&outcome, ProxyOutcome::Buffered(r) if r.status() == StatusCode::OK));
+
         let keep_alive = match outcome {
             ProxyOutcome::Buffered(resp) => {
-                if write_buffered_response(&mut stream, resp, is_head, head.keep_alive, req_version)
+                if write_buffered_response(&mut stream, resp, is_head, conn_keep_alive, req_version)
                     .await
                     .is_err()
                 {
                     break;
                 }
-                head.keep_alive
+                conn_keep_alive
             }
             ProxyOutcome::Streamed(resp) => {
                 match write_streamed_response(
                     &mut stream,
                     resp,
                     is_head,
-                    head.keep_alive,
+                    conn_keep_alive,
                     req_version,
                 )
                 .await
@@ -336,6 +404,7 @@ struct DispatchArgs<'a> {
     strip_query_token: bool,
     proxy_only: bool,
     csp_host: Option<&'a str>,
+    skip_csp: bool,
 }
 
 async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> ProxyOutcome {
@@ -347,13 +416,18 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         strip_query_token,
         proxy_only,
         csp_host,
+        skip_csp,
     } = args;
+
     if !proxy_only
         && state.host_state.current_mode() == HostMode::BootHold
         && decoded_path.starts_with("/api/")
         && is_boot_hold_blocked_start_path(parts.method.as_str(), decoded_path)
     {
-        return ProxyOutcome::Buffered(attach_cookie(boot_hold_response(csp_host), set_cookie));
+        return ProxyOutcome::Buffered(attach_cookie(
+            boot_hold_response(csp_host, skip_csp),
+            set_cookie,
+        ));
     }
 
     let wave0_ctx = Wave0Context {
@@ -363,7 +437,9 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         host_state: &state.host_state,
         headless_host: state.config.headless_host,
         resume_handler: state.resume_handler.as_ref(),
+        shutdown_notify: Some(&state.shutdown_notify),
         csp_host,
+        skip_csp,
         proxy_only,
     };
     if let Some(resp) = try_handle_wave0(&parts.method, decoded_path, &wave0_ctx).await {
@@ -372,13 +448,24 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
 
     match &state.upstream {
         Some(upstream) => {
+            let inject = if !proxy_only && strip_query_token {
+                Some(state.config.token.as_str())
+            } else {
+                None
+            };
+            let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, Full::new(body_bytes));
             let outcome = forward_request(
                 upstream,
                 reconstructed,
-                state.auth.port,
-                csp_host,
-                strip_query_token,
+                ProxyForwardOpts {
+                    rust_port: state.auth.port,
+                    csp_host,
+                    skip_csp,
+                    strip_token: strip_query_token,
+                    inject_bearer_token: inject,
+                    dedup_set_cookie,
+                },
             )
             .await;
             match outcome {
@@ -390,13 +477,17 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                 }
             }
         }
-        None if proxy_only => ProxyOutcome::Buffered(json_error(
+        None if proxy_only => ProxyOutcome::Buffered(json_error_opts(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "Missing or invalid token",
             csp_host,
+            skip_csp,
         )),
-        None => ProxyOutcome::Buffered(attach_cookie(not_found_response(csp_host), set_cookie)),
+        None => ProxyOutcome::Buffered(attach_cookie(
+            not_found_response(csp_host, skip_csp),
+            set_cookie,
+        )),
     }
 }
 

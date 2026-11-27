@@ -20,9 +20,19 @@ const REDACTED_HEADERS: &[&str] = &[
     "x-telegram-bot-api-secret-token",
     "x-hub-signature-256",
     "x-slack-signature",
+    "x-signature-ed25519",
+    "x-webhook-signature",
 ];
 
-const SENSITIVE_QUERY_KEYS: &[&str] = &["token", "ticket", "code", "password", "secret", "key"];
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "ticket",
+    "code",
+    "password",
+    "secret",
+    "key",
+    "hub.verify_token",
+];
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

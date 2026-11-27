@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -174,7 +174,7 @@ fn reclaim_stale_lock(lock_path: &Path) -> Result<(), LockError> {
     };
 
     if let Some(pid) = owner.pid
-        && is_process_alive(pid)
+        && is_pid_alive(pid)
     {
         return Err(LockError::AlreadyHeldByPid {
             pid,
@@ -186,25 +186,29 @@ fn reclaim_stale_lock(lock_path: &Path) -> Result<(), LockError> {
     }
 
     let _guard = acquire_reclaim_guard(lock_path)?;
-    let verified = match read_lock_owner(lock_path) {
+    unlink_if_unchanged_stale(lock_path, &owner)
+}
+
+fn unlink_if_unchanged_stale(path: &Path, expected: &LockOwnerInfo) -> Result<(), LockError> {
+    let verified = match read_lock_owner(path) {
         Ok(Some(info)) => info,
         Ok(None) => return Ok(()),
         Err(err) => return Err(err),
     };
-    if verified.dev != owner.dev
-        || verified.ino != owner.ino
-        || verified.pid != owner.pid
-        || verified.pid.is_some_and(is_process_alive)
+    if verified.dev != expected.dev
+        || verified.ino != expected.ino
+        || verified.pid != expected.pid
+        || verified.pid.is_some_and(is_pid_alive)
         || (verified.pid.is_none() && verified.size > 0)
     {
-        return Err(LockError::AlreadyHeld(lock_path.to_path_buf()));
+        return Err(LockError::AlreadyHeld(path.to_path_buf()));
     }
 
-    match fs::remove_file(lock_path) {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(LockError::Io {
-            path: lock_path.to_path_buf(),
+            path: path.to_path_buf(),
             source,
         }),
     }
@@ -289,13 +293,37 @@ fn parse_lock_pid(raw: &str) -> Option<u32> {
     Some(pid)
 }
 
-fn is_process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+pub fn interpret_kill_probe(success: bool, stderr: &str) -> bool {
+    if success {
+        return true;
+    }
+    !stderr.to_ascii_lowercase().contains("no such process")
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    let pid_arg = pid.to_string();
+    let output = match Command::new("/bin/kill")
+        .args(["-0", &pid_arg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match Command::new("kill")
+                .args(["-0", &pid_arg])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(out) => out,
+                Err(_) => return true,
+            }
+        }
+        Err(_) => return true,
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    interpret_kill_probe(output.status.success(), &stderr)
 }
 
 struct ReclaimGuard {
@@ -340,13 +368,13 @@ fn acquire_reclaim_guard(lock_path: &Path) -> Result<ReclaimGuard, LockError> {
                 });
             }
             Err(LockError::AlreadyHeld(_)) if attempt == 0 => {
-                if let Ok(Some(owner)) = read_lock_owner(&reclaim_path)
-                    && owner.pid.is_some_and(|p| !is_process_alive(p))
-                {
-                    let _ = fs::remove_file(&reclaim_path);
+                let Some(owner) = read_lock_owner(&reclaim_path)? else {
                     continue;
+                };
+                if owner.pid.is_none() || owner.pid.is_some_and(is_pid_alive) {
+                    return Err(LockError::AlreadyHeld(reclaim_path));
                 }
-                return Err(LockError::AlreadyHeld(reclaim_path));
+                unlink_if_unchanged_stale(&reclaim_path, &owner)?;
             }
             Err(err) => return Err(err),
         }

@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -13,7 +13,7 @@ pub const DEFAULT_VERSION: &str = "0.7.10";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
 pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
 pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
-pub const MIN_TOKEN_LEN: usize = 32;
+pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,9 +88,9 @@ pub enum ConfigError {
         explicit: String,
         file_mode: String,
     },
-    #[error("token file '{0}' must not be a symlink")]
-    TokenFileSymlink(String),
-    #[error("token file '{0}' permissions must not grant group/other access (expected 0600)")]
+    #[error("token file '{0}' must be a regular file")]
+    TokenFileNotRegular(String),
+    #[error("token file '{0}' permissions must be 0600")]
     TokenFilePermissions(String),
     #[error("failed to read token file '{path}': {source}")]
     TokenFileRead {
@@ -102,7 +102,7 @@ pub enum ConfigError {
         path: String,
         source: std::io::Error,
     },
-    #[error("token must be at least {MIN_TOKEN_LEN} characters")]
+    #[error("token must be at least {MIN_TOKEN_CHARS} characters")]
     TokenTooShort,
 }
 
@@ -192,33 +192,46 @@ fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
         return Err(ConfigError::MissingRequired("--token-file or AFDESK_TOKEN"));
     };
 
-    if raw.len() < MIN_TOKEN_LEN {
+    if raw.chars().count() < MIN_TOKEN_CHARS {
         return Err(ConfigError::TokenTooShort);
     }
     Ok(raw)
 }
 
 fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|source| ConfigError::TokenFileRead {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).map_err(|source| ConfigError::TokenFileRead {
         path: path.display().to_string(),
         source,
     })?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(ConfigError::TokenFileSymlink(path.display().to_string()));
+    let meta = file.metadata().map_err(|source| ConfigError::TokenFileRead {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::TokenFileNotRegular(path.display().to_string()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if (sym_meta.permissions().mode() & 0o077) != 0 {
+        if (meta.permissions().mode() & 0o777) != 0o600 {
             return Err(ConfigError::TokenFilePermissions(
                 path.display().to_string(),
             ));
         }
     }
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::TokenFileRead {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|source| ConfigError::TokenFileRead {
+            path: path.display().to_string(),
+            source,
+        })?;
     Ok(contents.trim().to_string())
 }
 
