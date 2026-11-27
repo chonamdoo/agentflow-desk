@@ -51,7 +51,7 @@ impl DeskServerLock {
         F2: FnOnce(),
     {
         #[cfg(unix)]
-        let normalized_home = trim_trailing_separators(home_dir);
+        let normalized_home = normalize_lock_home_probe(home_dir);
         #[cfg(not(unix))]
         let normalized_home = home_dir.to_path_buf();
         let home_dir = normalized_home.as_path();
@@ -167,22 +167,30 @@ fn mutex_lock_path(home_dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn trim_trailing_separators(path: &Path) -> PathBuf {
+fn normalize_lock_home_probe(path: &Path) -> PathBuf {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-    let bytes = path.as_os_str().as_bytes();
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
+    let mut slice = path.as_os_str().as_bytes();
+    loop {
+        while slice.len() > 1 && slice[slice.len() - 1] == b'/' {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.len() > 2 && slice.ends_with(b"/.") {
+            slice = &slice[..slice.len() - 2];
+        } else if slice == b"/." {
+            slice = b"/";
+        } else {
+            break;
+        }
     }
-    PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
+    PathBuf::from(std::ffi::OsString::from_vec(slice.to_vec()))
 }
 
 #[cfg(unix)]
 fn acquire_home_mutex(home_dir: &Path) -> Result<HomeMutexGuard, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let trimmed = trim_trailing_separators(home_dir);
+    let trimmed = normalize_lock_home_probe(home_dir);
     if let Ok(meta) = fs::symlink_metadata(&trimmed)
         && meta.file_type().is_symlink()
     {

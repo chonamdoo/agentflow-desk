@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
@@ -27,7 +32,8 @@ use af_desk_server::auth::{
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
-    Config, ConfigError, HostMode, resolve_lock_home, resolve_lock_home_for_mode,
+    Config, ConfigError, HostMode, paths_refer_to_same_dir, resolve_lock_home,
+    resolve_lock_home_for_mode,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -526,6 +532,41 @@ fn config_startup_guards_and_token_file() {
         .expect("strangler accepts explicit --lock-home"),
         PathBuf::from("/tmp/cli-strangler-lock")
     );
+    assert!(paths_refer_to_same_dir(
+        Path::new("/tmp/ts-same/./"),
+        Path::new("/tmp/ts-same/")
+    ));
+    assert!(matches!(
+        resolve_lock_home_for_mode(
+            Some(PathBuf::from("/tmp/afdesk-home/./")),
+            None,
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-home"),
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home_for_mode(
+            None,
+            Some("/tmp/codeden-home/"),
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-home"),
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert_eq!(
+        resolve_lock_home_for_mode(
+            Some(PathBuf::from("/tmp/afdesk-home")),
+            None,
+            Some("/tmp/afdesk-home"),
+            None,
+            false
+        )
+        .expect("standalone permits sharing AFDESK_HOME"),
+        PathBuf::from("/tmp/afdesk-home")
+    );
     if std::env::var_os("AFDESK_LOCK_HOME").is_none()
         && std::env::var_os("AFDESK_HOME").is_none()
         && std::env::var_os("CODEDEN_HOME").is_none()
@@ -715,6 +756,48 @@ fn config_startup_guards_and_token_file() {
     assert!(
         String::from_utf8_lossy(&strangler_no_lock_out.stderr)
             .contains("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")
+    );
+
+    let shared_cli_out = Command::new(bin)
+        .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
+        .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
+        .env_remove("AFDESK_LOCK_HOME")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+            "--lock-home",
+            "/tmp/ts-afdesk-shared/./",
+        ])
+        .output()
+        .expect("run af-desk-server strangler with cli lock matching AFDESK_HOME");
+    assert!(!shared_cli_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_cli_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")
+    );
+
+    let shared_env_out = Command::new(bin)
+        .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
+        .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
+        .env("AFDESK_LOCK_HOME", "/tmp/ts-codeden-shared/.")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .expect("run af-desk-server strangler with AFDESK_LOCK_HOME matching CODEDEN_HOME");
+    assert!(!shared_env_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&shared_env_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")
     );
 
     let _ = std::fs::remove_file(token_path);
@@ -4413,6 +4496,16 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
     let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
     assert!(matches!(
         DeskServerLock::acquire(&sym_with_slash),
+        Err(LockError::SymlinkRejected(_))
+    ));
+    let sym_with_dot = PathBuf::from(format!("{}/.", sym_dir.display()));
+    assert!(matches!(
+        DeskServerLock::acquire(&sym_with_dot),
+        Err(LockError::SymlinkRejected(_))
+    ));
+    let sym_with_dot_slash = PathBuf::from(format!("{}/./", sym_dir.display()));
+    assert!(matches!(
+        DeskServerLock::acquire(&sym_with_dot_slash),
         Err(LockError::SymlinkRejected(_))
     ));
     assert!(matches!(

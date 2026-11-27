@@ -113,6 +113,8 @@ pub enum ConfigError {
     MissingLockHome,
     #[error("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")]
     MissingStranglerLockHome,
+    #[error("--legacy-upstream cannot share lock home with AFDESK_HOME or CODEDEN_HOME")]
+    StranglerLockHomeSharesTsHome,
     #[error("--resume-cmd cannot be combined with --legacy-upstream")]
     ResumeCmdWithLegacyUpstream,
 }
@@ -223,6 +225,80 @@ pub fn resolve_lock_home(
     )
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(comp);
+            }
+        }
+    }
+    if stack.is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let lex = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&lex) {
+        return canon;
+    }
+    let mut cur: &Path = &lex;
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) => {
+                if let Ok(mut base) = fs::canonicalize(parent) {
+                    for part in suffix.into_iter().rev() {
+                        base.push(part);
+                    }
+                    return base;
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+    lex
+}
+
+pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    canonicalize_best_effort(a) == canonicalize_best_effort(b)
+}
+
 pub fn resolve_lock_home_for_mode(
     cli_lock_home: Option<PathBuf>,
     env_lock_home: Option<&str>,
@@ -230,21 +306,29 @@ pub fn resolve_lock_home_for_mode(
     env_codeden_home: Option<&str>,
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
-    if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
-        return Ok(dir);
-    }
-    if let Some(lock_env) = env_lock_home.filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(lock_env));
-    }
-    if requires_dedicated {
+    let resolved = if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
+        dir
+    } else if let Some(lock_env) = env_lock_home.filter(|s| !s.is_empty()) {
+        PathBuf::from(lock_env)
+    } else if requires_dedicated {
         return Err(ConfigError::MissingStranglerLockHome);
-    }
-    for candidate in [env_afdesk_home, env_codeden_home].into_iter().flatten() {
-        if !candidate.is_empty() {
-            return Ok(PathBuf::from(candidate));
+    } else {
+        for candidate in [env_afdesk_home, env_codeden_home].into_iter().flatten() {
+            if !candidate.is_empty() {
+                return Ok(PathBuf::from(candidate));
+            }
+        }
+        return Err(ConfigError::MissingLockHome);
+    };
+
+    if requires_dedicated {
+        for ts_home in [env_afdesk_home, env_codeden_home].into_iter().flatten() {
+            if !ts_home.is_empty() && paths_refer_to_same_dir(&resolved, Path::new(ts_home)) {
+                return Err(ConfigError::StranglerLockHomeSharesTsHome);
+            }
         }
     }
-    Err(ConfigError::MissingLockHome)
+    Ok(resolved)
 }
 
 fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
