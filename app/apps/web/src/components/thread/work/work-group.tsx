@@ -3,23 +3,17 @@ import { useEffect, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
 import { duration, plural } from "@/lib/format";
-import {
-  summarizeWork,
-  type WorkEntry,
-  type WorkStep,
-  workSegments,
-} from "@/lib/transcript/timeline";
+import { summarizeWork, type WorkEntry, type WorkStep } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
-import { HookBatchRow, HookRow } from "./hook-row";
 import { entryLabel, imageArtifacts } from "./tool-meta";
 import { ToolRow } from "./tool-row";
 
 const isEntry = (s: WorkStep): s is WorkEntry => s.kind !== "hook_run";
 
 /** Images produced by `generate_image` calls stay visible even when the group is collapsed. */
-function GeneratedImages({ entries }: { entries: WorkStep[] }) {
+function GeneratedImages({ entries }: { entries: WorkEntry[] }) {
   const client = useClient();
-  const ids = entries.filter(isEntry).flatMap(imageArtifacts);
+  const ids = entries.flatMap(imageArtifacts);
   if (ids.length === 0) return null;
   const images = ids.map((id, i) => ({
     src: client.artifactUrl(id),
@@ -46,27 +40,15 @@ function GeneratedImages({ entries }: { entries: WorkStep[] }) {
   );
 }
 
-/** One step's row: a tool call or reasoning, or a hook run. */
-function StepRow({ sessionId, step }: { sessionId: string; step: WorkStep }) {
-  return isEntry(step) ? <ToolRow sessionId={sessionId} entry={step} /> : <HookRow run={step} />;
-}
-
-/** A group's steps, with consecutive succeeded hook runs folded into one row. */
-function Steps({ sessionId, entries }: { sessionId: string; entries: WorkStep[] }) {
-  return workSegments(entries).map((segment) =>
-    segment.type === "hooks" ? (
-      <HookBatchRow key={segment.key} runs={segment.runs} />
-    ) : (
-      <StepRow key={segment.step.id} sessionId={sessionId} step={segment.step} />
-    ),
-  );
+/** A group's visible work steps (hook runs are omitted from the transcript). */
+function Steps({ sessionId, entries }: { sessionId: string; entries: WorkEntry[] }) {
+  return entries.map((entry) => <ToolRow key={entry.id} sessionId={sessionId} entry={entry} />);
 }
 
 /**
- * Consecutive tool calls and reasoning of a turn, with the hook runs between them, collapsed
- * into one sentence ("Edited 2 files, ran 3 commands and 4 more"). While live, the running step
- * shows beneath. Opens by itself when `focusItemId` (a search hit) is one of its steps. A group
- * of hook runs alone shows them straight away, busy ones folded ("3 hooks ran").
+ * Consecutive tool calls and reasoning of a turn, collapsed into one sentence ("Edited 2 files,
+ * ran 3 commands and 4 more"). While live, the running step shows beneath. Opens by itself when
+ * `focusItemId` (a search hit) is one of its steps.
  */
 export function WorkGroup({
   sessionId,
@@ -79,30 +61,25 @@ export function WorkGroup({
   live: boolean;
   focusItemId?: string;
 }) {
-  const holdsFocus = Boolean(focusItemId && entries.some((e) => e.id === focusItemId));
+  const work = entries.filter(isEntry);
+  const holdsFocus = Boolean(focusItemId && work.some((e) => e.id === focusItemId));
   const [open, setOpen] = useState(holdsFocus);
   useEffect(() => {
     if (holdsFocus) setOpen(true);
   }, [holdsFocus]);
-  const work = entries.filter(isEntry);
-  if (entries.length === 1 && entries[0]) {
+  if (work.length === 0) return null;
+  if (work.length === 1 && work[0]) {
     return (
       <div>
-        <StepRow sessionId={sessionId} step={entries[0]} />
-        <GeneratedImages entries={entries} />
+        <ToolRow sessionId={sessionId} entry={work[0]} />
+        <GeneratedImages entries={work} />
       </div>
     );
   }
-  if (work.length === 0) return <Steps sessionId={sessionId} entries={entries} />;
-  const hooks = entries.length - work.length;
-  const current = live ? [...entries].reverse().find((e) => e.status === "in_progress") : undefined;
+  const current = live ? [...work].reverse().find((e) => e.status === "in_progress") : undefined;
   const failed = work.filter((e) => e.status === "failed").length;
   const total = work.reduce((ms, e) => ms + (e.kind === "tool_call" ? (e.durationMs ?? 0) : 0), 0);
-  const meta = [
-    plural(work.length, "step"),
-    ...(hooks > 0 ? [plural(hooks, "hook")] : []),
-    ...(total > 0 ? [duration(total)] : []),
-  ].join(" · ");
+  const meta = [plural(work.length, "step"), ...(total > 0 ? [duration(total)] : [])].join(" · ");
 
   return (
     <div>
@@ -115,7 +92,7 @@ export function WorkGroup({
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Layers className="size-3.5" />
         </span>
-        <span className="min-w-0 truncate text-muted-foreground">{summarizeWork(entries)}</span>
+        <span className="min-w-0 truncate text-muted-foreground">{summarizeWork(work)}</span>
         {failed > 0 && (
           <span className="shrink-0 rounded bg-status-failed/12 px-1.5 text-3xs font-medium text-status-failed">
             {failed} failed
@@ -134,21 +111,19 @@ export function WorkGroup({
 
       {open ? (
         <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">
-          <Steps sessionId={sessionId} entries={entries} />
+          <Steps sessionId={sessionId} entries={work} />
         </div>
       ) : (
         current && (
           <div
             className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5"
-            title={
-              isEntry(current) ? `Now: ${entryLabel(current).verb}` : `Now: ${current.event} hook`
-            }
+            title={`Now: ${entryLabel(current).verb}`}
           >
-            <StepRow sessionId={sessionId} step={current} />
+            <ToolRow sessionId={sessionId} entry={current} />
           </div>
         )
       )}
-      <GeneratedImages entries={entries} />
+      <GeneratedImages entries={work} />
     </div>
   );
 }

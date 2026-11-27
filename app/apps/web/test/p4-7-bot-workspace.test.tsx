@@ -534,4 +534,42 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       "HUMAN_CONTROL",
     );
   });
+
+  it("replaces BotWorkspace right-hand submit button with Stop square button while running with empty prompt", () => {
+    const onToggleBotState = vi.fn();
+    const { rerender } = render(
+      <BotWorkspace
+        bots={[SAMPLE_BOTS[1] as BotRosterItem]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        runBusy
+        onDispatchTicket={() => {}}
+        onToggleBotState={onToggleBotState}
+      />,
+      { wrapper: clientWrapper },
+    );
+
+    const stopBtn = screen.getByTestId("bot-run-stop-btn");
+    expect(stopBtn.getAttribute("aria-label")).toBe("답변 멈추기");
+    expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+    fireEvent.click(stopBtn);
+    expect(onToggleBotState).toHaveBeenCalledWith("bot-chief", "paused");
+
+    rerender(
+      <BotWorkspace
+        bots={[SAMPLE_BOTS[1] as BotRosterItem]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        runBusy={false}
+        onDispatchTicket={() => {}}
+        onToggleBotState={onToggleBotState}
+      />,
+    );
+    expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
+    expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
+  });
 });

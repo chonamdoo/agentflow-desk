@@ -209,7 +209,7 @@ export function Composer({
           variant="secondary"
           className="rounded-full"
           onClick={onStop}
-          aria-label="Stop"
+          aria-label="답변 멈추기"
         >
           <Square className="size-3 fill-current" />
         </Button>

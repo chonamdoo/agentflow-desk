@@ -61,7 +61,15 @@ export function Transcript({
   className?: string;
   contentClassName?: string;
 }) {
-  const rows = useMemo(() => buildTimeline(transcript, threadId), [transcript, threadId]);
+  const rows = useMemo(
+    () =>
+      buildTimeline(transcript, threadId).filter(
+        (row) =>
+          row.type !== "hook" &&
+          !(row.type === "work" && row.entries.every((e) => e.kind === "hook_run")),
+      ),
+    [transcript, threadId],
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
   const stick = useRef(true);

@@ -16,7 +16,6 @@ import { ErrorCard, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards"
 import { SubagentCard } from "./cards/subagent-card";
 import { ForkFromHere } from "./fork-from-here";
 import { AssistantMessage, UserMessage } from "./messages";
-import { HookRow } from "./work/hook-row";
 import { WorkGroup } from "./work/work-group";
 import { deriveWorkingTurn, WorkingCard } from "./working-card";
 
@@ -126,7 +125,7 @@ export function TimelineRowView({
         />
       );
     case "hook":
-      return <HookRow run={row.item} warn />;
+      return null;
     case "working":
       return (
         <Working

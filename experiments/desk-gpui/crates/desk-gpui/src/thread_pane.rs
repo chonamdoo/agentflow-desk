@@ -555,6 +555,10 @@ impl ThreadPane {
         self.sending || can_interrupt_session(&self.session_status)
     }
 
+    fn can_stop_composer_turn(&self) -> bool {
+        is_composer_turn_stoppable(self.controls_ready(), &self.session_status, self.sending)
+    }
+
     pub fn sync_working_timer(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.is_turn_active() {
@@ -629,6 +633,7 @@ impl ThreadPane {
             let elapsed = Instant::now().saturating_duration_since(started).as_millis();
             self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
         }
+        self.sending = false;
         self.working_stopped_by_user = true;
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
@@ -730,7 +735,7 @@ impl ThreadPane {
     }
 
     fn is_near_bottom(&self) -> bool {
-        if self.list_state.logical_scroll_top().item_ix >= self.items.len() {
+        if self.list_state.logical_scroll_top().item_ix >= self.visible_item_count() {
             return true;
         }
         let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
@@ -795,16 +800,17 @@ impl ThreadPane {
         if self.is_search_filtering() {
             self.search_match_indices.len()
         } else {
-            self.items.len()
+            visible_thread_item_count(&self.items)
         }
     }
 
     fn visible_item_at(&self, visible_ix: usize) -> Option<(usize, &ThreadItemView)> {
         if self.is_search_filtering() {
             let orig_ix = *self.search_match_indices.get(visible_ix)?;
-            Some((orig_ix, self.items.get(orig_ix)?))
+            let item = self.items.get(orig_ix)?;
+            is_visible_thread_item(item).then_some((orig_ix, item))
         } else {
-            Some((visible_ix, self.items.get(visible_ix)?))
+            visible_thread_item_at(&self.items, visible_ix)
         }
     }
 
@@ -814,15 +820,7 @@ impl ThreadPane {
             self.search_match_indices.clear();
             return;
         }
-        self.search_match_indices = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                matches_chat_search(query, &item.body) || matches_chat_search(query, &item.badge)
-            })
-            .map(|(ix, _)| ix)
-            .collect();
+        self.search_match_indices = search_matching_thread_indices(&self.items, query);
     }
 
     fn sync_search_list(&mut self) {
@@ -873,7 +871,10 @@ impl ThreadPane {
     fn format_transcript(&self) -> String {
         let mut lines = Vec::new();
         for item in &self.items {
-            if matches!(item.role_kind, ThreadRoleKind::TurnHeader) {
+            if matches!(
+                item.role_kind,
+                ThreadRoleKind::TurnHeader | ThreadRoleKind::HookSummary
+            ) {
                 continue;
             }
             let body = item.body.trim();
@@ -1800,10 +1801,11 @@ impl Render for ThreadPane {
         if self.search_open {
             let query = self.search_composer.text().to_string();
             let has_query = !query.trim().is_empty();
+            let visible_total = visible_thread_item_count(&self.items);
             let match_label = if has_query {
                 format!("{}건 일치", self.search_match_indices.len())
             } else {
-                format!("전체 {}건", self.items.len())
+                format!("전체 {}건", visible_total)
             };
             root = root.child(
                 div()
@@ -2293,7 +2295,15 @@ impl Render for ThreadPane {
                                     .child("/ 스킬"),
                             ),
                     )
-                    .child(
+                    .child(if self.can_stop_composer_turn() {
+                        render_composer_stop_button(
+                            "thread-send-btn",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_active_working_turn(cx);
+                            }),
+                        )
+                    } else {
                         div()
                             .id("thread-send-btn")
                             .size(px(32.0))
@@ -2317,8 +2327,8 @@ impl Render for ThreadPane {
                                 },
                                 15.0,
                                 Hsla::from(send_fg),
-                            )),
-                    ),
+                            ))
+                    }),
             );
 
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
@@ -2691,9 +2701,7 @@ fn render_thread_item(
         ThreadRoleKind::Assistant => {
             render_assistant_message(ix, item, copied, palette, selection, focus_handle, pane)
         }
-        ThreadRoleKind::HookSummary => {
-            render_hook_summary(ix, item, palette, selection, focus_handle, pane)
-        }
+        ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => {
             render_tool_row(ix, item, is_selected, palette, selection, focus_handle, pane)
         }
@@ -3018,69 +3026,82 @@ fn render_assistant_message(
     .into_any_element()
 }
 
-fn render_hook_summary(
-    ix: usize,
-    item: &ThreadItemView,
+fn is_visible_thread_item(item: &ThreadItemView) -> bool {
+    item.role_kind != ThreadRoleKind::HookSummary
+}
+
+fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
+    items
+        .iter()
+        .filter(|item| is_visible_thread_item(item))
+        .count()
+}
+
+fn visible_thread_item_at(
+    items: &[ThreadItemView],
+    visible_ix: usize,
+) -> Option<(usize, &ThreadItemView)> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_visible_thread_item(item))
+        .nth(visible_ix)
+}
+
+fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            is_visible_thread_item(item)
+                && (matches_chat_search(query, &item.body)
+                    || matches_chat_search(query, &item.badge))
+        })
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+fn is_composer_turn_stoppable(
+    controls_ready: bool,
+    session_status: &str,
+    sending: bool,
+) -> bool {
+    controls_ready
+        && (can_interrupt_session(session_status)
+            || (sending && can_stop_session(session_status)))
+}
+
+pub(crate) fn render_composer_stop_button<F>(
+    id: &'static str,
     palette: &'static ThemePalette,
-    selection: SharedChatTextSelection,
-    focus_handle: FocusHandle,
-    pane: Entity<ThreadPane>,
-) -> AnyElement {
-    let ctx_body = item.body.clone();
-    let ctx_id = item.id.clone();
-    let mut row = div()
-        .id(("thread-hook-summary", ix))
-        .w_full()
-        .py_1()
+    on_click: F,
+) -> gpui::Stateful<Div>
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let (bg, border, square_fg) = match palette.mode {
+        ThemeMode::Dark => (rgb(palette.s3), rgba(palette.line2), rgb(palette.fg)),
+        ThemeMode::Light => (rgb(palette.fg), rgb(palette.fg), rgb(palette.action_fg)),
+    };
+    div()
+        .id(id)
+        .size(px(32.0))
+        .rounded_full()
         .flex()
         .items_center()
-        .gap_2()
-        .text_size(px(11.0))
-        .text_color(rgb(palette.fg4))
-        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            let body = ctx_body.clone();
-            let id = ctx_id.clone();
-            let pos = event.position;
-            pane.update(cx, |this, cx| {
-                this.focus_handle.focus(window);
-                this.context_menu = Some(ContextMenuTarget {
-                    position: pos,
-                    message_text: body,
-                    item_id: id,
-                });
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .size(px(4.5))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(rgb(palette.fg4)),
-        )
-        .child(div().flex_1().min_w_0().child(SelectableText::new(
-            make_block_id(ix, 2, 0),
-            StyledText::new(item.body.clone()),
-            selection,
-            focus_handle,
-            palette.mode,
-        )));
-
-    if let Some(meta) = &item.meta
-        && !meta.is_empty()
-    {
-        row = row.child(
-            div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
-                .text_color(rgb(palette.fg4))
-                .whitespace_nowrap()
-                .child(meta.clone()),
-        );
-    }
-
-    centered_reading_row(row).into_any_element()
+        .justify_center()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(|s| s.shadow(palette.lift_2()))
+        .active(|s| s.shadow(palette.lift_1()))
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(div().size(px(10.0)).rounded(px(2.0)).bg(square_fg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3608,16 +3629,6 @@ pub(crate) fn build_thread_working_card_data(
                     ));
                 }
             }
-            ThreadRoleKind::HookSummary => {
-                let label = compact_single_line(item.body.trim(), 64);
-                if !label.is_empty() {
-                    steps.push(WorkingStep::done(
-                        WorkingStepKind::Generic,
-                        label,
-                        item.meta.clone(),
-                    ));
-                }
-            }
             ThreadRoleKind::Error => {
                 let reason = compact_single_line(item.body.trim(), 96);
                 turn_error = Some(reason.clone());
@@ -3633,7 +3644,10 @@ pub(crate) fn build_thread_working_card_data(
                     streaming_prose = Some(compact_single_line(trimmed, 220));
                 }
             }
-            ThreadRoleKind::TurnHeader | ThreadRoleKind::User | ThreadRoleKind::Other => {}
+            ThreadRoleKind::TurnHeader
+            | ThreadRoleKind::User
+            | ThreadRoleKind::HookSummary
+            | ThreadRoleKind::Other => {}
         }
     }
 
@@ -4017,5 +4031,92 @@ mod tests {
         let wire = build_protocol_attachments(&pending).unwrap();
         assert_eq!(wire.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hides_hook_summary_items_from_visible_rows_search_and_working_card() {
+        let base = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "빌드 확인해 줘".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "h-1".to_string(),
+                badge: "훅".to_string(),
+                role_kind: ThreadRoleKind::HookSummary,
+                body: "훅 실행 완료: PreToolUse".to_string(),
+                meta: Some("12ms".to_string()),
+            },
+            ThreadItemView {
+                id: "t-1".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo test".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "h-2".to_string(),
+                badge: "훅".to_string(),
+                role_kind: ThreadRoleKind::HookSummary,
+                body: "훅 실행 완료: PostToolUse".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "a-1".to_string(),
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: "테스트가 모두 통과했습니다.".to_string(),
+                meta: None,
+            },
+        ];
+
+        assert_eq!(visible_thread_item_count(&items), 3);
+        assert_eq!(
+            visible_thread_item_at(&items, 0).map(|(ix, it)| (ix, it.id.as_str())),
+            Some((0, "u-1"))
+        );
+        assert_eq!(
+            visible_thread_item_at(&items, 1).map(|(ix, it)| (ix, it.id.as_str())),
+            Some((2, "t-1"))
+        );
+        assert_eq!(
+            visible_thread_item_at(&items, 2).map(|(ix, it)| (ix, it.id.as_str())),
+            Some((4, "a-1"))
+        );
+        assert!(visible_thread_item_at(&items, 3).is_none());
+
+        assert!(search_matching_thread_indices(&items, "훅 실행").is_empty());
+        assert_eq!(search_matching_thread_indices(&items, "cargo"), vec![2]);
+
+        let card = build_thread_working_card_data(
+            "sess-hook",
+            "working",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(3),
+        )
+        .expect("working card should build");
+        assert_eq!(card.steps.len(), 1);
+        assert_eq!(card.steps[0].label, "명령 실행함");
+        assert!(!card.steps.iter().any(|s| s.label.contains("훅 실행")));
+    }
+
+    #[test]
+    fn composer_turn_stoppable_only_when_ready_and_running_or_sending() {
+        assert!(is_composer_turn_stoppable(true, "working", false));
+        assert!(is_composer_turn_stoppable(true, "idle", true));
+        assert!(!is_composer_turn_stoppable(true, "idle", false));
+        assert!(!is_composer_turn_stoppable(true, "completed", false));
+        assert!(!is_composer_turn_stoppable(false, "working", true));
     }
 }

@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TimelineRowView } from "@/components/thread/timeline-row";
+import { Transcript } from "@/components/thread/transcript";
+import { WorkGroup } from "@/components/thread/work/work-group";
 import {
   deriveWorkingTurn,
   formatWorkingElapsed,
@@ -479,5 +481,124 @@ describe("WorkingCard", () => {
     for (const token of FORBIDDEN_COPY_TOKENS) {
       expect(text).not.toContain(token);
     }
+  });
+
+  it("hides hook_run rows from TimelineRowView, WorkGroup, and Transcript while keeping tool calls", () => {
+    const hookRun = {
+      id: "hk-1",
+      kind: "hook_run" as const,
+      status: "completed" as const,
+      event: "PreToolUse",
+      label: "lint-check",
+      outcome: "succeeded" as const,
+    };
+    const failedHook = {
+      id: "hk-2",
+      kind: "hook_run" as const,
+      status: "failed" as const,
+      event: "PostToolUse",
+      label: "guard-hook",
+      outcome: "failed" as const,
+    };
+    const cmdCall = {
+      id: "cmd-1",
+      kind: "tool_call" as const,
+      toolKind: "command" as const,
+      status: "completed" as const,
+      toolName: "Bash",
+      command: "pnpm test",
+    };
+    const readCall = {
+      id: "read-1",
+      kind: "tool_call" as const,
+      toolKind: "file_read" as const,
+      status: "completed" as const,
+      toolName: "Read",
+      path: "src/index.ts",
+    };
+
+    const { container: hookRowContainer } = renderWithClient(
+      <TimelineRowView row={{ key: "hk-2", type: "hook", item: failedHook }} sessionId="s-1" />,
+    );
+    expect(hookRowContainer.innerHTML).toBe("");
+
+    const { container: hookOnlyGroup } = renderWithClient(
+      <WorkGroup sessionId="s-1" entries={[hookRun, failedHook]} live={false} />,
+    );
+    expect(hookOnlyGroup.innerHTML).toBe("");
+
+    const { container: singleToolWithHooks } = renderWithClient(
+      <WorkGroup sessionId="s-1" entries={[hookRun, cmdCall]} live={false} />,
+    );
+    expect(singleToolWithHooks.textContent).toContain("pnpm test");
+    expect(singleToolWithHooks.textContent).not.toContain("lint-check");
+
+    renderWithClient(
+      <WorkGroup sessionId="s-1" entries={[hookRun, cmdCall, readCall]} live={false} />,
+    );
+    const groupBtn = screen.getByRole("button", { name: /Ran 1 command and read 1 file/ });
+    expect(groupBtn.textContent).toContain("2 steps");
+    expect(groupBtn.textContent).not.toContain("hook");
+    fireEvent.click(groupBtn);
+    expect(screen.getByText("src/index.ts")).toBeTruthy();
+    expect(screen.queryByText("lint-check")).toBeNull();
+
+    let transcript = emptyTranscript("s-hook");
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "thread.started", thread: { id: "th-hook" } },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "turn.started", threadId: "th-hook", turnId: "t-hook" },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      {
+        type: "item.completed",
+        threadId: "th-hook",
+        turnId: "t-hook",
+        item: hookRun,
+      },
+      { ts: "2026-11-27T06:00:01.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      {
+        type: "item.completed",
+        threadId: "th-hook",
+        turnId: "t-hook",
+        item: failedHook,
+      },
+      { ts: "2026-11-27T06:00:02.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      {
+        type: "item.completed",
+        threadId: "th-hook",
+        turnId: "t-hook",
+        item: {
+          id: "msg-1",
+          kind: "assistant_message",
+          status: "completed",
+          text: "완료했습니다.",
+        },
+      },
+      { ts: "2026-11-27T06:00:03.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "turn.completed", threadId: "th-hook", turnId: "t-hook" },
+      { ts: "2026-11-27T06:00:04.000Z" },
+    );
+
+    const { container: transcriptEl } = renderWithClient(
+      <Transcript transcript={transcript} threadId="th-hook" sessionId="s-hook" />,
+    );
+    expect(transcriptEl.textContent).not.toContain("lint-check");
+    expect(transcriptEl.textContent).not.toContain("guard-hook");
   });
 });

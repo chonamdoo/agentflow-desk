@@ -46,7 +46,8 @@ use crate::theme::{
     motion, primary_action_style, radius, status_badge, status_pill,
 };
 use crate::thread_pane::{
-    MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_inline_markdown,
+    MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_composer_stop_button,
+    render_inline_markdown,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -2478,6 +2479,25 @@ impl BotsPane {
             turn.details_expanded = !turn.details_expanded;
             cx.notify();
         }
+    }
+
+    fn is_active_bot_working_turn(&self, bot: &BotListItemView) -> bool {
+        if self.estop_active || is_bot_paused(bot) {
+            return false;
+        }
+        let runs = self
+            .runs_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let messages = self
+            .messages_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let liveness = self.bot_liveness(bot);
+        let turn = self.working_turns_by_bot.get(&bot.bot_id);
+        is_bot_working_active(runs, messages, liveness, turn)
     }
 
     fn build_working_card_for_bot(
@@ -5111,7 +5131,17 @@ impl BotsPane {
                     .pt(px(6.0))
                     .pb(px(12.0))
                     .child(left_hints)
-                    .child(
+                    .child(if self.is_active_bot_working_turn(bot) {
+                        let stop_bot_id = bot.bot_id.clone();
+                        render_composer_stop_button(
+                            "bots-run-submit-btn",
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.stop_bot_working_turn(&stop_bot_id, cx);
+                            }),
+                        )
+                        .flex_shrink_0()
+                    } else {
                         div()
                             .id("bots-run-submit-btn")
                             .size(px(32.0))
@@ -5136,8 +5166,8 @@ impl BotsPane {
                                 },
                                 15.0,
                                 Hsla::from(submit_fg),
-                            )),
-                    ),
+                            ))
+                    }),
             );
 
         div()
@@ -8350,6 +8380,34 @@ fn render_untrusted_web_snippet_card(
         )
 }
 
+fn is_bot_working_active(
+    runs: &[BotRunItemView],
+    messages: &[BotChatMessageView],
+    liveness: SessionLiveness,
+    turn: Option<&BotWorkingTurnState>,
+) -> bool {
+    let streaming_msg = messages
+        .iter()
+        .rev()
+        .find(|m| m.created_label.as_deref() == Some("응답 중"));
+    let running_run = runs.iter().find(|r| {
+        matches!(
+            r.state.trim().to_ascii_uppercase().as_str(),
+            "RUNNING" | "WORKING" | "ACTIVE" | "PRECHECK" | "VERIFYING" | "QUEUED"
+        )
+    });
+    let is_liveness_active = matches!(
+        liveness,
+        SessionLiveness::Active | SessionLiveness::QuietProbing | SessionLiveness::Stalled
+    );
+    let turn_outcome = turn.and_then(|t| t.outcome);
+    turn_outcome.is_none()
+        && (streaming_msg.is_some()
+            || running_run.is_some()
+            || is_liveness_active
+            || turn.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_bot_working_card_data(
     bot: &BotListItemView,
@@ -8371,13 +8429,8 @@ fn build_bot_working_card_data(
             "RUNNING" | "WORKING" | "ACTIVE" | "PRECHECK" | "VERIFYING" | "QUEUED"
         )
     });
-    let is_liveness_active = matches!(
-        liveness,
-        SessionLiveness::Active | SessionLiveness::QuietProbing | SessionLiveness::Stalled
-    );
     let turn_outcome = turn.and_then(|t| t.outcome);
-    let is_active =
-        turn_outcome.is_none() && (streaming_msg.is_some() || running_run.is_some() || is_liveness_active || turn.is_some());
+    let is_active = is_bot_working_active(runs, messages, liveness, turn);
 
     if !is_active && turn_outcome.is_none() {
         return None;
@@ -9471,5 +9524,64 @@ mod tests {
         assert_eq!(done.stage, WorkingStage::Done);
         assert_eq!(done.formatted_elapsed(), "4.2초");
         assert!(!done.shows_steps());
+    }
+
+    #[test]
+    fn bot_composer_active_turn_tracks_streaming_running_and_stopped_states() {
+        let streaming_msgs = vec![BotChatMessageView {
+            message_id: "m-1".to_string(),
+            role: "assistant".to_string(),
+            content: "답변 작성 중".to_string(),
+            created_label: Some("응답 중".to_string()),
+            work_titles: Vec::new(),
+        }];
+        let active_turn = BotWorkingTurnState {
+            started_at_ms: 1_000,
+            last_activity_ms: 2_000,
+            final_elapsed_ms: None,
+            outcome: None,
+            details_expanded: false,
+            last_prompt: Some("요약".to_string()),
+            streaming_message_id: Some("m-1".to_string()),
+            error_detail: None,
+        };
+        let stopped_turn = BotWorkingTurnState {
+            outcome: Some(WorkingVisualState::Stopped),
+            final_elapsed_ms: Some(1_000),
+            ..active_turn.clone()
+        };
+        let running_run = vec![BotRunItemView {
+            run_id: "r-1".to_string(),
+            state: "RUNNING".to_string(),
+            prompt: "요약".to_string(),
+            summary: None,
+            created_at: 1_000,
+        }];
+
+        assert!(is_bot_working_active(
+            &[],
+            &streaming_msgs,
+            SessionLiveness::Idle,
+            None,
+        ));
+        assert!(is_bot_working_active(
+            &running_run,
+            &[],
+            SessionLiveness::Idle,
+            None,
+        ));
+        assert!(is_bot_working_active(
+            &[],
+            &[],
+            SessionLiveness::Active,
+            Some(&active_turn),
+        ));
+        assert!(!is_bot_working_active(
+            &running_run,
+            &streaming_msgs,
+            SessionLiveness::Active,
+            Some(&stopped_turn),
+        ));
+        assert!(!is_bot_working_active(&[], &[], SessionLiveness::Idle, None));
     }
 }

@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Composer } from "@/components/composer/composer";
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
@@ -162,5 +163,33 @@ describe("RoleChat before the role session exists", () => {
       text: "",
       attachments: [],
     });
+  });
+
+  it("renders Stop square button in composer right slot while running with empty draft", () => {
+    const onStop = vi.fn();
+    const onSend = vi.fn();
+    renderWithClient(
+      <Composer
+        draftKey="stop-btn-test"
+        source={{ kind: "project", projectId: "p-storefront", provider: null }}
+        placeholder="Message"
+        options={null}
+        running
+        sending={false}
+        onSend={onSend}
+        onStop={onStop}
+      />,
+      freshInstall(),
+    );
+
+    const stopBtn = screen.getByRole("button", { name: "답변 멈추기" });
+    fireEvent.click(stopBtn);
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useComposerStore.getState().setText("stop-btn-test", "queued follow-up");
+    });
+    expect(screen.queryByRole("button", { name: "답변 멈추기" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
   });
 });

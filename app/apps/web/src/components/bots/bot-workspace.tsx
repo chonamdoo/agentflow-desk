@@ -8,6 +8,7 @@ import {
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
+import { Square } from "lucide-react";
 import {
   type FormEvent,
   type KeyboardEvent,
@@ -2265,19 +2266,33 @@ export function BotWorkspace({
                 <span className="text-[11px] text-muted-foreground">
                   Enter 전송 · Shift+Enter 줄바꿈
                 </span>
-                <button
-                  type="submit"
-                  data-testid="bot-run-submit-btn"
-                  disabled={
-                    estopActive ||
-                    runBusy ||
-                    !runPrompt.trim() ||
-                    (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
-                  }
-                  className={AF_BTN_ACTION}
-                >
-                  {runBusy ? "전송 중..." : "보내기"}
-                </button>
+                {(Boolean(streamingChatMessage) || runBusy) &&
+                !runPrompt.trim() &&
+                onToggleBotState ? (
+                  <button
+                    type="button"
+                    data-testid="bot-run-stop-btn"
+                    aria-label="답변 멈추기"
+                    onClick={() => onToggleBotState(activeBot.botId, "paused")}
+                    className="ds-press inline-flex size-8 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                  >
+                    <Square className="size-3 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    data-testid="bot-run-submit-btn"
+                    disabled={
+                      estopActive ||
+                      runBusy ||
+                      !runPrompt.trim() ||
+                      (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
+                    }
+                    className={AF_BTN_ACTION}
+                  >
+                    {runBusy ? "전송 중..." : "보내기"}
+                  </button>
+                )}
               </div>
             </form>
 
