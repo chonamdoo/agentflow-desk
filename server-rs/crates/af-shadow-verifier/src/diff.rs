@@ -194,20 +194,34 @@ fn satisfies_volatile_rule(value: &Value, rule: VolatileFieldRule) -> bool {
     }
 }
 
+fn exact_int(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+fn int_equals_float(i: i128, f: f64) -> bool {
+    if !f.is_finite() || f.fract() != 0.0 {
+        return false;
+    }
+    let min_f = i128::MIN as f64;
+    if !(min_f..-min_f).contains(&f) {
+        return false;
+    }
+    let fi = f as i128;
+    (fi as f64) == f && fi == i
+}
+
 fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     if a == b {
         return true;
     }
-    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
-        return ia == ib;
+    match (exact_int(a), exact_int(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        (Some(ia), None) => b.as_f64().is_some_and(|fb| int_equals_float(ia, fb)),
+        (None, Some(ib)) => a.as_f64().is_some_and(|fa| int_equals_float(ib, fa)),
+        (None, None) => a.as_f64() == b.as_f64(),
     }
-    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
-        return ua == ub;
-    }
-    if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-        return fa == fb;
-    }
-    false
 }
 
 fn lookup_volatile_rule(
@@ -427,5 +441,28 @@ pub(crate) fn check_volatile_invariants(ctx: &mut DiffContext<'_>) {
                 "missing",
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_equal_avoids_int_float_precision_loss() {
+        let int_9007199254740993: serde_json::Number = serde_json::from_str("9007199254740993").unwrap();
+        let float_9007199254740992: serde_json::Number = serde_json::from_str("9007199254740992.0").unwrap();
+        assert!(!numbers_equal(&int_9007199254740993, &float_9007199254740992));
+
+        let int_u64_max: serde_json::Number = serde_json::from_str("18446744073709551615").unwrap();
+        let float_u64_next: serde_json::Number = serde_json::from_str("18446744073709551616.0").unwrap();
+        assert!(!numbers_equal(&int_u64_max, &float_u64_next));
+
+        let int_9007199254740992: serde_json::Number = serde_json::from_str("9007199254740992").unwrap();
+        assert!(numbers_equal(&int_9007199254740992, &float_9007199254740992));
+
+        let int_1: serde_json::Number = serde_json::from_str("1").unwrap();
+        let float_1: serde_json::Number = serde_json::from_str("1.0").unwrap();
+        assert!(numbers_equal(&int_1, &float_1));
     }
 }

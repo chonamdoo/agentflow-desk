@@ -160,6 +160,16 @@ fn apply_headers(
     Ok(())
 }
 
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(crate) fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in headers {
@@ -167,7 +177,7 @@ pub(crate) fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, 
         let val = value
             .to_str()
             .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| format!("<non-ascii:{} bytes>", value.as_bytes().len()));
+            .unwrap_or_else(|_| format!("<hex:{}>", encode_hex_lower(value.as_bytes())));
         out.entry(key).or_default().push(val);
     }
     let mut merged = BTreeMap::new();
@@ -1069,5 +1079,48 @@ mod tests {
             }
             other => panic!("expected legacy early close transport error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn collect_response_headers_distinguishes_non_ascii_location_bytes_of_same_length() {
+        let mut legacy_map = HeaderMap::new();
+        legacy_map.insert("location", HeaderValue::from_bytes(b"/\xff").unwrap());
+        let mut candidate_map = HeaderMap::new();
+        candidate_map.insert("location", HeaderValue::from_bytes(b"/\xfe").unwrap());
+
+        let legacy_headers = collect_response_headers(&legacy_map);
+        let candidate_headers = collect_response_headers(&candidate_map);
+        assert_ne!(
+            legacy_headers.get("location"),
+            candidate_headers.get("location")
+        );
+        assert_eq!(
+            legacy_headers.get("location").map(String::as_str),
+            Some("<hex:2fff>")
+        );
+        assert_eq!(
+            candidate_headers.get("location").map(String::as_str),
+            Some("<hex:2ffe>")
+        );
+
+        let legacy_snap = HttpResponseSnapshot {
+            status: 302,
+            headers: legacy_headers,
+            body: Vec::new(),
+        };
+        let candidate_snap = HttpResponseSnapshot {
+            status: 302,
+            headers: candidate_headers,
+            body: Vec::new(),
+        };
+        let mismatches = compare_http_responses_with_options(
+            "non-ascii-location",
+            &legacy_snap,
+            &candidate_snap,
+            &BTreeMap::new(),
+            &HeaderCompareOptions::default(),
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].path, "$location");
     }
 }
