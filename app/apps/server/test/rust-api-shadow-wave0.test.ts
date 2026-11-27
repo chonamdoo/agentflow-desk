@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
 import {
+  assertResume502ByteParity,
   BOOTHOLD_CASSETTE_PATH,
   buildNonAsciiOriginRequest,
   countCassetteCases,
@@ -253,32 +254,6 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
     let failingTs: RunningServer | undefined;
     try {
-      const failCmd = "echo 'hostctl resume boom' >&2; exit 7";
-      failingTs = await startServer({
-        port: 0,
-        dataDir: join(bootHoldDir, "ts-fail"),
-        token: TOKEN,
-        runner: false,
-        secrets: "memory",
-        checkSetupOnStart: false,
-        afdeskFlags: { headlessHost: true },
-        host: {
-          modeFile,
-          resumeHelper: async () => {
-            await execFileAsync("/bin/sh", ["-c", failCmd], { encoding: "utf8" });
-          },
-        },
-      });
-      const failingRust = await spawnRustCandidate({
-        version: CODEDEN_VERSION,
-        legacyUpstream: failingTs.url,
-        tokenFile,
-        hostModeFile: modeFile,
-        headlessHost: true,
-        resumeCmd: failCmd,
-        handles: processHandles,
-      });
-
       const resume502Cassette = writeCassetteLines(join(bootHoldDir, "resume-502.jsonl"), [
         {
           kind: "http",
@@ -291,38 +266,54 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
           volatile: {},
         },
       ]);
-      const resume502Diff = await runShadowVerifier({
-        legacyUrl: failingTs.url,
-        candidateUrl: failingRust.url,
-        cassettePath: resume502Cassette,
-        tokenFile,
-      });
-      expect(resume502Diff.exitCode).toBe(0);
-      expect(resume502Diff.report.ok).toBe(true);
-      expect(resume502Diff.report.total).toBe(1);
-      expect(resume502Diff.report.matched).toBe(1);
-      expect(resume502Diff.report.mismatched).toBe(0);
 
-      const ts502 = await fetch(`${failingTs.url}/api/host/resume`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      const rust502 = await fetch(`${failingRust.url}/api/host/resume`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      expect(ts502.status).toBe(502);
-      expect(rust502.status).toBe(502);
-      const ts502Body = (await ts502.json()) as { error: { code: string; message: string } };
-      const rust502Body = (await rust502.json()) as { error: { code: string; message: string } };
-      expect(rust502Body).toEqual(ts502Body);
-      expect(rust502Body.error.code).toBe("host_resume_failed");
-      expect(rust502Body.error.message).toBe(
-        `Failed to invoke host resume helper: Command failed: /bin/sh -c ${failCmd}\nhostctl resume boom\n`,
-      );
-      await failingRust.stop();
-      await failingTs.close({ stopRunner: false });
-      failingTs = undefined;
+      for (const [idx, scenario] of [
+        {
+          cmd: "echo 'hostctl resume boom' >&2; exit 7",
+          expectedMessage:
+            "Failed to invoke host resume helper: Command failed: /bin/sh -c echo 'hostctl resume boom' >&2; exit 7\nhostctl resume boom\n",
+        },
+        {
+          cmd: "exit 7",
+          expectedMessage:
+            "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n",
+        },
+      ].entries()) {
+        failingTs = await startServer({
+          port: 0,
+          dataDir: join(bootHoldDir, `ts-fail-${idx}`),
+          token: TOKEN,
+          runner: false,
+          secrets: "memory",
+          checkSetupOnStart: false,
+          afdeskFlags: { headlessHost: true },
+          host: {
+            modeFile,
+            resumeHelper: async () => {
+              await execFileAsync("/bin/sh", ["-c", scenario.cmd], { encoding: "utf8" });
+            },
+          },
+        });
+        const failingRust = await spawnRustCandidate({
+          version: CODEDEN_VERSION,
+          legacyUpstream: failingTs.url,
+          tokenFile,
+          hostModeFile: modeFile,
+          headlessHost: true,
+          resumeCmd: scenario.cmd,
+          handles: processHandles,
+        });
+        await assertResume502ByteParity({
+          legacyUrl: failingTs.url,
+          candidateUrl: failingRust.url,
+          cassettePath: resume502Cassette,
+          tokenFile,
+          expectedMessage: scenario.expectedMessage,
+        });
+        await failingRust.stop();
+        await failingTs.close({ stopRunner: false });
+        failingTs = undefined;
+      }
 
       const standaloneRust = await spawnRustCandidate({
         version: CODEDEN_VERSION,

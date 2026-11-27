@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
+import { expect } from "vitest";
 import { REPO_ROOT, TEST_DIR, TOKEN, VERIFIER_BIN } from "./rust-api-shadow-process";
 
 export const WAVE0_CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-cassette.jsonl");
@@ -158,4 +159,46 @@ export function loadBootHoldBlockedCases(): Array<{ id: string; path: string }> 
     }
   }
   return out;
+}
+
+export async function assertResume502ByteParity(opts: {
+  legacyUrl: string;
+  candidateUrl: string;
+  cassettePath: string;
+  tokenFile: string;
+  expectedMessage: string;
+}): Promise<void> {
+  const diff = await runShadowVerifier({
+    legacyUrl: opts.legacyUrl,
+    candidateUrl: opts.candidateUrl,
+    cassettePath: opts.cassettePath,
+    tokenFile: opts.tokenFile,
+  });
+  expect(diff.exitCode).toBe(0);
+  expect(diff.report.ok).toBe(true);
+  expect(diff.report.total).toBe(1);
+  expect(diff.report.matched).toBe(1);
+  expect(diff.report.mismatched).toBe(0);
+
+  const tsRes = await fetch(`${opts.legacyUrl}/api/host/resume`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  const rustRes = await fetch(`${opts.candidateUrl}/api/host/resume`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  const tsText = await tsRes.text();
+  const rustText = await rustRes.text();
+  expect(tsRes.status).toBe(502);
+  expect(rustRes.status).toBe(502);
+  expect(rustText).toBe(tsText);
+
+  const parsed = JSON.parse(rustText) as { error: { code: string; message: string } };
+  expect(parsed).toEqual({
+    error: {
+      code: "host_resume_failed",
+      message: opts.expectedMessage,
+    },
+  });
 }
