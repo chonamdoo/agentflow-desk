@@ -377,8 +377,14 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 } else {
                     resp
                 };
-                let _ = write_buffered_response(&mut stream, resp, is_head, false, req_version)
-                    .await;
+                let _ = write_buffered_response(
+                    &mut stream,
+                    resp,
+                    is_head && !is_ws_upgrade,
+                    false,
+                    req_version,
+                )
+                .await;
                 finish_early_response(&mut stream).await;
                 break;
             }
@@ -407,8 +413,14 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 } else {
                     err_resp
                 };
-                let _ = write_buffered_response(&mut stream, err_resp, is_head, false, req_version)
-                    .await;
+                let _ = write_buffered_response(
+                    &mut stream,
+                    err_resp,
+                    is_head && !is_ws_upgrade,
+                    false,
+                    req_version,
+                )
+                .await;
                 finish_early_response(&mut stream).await;
                 break;
             }

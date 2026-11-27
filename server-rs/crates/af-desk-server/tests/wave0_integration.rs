@@ -5154,23 +5154,35 @@ async fn ws_101_port_80_acao_and_rejected_ws_upgrade_empty_body() {
         .await
         .expect("spawn ws reject server");
     let port = server.port();
-    let raw_unauth_ws = send_raw_http(
-        port,
-        format!(
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    for method_name in ["GET", "HEAD"] {
+        let raw_unauth_ws = send_raw_http(
+            port,
+            format!(
+                "{method_name} /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .as_bytes(),
         )
-        .as_bytes(),
-    )
-    .await;
-    let (head_part, body_part) = raw_unauth_ws
-        .split_once("\r\n\r\n")
-        .expect("CRLF terminator in 401 WS response");
-    assert!(head_part.starts_with("HTTP/1.1 401"), "unexpected status: {head_part}");
-    let head_lower = head_part.to_ascii_lowercase();
-    assert!(head_lower.contains("content-length: 0\r\n") || head_lower.ends_with("content-length: 0"));
-    assert!(head_lower.contains("connection: close"));
-    assert!(head_lower.contains("content-type: application/json"));
-    assert!(body_part.is_empty(), "expected empty body on rejected WS upgrade, got: {body_part:?}");
+        .await;
+        let (head_part, body_part) = raw_unauth_ws
+            .split_once("\r\n\r\n")
+            .expect("CRLF terminator in 401 WS response");
+        assert!(
+            head_part.starts_with("HTTP/1.1 401"),
+            "unexpected status for {method_name}: {head_part}"
+        );
+        let head_lower = head_part.to_ascii_lowercase();
+        assert!(
+            head_lower.contains("content-length: 0\r\n")
+                || head_lower.ends_with("content-length: 0"),
+            "expected content-length: 0 for {method_name}, got: {head_part}"
+        );
+        assert!(head_lower.contains("connection: close"));
+        assert!(head_lower.contains("content-type: application/json"));
+        assert!(
+            body_part.is_empty(),
+            "expected empty body on rejected {method_name} WS upgrade, got: {body_part:?}"
+        );
+    }
 
     server.shutdown().await;
 }
