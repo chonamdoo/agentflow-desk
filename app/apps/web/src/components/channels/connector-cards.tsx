@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { serverOrigin } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import {
   type ConnectorTestResponse,
   MESSENGER_PROVIDER_LABELS,
@@ -111,6 +112,8 @@ export function ConnectorCards({
   onDisconnect,
   onTestDelivery,
 }: ConnectorCardsProps) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(null);
   const [draft, setDraft] = useState<ProviderDraft>(() => emptyDraft());
   const [testingProvider, setTestingProvider] = useState<MessengerProvider | null>(null);
@@ -219,7 +222,13 @@ export function ConnectorCards({
                       tone={connector.configured ? "done" : "idle"}
                       icon={connector.configured ? "check" : "idle"}
                     >
-                      {connector.configured ? `Connected (${connector.mode})` : "Not configured"}
+                      {isKo
+                        ? connector.configured
+                          ? `연결됨 (${connector.mode})`
+                          : "미연결"
+                        : connector.configured
+                          ? `Connected (${connector.mode})`
+                          : "Not configured"}
                     </Badge>
                     <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-fg3">
                       {transportBadgeLabel(connector.provider, connector.mode)}
@@ -240,7 +249,17 @@ export function ConnectorCards({
                     disabled={isBusy}
                   >
                     <Plug className="mr-1 size-3.5" />
-                    {isEditing ? "Close" : connector.configured ? "Reconfigure" : "Configure"}
+                    {isKo
+                      ? isEditing
+                        ? "닫기"
+                        : connector.configured
+                          ? "다시 설정"
+                          : "연결 설정"
+                      : isEditing
+                        ? "Close"
+                        : connector.configured
+                          ? "Reconfigure"
+                          : "Configure"}
                   </Button>
                   {connector.configured ? (
                     <Button
@@ -265,13 +284,23 @@ export function ConnectorCards({
                     <ShieldOff className="size-3.5 text-[var(--refusal)]" />
                   )}
                   <span data-testid={`connector-sig-status-${connector.provider}`}>
-                    {connector.signatureVerified ? "Signature verified" : "Awaiting signed webhook"}
+                    {isKo
+                      ? connector.signatureVerified
+                        ? "서명 확인됨"
+                        : "서명된 이벤트 대기 중"
+                      : connector.signatureVerified
+                        ? "Signature verified"
+                        : "Awaiting signed webhook"}
                   </span>
                 </div>
                 <div className="truncate text-right font-mono text-2xs text-fg4">
-                  {connector.credentialFingerprint
-                    ? `Key ${connector.credentialFingerprint}`
-                    : "No credentials bound"}
+                  {isKo
+                    ? connector.credentialFingerprint
+                      ? `키 ${connector.credentialFingerprint}`
+                      : "등록된 인증 정보 없음"
+                    : connector.credentialFingerprint
+                      ? `Key ${connector.credentialFingerprint}`
+                      : "No credentials bound"}
                 </div>
                 <div className="col-span-2 flex items-center justify-between gap-2 border-t border-line pt-2">
                   <code
@@ -296,8 +325,16 @@ export function ConnectorCards({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-3xs text-fg4">
-                <span>Last inbound: {connector.lastInboundAt ?? "never"}</span>
-                <span>Last outbound: {connector.lastOutboundAt ?? "never"}</span>
+                <span>
+                  {isKo
+                    ? `최근 수신: ${connector.lastInboundAt ?? "없음"}`
+                    : `Last inbound: ${connector.lastInboundAt ?? "never"}`}
+                </span>
+                <span>
+                  {isKo
+                    ? `최근 발신: ${connector.lastOutboundAt ?? "없음"}`
+                    : `Last outbound: ${connector.lastOutboundAt ?? "never"}`}
+                </span>
               </div>
 
               {connector.lastError ? (

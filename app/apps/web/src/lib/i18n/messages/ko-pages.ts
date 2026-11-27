@@ -104,7 +104,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.loadError": "채널 상태를 불러오지 못했습니다",
   "channels.tab.connectors": "프로바이더",
   "channels.tab.pairings": "페어링",
-  "channels.tab.tickets": "ActionTickets",
+  "channels.tab.tickets": "승인 티켓",
   "channels.tab.inbound": "웹훅 및 테스트",
   "search.title": "대화 기록 검색",
   "search.meta": "모든 세션의 메시지, 응답, 명령, 파일 경로를 최신순으로 검색합니다",
@@ -500,14 +500,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "저장소를 읽기 전용으로 점검하고 작업 요약과 수락 기준을 작성해 주세요.",
   "bots.pack.coding_coordinator.starter2":
     "열린 PR과 CI 상태를 확인하고 검증 완료된 작업만 정리해 주세요.",
-  "bots.pack.tinkerbot.title": "TinkerBot (HTTP 도구 명세 작성)",
+  "bots.pack.tinkerbot.title": "도구 명세 도우미 봇",
   "bots.pack.tinkerbot.summary":
     "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",
   "bots.pack.tinkerbot.starter1":
     "공개 HTTPS API를 조회하는 읽기 전용 HTTP 도구 명세 초안을 작성해 주세요.",
   "bots.pack.tinkerbot.starter2":
     "제안된 HTTP 도구 명세의 입력·출력 스키마와 필요한 시크릿 항목을 점검해 주세요.",
-  "bots.pack.eggbot.title": "Dr. Eggbot (자동 점검 봇)",
+  "bots.pack.eggbot.title": "루틴·사용량 자동 점검 봇",
   "bots.pack.eggbot.summary":
     "LLM 호출 0회로 사용량과 루틴 실행 기록을 점검합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
   "bots.pack.eggbot.starter1":
