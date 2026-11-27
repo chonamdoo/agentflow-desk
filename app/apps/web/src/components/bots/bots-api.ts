@@ -660,7 +660,11 @@ export async function postCreateBot(
 
 export async function patchBot(
   botId: string,
-  patch: { autonomyLevel?: 0 | 1 | 2 | 3; state?: "active" | "paused" },
+  patch: {
+    autonomyLevel?: 0 | 1 | 2 | 3;
+    state?: "active" | "paused";
+    capabilities?: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>;
+  },
 ): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string }> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
@@ -674,6 +678,33 @@ export async function patchBot(
     }
     const payload = (await res.json().catch(() => ({}))) as { bot?: BotApiSummaryRow };
     return { ok: true, bot: payload.bot };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function postResolveBotBrowserWall(
+  botId: string,
+  payload: { readonly action: "finish" | "abort"; readonly runId?: string | null },
+): Promise<{ ok: true; runState: string | null } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/browser/wall/resolve`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: payload.action,
+          ...(payload.runId ? { runId: payload.runId } : {}),
+        }),
+      },
+    );
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Resolve browser wall failed") };
+    }
+    const body = (await res.json().catch(() => ({}))) as { runState?: string | null };
+    return { ok: true, runState: body.runState ?? null };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
