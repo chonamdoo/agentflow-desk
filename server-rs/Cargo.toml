@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/af-shadow-verifier",
+    "crates/af-desk-server",
+]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
