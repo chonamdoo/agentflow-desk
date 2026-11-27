@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
@@ -28,7 +28,9 @@ use af_desk_server::config::{Config, ConfigError, HostMode, resolve_lock_home};
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, interpret_kill_probe};
 use af_desk_server::proxy::{UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade};
-use af_desk_server::routes_wave0::{HostResumeResponse, ResumeHandler};
+use af_desk_server::routes_wave0::{
+    HostResumeResponse, ResumeHandler, command_resume_handler_with_budgets,
+};
 use af_desk_server::server::spawn_server;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -543,7 +545,17 @@ async fn auth_csp_redirect_and_security_match_ts() {
         })
     );
 
-    let cds_unauth = send_http(
+    let cds_protected_unauth = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(AUTHORIZATION.as_str(), "Bearer cds_fake")],
+        None,
+    )
+    .await;
+    assert_eq!(cds_protected_unauth.status, 401);
+
+    let cds_public_health = send_http(
         port,
         Method::GET,
         "/api/health",
@@ -551,7 +563,18 @@ async fn auth_csp_redirect_and_security_match_ts() {
         None,
     )
     .await;
-    assert_eq!(cds_unauth.status, 401);
+    assert_eq!(cds_public_health.status, 200);
+
+    let cds_bad_query_token = send_http(
+        port,
+        Method::GET,
+        "/dashboard?token=wrong",
+        &[(AUTHORIZATION.as_str(), "Bearer cds_expired")],
+        None,
+    )
+    .await;
+    assert_eq!(cds_bad_query_token.status, 401);
+    assert_eq!(String::from_utf8_lossy(&cds_bad_query_token.body), "Invalid token");
 
     let html_unauth = send_http(
         port,
@@ -983,18 +1006,61 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
     let mut client = TcpStream::connect(("127.0.0.1", drop_port))
         .await
         .expect("connect resume client");
-    let raw_resume = format!(
-        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{drop_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    let raw_resume_head = format!(
+        "POST /api/host/resume HTTP/1.1\r\nHost: 127.0.0.1:{drop_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
     );
-    client.write_all(raw_resume.as_bytes()).await.expect("write resume req");
-    client.flush().await.expect("flush resume req");
+    client
+        .write_all(raw_resume_head.as_bytes())
+        .await
+        .expect("write resume head");
+    client.flush().await.expect("flush resume head");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client.write_all(b"hello").await.expect("write resume body");
+    client.flush().await.expect("flush resume body");
     drop(client);
-    let drop_status = drop_child.wait().expect("wait drop binary");
+    let drop_deadline = Instant::now() + Duration::from_secs(5);
+    let drop_status = loop {
+        if let Some(status) = drop_child.try_wait().expect("poll drop binary") {
+            break status;
+        }
+        assert!(Instant::now() < drop_deadline, "timed out waiting for disconnect resume exit");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(drop_status.code(), Some(0));
     assert!(!drop_lock_home.join("desk.server.lock").exists());
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
     let _ = std::fs::remove_dir_all(&drop_lock_home);
+
+    let partial_cmd = "printf 'partial-before-timeout\\n' >&2; sleep 5 & sleep 5";
+    let partial_handler = command_resume_handler_with_budgets(
+        partial_cmd.to_string(),
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    );
+    let partial_server = spawn_server(test_config(0, HostMode::BootHold), Some(partial_handler))
+        .await
+        .expect("spawn partial timeout server");
+    let partial_started = Instant::now();
+    let partial_res = send_http(
+        partial_server.port(),
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert!(partial_started.elapsed() < Duration::from_secs(1));
+    assert_eq!(partial_res.status, 502);
+    let partial_json: Value = serde_json::from_slice(&partial_res.body).expect("parse partial 502");
+    assert_eq!(partial_json["error"]["code"], json!("host_resume_failed"));
+    assert_eq!(
+        partial_json["error"]["message"],
+        json!(format!(
+            "Failed to invoke host resume helper: Command failed: /bin/sh -c {partial_cmd}\npartial-before-timeout\n"
+        ))
+    );
+    partial_server.shutdown().await;
 }
 
 #[derive(Debug)]
@@ -1555,49 +1621,53 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(ws_502_res.contains(&format!("codeden_token_{dead_srv_port}={TEST_TOKEN}")));
     dead_server.shutdown().await;
 
-    let sink_listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind sink");
-    let sink_addr = sink_listener.local_addr().expect("sink addr");
-    let (client_conn, server_conn) = tokio::join!(
-        TcpStream::connect(sink_addr),
-        sink_listener.accept(),
-    );
-    let mut client_read = client_conn.expect("connect sink");
-    let (server_write, _) = server_conn.expect("accept sink");
-    drop(sink_listener);
-    let target = UpstreamTarget::parse(&format!("http://127.0.0.1:{dead_port}"))
-        .expect("parse target");
-    let (parts, _) = Request::builder()
-        .method(Method::GET)
-        .uri("/ws")
-        .body(())
-        .unwrap()
-        .into_parts();
-    forward_websocket_upgrade(
-        &target,
-        &parts,
-        server_write,
-        &[],
-        &[],
-        WsUpgradeOpts {
-            rust_port: dead_srv_port,
-            csp_host: None,
-            strip_token: false,
-            inject_bearer_token: None,
-            rust_set_cookie: Some("codeden_token_x=abc; Path=/"),
-        },
-    )
-    .await;
-    let mut missing_host_buf = Vec::new();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        client_read.read_to_end(&mut missing_host_buf),
-    )
-    .await;
-    let missing_host_text = String::from_utf8_lossy(&missing_host_buf);
-    assert!(missing_host_text.starts_with("HTTP/1.1 400"));
-    assert!(missing_host_text.contains("codeden_token_x=abc; Path=/"));
+    let host_cases = [
+        None,
+        Some(HeaderValue::from_static("")),
+        Some(HeaderValue::from_bytes(b"\xff").expect("non-utf8 host")),
+    ];
+    for bad_host_val in host_cases {
+        let sink_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind sink");
+        let sink_addr = sink_listener.local_addr().expect("sink addr");
+        let (client_conn, server_conn) =
+            tokio::join!(TcpStream::connect(sink_addr), sink_listener.accept());
+        let mut client_read = client_conn.expect("connect sink");
+        let (server_write, _) = server_conn.expect("accept sink");
+        drop(sink_listener);
+        let target = UpstreamTarget::parse(&format!("http://127.0.0.1:{dead_port}"))
+            .expect("parse target");
+        let mut builder = Request::builder().method(Method::GET).uri("/ws");
+        if let Some(host_val) = bad_host_val {
+            builder = builder.header(HOST, host_val);
+        }
+        let (parts, _) = builder.body(()).unwrap().into_parts();
+        forward_websocket_upgrade(
+            &target,
+            &parts,
+            server_write,
+            &[],
+            &[],
+            WsUpgradeOpts {
+                rust_port: dead_srv_port,
+                csp_host: None,
+                strip_token: false,
+                inject_bearer_token: None,
+                rust_set_cookie: Some("codeden_token_x=abc; Path=/"),
+            },
+        )
+        .await;
+        let mut missing_host_buf = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_read.read_to_end(&mut missing_host_buf),
+        )
+        .await;
+        let missing_host_text = String::from_utf8_lossy(&missing_host_buf);
+        assert!(missing_host_text.starts_with("HTTP/1.1 400"));
+        assert!(missing_host_text.contains("codeden_token_x=abc; Path=/"));
+    }
 }
 
 fn expect_buf_contains(buf: &[u8], needle: &[u8]) -> bool {

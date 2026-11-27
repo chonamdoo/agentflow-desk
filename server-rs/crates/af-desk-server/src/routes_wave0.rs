@@ -103,12 +103,20 @@ async fn read_pipe_step<R: tokio::io::AsyncRead + Unpin>(
 }
 
 pub fn command_resume_handler(cmd: String) -> ResumeHandler {
+    command_resume_handler_with_budgets(cmd, RESUME_WAIT_BUDGET, RESUME_KILL_BUDGET)
+}
+
+pub fn command_resume_handler_with_budgets(
+    cmd: String,
+    wait_budget: Duration,
+    kill_budget: Duration,
+) -> ResumeHandler {
     Arc::new(move || {
         let cmd = cmd.clone();
         Box::pin(async move {
             let start = tokio::time::Instant::now();
-            let wait_deadline = start + RESUME_WAIT_BUDGET;
-            let hard_deadline = start + RESUME_WAIT_BUDGET + RESUME_KILL_BUDGET;
+            let wait_deadline = start + wait_budget;
+            let hard_deadline = wait_deadline + kill_budget;
 
             let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &cmd])

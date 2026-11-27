@@ -45,6 +45,7 @@ pub struct ServerState {
     pub resume_handler: Option<ResumeHandler>,
     pub lock: std::sync::Mutex<Option<DeskServerLock>>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
 
 impl ServerState {
@@ -72,6 +73,7 @@ impl ServerState {
                 .map(command_resume_handler)
         });
         let (shutdown_tx, _) = watch::channel(false);
+        let (resume_deadline_tx, _) = watch::channel(None);
         Ok(Self {
             config,
             auth,
@@ -82,6 +84,7 @@ impl ServerState {
             resume_handler: effective_resume_handler,
             lock: std::sync::Mutex::new(lock),
             shutdown_tx,
+            resume_deadline_tx,
         })
     }
 
@@ -161,23 +164,21 @@ pub struct ShutdownSignals {
 }
 
 impl ShutdownSignals {
-    pub fn register() -> Self {
+    pub fn register() -> std::io::Result<Self> {
         #[cfg(unix)]
         {
-            Self {
-                sigterm: tokio::signal::unix::signal(
+            Ok(Self {
+                sigterm: Some(tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::terminate(),
-                )
-                .ok(),
-                sigint: tokio::signal::unix::signal(
+                )?),
+                sigint: Some(tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::interrupt(),
-                )
-                .ok(),
-            }
+                )?),
+            })
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Ok(Self {})
         }
     }
 
@@ -216,7 +217,8 @@ pub async fn serve_until_ctrl_c(
     listener: TcpListener,
     state: Arc<ServerState>,
 ) -> Result<(), std::io::Error> {
-    serve_with_signals(listener, state, ShutdownSignals::register()).await
+    let signals = ShutdownSignals::register()?;
+    serve_with_signals(listener, state, signals).await
 }
 
 pub async fn serve_with_signals(
@@ -236,6 +238,8 @@ where
     F: Future<Output = ()>,
 {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let mut resume_deadline_rx = state.resume_deadline_tx.subscribe();
+    let mut resume_deadline = *resume_deadline_rx.borrow();
     let mut join_set = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -251,6 +255,20 @@ where
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            changed = resume_deadline_rx.changed() => {
+                if changed.is_ok() && resume_deadline.is_none() {
+                    resume_deadline = *resume_deadline_rx.borrow();
+                }
+            }
+            _ = async {
+                match resume_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if resume_deadline.is_some() => {
+                let _ = state.shutdown_tx.send(true);
+                break;
             }
             Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
             accepted = listener.accept() => {
@@ -475,10 +493,13 @@ async fn handle_connection(
                         let _ = stream.flush().await;
                         let _ = stream.shutdown().await;
                     }
-                    let shutdown_tx = state.shutdown_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(RESUME_SHUTDOWN_DELAY).await;
-                        let _ = shutdown_tx.send(true);
+                    let _ = state.resume_deadline_tx.send_if_modified(|current| {
+                        if current.is_some() {
+                            false
+                        } else {
+                            *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
+                            true
+                        }
                     });
                     break;
                 }

@@ -232,20 +232,11 @@ pub fn authorize_request(
         || PWA_FILES.contains(&decoded_path.as_str())
         || AUTH_PATHS.contains(&decoded_path.as_str())
     {
-        if is_cds_bearer {
-            if has_upstream {
-                return AuthDecision::ProxyOnly {
-                    strip_query_token: has_query_token,
-                    resolved_path,
-                };
-            }
-            return AuthDecision::Respond(json_error_opts(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Missing or invalid token",
-                raw_host_header,
-                skip_csp,
-            ));
+        if is_cds_bearer && has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: has_query_token,
+                resolved_path,
+            };
         }
         return AuthDecision::Allow {
             set_cookie: None,

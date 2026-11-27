@@ -58,7 +58,14 @@ async fn main() -> ExitCode {
         }
     };
 
-    let signals = ShutdownSignals::register();
+    let signals = match ShutdownSignals::register() {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("af-desk-server: failed to register shutdown signals: {err}");
+            state.release_lock();
+            return ExitCode::from(1);
+        }
+    };
 
     let ready = ReadyLine {
         ready: true,
