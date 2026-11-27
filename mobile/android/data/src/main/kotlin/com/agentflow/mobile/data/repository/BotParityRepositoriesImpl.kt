@@ -1,0 +1,257 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+
+private fun HostConnectionRepository.requireConnectedHost() {
+    if (activeProfile.value == null) throw HostNotConnectedException()
+}
+
+private fun HostConnectionRepository.requireMutableMobileScope() {
+    val active = activeProfile.value ?: throw HostNotConnectedException()
+    if (!MobileScope.isMobileOwner(active.scope)) {
+        throw IllegalStateException("거부 — 보기만 권한에서는 변경할 수 없습니다 (mobile_readonly)")
+    }
+}
+
+@Singleton
+class BotBrowserRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : BotBrowserRepository {
+
+    override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
+        runCatching {
+            hostRepository.requireConnectedHost()
+            val response = api.getBotBrowserScreenshot(botId, artifactId)
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val err = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    err?.message?.takeIf { it.isNotBlank() }
+                        ?: "브라우저 화면을 불러오지 못했습니다 (HTTP ${response.code()})",
+                )
+            }
+            body.bytes()
+        }
+
+    override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
+        runCatching {
+            hostRepository.requireMutableMobileScope()
+            val response = api.resolveBotBrowserWall(
+                botId = botId,
+                request = ResolveBrowserWallRequestDto(action = action, runId = runId),
+            )
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            if (!response.isSuccessful) {
+                val err = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    err?.message?.takeIf { it.isNotBlank() }
+                        ?: "보안 확인 처리를 완료하지 못했습니다 (HTTP ${response.code()})",
+                )
+            }
+        }
+}
+
+@Singleton
+class BotOperationsRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : BotOperationsRepository {
+
+    override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> = runCatching {
+        hostRepository.requireConnectedHost()
+        val detailRes = api.getBotDetail(botId)
+        if (detailRes.code() == 401) throw UnauthorizedSessionException()
+        val detailBody = detailRes.body()
+        if (!detailRes.isSuccessful || detailBody == null) {
+            val err = parseApiError(detailRes.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "봇 정보를 불러오지 못했습니다 (HTTP ${detailRes.code()})",
+            )
+        }
+        val browserCap = DeskMappers.mapBrowserCapability(detailBody.capabilities)
+        val bot = DeskMappers.mapBot(detailBody.bot).copy(browserCapability = browserCap)
+        val routines = detailBody.routines.map { DeskMappers.mapBotRoutine(it, botId) }.toImmutableList()
+
+        val defsRes = runCatching { api.getBotWorkflowDefinitions(botId) }.getOrNull()
+        val namesByWorkflowId = defsRes?.body()?.workflows.orEmpty()
+            .associate { it.workflowId to it.name.ifBlank { it.workflowId } }
+
+        val runsRes = runCatching { api.getWorkflowRuns(botId = botId, limit = 20) }.getOrNull()
+        val runs = runsRes?.body()?.workflows.orEmpty().map { runDto ->
+            val status = WorkflowRunStatus.fromWire(runDto.status)
+            val pendingHandoff = if (status.requiresOwnerAction) {
+                val stepsRes = runCatching { api.getWorkflowRunSteps(runDto.workflowRunId) }.getOrNull()
+                stepsRes?.body()?.handoffs
+                    ?.map(DeskMappers::mapWorkflowHandoff)
+                    ?.firstOrNull { it.isPending }
+            } else {
+                null
+            }
+            DeskMappers.mapWorkflowRun(
+                dto = runDto,
+                namesByWorkflowId = namesByWorkflowId,
+                pendingHandoff = pendingHandoff,
+            )
+        }.toImmutableList()
+
+        BotDetailSummary(
+            bot = bot,
+            browserCapability = browserCap,
+            routines = routines,
+            workflows = runs,
+            estopActive = detailBody.estopActive,
+        )
+    }
+
+    override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val nextState = if (paused) "paused" else "active"
+        val response = api.patchBot(botId = botId, request = PatchBotRequestDto(state = nextState))
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        val botDto = body?.bot
+        if (!response.isSuccessful || botDto == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "봇 상태를 변경하지 못했습니다"),
+            )
+        }
+        DeskMappers.mapBot(botDto)
+    }
+
+    override suspend fun toggleRoutinePaused(
+        botId: String,
+        routineId: String,
+        paused: Boolean,
+    ): Result<BotRoutineSummary> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val response = api.patchBotRoutine(
+            botId = botId,
+            routineId = routineId,
+            request = PatchBotRoutineRequestDto(paused = paused),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "스케줄 상태를 변경하지 못했습니다"),
+            )
+        }
+        BotRoutineSummary(
+            routineId = body.routineId.ifBlank { routineId },
+            botId = body.botId.ifBlank { botId },
+            title = body.routineId.ifBlank { routineId },
+            state = body.state.ifBlank { if (body.paused) "paused" else "enabled" },
+            paused = body.paused,
+        )
+    }
+
+    override suspend fun completeWorkflowHandoff(
+        runId: String,
+        handoffId: String,
+        approved: Boolean,
+        reason: String?,
+    ): Result<WorkflowRunSummary> = runCatching {
+        hostRepository.requireMutableMobileScope()
+        val payload = buildJsonObject {
+            put("decision", JsonPrimitive(if (approved) "approve" else "reject"))
+            put("approved", JsonPrimitive(approved))
+            reason?.trim()?.takeIf { it.isNotEmpty() }?.let { put("reason", JsonPrimitive(it)) }
+        }
+        val response = api.completeWorkflowHandoff(
+            runId = runId,
+            handoffId = handoffId,
+            request = CompleteWorkflowHandoffRequestDto(output = payload),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        val workflowRunDto = body?.workflowRun
+        if (!response.isSuccessful || workflowRunDto == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "워크플로우 확인을 처리하지 못했습니다"),
+            )
+        }
+        DeskMappers.mapWorkflowRun(workflowRunDto)
+    }
+
+    override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
+        runCatching {
+            hostRepository.requireConnectedHost()
+            val response = api.getBotTemplates()
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            if (!response.isSuccessful || body == null) {
+                val err = parseApiError(response.errorBody()?.string())
+                throw IllegalStateException(
+                    err?.message?.takeIf { it.isNotBlank() }
+                        ?: "봇 템플릿 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
+                )
+            }
+            val categories = body.categories.map(DeskMappers::mapBotTemplateCategory)
+            val templates = body.templates.map(DeskMappers::mapBotTemplate)
+            categories to templates
+        }
+
+    override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> = runCatching {
+        hostRepository.requireConnectedHost()
+        val response = api.getConnectors()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "연결 상태를 불러오지 못했습니다"),
+            )
+        }
+        body.connectors.map(DeskMappers::mapConnectorHealth)
+    }
+
+    private fun mapMutationError(
+        httpCode: Int,
+        code: String?,
+        serverMessage: String?,
+        fallback: String,
+    ): String = when (code) {
+        "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
+            "거부 — 보기만 권한에서는 변경할 수 없습니다 ($code)"
+        "desktop_owner_required" ->
+            "거부 — 이 작업은 데스크톱에서만 변경할 수 있습니다 ($code)"
+        "local_confirmation_required" ->
+            "연결 추가·수정은 데스크톱에서만 확인할 수 있습니다 ($code)"
+        "E_ESTOP", "estop_active" ->
+            "전체 봇 멈춤 중이라 실행할 수 없습니다 ($code)"
+        "host_boot_hold" ->
+            "재개 대기 중에는 다시 켤 수 없습니다 ($code)"
+        else -> serverMessage?.takeIf { it.isNotBlank() }
+            ?: if (code != null) "$fallback (HTTP $httpCode · $code)" else "$fallback (HTTP $httpCode)"
+    }
+}

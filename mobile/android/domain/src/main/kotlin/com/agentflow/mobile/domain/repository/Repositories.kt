@@ -5,6 +5,12 @@ import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DeviceOverview
@@ -27,6 +33,7 @@ import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -185,4 +192,23 @@ interface QaResumeStore {
     val current: StateFlow<QaResumeAnchor?>
     fun save(anchor: QaResumeAnchor)
     fun clear()
+}
+
+interface BotBrowserRepository {
+    suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray>
+    suspend fun resolveWall(botId: String, action: String, runId: String? = null): Result<Unit>
+}
+
+interface BotOperationsRepository {
+    suspend fun loadBotDetail(botId: String): Result<BotDetailSummary>
+    suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary>
+    suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean): Result<BotRoutineSummary>
+    suspend fun completeWorkflowHandoff(
+        runId: String,
+        handoffId: String,
+        approved: Boolean,
+        reason: String? = null,
+    ): Result<WorkflowRunSummary>
+    suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>
+    suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>>
 }

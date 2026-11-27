@@ -5,7 +5,9 @@ import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
 import com.agentflow.mobile.data.repository.BiometricKeyRepositoryImpl
+import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
 import com.agentflow.mobile.data.repository.BotChatRepositoryImpl
+import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
 import com.agentflow.mobile.data.repository.DeviceRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
@@ -26,6 +28,8 @@ import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
@@ -141,4 +145,12 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindQaResumeStore(impl: SharedPrefsQaResumeStore): QaResumeStore
+
+    @Binds
+    @Singleton
+    abstract fun bindBotBrowserRepository(impl: BotBrowserRepositoryImpl): BotBrowserRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindBotOperationsRepository(impl: BotOperationsRepositoryImpl): BotOperationsRepository
 }

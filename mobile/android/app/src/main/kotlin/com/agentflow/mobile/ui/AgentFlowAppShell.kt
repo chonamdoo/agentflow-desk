@@ -43,6 +43,7 @@ import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
@@ -61,9 +62,11 @@ import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
@@ -109,6 +112,8 @@ fun AgentFlowAppShell(
     val settingsViewModel: SettingsViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
+    val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
+    val connectorsViewModel: ConnectorsViewModel = hiltViewModel()
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -125,6 +130,8 @@ fun AgentFlowAppShell(
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
+    val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
+    val connectorsState by connectorsViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -255,6 +262,12 @@ fun AgentFlowAppShell(
     LaunchedEffect(qaViewModel) {
         qaViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    LaunchedEffect(botCatalogViewModel) {
+        botCatalogViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(botCatalogViewModel) {
+        botCatalogViewModel.botMutated.collect { homeViewModel.refresh() }
+    }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
@@ -383,6 +396,32 @@ fun AgentFlowAppShell(
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenBot = { push(AppDestination.BotThread(it.botId)) },
+                        onOpenCatalog = {
+                            botCatalogViewModel.load()
+                            push(AppDestination.BotCatalog)
+                        },
+                    )
+                }
+                entry<AppDestination.BotCatalog> {
+                    LaunchedEffect(connected) {
+                        if (connected && botCatalogState.templates.isEmpty()) {
+                            botCatalogViewModel.load()
+                        }
+                    }
+                    val installedBots = remember(snapshot?.bots) {
+                        snapshot?.bots.orEmpty().toImmutableList()
+                    }
+                    BotCatalogScreen(
+                        state = botCatalogState,
+                        installedBots = installedBots,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        onSelectCategory = botCatalogViewModel::selectCategory,
+                        onRetry = botCatalogViewModel::load,
+                        onToggleBotPaused = botCatalogViewModel::toggleBotPaused,
+                        onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
+                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.Notifications> {
@@ -419,6 +458,9 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,
                         onBack = ::pop,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->
@@ -479,6 +521,29 @@ fun AgentFlowAppShell(
                             botLiveViewModel.toggleBotMcpInstall(installId, key.botId, enabled)
                         }
                     }
+                    val onLoadBrowserShot = remember(botLiveViewModel) {
+                        { botId: String, artifactId: String ->
+                            botLiveViewModel.loadBrowserScreenshot(botId, artifactId)
+                        }
+                    }
+                    val onResolveBrowserWall = remember(botLiveViewModel, key.botId) {
+                        { action: String, runId: String?, wallKey: String ->
+                            botLiveViewModel.resolveBrowserWall(key.botId, action, runId, wallKey)
+                        }
+                    }
+                    val onToggleBotPaused = remember(botLiveViewModel, key.botId) {
+                        { paused: Boolean -> botLiveViewModel.toggleBotPaused(key.botId, paused) }
+                    }
+                    val onToggleRoutinePaused = remember(botLiveViewModel, key.botId) {
+                        { routineId: String, paused: Boolean ->
+                            botLiveViewModel.toggleRoutinePaused(key.botId, routineId, paused)
+                        }
+                    }
+                    val onResolveWorkflowHandoff = remember(botLiveViewModel) {
+                        { runId: String, handoffId: String, approved: Boolean ->
+                            botLiveViewModel.resolveWorkflowHandoff(runId, handoffId, approved)
+                        }
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
@@ -495,12 +560,24 @@ fun AgentFlowAppShell(
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,
                         onBack = ::pop,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        browserScreenshotsFlow = botLiveViewModel.browserScreenshots,
+                        onLoadBrowserScreenshot = onLoadBrowserShot,
+                        onResolveBrowserWall = onResolveBrowserWall,
+                        onToggleBotPaused = onToggleBotPaused,
+                        onToggleRoutinePaused = onToggleRoutinePaused,
+                        onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                     )
                 }
                 entry<AppDestination.Settings> {
                     val activeHostUrl = homeState.activeHost?.baseUrl
                     LaunchedEffect(activeHostUrl) {
-                        if (activeHostUrl != null) connectionViewModel.probeActiveHost()
+                        if (activeHostUrl != null) {
+                            connectionViewModel.probeActiveHost()
+                            connectorsViewModel.load()
+                        }
                     }
                     val reachable = (snapshot != null && homeState.errorMessage == null) ||
                         connectionState.isHostReachable(activeHostUrl)
@@ -526,6 +603,7 @@ fun AgentFlowAppShell(
                         onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
                         onRegisterBiometric = devicesViewModel::registerBiometricKey,
                         onBack = ::pop,
+                        connectorsState = connectorsState,
                     )
                 }
                 entry<AppDestination.Reference> { key ->

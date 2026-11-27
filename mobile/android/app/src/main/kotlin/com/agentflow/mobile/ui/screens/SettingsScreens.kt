@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -62,6 +63,7 @@ import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.ConnectorsUiState
 
 @Composable
 fun SettingsScreen(
@@ -85,6 +87,7 @@ fun SettingsScreen(
     onRegisterBiometric: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    connectorsState: ConnectorsUiState = ConnectorsUiState(),
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -179,6 +182,36 @@ fun SettingsScreen(
         }
         if (host != null) {
             item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+            item { SectionLabel("연결 상태") }
+            item {
+                NoticeBox(
+                    title = "연결 추가·수정은 데스크톱에서만",
+                    body = "Slack · Telegram · Discord · Gmail · 소셜 계정 연결 및 토큰 입력은 데스크톱에서만 진행합니다.",
+                    icon = DsIcons.Lock,
+                    emphasized = false,
+                )
+            }
+            if (connectorsState.isLoading && connectorsState.connectors.isEmpty()) {
+                item {
+                    Text(
+                        "연결 상태를 불러오는 중입니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
+            } else if (connectorsState.connectors.isEmpty()) {
+                item {
+                    NoticeBox(
+                        title = "연결된 외부 채널이 없습니다",
+                        body = connectorsState.errorMessage ?: "데스크톱에서 메신저·이메일·소셜 계정을 연결하면 상태가 여기에 표시됩니다.",
+                        emphasized = false,
+                    )
+                }
+            } else {
+                items(connectorsState.connectors.size, key = { "conn-${connectorsState.connectors[it].id}" }) { idx ->
+                    ConnectorHealthCard(connector = connectorsState.connectors[idx])
+                }
+            }
         }
         item { SectionLabel("읽기 전용 화면") }
         item { SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage) }
@@ -452,5 +485,42 @@ private fun IncidentCard(row: IncidentDraftRow) {
         Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
         Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
+    }
+}
+
+@Composable
+private fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
+    val tokens = AgentFlowTokens.colors
+    DsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "${connector.kind.labelKo} · ${connector.label}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.fg,
+                )
+                Text(
+                    buildString {
+                        append(connector.transportLabelKo)
+                        connector.accountLabel?.let { append(" · ").append(it) }
+                        if (connector.boundBotCount > 0) append(" · 봇 ${connector.boundBotCount}개")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
+            StatusPill(connector.state.labelKo, connector.state.tone)
+        }
+        connector.lastError?.let { err ->
+            Text(
+                text = err,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.failed,
+            )
+        }
     }
 }

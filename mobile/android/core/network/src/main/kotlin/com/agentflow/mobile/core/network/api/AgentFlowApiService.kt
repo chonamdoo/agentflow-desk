@@ -19,22 +19,36 @@ import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
+import com.agentflow.mobile.core.network.dto.BotTemplatesResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
+import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
+import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
@@ -295,4 +309,66 @@ interface AgentFlowApiService {
         @Path("installId") installId: String,
         @Body request: McpInstallToggleRequestDto,
     ): Response<McpInstallEnvelopeDto>
+
+    @GET("/api/bots/{botId}")
+    suspend fun getBotDetail(
+        @Path("botId") botId: String,
+    ): Response<BotDetailResponseDto>
+
+    @PATCH("/api/bots/{botId}")
+    suspend fun patchBot(
+        @Path("botId") botId: String,
+        @Body request: PatchBotRequestDto,
+    ): Response<PatchBotResponseDto>
+
+    @PATCH("/api/bots/{botId}/routines/{routineId}")
+    suspend fun patchBotRoutine(
+        @Path("botId") botId: String,
+        @Path("routineId") routineId: String,
+        @Body request: PatchBotRoutineRequestDto,
+    ): Response<PatchBotRoutineResponseDto>
+
+    @GET("/api/bots/{botId}/browser/screenshots/{artifactId}")
+    suspend fun getBotBrowserScreenshot(
+        @Path("botId") botId: String,
+        @Path("artifactId") artifactId: String,
+    ): Response<ResponseBody>
+
+    @POST("/api/bots/{botId}/browser/wall/resolve")
+    suspend fun resolveBotBrowserWall(
+        @Path("botId") botId: String,
+        @Body request: ResolveBrowserWallRequestDto,
+    ): Response<ResolveBrowserWallResponseDto>
+
+    @GET("/api/bots/workflows")
+    suspend fun getWorkflowRuns(
+        @Query("botId") botId: String? = null,
+        @Query("status") status: String? = null,
+        @Query("limit") limit: Int? = null,
+    ): Response<WorkflowRunsResponseDto>
+
+    @GET("/api/bots/{botId}/workflows")
+    suspend fun getBotWorkflowDefinitions(
+        @Path("botId") botId: String,
+    ): Response<WorkflowDefinitionsResponseDto>
+
+    @GET("/api/bots/workflows/{runId}/steps")
+    suspend fun getWorkflowRunSteps(
+        @Path("runId") runId: String,
+    ): Response<WorkflowRunStepsResponseDto>
+
+    @POST("/api/bots/workflows/{runId}/handoffs/{handoffId}/complete")
+    suspend fun completeWorkflowHandoff(
+        @Path("runId") runId: String,
+        @Path("handoffId") handoffId: String,
+        @Body request: CompleteWorkflowHandoffRequestDto,
+    ): Response<CompleteWorkflowHandoffResponseDto>
+
+    @GET("/api/connectors")
+    suspend fun getConnectors(): Response<ConnectorsResponseDto>
+
+    @GET("/api/bots/templates")
+    suspend fun getBotTemplates(
+        @Query("botId") botId: String? = null,
+    ): Response<BotTemplatesResponseDto>
 }

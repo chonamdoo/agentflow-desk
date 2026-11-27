@@ -70,6 +70,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data object BotCatalog : AppDestination
+
+    @Immutable
+    @Serializable
     data object QaList : AppDestination
 
     @Immutable

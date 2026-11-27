@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.agui
 
 import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.BotBrowserActivityState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
@@ -69,6 +70,7 @@ data class AgUiStreamState(
     val sharedState: JsonObject = JsonObject(emptyMap()),
     val activities: ImmutableMap<String, AgUiActivity> = persistentMapOf(),
     val customEvents: ImmutableList<AgUiCustomRecord> = persistentListOf(),
+    val browserActivity: BotBrowserActivityState = BotBrowserActivityState(),
     val lastEventTimestamp: Long = 0L,
 )
 
@@ -252,6 +254,7 @@ object AgUiStateReducer {
             is AgUiEvent.StateSnapshot -> state.copy(
                 sharedState = event.snapshot,
                 activities = persistentMapOf(),
+                browserActivity = BotBrowserActivityState(),
                 activeInterrupt = null,
                 activeSteps = persistentListOf(),
                 lastError = null,
@@ -287,8 +290,10 @@ object AgUiStateReducer {
                     content = nextContent,
                     updatedAt = event.timestamp,
                 )
+                val nextBrowser = reduceBrowserActivity(state.browserActivity, event.activityType, nextContent, event.timestamp)
                 state.copy(
                     activities = updatedActivities.toImmutableMap(),
+                    browserActivity = nextBrowser,
                     lastEventTimestamp = event.timestamp,
                 )
             }
@@ -311,19 +316,80 @@ object AgUiStateReducer {
                     content = patched,
                     updatedAt = event.timestamp,
                 )
+                val nextBrowser = reduceBrowserActivity(state.browserActivity, event.activityType, patched, event.timestamp)
                 state.copy(
                     activities = updatedActivities.toImmutableMap(),
+                    browserActivity = nextBrowser,
                     lastEventTimestamp = event.timestamp,
                 )
             }
 
-            is AgUiEvent.Custom -> state.copy(
-                customEvents = (state.customEvents + AgUiCustomRecord(
-                    name = event.name,
-                    value = event.value,
-                    timestamp = event.timestamp,
-                )).toImmutableList(),
+            is AgUiEvent.Custom -> {
+                val nextBrowser = (event.value as? JsonObject)?.let { obj ->
+                    when (event.name.lowercase()) {
+                        BotBrowserEventMapper.EVENT_STEP -> runCatching {
+                            BotBrowserActivityReducer.reduceStep(
+                                state.browserActivity,
+                                BotBrowserEventMapper.parseStep(obj, event.timestamp),
+                            )
+                        }.getOrDefault(state.browserActivity)
+                        BotBrowserEventMapper.EVENT_SCREENSHOT -> runCatching {
+                            BotBrowserActivityReducer.reduceScreenshot(
+                                state.browserActivity,
+                                BotBrowserEventMapper.parseScreenshot(obj, event.timestamp),
+                            )
+                        }.getOrDefault(state.browserActivity)
+                        BotBrowserEventMapper.EVENT_WALL -> runCatching {
+                            BotBrowserActivityReducer.reduceWall(
+                                state.browserActivity,
+                                BotBrowserEventMapper.parseWall(obj, event.timestamp),
+                            )
+                        }.getOrDefault(state.browserActivity)
+                        else -> state.browserActivity
+                    }
+                } ?: state.browserActivity
+                state.copy(
+                    customEvents = (state.customEvents + AgUiCustomRecord(
+                        name = event.name,
+                        value = event.value,
+                        timestamp = event.timestamp,
+                    )).toImmutableList(),
+                    browserActivity = nextBrowser,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
+
+            is AgUiEvent.BotBrowserStepEvent -> state.copy(
+                browserActivity = BotBrowserActivityReducer.reduceStep(state.browserActivity, event),
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.BotBrowserScreenshotEvent -> state.copy(
+                browserActivity = BotBrowserActivityReducer.reduceScreenshot(state.browserActivity, event),
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.BotBrowserWallEvent -> state.copy(
+                browserActivity = BotBrowserActivityReducer.reduceWall(state.browserActivity, event),
                 lastEventTimestamp = event.timestamp,
             )
         }
+
+    private fun reduceBrowserActivity(
+        current: BotBrowserActivityState,
+        activityType: String,
+        content: JsonObject,
+        timestamp: Long,
+    ): BotBrowserActivityState = when (activityType.uppercase()) {
+        BotBrowserEventMapper.ACTIVITY_STEP -> runCatching {
+            BotBrowserActivityReducer.reduceStep(current, BotBrowserEventMapper.parseStep(content, timestamp))
+        }.getOrDefault(current)
+        BotBrowserEventMapper.ACTIVITY_SCREENSHOT -> runCatching {
+            BotBrowserActivityReducer.reduceScreenshot(current, BotBrowserEventMapper.parseScreenshot(content, timestamp))
+        }.getOrDefault(current)
+        BotBrowserEventMapper.ACTIVITY_WALL -> runCatching {
+            BotBrowserActivityReducer.reduceWall(current, BotBrowserEventMapper.parseWall(content, timestamp))
+        }.getOrDefault(current)
+        else -> current
+    }
 }
