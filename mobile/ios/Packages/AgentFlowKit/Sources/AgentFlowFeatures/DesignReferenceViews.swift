@@ -9,6 +9,7 @@ import UIKit
 public enum DesignReference: Hashable, Sendable {
     case statusBadges
     case botCharacters
+    case workingCard
     case tabNavigation
     case tokens
 
@@ -16,6 +17,7 @@ public enum DesignReference: Hashable, Sendable {
         switch self {
         case .statusBadges: return "상태 배지"
         case .botCharacters: return "봇 캐릭터"
+        case .workingCard: return "답변 중"
         case .tabNavigation: return "탭 네비게이션"
         case .tokens: return "토큰·탭 타깃"
         }
@@ -207,5 +209,198 @@ private struct FlowRow<Content: View>: View {
     var body: some View {
         AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+public struct WorkingCardReferenceView: View {
+    public init() {}
+
+    public var body: some View {
+        let studioIdentity = BotVisualIdentity(silhouette: .egg, hueIndex: 4)
+        let coderIdentity = BotVisualIdentity(silhouette: .hex, hueIndex: 2)
+        let sampleDetails = WorkingDetailPayload(
+            fullCommand: "swift test --filter WorkingCardTests && git status -sb",
+            readFiles: [
+                WorkingReadFile(path: "src/auth/login.tsx", lineCount: 142),
+                WorkingReadFile(path: "src/auth/usePassword.ts", lineCount: 38),
+                WorkingReadFile(path: "src/ui/Input.tsx", lineCount: 96)
+            ],
+            timeBreakdown: WorkingTimeBreakdown(thinkingSeconds: 1.1, commandSeconds: 1.2, writingSeconds: 1.9)
+        )
+
+        ReferenceScroll(title: DesignReference.workingCard.title) {
+            SectionHeading(text: "봇 대화 vs 프로젝트 작업")
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-bot-tools",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .usingTools,
+                    state: .running,
+                    elapsedSeconds: 9,
+                    steps: [
+                        WorkingStep(id: "s1", kind: .thinking, label: "무엇을 할지 고르는 중", status: .done),
+                        WorkingStep(id: "s2", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
+                        WorkingStep(id: "s3", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)
+                    ]
+                ),
+                onStop: {}
+            )
+
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-plain-tools",
+                    isPlain: true,
+                    stage: .usingTools,
+                    state: .running,
+                    elapsedSeconds: 9,
+                    steps: [
+                        WorkingStep(id: "p1", kind: .thinking, label: "무엇을 할지 고르는 중", status: .done),
+                        WorkingStep(id: "p2", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
+                        WorkingStep(id: "p3", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)
+                    ]
+                ),
+                onStop: {}
+            )
+
+            SectionHeading(text: "다섯 단계")
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-thinking",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .thinking,
+                    state: .running,
+                    elapsedSeconds: 1,
+                    steps: [WorkingStep(id: "t1", kind: .thinking, label: "무엇을 할지 고르는 중", status: .running)]
+                ),
+                onStop: {}
+            )
+
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-writing",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .writing,
+                    state: .running,
+                    elapsedSeconds: 14,
+                    steps: [
+                        WorkingStep(id: "w1", kind: .thinking, label: "무엇을 할지 고르는 중", status: .done),
+                        WorkingStep(id: "w2", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
+                        WorkingStep(id: "w3", kind: .command, label: "명령 1개 실행함", detail: "종료 코드 0 · 1.2초", status: .done)
+                    ],
+                    streamingText: "비밀번호 보기 버튼이 안 먹는 원인을 찾았습니다. 눌렀을 때 상태는 바뀌는데 입력칸의 종류를 같이 바꾸지 않아서 화면에는 변화가 없었습니다. 고치려면"
+                ),
+                onStop: {}
+            )
+
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-done",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .done,
+                    state: .done,
+                    elapsedSeconds: 4.2,
+                    doneSummary: "완료 · 명령 1개 · 파일 3개",
+                    steps: [
+                        WorkingStep(id: "d1", kind: .thinking, label: "무엇을 할지 고름", status: .done),
+                        WorkingStep(id: "d2", kind: .file, label: "파일 3개 읽음", status: .done),
+                        WorkingStep(id: "d3", kind: .command, label: "명령 1개 실행함", detail: "종료 코드 0", status: .done)
+                    ],
+                    details: sampleDetails
+                ),
+                initiallyExpanded: true
+            )
+
+            SectionHeading(text: "늦을 때 · 멈출 때 · 실패할 때")
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-late",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .usingTools,
+                    state: .late,
+                    elapsedSeconds: 42,
+                    steps: [WorkingStep(id: "l1", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .running)],
+                    note: .lateSilence(seconds: 20)
+                ),
+                onStop: {}
+            )
+
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-stopped",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .usingTools,
+                    state: .stopped,
+                    elapsedSeconds: 28,
+                    steps: [
+                        WorkingStep(id: "st1", kind: .file, label: "파일 3개 읽음", detail: "src/auth/login.tsx · +2", status: .done),
+                        WorkingStep(id: "st2", kind: .command, label: "명령 1개 실행 중", detail: "swift test --filter WorkingCardTests", status: .skipped)
+                    ],
+                    note: .stoppedRepositoryIntact
+                ),
+                onRetry: {}
+            )
+
+            WorkingCardView(
+                model: WorkingCardModel(
+                    id: "ref-failed",
+                    botName: "Content Studio",
+                    botIdentity: studioIdentity,
+                    stage: .usingTools,
+                    state: .failed,
+                    elapsedSeconds: 6,
+                    steps: [
+                        WorkingStep(id: "f1", kind: .file, label: "파일 3개 읽음", status: .done),
+                        WorkingStep(id: "f2", kind: .command, label: "명령 1개 실패", detail: "종료 코드 127 · command not found", status: .failed)
+                    ],
+                    note: .commandFailed
+                ),
+                onRetry: {}
+            )
+
+            SectionHeading(text: "룸 동시 답변")
+            WorkingRoomStackView(
+                roomName: "11월 릴리스 룸",
+                entries: [
+                    WorkingCardModel(
+                        id: "room-1",
+                        botName: "Content Studio",
+                        botIdentity: studioIdentity,
+                        stage: .writing,
+                        state: .running,
+                        elapsedSeconds: 9,
+                        steps: [
+                            WorkingStep(id: "r1", kind: .file, label: "지난 릴리스 노트 4개 읽음", status: .done),
+                            WorkingStep(id: "r2", kind: .writing, label: "초안 쓰는 중", status: .running)
+                        ]
+                    ),
+                    WorkingCardModel(
+                        id: "room-2",
+                        botName: "Coder Bridge",
+                        botIdentity: coderIdentity,
+                        stage: .usingTools,
+                        state: .running,
+                        elapsedSeconds: 22,
+                        steps: [WorkingStep(id: "r3", kind: .command, label: "명령 1개 실행 중", detail: "git diff --stat", status: .running)]
+                    ),
+                    WorkingCardModel(
+                        id: "room-3",
+                        botName: "QA Reviewer",
+                        botIdentity: BotVisualIdentity(silhouette: .shield, hueIndex: 6),
+                        stage: .thinking,
+                        state: .waiting,
+                        elapsedSeconds: 0,
+                        steps: [WorkingStep(id: "r4", kind: .thinking, label: "차례를 기다리는 중", status: .skipped)]
+                    )
+                ],
+                onStopAll: {},
+                onStopEntry: { _ in }
+            )
+        }
     }
 }

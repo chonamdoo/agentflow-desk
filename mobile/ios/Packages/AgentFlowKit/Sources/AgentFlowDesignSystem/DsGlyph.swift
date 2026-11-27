@@ -71,6 +71,52 @@ public extension DsGlyph {
         .stroke("M2.8 9.4a2.3 2.3 0 0 1 2.3-2.3h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-2.3 2.3H8.9L5.5 20v-3.1h-.4a2.3 2.3 0 0 1-2.3-2.3z"),
         .stroke("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2")
     ])
+
+    static let workingStop = DsGlyph([
+        .fill("M5.4 7a1.6 1.6 0 0 1 1.6-1.6h10a1.6 1.6 0 0 1 1.6 1.6v10a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 17Z")
+    ])
+    static let workingCheck = DsGlyph([
+        .stroke("M4.8 12.6 10 17.8 19.2 6.8")
+    ])
+    static let workingChevronDown = DsGlyph([
+        .stroke("M4.8 9 12 16.2 19.2 9")
+    ])
+    static let workingChevronUp = DsGlyph([
+        .stroke("M4.8 15 12 7.8 19.2 15")
+    ])
+    static let workingThinking = DsGlyph([
+        .stroke("M3.6 6.4a2.4 2.4 0 0 1 2.4-2.4h12a2.4 2.4 0 0 1 2.4 2.4v7.6a2.4 2.4 0 0 1-2.4 2.4h-7.3L6.6 20.4V16.4H6a2.4 2.4 0 0 1-2.4-2.4z"),
+        .stroke("M7.6 8.6h8.8"),
+        .stroke("M7.6 12.1h5.6")
+    ])
+    static let workingFolder = DsGlyph([
+        .stroke("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h3.9l2.1 3h7.2a1.8 1.8 0 0 1 1.8 1.8v10.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z")
+    ])
+    static let workingTerminal = DsGlyph([
+        .stroke("M2.8 5.4a2 2 0 0 1 2-2h14.4a2 2 0 0 1 2 2v13.2a2 2 0 0 1-2 2H4.8a2 2 0 0 1-2-2z"),
+        .stroke("M6.8 9.4 9.6 12l-2.8 2.6M12.6 15.2h4.6")
+    ])
+    static let workingRetry = DsGlyph([
+        .stroke("M20.4 12a8.4 8.4 0 1 1-2.6-6.1"),
+        .stroke("M20.8 4.2v5.4h-5.4")
+    ])
+    static let workingCopy = DsGlyph([
+        .stroke("M8.6 8.6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2z"),
+        .stroke("M15.4 6.6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.4a2 2 0 0 0 2 2h1.6")
+    ])
+    static let workingWarn = DsGlyph([
+        .stroke("M12 3.2 21.4 19.8H2.6z"),
+        .stroke("M12 9.4v4.4"),
+        .fill("M12 15.9a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8Z")
+    ])
+    static let workingBad = DsGlyph([
+        .stroke("M5.6 5.6 18.4 18.4M18.4 5.6 5.6 18.4")
+    ])
+    static let workingInfo = DsGlyph([
+        .stroke("M12 2.8a9.2 9.2 0 1 1 0 18.4 9.2 9.2 0 0 1 0-18.4Z"),
+        .stroke("M12 11v6"),
+        .fill("M12 6.4a1.35 1.35 0 1 1 0 2.7 1.35 1.35 0 0 1 0-2.7Z")
+    ])
 }
 
 public extension CardState {

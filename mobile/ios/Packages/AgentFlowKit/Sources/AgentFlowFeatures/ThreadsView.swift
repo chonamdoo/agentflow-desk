@@ -102,23 +102,31 @@ public struct ThreadsView: View {
                 if !state.rooms.isEmpty {
                     SectionHeading(text: "그룹 대화")
                     ForEach(state.rooms) { room in
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(room.name)
-                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                    .foregroundStyle(palette.fg)
-                                Text(room.metaLine)
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg3)
+                        let roomEntries = WorkingCardMapper.roomEntries(for: room, bots: state.bots)
+                        if !roomEntries.isEmpty {
+                            WorkingRoomStackView(
+                                roomName: room.name,
+                                entries: roomEntries
+                            )
+                        } else {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(room.name)
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    Text(room.metaLine)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
                             }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.fg4)
+                            .padding(13)
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .agentFlowCard()
                         }
-                        .padding(13)
-                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                        .agentFlowCard()
                     }
                 }
             }
@@ -175,6 +183,11 @@ public struct BotLiveRunView: View {
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
     @State private var diagnosticsExpanded = false
+    @State private var runStartedAt: Date?
+    @State private var lastEventAt: Date?
+    @State private var finishedElapsedSeconds: Double = 0
+    @State private var userStopped = false
+    @State private var lastSubmittedPrompt: String?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -320,14 +333,43 @@ public struct BotLiveRunView: View {
                     RefusalNoticeBanner(title: "작업 오류", detail: runError)
                 }
 
-                ForEach(state.activeSteps, id: \.self) { step in
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(step).font(AgentFlowFont.xxs).foregroundStyle(palette.fg)
+                if state.isRunning {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = runStartedAt.map { max(0, context.date.timeIntervalSince($0)) } ?? 0
+                        let silence = lastEventAt.map { max(0, context.date.timeIntervalSince($0)) } ?? elapsed
+                        if let workingModel = WorkingCardMapper.from(
+                            sessionState: state,
+                            botId: botId,
+                            botName: botName,
+                            botIdentity: botSummary?.visualIdentity,
+                            elapsedSeconds: elapsed,
+                            silenceSeconds: silence,
+                            userStopped: userStopped
+                        ) {
+                            WorkingCardView(
+                                model: workingModel,
+                                onStop: stopActionIfAllowed,
+                                onRetry: retryAction
+                            )
+                        }
                     }
+                } else if let workingModel = WorkingCardMapper.from(
+                    sessionState: state,
+                    botId: botId,
+                    botName: botName,
+                    botIdentity: botSummary?.visualIdentity,
+                    elapsedSeconds: finishedElapsedSeconds,
+                    silenceSeconds: 0,
+                    userStopped: userStopped
+                ) {
+                    WorkingCardView(
+                        model: workingModel,
+                        onStop: stopActionIfAllowed,
+                        onRetry: retryAction
+                    )
                 }
 
-                ForEach(state.messages) { message in
+                ForEach(state.messages.filter(\.isFinished)) { message in
                     BotProseCard(agentName: botName, text: message.text)
                 }
 
@@ -354,24 +396,6 @@ public struct BotLiveRunView: View {
                             RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
                         }
                     }
-                }
-
-                ForEach(state.toolCalls) { tool in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Image(systemName: "wrench.and.screwdriver").foregroundStyle(palette.running)
-                            Text(tool.name).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
-                            Spacer(minLength: 0)
-                            Text(tool.isFinished ? "완료" : "실행 중")
-                                .font(AgentFlowFont.xxxs)
-                                .foregroundStyle(tool.isFinished ? palette.done : palette.running)
-                        }
-                        if let result = tool.resultContent {
-                            Text(result).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-                        }
-                    }
-                    .padding(AgentFlowSpace.u3)
-                    .agentFlowCard()
                 }
 
                 if !deliverables.isEmpty {
@@ -497,6 +521,10 @@ public struct BotLiveRunView: View {
                 Button {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return }
+                    lastSubmittedPrompt = text
+                    userStopped = false
+                    runStartedAt = Date()
+                    lastEventAt = Date()
                     onSendPrompt(text)
                     draft = ""
                     composerFocused = false
@@ -521,11 +549,30 @@ public struct BotLiveRunView: View {
             }
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
-            guard wasRunning, !isRunning, DevicePreferences.readAloud(),
-                  let last = viewModel.sessionState.messages.last?.text else { return }
-            SpeechReader.shared.speak(last)
+            if isRunning && !wasRunning {
+                runStartedAt = Date()
+                lastEventAt = Date()
+                userStopped = false
+            } else if wasRunning && !isRunning {
+                if let started = runStartedAt {
+                    finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
+                }
+                if DevicePreferences.readAloud(),
+                   let last = viewModel.sessionState.messages.last?.text {
+                    SpeechReader.shared.speak(last)
+                }
+            }
         }
-        .onAppear { viewModel.connect(botId: botId, runId: runId) }
+        .onChange(of: state) { _, _ in
+            lastEventAt = Date()
+        }
+        .onAppear {
+            if state.isRunning, runStartedAt == nil {
+                runStartedAt = Date()
+                lastEventAt = Date()
+            }
+            viewModel.connect(botId: botId, runId: runId)
+        }
         .onChange(of: runId) { _, nextRunId in
             viewModel.connect(botId: botId, runId: nextRunId)
         }
@@ -537,6 +584,36 @@ public struct BotLiveRunView: View {
         .onDisappear {
             viewModel.disconnect()
             SpeechReader.shared.stop()
+        }
+    }
+
+    private var stopActionIfAllowed: (() -> Void)? {
+        guard let onToggleBotState,
+              MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive) else {
+            return nil
+        }
+        return {
+            if let started = runStartedAt {
+                finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
+            }
+            userStopped = true
+            onToggleBotState(false)
+        }
+    }
+
+    private var retryAction: (() -> Void)? {
+        guard MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive) else {
+            return nil
+        }
+        return {
+            userStopped = false
+            runStartedAt = Date()
+            lastEventAt = Date()
+            if let prompt = lastSubmittedPrompt {
+                onSendPrompt(prompt)
+            } else {
+                viewModel.reconnect()
+            }
         }
     }
 
@@ -725,6 +802,326 @@ public struct BotLiveRunView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard(borderColor: run.status.requiresHandoffAttention ? palette.needs.opacity(0.42) : nil)
             }
+        }
+    }
+}
+
+public enum WorkingCardMapper {
+    public static func from(
+        sessionState: AgUiSessionState,
+        botId: String,
+        botName: String,
+        botIdentity: BotVisualIdentity? = nil,
+        isPlain: Bool = false,
+        elapsedSeconds: Double,
+        silenceSeconds: Double = 0,
+        userStopped: Bool = false
+    ) -> WorkingCardModel? {
+        let streamingMessage = sessionState.messages.last { !$0.isFinished && $0.role == .assistant }
+        let hasSteps = !sessionState.activeSteps.isEmpty || !sessionState.completedSteps.isEmpty
+        let hasTools = !sessionState.toolCalls.isEmpty
+        let hasRunTrace = sessionState.isRunning || userStopped || sessionState.lastRunError != nil || hasSteps || hasTools || streamingMessage != nil
+        guard hasRunTrace else { return nil }
+
+        let cardState = resolveState(
+            sessionState: sessionState,
+            silenceSeconds: silenceSeconds,
+            userStopped: userStopped
+        )
+        let steps = buildSteps(sessionState: sessionState, cardState: cardState)
+        let stage = resolveStage(
+            sessionState: sessionState,
+            cardState: cardState,
+            steps: steps,
+            streamingText: streamingMessage?.text
+        )
+        let note = resolveNote(sessionState: sessionState, cardState: cardState, silenceSeconds: silenceSeconds)
+        let details = buildDetails(sessionState: sessionState, elapsedSeconds: elapsedSeconds)
+
+        return WorkingCardModel(
+            id: sessionState.activeRunId ?? botId,
+            isPlain: isPlain,
+            botName: isPlain ? nil : botName,
+            botIdentity: isPlain ? nil : (botIdentity ?? BotVisualIdentity.derived(from: botId)),
+            stage: stage,
+            state: cardState,
+            elapsedSeconds: elapsedSeconds,
+            steps: steps,
+            streamingText: cardState == .running ? streamingMessage?.text : nil,
+            note: note,
+            details: details
+        )
+    }
+
+    public static func roomEntries(
+        for room: RoomSummary,
+        bots: [BotSummary],
+        elapsedSecondsByBotId: [String: Double] = [:]
+    ) -> [WorkingCardModel] {
+        let normalizedState = room.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalizedState == "active" || normalizedState == "running" else { return [] }
+        let relevantBots = bots.filter { $0.state == .working || $0.state == .paused || $0.state == .blocked }
+        guard !relevantBots.isEmpty else { return [] }
+
+        return relevantBots.map { bot in
+            let elapsed = elapsedSecondsByBotId[bot.id] ?? 0
+            let cardState: WorkingCardState
+            let stage: WorkingStage
+            let step: WorkingStep
+
+            switch bot.state {
+            case .working:
+                cardState = elapsed >= WorkingElapsedFormatter.lateSilenceThresholdSeconds ? .late : .running
+                stage = .usingTools
+                step = WorkingStep(
+                    id: "\(bot.id)-active",
+                    kind: .command,
+                    label: stage.defaultStepLabelKo,
+                    detail: bot.activeRunId,
+                    status: .running
+                )
+            case .blocked:
+                cardState = .failed
+                stage = .usingTools
+                step = WorkingStep(
+                    id: "\(bot.id)-failed",
+                    kind: .command,
+                    label: "명령 실행 실패",
+                    detail: bot.activeRunId,
+                    status: .failed
+                )
+            case .paused:
+                cardState = .waiting
+                stage = .thinking
+                step = WorkingStep(
+                    id: "\(bot.id)-waiting",
+                    kind: .thinking,
+                    label: "차례를 기다리는 중",
+                    status: .skipped
+                )
+            default:
+                cardState = .done
+                stage = .done
+                step = WorkingStep(
+                    id: "\(bot.id)-done",
+                    kind: .thinking,
+                    label: "완료",
+                    status: .done
+                )
+            }
+
+            return WorkingCardModel(
+                id: bot.id,
+                isPlain: false,
+                botName: bot.displayName,
+                botIdentity: bot.visualIdentity,
+                stage: stage,
+                state: cardState,
+                elapsedSeconds: elapsed,
+                steps: [step],
+                note: cardState == .late ? .lateSilence(seconds: Int(elapsed)) : nil
+            )
+        }
+    }
+
+    private static func resolveState(
+        sessionState: AgUiSessionState,
+        silenceSeconds: Double,
+        userStopped: Bool
+    ) -> WorkingCardState {
+        if userStopped {
+            return .stopped
+        }
+        if sessionState.lastRunError != nil {
+            return .failed
+        }
+        if sessionState.isRunning {
+            if silenceSeconds >= WorkingElapsedFormatter.lateSilenceThresholdSeconds {
+                return .late
+            }
+            return .running
+        }
+        return .done
+    }
+
+    private static func resolveStage(
+        sessionState: AgUiSessionState,
+        cardState: WorkingCardState,
+        steps: [WorkingStep],
+        streamingText: String?
+    ) -> WorkingStage {
+        if cardState == .done {
+            return .done
+        }
+        if let text = streamingText, !text.isEmpty {
+            return .writing
+        }
+        if let activeTool = sessionState.toolCalls.last(where: { !$0.isFinished }) {
+            return stepKind(for: activeTool.name) == .file ? .reading : .usingTools
+        }
+        if let lastRunning = steps.last(where: { $0.status == .running }) {
+            switch lastRunning.kind {
+            case .thinking: return .thinking
+            case .file: return .reading
+            case .command: return .usingTools
+            case .writing: return .writing
+            }
+        }
+        return .thinking
+    }
+
+    private static func buildSteps(
+        sessionState: AgUiSessionState,
+        cardState: WorkingCardState
+    ) -> [WorkingStep] {
+        var rows: [WorkingStep] = []
+
+        for (index, stepName) in sessionState.completedSteps.enumerated() {
+            rows.append(
+                WorkingStep(
+                    id: "completed-\(index)-\(stepName)",
+                    kind: stepKind(for: stepName),
+                    label: stepName,
+                    status: .done
+                )
+            )
+        }
+
+        for tool in sessionState.toolCalls {
+            let kind = stepKind(for: tool.name)
+            let status: WorkingStepStatus
+            if tool.isFinished {
+                status = .done
+            } else if cardState == .stopped {
+                status = .skipped
+            } else if cardState == .failed {
+                status = .failed
+            } else {
+                status = .running
+            }
+            let detail = tool.resultContent ?? (tool.argumentsBuffer.isEmpty ? nil : tool.argumentsBuffer)
+            rows.append(
+                WorkingStep(
+                    id: "tool-\(tool.id)",
+                    kind: kind,
+                    label: toolStepLabel(name: tool.name, kind: kind, status: status),
+                    detail: detail,
+                    status: status
+                )
+            )
+        }
+
+        for (index, stepName) in sessionState.activeSteps.enumerated() {
+            let status: WorkingStepStatus
+            if cardState == .stopped {
+                status = .skipped
+            } else if cardState == .failed {
+                status = .failed
+            } else if cardState == .done {
+                status = .done
+            } else {
+                status = .running
+            }
+            rows.append(
+                WorkingStep(
+                    id: "active-\(index)-\(stepName)",
+                    kind: stepKind(for: stepName),
+                    label: stepName,
+                    status: status
+                )
+            )
+        }
+
+        if rows.isEmpty && cardState != .done {
+            rows.append(
+                WorkingStep(
+                    id: "default-thinking",
+                    kind: .thinking,
+                    label: WorkingStage.thinking.defaultStepLabelKo,
+                    status: cardState == .stopped ? .skipped : .running
+                )
+            )
+        }
+
+        return rows
+    }
+
+    private static func resolveNote(
+        sessionState: AgUiSessionState,
+        cardState: WorkingCardState,
+        silenceSeconds: Double
+    ) -> WorkingNote? {
+        switch cardState {
+        case .late:
+            return .lateSilence(seconds: max(20, Int(silenceSeconds.rounded(.down))))
+        case .stopped:
+            return .stoppedRepositoryIntact
+        case .failed:
+            if let error = sessionState.lastRunError, !error.isEmpty {
+                return WorkingNote(
+                    kind: .bad,
+                    emphasis: "명령이 실패했습니다.",
+                    body: error
+                )
+            }
+            return .commandFailed
+        case .running, .waiting, .done:
+            return nil
+        }
+    }
+
+    private static func buildDetails(
+        sessionState: AgUiSessionState,
+        elapsedSeconds: Double
+    ) -> WorkingDetailPayload? {
+        let commands = sessionState.toolCalls.compactMap { tool -> String? in
+            let args = tool.argumentsBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !args.isEmpty { return "\(tool.name) \(args)" }
+            return tool.name
+        }
+        let fullCommand = commands.isEmpty ? nil : commands.joined(separator: "\n")
+        let files = sessionState.toolCalls.compactMap { tool -> WorkingReadFile? in
+            guard stepKind(for: tool.name) == .file else { return nil }
+            let path = tool.argumentsBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { return nil }
+            return WorkingReadFile(id: tool.id, path: path, lineCount: max(1, tool.resultContent?.split(separator: "\n").count ?? 1))
+        }
+        let payload = WorkingDetailPayload(
+            fullCommand: fullCommand,
+            readFiles: files,
+            timeBreakdown: elapsedSeconds > 0 && !sessionState.isRunning
+                ? WorkingTimeBreakdown(
+                    thinkingSeconds: elapsedSeconds * 0.25,
+                    commandSeconds: elapsedSeconds * 0.35,
+                    writingSeconds: elapsedSeconds * 0.40
+                )
+                : nil
+        )
+        return payload.isEmpty ? nil : payload
+    }
+
+    private static func stepKind(for rawName: String) -> WorkingStepKind {
+        let lower = rawName.lowercased()
+        if lower.contains("read") || lower.contains("file") || lower.contains("파일") || lower.contains("읽") {
+            return .file
+        }
+        if lower.contains("write") || lower.contains("draft") || lower.contains("초안") || lower.contains("쓰") {
+            return .writing
+        }
+        if lower.contains("think") || lower.contains("plan") || lower.contains("고르") || lower.contains("생각") {
+            return .thinking
+        }
+        return .command
+    }
+
+    private static func toolStepLabel(name: String, kind: WorkingStepKind, status: WorkingStepStatus) -> String {
+        switch (kind, status) {
+        case (.file, .done): return "파일 읽음"
+        case (.file, .running): return "파일 읽는 중"
+        case (.command, .done): return "\(name) 실행함"
+        case (.command, .failed): return "\(name) 실패"
+        case (.command, .running), (.command, .skipped): return "\(name) 실행 중"
+        default: return name
         }
     }
 }

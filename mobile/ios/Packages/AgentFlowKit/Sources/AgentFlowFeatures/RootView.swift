@@ -330,6 +330,7 @@ public struct RootView: View {
             switch reference {
             case .statusBadges: StatusBadgesReferenceView()
             case .botCharacters: BotCharactersReferenceView()
+            case .workingCard: WorkingCardReferenceView()
             case .tabNavigation: TabNavigationReferenceView()
             case .tokens: TokensReferenceView()
             }

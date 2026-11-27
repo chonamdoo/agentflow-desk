@@ -210,7 +210,7 @@ public struct SettingsView: View {
                             ])
                         }
                         navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내", action: onOpenResultCodes, palette: palette)
-                        ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
+                        ForEach([DesignReference.statusBadges, .botCharacters, .workingCard, .tabNavigation, .tokens], id: \.self) { reference in
                             navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
                         }
                     }
