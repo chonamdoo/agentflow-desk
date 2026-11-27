@@ -37,7 +37,7 @@ mod thread_pane;
 mod workflow_modal;
 mod working_card;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -175,6 +175,7 @@ struct ProjectOverview {
     merge_ready_count: usize,
     pending_confirm_count: usize,
     primary_session_id: Option<String>,
+    has_pm_session: bool,
     tasks: Vec<ProjectTaskItem>,
 }
 
@@ -259,6 +260,8 @@ struct DeskApp {
     project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
     active_project_id: Option<String>,
+    ensured_pm_projects: HashSet<String>,
+    auto_opening_pm_project_id: Option<String>,
     armed_project_header_delete: Option<String>,
     pending_removing_project_id: Option<String>,
     action_notice: Option<(String, bool)>,
@@ -1079,6 +1082,8 @@ impl DeskApp {
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
             active_project_id: None,
+            ensured_pm_projects: HashSet::new(),
+            auto_opening_pm_project_id: None,
             armed_project_header_delete: None,
             pending_removing_project_id: None,
             action_notice: None,
@@ -1513,6 +1518,7 @@ impl DeskApp {
 
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
+        self.auto_opening_pm_project_id = None;
         self.active_project_id = target_pid.clone();
         self.active_session_id = None;
         *self.session_slot.lock().expect("sid") = None;
@@ -1901,6 +1907,7 @@ impl DeskApp {
             }
             BackendMsg::SelectSession(sid) => {
                 self.new_task_draft_mode = false;
+                self.auto_opening_pm_project_id = None;
                 *self.draft_project_slot.lock().expect("draft_project") = None;
                 *self.draft_text_slot.lock().expect("draft_text") = None;
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
@@ -1958,9 +1965,23 @@ impl DeskApp {
                     self.show_diff_pane = false;
                 }
 
+                let (missing_primary, has_pm_session) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map_or((true, false), |p| {
+                        (p.primary_session_id.is_none(), p.has_pm_session)
+                    });
+                let triggered_pm_ensure = (missing_primary || !has_pm_session)
+                    && self.ensured_pm_projects.insert(project_id.clone());
+                if triggered_pm_ensure {
+                    self.backend.ensure_project_pm(project_id.clone());
+                }
+
                 match pending_task {
                     Some((pid, Some(sid))) if pid == project_id => {
                         self.new_task_draft_mode = false;
+                        self.auto_opening_pm_project_id = None;
                         *self.draft_project_slot.lock().expect("draft_project") = None;
                         *self.draft_text_slot.lock().expect("draft_text") = None;
                         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
@@ -1977,6 +1998,7 @@ impl DeskApp {
                         }
                     }
                     Some((pid, None)) if pid == project_id => {
+                        self.auto_opening_pm_project_id = None;
                         if self.active_draft_project_id().as_deref() == Some(project_id.as_str()) {
                             let project_name = self
                                 .projects
@@ -2005,6 +2027,7 @@ impl DeskApp {
                             .and_then(|p| p.primary_session_id.clone())
                         {
                             self.new_task_draft_mode = false;
+                            self.auto_opening_pm_project_id = None;
                             *self.draft_project_slot.lock().expect("draft_project") = None;
                             *self.draft_text_slot.lock().expect("draft_text") = None;
                             let changed = self.active_session_id.as_deref() != Some(sid.as_str());
@@ -2020,6 +2043,11 @@ impl DeskApp {
                                 .find(|p| p.id == project_id)
                                 .map(|p| p.name.clone());
                             self.new_task_draft_mode = true;
+                            self.auto_opening_pm_project_id = if triggered_pm_ensure {
+                                Some(project_id.clone())
+                            } else {
+                                None
+                            };
                             self.active_session_id = None;
                             *session_slot.lock().expect("sid") = None;
                             *self.draft_project_slot.lock().expect("draft_project") =
@@ -3379,6 +3407,11 @@ impl DeskApp {
                                 })
                             });
                         self.projects.retain(|p| p.id != project_id);
+                        self.ensured_pm_projects.remove(&project_id);
+                        if self.auto_opening_pm_project_id.as_deref() == Some(project_id.as_str())
+                        {
+                            self.auto_opening_pm_project_id = None;
+                        }
                         self.task_pane.update(cx, |pane, _| {
                             pane.collapsed_projects.remove(&project_id);
                             pane.expanded_overflow_projects.remove(&project_id);
@@ -3607,6 +3640,7 @@ impl DeskApp {
                 }
 
                 let mut primary_session_id: Option<String> = None;
+                let mut has_pm_session = false;
                 let mut proj_sessions: Vec<&desk_protocol::Session> = snap
                     .sessions
                     .iter()
@@ -3620,6 +3654,9 @@ impl DeskApp {
                         .then_with(|| b.created_at.cmp(&a.created_at))
                 });
                 for s in proj_sessions {
+                    if s.role == "pm" {
+                        has_pm_session = true;
+                    }
                     if primary_session_id.is_none() {
                         primary_session_id = Some(s.id.clone());
                     }
@@ -3678,6 +3715,7 @@ impl DeskApp {
                     merge_ready_count,
                     pending_confirm_count,
                     primary_session_id,
+                    has_pm_session,
                     tasks,
                 });
             }
@@ -3758,6 +3796,33 @@ impl DeskApp {
                 self.load_session_surfaces(&sid, cx);
             } else {
                 self.clear_active_session_surfaces(session_slot, cx);
+            }
+        }
+
+        if let Some(auto_pid) = self.auto_opening_pm_project_id.clone() {
+            let draft_empty = self
+                .draft_text_slot
+                .lock()
+                .expect("draft_text")
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty());
+            if self.center_mode == CenterMode::Project
+                && self.active_project_id.as_deref() == Some(auto_pid.as_str())
+                && self.active_session_id.is_none()
+                && draft_empty
+                && let Some(sid) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == auto_pid)
+                    .and_then(|p| p.primary_session_id.clone())
+            {
+                self.auto_opening_pm_project_id = None;
+                self.new_task_draft_mode = false;
+                *self.draft_project_slot.lock().expect("draft_project") = None;
+                *self.draft_text_slot.lock().expect("draft_text") = None;
+                self.active_session_id = Some(sid.clone());
+                *session_slot.lock().expect("sid") = Some(sid.clone());
+                self.load_session_surfaces(&sid, cx);
             }
         }
 
@@ -7964,6 +8029,7 @@ mod tests {
                 merge_ready_count: 0,
                 pending_confirm_count: 0,
                 primary_session_id: None,
+                has_pm_session: false,
                 tasks: Vec::new(),
             },
             ProjectOverview {
@@ -7976,6 +8042,7 @@ mod tests {
                 merge_ready_count: 0,
                 pending_confirm_count: 0,
                 primary_session_id: None,
+                has_pm_session: false,
                 tasks: Vec::new(),
             },
         ];
@@ -8021,6 +8088,7 @@ mod tests {
             merge_ready_count: 0,
             pending_confirm_count: 1,
             primary_session_id: Some("s-running".to_string()),
+            has_pm_session: false,
             tasks: vec![
                 ProjectTaskItem {
                     id: "card-merged".to_string(),
@@ -8128,6 +8196,7 @@ mod tests {
                 merge_ready_count: 0,
                 pending_confirm_count: 0,
                 primary_session_id: Some("s-1".to_string()),
+                has_pm_session: false,
                 tasks: vec![
                     make_task("s-1", Some("s-1")),
                     make_task("card-no-sess", None),
@@ -8144,6 +8213,7 @@ mod tests {
                 merge_ready_count: 0,
                 pending_confirm_count: 0,
                 primary_session_id: None,
+                has_pm_session: false,
                 tasks: vec![make_task("s-only", Some("s-only"))],
             },
         ];

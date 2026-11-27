@@ -494,6 +494,33 @@ impl DeskClient {
         Ok(())
     }
 
+    /// Calls `POST /api/orchestration/projects/:projectId/pm` to ensure the project's PM session.
+    pub async fn ensure_project_pm(&self, project_id: &str) -> Result<(), DeskError> {
+        let clean_id = project_id.trim();
+        if clean_id.is_empty()
+            || clean_id.contains('\0')
+            || clean_id.contains('/')
+            || clean_id.contains('\\')
+            || matches!(clean_id, "." | "..")
+        {
+            return Err(DeskError::InvalidConfig(
+                "project_id must be a valid non-empty identifier".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/orchestration/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id)
+            .push("pm");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
     /// Calls `GET /api/search/transcripts` with validated search filters.
     pub async fn search_transcripts(
         &self,
@@ -913,6 +940,52 @@ mod tests {
         assert!(archived.session.archived_at.is_some());
 
         client.delete_project("proj-legacy").await.unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_project_pm_posts_expected_path_and_validates_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for expected_path in [
+                "/api/orchestration/projects/ai_bot_trading/pm",
+                "/api/orchestration/projects/proj%20with%20space/pm",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let expected_line = format!("POST {expected_path} HTTP/1.1");
+                assert!(
+                    req_text.starts_with(&expected_line),
+                    "unexpected ensure_project_pm request: {req_text}"
+                );
+                let body = json!({ "session": null }).to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(client.ensure_project_pm("").await.is_err());
+        assert!(client.ensure_project_pm("   ").await.is_err());
+        assert!(client.ensure_project_pm("proj/bad").await.is_err());
+        assert!(client.ensure_project_pm("..").await.is_err());
+
+        client.ensure_project_pm("ai_bot_trading").await.unwrap();
+        client.ensure_project_pm("proj with space").await.unwrap();
 
         server.await.unwrap();
     }

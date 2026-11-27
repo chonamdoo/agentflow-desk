@@ -991,12 +991,28 @@ impl BackendController {
             };
             let result = match client.add_project_by_path_detailed(&path).await {
                 Ok(project_id) => {
+                    if let Some(ref pid) = project_id {
+                        let _ = client.ensure_project_pm(pid).await;
+                    }
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     Ok(project_id)
                 }
                 Err(failure) => Err(failure),
             };
             let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+        });
+    }
+
+    pub fn ensure_project_pm(&self, project_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            if client.ensure_project_pm(&project_id).await.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
         });
     }
 
