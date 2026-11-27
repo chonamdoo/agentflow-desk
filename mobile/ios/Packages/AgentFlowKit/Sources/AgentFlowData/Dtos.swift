@@ -86,8 +86,44 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let unverifiedScope: [UnverifiedScopeEntryDTO]?
     }
 
+    public struct CapabilityDTO: Decodable, Sendable {
+        public let botId: String?
+        public let capability: String
+        public let scopeJson: String?
+    }
+
+    public struct RoutineDTO: Decodable, Sendable {
+        public let routineId: String
+        public let title: String?
+        public let triggerKind: String?
+        public let state: String?
+        public let watchDisabled: Bool?
+        public let cron: String?
+        public let timezone: String?
+        public let scheduleMode: String?
+        public let nextRunAtMs: Int64?
+        public let consecutiveErrors: Int?
+        public let needsYouCardId: String?
+    }
+
+    public let bot: BotsListResponseDTO.BotItemDTO?
+    public let capabilities: [CapabilityDTO]?
+    public let routines: [RoutineDTO]?
     public let deliverables: [DeliverableDTO]?
     public let reviewReceipt: ReviewReceiptDTO?
+}
+
+public struct OutboundSendPreviewDTO: Decodable, Sendable {
+    public let connectorId: String
+    public let kind: String
+    public let accountLabel: String
+    public let recipientsOrTarget: [String]
+    public let subject: String?
+    public let bodyPreview: String
+    public let attachmentCount: Int?
+    public let attachmentSha256s: [String]?
+    public let threadId: String?
+    public let payloadSha256: String
 }
 
 public struct ApprovalSummaryDTO: Decodable, Sendable {
@@ -127,6 +163,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let expiresAt: FlexibleTimestamp?
         public let summary: ApprovalSummaryDTO?
+        public let sendPreview: OutboundSendPreviewDTO?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -139,6 +176,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let approvalId: String
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
+        public let sendPreview: OutboundSendPreviewDTO?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -417,7 +455,23 @@ enum DtoMapper {
             policyEpoch: dto.policyEpoch ?? 1,
             createdAt: createdAt,
             expiresAt: expiresAt,
-            summary: mapSummary(dto.summary ?? card?.summary)
+            summary: mapSummary(dto.summary ?? card?.summary),
+            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview)
+        )
+    }
+
+    static func mapSendPreview(_ dto: OutboundSendPreviewDTO) -> OutboundSendPreview {
+        OutboundSendPreview(
+            connectorId: dto.connectorId,
+            kind: dto.kind,
+            accountLabel: dto.accountLabel,
+            recipientsOrTarget: dto.recipientsOrTarget,
+            subject: dto.subject,
+            bodyPreview: dto.bodyPreview,
+            attachmentCount: dto.attachmentCount ?? (dto.attachmentSha256s?.count ?? 0),
+            attachmentSha256s: dto.attachmentSha256s ?? [],
+            threadId: dto.threadId,
+            payloadSha256: dto.payloadSha256
         )
     }
 
@@ -652,4 +706,258 @@ extension DtoMapper {
             lastToolCount: dto.lastToolCount
         )
     }
+
+    static func mapBotDetail(_ dto: BotDetailResponseDTO) -> BotDetailSnapshot {
+        let caps = dto.capabilities ?? []
+        let browserCaps = BotBrowserCapabilities(
+            readEnabled: caps.contains { $0.capability == "browser.read" },
+            interactEnabled: caps.contains { $0.capability == "browser.interact" }
+        )
+        let routines = (dto.routines ?? []).map(mapRoutine)
+        return BotDetailSnapshot(
+            bot: dto.bot.map(mapBot),
+            deliverables: mapDeliverables(dto),
+            routines: routines,
+            browserCapabilities: browserCaps
+        )
+    }
+
+    static func mapRoutine(_ dto: BotDetailResponseDTO.RoutineDTO) -> BotRoutineSummary {
+        let disabled = dto.watchDisabled ?? (dto.state?.lowercased() == "paused")
+        return BotRoutineSummary(
+            routineId: dto.routineId,
+            title: dto.title,
+            triggerKind: dto.triggerKind ?? "schedule",
+            state: dto.state ?? (disabled ? "paused" : "enabled"),
+            watchDisabled: disabled,
+            cron: dto.cron,
+            timezone: dto.timezone,
+            scheduleMode: dto.scheduleMode,
+            nextRunAtMs: dto.nextRunAtMs,
+            consecutiveErrors: dto.consecutiveErrors ?? 0,
+            needsYouCardId: dto.needsYouCardId
+        )
+    }
+
+    static func mapWorkflowRun(_ dto: WorkflowRunDTO) -> WorkflowRunSummary {
+        WorkflowRunSummary(
+            workflowRunId: dto.workflowRunId,
+            workflowId: dto.workflowId,
+            botId: dto.botId,
+            status: WorkflowRunStatus(rawValue: dto.status.uppercased()) ?? .pending,
+            stepCount: dto.stepCount,
+            completedSteps: dto.completedSteps,
+            currentStepIndex: dto.currentStepIndex,
+            taint: dto.taint ?? 0,
+            authorityCeiling: dto.authorityCeiling ?? 3,
+            policyEpoch: dto.policyEpoch ?? 1,
+            createdAt: dto.createdAt ?? 0,
+            updatedAt: dto.updatedAt ?? 0
+        )
+    }
+
+    static func mapWorkflowHandoff(_ dto: WorkflowHandoffDTO) -> WorkflowHandoffSummary {
+        var goalText: String?
+        if let raw = dto.goalJson, let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["question", "goalPrompt", "taskSummary", "approvalLabel", "prompt"] {
+                if let val = obj[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    goalText = val
+                    break
+                }
+            }
+        }
+        return WorkflowHandoffSummary(
+            handoffId: dto.handoffId,
+            workflowRunId: dto.workflowRunId,
+            stepIndex: dto.stepIndex,
+            generation: dto.generation ?? 1,
+            kind: dto.kind,
+            goalText: goalText,
+            state: dto.state,
+            escalationCardId: dto.escalationCardId
+        )
+    }
+
+    static func mapTemplatesCatalog(_ dto: BotTemplatesResponseDTO) -> BotTemplatesCatalog {
+        let categories = (dto.categories ?? []).map {
+            BotTemplateCategoryInfo(id: $0.id, labelKo: $0.labelKo)
+        }
+        let templates = dto.templates.map { item in
+            BotTemplateSummary(
+                templateId: item.templateId,
+                packId: item.packId,
+                packVersion: item.packVersion ?? 1,
+                galleryCategory: item.galleryCategory,
+                titleKo: item.titleKo,
+                summaryKo: item.summaryKo,
+                source: item.source ?? "builtin",
+                firstStepsKo: item.firstStepsKo ?? [],
+                bundledSkillNamesKo: (item.bundledSkills ?? []).map(\.nameKo),
+                defaultTriggerWhenKo: item.defaultTriggers?.first?.whenKo,
+                integrations: (item.integrations ?? []).map {
+                    BotTemplateIntegrationSummary(
+                        slot: $0.slot,
+                        displayName: $0.displayName,
+                        requirement: $0.requirement,
+                        state: $0.state
+                    )
+                },
+                needsSetup: item.needsSetup ?? false
+            )
+        }
+        return BotTemplatesCatalog(categories: categories, templates: templates)
+    }
+
+    static func mapConnector(_ dto: ExternalConnectorStatusDTO) -> ConnectorHealthSummary {
+        ConnectorHealthSummary(
+            id: dto.id,
+            kind: dto.kind,
+            label: dto.label,
+            transportMode: dto.transportMode,
+            state: dto.state,
+            hasCredentials: dto.hasCredentials ?? false,
+            accountLabel: dto.accountLabel,
+            boundBotCount: dto.boundBotCount ?? 0,
+            lastInboundAt: dto.lastInboundAt,
+            lastOutboundAt: dto.lastOutboundAt,
+            lastError: dto.lastError
+        )
+    }
+}
+
+public struct PatchBotRequestDTO: Encodable, Sendable {
+    public let state: String
+}
+
+public struct PatchBotResponseDTO: Decodable, Sendable {
+    public let bot: BotsListResponseDTO.BotItemDTO
+}
+
+public struct PatchRoutineRequestDTO: Encodable, Sendable {
+    public let paused: Bool
+}
+
+public struct PatchRoutineResponseDTO: Decodable, Sendable {
+    public let routineId: String
+    public let state: String
+    public let paused: Bool
+}
+
+public struct BrowserWallResolveRequestDTO: Encodable, Sendable {
+    public let action: String
+    public let runId: String?
+}
+
+public struct BrowserWallResolveResponseDTO: Decodable, Sendable {
+    public let ok: Bool
+    public let botId: String
+    public let action: String
+    public let runId: String?
+    public let runState: String?
+}
+
+public struct WorkflowRunDTO: Decodable, Sendable {
+    public let workflowRunId: String
+    public let workflowId: String
+    public let botId: String
+    public let status: String
+    public let stepCount: Int
+    public let completedSteps: Int
+    public let currentStepIndex: Int
+    public let taint: Int?
+    public let authorityCeiling: Int?
+    public let policyEpoch: Int?
+    public let createdAt: Int64?
+    public let updatedAt: Int64?
+}
+
+public struct WorkflowRunsResponseDTO: Decodable, Sendable {
+    public let workflows: [WorkflowRunDTO]
+}
+
+public struct WorkflowHandoffDTO: Decodable, Sendable {
+    public let handoffId: String
+    public let workflowRunId: String
+    public let stepIndex: Int
+    public let generation: Int?
+    public let kind: String
+    public let goalJson: String?
+    public let state: String
+    public let escalationCardId: String?
+}
+
+public struct WorkflowRunStepsResponseDTO: Decodable, Sendable {
+    public let workflowRun: WorkflowRunDTO?
+    public let handoffs: [WorkflowHandoffDTO]?
+}
+
+public struct CompleteHandoffRequestDTO: Encodable, Sendable {
+    public let output: [String: JsonValue]
+}
+
+public struct CompleteHandoffResponseDTO: Decodable, Sendable {
+    public let workflowRun: WorkflowRunDTO
+}
+
+public struct BotTemplatesResponseDTO: Decodable, Sendable {
+    public struct CategoryDTO: Decodable, Sendable {
+        public let id: String
+        public let labelKo: String
+    }
+
+    public struct BundledSkillDTO: Decodable, Sendable {
+        public let skillId: String
+        public let nameKo: String
+    }
+
+    public struct DefaultTriggerDTO: Decodable, Sendable {
+        public let label: String
+        public let whenKo: String
+        public let routineId: String?
+    }
+
+    public struct IntegrationDTO: Decodable, Sendable {
+        public let slot: String
+        public let displayName: String
+        public let requirement: String
+        public let state: String?
+    }
+
+    public struct TemplateDTO: Decodable, Sendable {
+        public let templateId: String
+        public let packId: String
+        public let packVersion: Int?
+        public let galleryCategory: String
+        public let titleKo: String
+        public let summaryKo: String
+        public let source: String?
+        public let firstStepsKo: [String]?
+        public let bundledSkills: [BundledSkillDTO]?
+        public let defaultTriggers: [DefaultTriggerDTO]?
+        public let integrations: [IntegrationDTO]?
+        public let needsSetup: Bool?
+    }
+
+    public let asOf: Int64?
+    public let categories: [CategoryDTO]?
+    public let templates: [TemplateDTO]
+}
+
+public struct ExternalConnectorStatusDTO: Decodable, Sendable {
+    public let id: String
+    public let kind: String
+    public let label: String
+    public let transportMode: String
+    public let state: String
+    public let hasCredentials: Bool?
+    public let accountLabel: String?
+    public let boundBotCount: Int?
+    public let lastInboundAt: String?
+    public let lastOutboundAt: String?
+    public let lastError: String?
+}
+
+public struct ConnectorsListResponseDTO: Decodable, Sendable {
+    public let connectors: [ExternalConnectorStatusDTO]
 }

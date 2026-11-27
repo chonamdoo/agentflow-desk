@@ -11,6 +11,8 @@ public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let connection: ConnectionStore
     private let mcpInstalls: [McpInstallSummary]
+    private let connectors: [ConnectorHealthSummary]
+    private let connectorsError: String?
     private let onOpenQa: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
@@ -31,6 +33,8 @@ public struct SettingsView: View {
     public init(
         connection: ConnectionStore,
         mcpInstalls: [McpInstallSummary] = [],
+        connectors: [ConnectorHealthSummary] = [],
+        connectorsError: String? = nil,
         onOpenQa: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
@@ -41,6 +45,8 @@ public struct SettingsView: View {
     ) {
         self.connection = connection
         self.mcpInstalls = mcpInstalls
+        self.connectors = connectors
+        self.connectorsError = connectorsError
         self.onOpenQa = onOpenQa
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
@@ -151,6 +157,30 @@ public struct SettingsView: View {
                     Text("새 MCP 설치와 자격 증명 관리는 데스크톱에서만 가능합니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
+
+                // CH-6: Read-only Connector Health list (Slack/Telegram/Discord/Gmail/Social)
+                SectionHeading(text: UserFacingCopy.connectorHealthTitle)
+                if !connectors.isEmpty {
+                    group(connectors.map { connector in
+                        AnyView(connectorHealthRow(connector, palette: palette))
+                    }, palette: palette)
+                } else if let connectorsError, !connectorsError.isEmpty {
+                    InlineNotice(
+                        tone: .idle,
+                        icon: "desktopcomputer",
+                        title: UserFacingCopy.connectorDesktopOnlyNotice,
+                        detail: connectorsError
+                    )
+                } else {
+                    EmptyStateCard(
+                        title: "연결된 외부 채널이 없습니다",
+                        detail: "Slack·Telegram·Discord·Gmail·소셜 계정을 데스크톱에서 연결하면 상태가 여기에 표시됩니다."
+                    )
+                }
+                Text(UserFacingCopy.connectorDesktopOnlyNotice)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("settings-connectors-desktop-only-notice")
 
                 SectionHeading(text: "데스크톱에서만")
                 group(Self.desktopOnly.map { item in
@@ -288,6 +318,42 @@ public struct SettingsView: View {
             }
             Spacer(minLength: 0)
             Text(value).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+        }
+        .frame(minHeight: 52)
+    }
+
+    private func connectorHealthRow(_ connector: ConnectorHealthSummary, palette: AgentFlowPalette) -> some View {
+        let tint = palette.color(for: connector.stateTone)
+        let textColor = palette.badgeTextColor(for: connector.stateTone, isDark: colorScheme == .dark)
+        let subtitleParts = [
+            connector.kindDisplayKo,
+            connector.transportLabelKo,
+            connector.accountLabel,
+            connector.boundBotCount > 0 ? "봇 \(connector.boundBotCount)" : nil
+        ].compactMap { $0 }
+        return HStack(spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(connector.label)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                Text(subtitleParts.joined(separator: " · "))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                if let error = connector.lastError, !error.isEmpty {
+                    Text(error)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.failed)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(connector.stateLabelKo)
+                .font(AgentFlowFont.xxxs.weight(.semibold))
+                .foregroundStyle(textColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
         }
         .frame(minHeight: 52)
     }

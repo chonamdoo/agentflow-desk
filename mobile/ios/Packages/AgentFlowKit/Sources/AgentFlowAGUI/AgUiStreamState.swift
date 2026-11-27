@@ -1,3 +1,4 @@
+import AgentFlowDomain
 import Foundation
 
 public struct AgUiTranscriptMessage: Identifiable, Sendable, Equatable {
@@ -75,6 +76,7 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var lastCustomEventName: String?
     public var reviewAlphaReceipt: [String: JsonValue]?
     public var patchFailureCount: Int
+    public var browserActivity: BotBrowserActivityState
 
     public init(
         connectionStatus: AgUiStreamConnectionStatus = .disconnected,
@@ -90,7 +92,8 @@ public struct AgUiSessionState: Sendable, Equatable {
         lastRunError: String? = nil,
         lastCustomEventName: String? = nil,
         reviewAlphaReceipt: [String: JsonValue]? = nil,
-        patchFailureCount: Int = 0
+        patchFailureCount: Int = 0,
+        browserActivity: BotBrowserActivityState = BotBrowserActivityState()
     ) {
         self.connectionStatus = connectionStatus
         self.activeRunId = activeRunId
@@ -106,6 +109,7 @@ public struct AgUiSessionState: Sendable, Equatable {
         self.lastCustomEventName = lastCustomEventName
         self.reviewAlphaReceipt = reviewAlphaReceipt
         self.patchFailureCount = patchFailureCount
+        self.browserActivity = browserActivity
     }
 
     public var estopActive: Bool {
@@ -218,6 +222,9 @@ public enum AgUiStateReducer {
             next.activeInterrupt = nil
             next.activeSteps = []
             next.lastRunError = nil
+            next.browserActivity = BotBrowserActivityState(
+                capabilities: state.browserActivity.capabilities
+            )
 
         case .stateDelta(let delta, _):
             do {
@@ -227,6 +234,25 @@ public enum AgUiStateReducer {
             }
 
         case .activitySnapshot(let messageId, let activityType, let content, let replace, let timestamp):
+            switch activityType {
+            case "BOT_BROWSER_STEP":
+                if let step = decodeFromContent(BotBrowserStep.self, content: content) {
+                    applyBrowserStep(step, to: &next.browserActivity)
+                    return next
+                }
+            case "BOT_BROWSER_SCREENSHOT":
+                if let shot = decodeFromContent(BotBrowserScreenshot.self, content: content) {
+                    applyBrowserScreenshot(shot, to: &next.browserActivity)
+                    return next
+                }
+            case "BOT_BROWSER_WALL":
+                if let wall = decodeFromContent(BotBrowserWallAlert.self, content: content) {
+                    applyBrowserWall(wall, to: &next.browserActivity)
+                    return next
+                }
+            default:
+                break
+            }
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
                 if replace {
                     next.activities[index].content = content
@@ -278,8 +304,66 @@ public enum AgUiStateReducer {
             next.lastCustomEventName = name
             if name == "agentflow.review_alpha", let obj = value.objectValue {
                 next.reviewAlphaReceipt = obj
+            } else if name == "bot.browser.step", let obj = value.objectValue,
+                      let step = decodeFromContent(BotBrowserStep.self, content: obj) {
+                applyBrowserStep(step, to: &next.browserActivity)
+            } else if name == "bot.browser.screenshot", let obj = value.objectValue,
+                      let shot = decodeFromContent(BotBrowserScreenshot.self, content: obj) {
+                applyBrowserScreenshot(shot, to: &next.browserActivity)
+            } else if name == "bot.browser.wall", let obj = value.objectValue,
+                      let wall = decodeFromContent(BotBrowserWallAlert.self, content: obj) {
+                applyBrowserWall(wall, to: &next.browserActivity)
             }
+
+        case .botBrowserStep(let step, _):
+            applyBrowserStep(step, to: &next.browserActivity)
+
+        case .botBrowserScreenshot(let shot, _):
+            applyBrowserScreenshot(shot, to: &next.browserActivity)
+
+        case .botBrowserWall(let wall, _):
+            applyBrowserWall(wall, to: &next.browserActivity)
         }
         return next
+    }
+
+    private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {
+        guard let data = try? JSONEncoder().encode(content) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func applyBrowserStep(_ step: BotBrowserStep, to activity: inout BotBrowserActivityState) {
+        if let idx = activity.steps.firstIndex(where: { $0.stepId == step.stepId }) {
+            activity.steps[idx] = step
+        } else {
+            activity.steps.append(step)
+            if activity.steps.count > 40 {
+                activity.steps.removeFirst(activity.steps.count - 40)
+            }
+        }
+        if step.kind == .extract, step.status == .succeeded, let summary = step.summary, !summary.isEmpty {
+            if !activity.webExtracts.contains(where: { $0.id == step.stepId }) {
+                activity.webExtracts.append(
+                    BotBrowserWebExtract(
+                        id: step.stepId,
+                        origin: step.origin,
+                        url: step.url,
+                        text: summary,
+                        at: step.at
+                    )
+                )
+            }
+        }
+        if step.kind == .close, step.status == .succeeded {
+            activity.wallAlert = nil
+        }
+    }
+
+    private static func applyBrowserScreenshot(_ shot: BotBrowserScreenshot, to activity: inout BotBrowserActivityState) {
+        activity.latestScreenshot = shot
+    }
+
+    private static func applyBrowserWall(_ wall: BotBrowserWallAlert, to activity: inout BotBrowserActivityState) {
+        activity.wallAlert = wall
     }
 }

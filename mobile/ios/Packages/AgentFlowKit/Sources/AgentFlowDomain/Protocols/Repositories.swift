@@ -45,6 +45,21 @@ public protocol BotRepository: Sendable {
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
     func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary
+    func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot
+    func fetchBrowserScreenshot(botId: String, artifactId: String) async throws -> Data
+    func resolveBrowserWall(botId: String, action: String, runId: String?) async throws
+    func toggleBotState(botId: String, active: Bool) async throws -> BotSummary
+    func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary
+    func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary]
+    func fetchWorkflowHandoffs(runId: String) async throws -> [WorkflowHandoffSummary]
+    func completeWorkflowHandoff(
+        runId: String,
+        handoffId: String,
+        decision: ApprovalResolution,
+        reason: String?
+    ) async throws -> WorkflowRunSummary
+    func fetchBotTemplates(botId: String?) async throws -> BotTemplatesCatalog
+    func fetchConnectors() async throws -> [ConnectorHealthSummary]
 }
 
 public extension BotRepository {
@@ -54,6 +69,49 @@ public extension BotRepository {
 
     func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary {
         throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 세션에서는 MCP 연결을 바꿀 수 없습니다.")
+    }
+
+    func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot {
+        BotDetailSnapshot(deliverables: try await fetchDeliverables(botId: botId))
+    }
+
+    func fetchBrowserScreenshot(botId: String, artifactId: String) async throws -> Data {
+        throw DomainError.networkFailure("브라우저 화면을 불러올 수 없습니다.")
+    }
+
+    func resolveBrowserWall(botId: String, action: String, runId: String?) async throws {}
+
+    func toggleBotState(botId: String, active: Bool) async throws -> BotSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 봇 상태를 바꿀 수 없습니다.")
+    }
+
+    func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 바꿀 수 없습니다.")
+    }
+
+    func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] {
+        []
+    }
+
+    func fetchWorkflowHandoffs(runId: String) async throws -> [WorkflowHandoffSummary] {
+        []
+    }
+
+    func completeWorkflowHandoff(
+        runId: String,
+        handoffId: String,
+        decision: ApprovalResolution,
+        reason: String?
+    ) async throws -> WorkflowRunSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 승인하거나 거절할 수 없습니다.")
+    }
+
+    func fetchBotTemplates(botId: String?) async throws -> BotTemplatesCatalog {
+        BotTemplatesCatalog()
+    }
+
+    func fetchConnectors() async throws -> [ConnectorHealthSummary] {
+        []
     }
 }
 

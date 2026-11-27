@@ -1,3 +1,4 @@
+import AgentFlowDomain
 import Foundation
 
 public enum JsonValue: Codable, Sendable, Equatable, Hashable {
@@ -194,6 +195,9 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         timestamp: Int64
     )
     case custom(name: String, value: JsonValue, timestamp: Int64)
+    case botBrowserStep(BotBrowserStep, timestamp: Int64)
+    case botBrowserScreenshot(BotBrowserScreenshot, timestamp: Int64)
+    case botBrowserWall(BotBrowserWallAlert, timestamp: Int64)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -219,12 +223,13 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         case patch
         case name
         case value
+        case payload
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(String.self, forKey: .type)
-        let timestamp = try container.decode(Int64.self, forKey: .timestamp)
+        let timestamp = try container.decodeIfPresent(Int64.self, forKey: .timestamp) ?? 0
 
         switch type {
         case "RUN_STARTED":
@@ -338,6 +343,24 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
                 value: try container.decodeIfPresent(JsonValue.self, forKey: .value) ?? .null,
                 timestamp: timestamp
             )
+        case "bot.browser.step":
+            if let wrapped = try container.decodeIfPresent(BotBrowserStep.self, forKey: .payload) {
+                self = .botBrowserStep(wrapped, timestamp: timestamp)
+            } else {
+                self = .botBrowserStep(try BotBrowserStep(from: decoder), timestamp: timestamp)
+            }
+        case "bot.browser.screenshot":
+            if let wrapped = try container.decodeIfPresent(BotBrowserScreenshot.self, forKey: .payload) {
+                self = .botBrowserScreenshot(wrapped, timestamp: timestamp)
+            } else {
+                self = .botBrowserScreenshot(try BotBrowserScreenshot(from: decoder), timestamp: timestamp)
+            }
+        case "bot.browser.wall":
+            if let wrapped = try container.decodeIfPresent(BotBrowserWallAlert.self, forKey: .payload) {
+                self = .botBrowserWall(wrapped, timestamp: timestamp)
+            } else {
+                self = .botBrowserWall(try BotBrowserWallAlert(from: decoder), timestamp: timestamp)
+            }
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -443,6 +466,18 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             try container.encode("CUSTOM", forKey: .type)
             try container.encode(name, forKey: .name)
             try container.encode(value, forKey: .value)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .botBrowserStep(let step, let timestamp):
+            try container.encode("bot.browser.step", forKey: .type)
+            try container.encode(step, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .botBrowserScreenshot(let shot, let timestamp):
+            try container.encode("bot.browser.screenshot", forKey: .type)
+            try container.encode(shot, forKey: .payload)
+            try container.encode(timestamp, forKey: .timestamp)
+        case .botBrowserWall(let wall, let timestamp):
+            try container.encode("bot.browser.wall", forKey: .type)
+            try container.encode(wall, forKey: .payload)
             try container.encode(timestamp, forKey: .timestamp)
         }
     }

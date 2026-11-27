@@ -73,6 +73,9 @@ public struct RootView: View {
                             stores.bots.send(.selectBot(bot.id))
                             router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                         },
+                        onOpenCatalog: {
+                            router.botsPath.append(.botCatalog)
+                        },
                         onPair: { router.isPairingPresented = true }
                     )
                     .navigationDestination(for: AppRoute.self, destination: destination)
@@ -178,7 +181,13 @@ public struct RootView: View {
     private func destination(_ route: AppRoute) -> some View {
         switch route {
         case .approval(let id):
-            ApprovalDetailView(approvalId: id, inbox: stores.inbox)
+            ApprovalDetailView(
+                approvalId: id,
+                inbox: stores.inbox,
+                sessionScope: stores.connection.state.activeProfile?.scope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode
+            )
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {
                 EvidenceDetailView(
@@ -191,7 +200,8 @@ public struct RootView: View {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
         case .botThread(let botId, let botName, let runId):
-            let canToggleMcp = stores.connection.state.activeProfile?.scope == .standard
+            let sessionScope = stores.connection.state.activeProfile?.scope
+            let canToggleMcp = sessionScope == .standard
             BotLiveRunView(
                 botId: botId,
                 botName: botName,
@@ -207,8 +217,36 @@ public struct RootView: View {
                 canToggleMcp: canToggleMcp,
                 mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,
                 mcpError: stores.bots.state.mcpError,
+                sessionScope: sessionScope,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
+                routines: stores.bots.state.routinesByBotId[botId] ?? [],
+                routineBusyIds: stores.bots.state.routineBusyIds,
+                routineError: stores.bots.state.routineError,
+                botToggleBusy: stores.bots.state.botToggleBusyIds.contains(botId),
+                botToggleError: stores.bots.state.botToggleError,
+                workflowRuns: stores.bots.state.workflowRuns,
+                handoffsByRunId: stores.bots.state.handoffsByRunId,
+                workflowBusyRunIds: stores.bots.state.workflowBusyRunIds,
+                workflowError: stores.bots.state.workflowError,
                 onToggleMcp: { installId, enabled in
                     stores.bots.send(.toggleMcpForBot(installId: installId, botId: botId, enabled: enabled))
+                },
+                onToggleBotState: { nextActive in
+                    stores.bots.send(.toggleBotState(botId: botId, active: nextActive))
+                },
+                onToggleRoutine: { routineId, paused in
+                    stores.bots.send(.toggleRoutine(botId: botId, routineId: routineId, paused: paused))
+                },
+                onCompleteHandoff: { wfRunId, handoffId, decision, reason in
+                    stores.bots.send(.completeWorkflowHandoff(runId: wfRunId, handoffId: handoffId, decision: decision, reason: reason))
+                },
+                onLoadScreenshot: { artifactId in
+                    try await stores.loadBrowserScreenshot(botId: botId, artifactId: artifactId)
+                },
+                onResolveBrowserWall: { action, wallRunId in
+                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
                 },
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
@@ -217,6 +255,8 @@ public struct RootView: View {
                     router.selectedTab = .confirmations
                 }
             )
+        case .botCatalog:
+            BotCatalogView(bots: stores.bots)
         case .qaList:
             QaRequestListView(
                 qa: stores.qa,
@@ -268,6 +308,8 @@ public struct RootView: View {
             SettingsView(
                 connection: stores.connection,
                 mcpInstalls: stores.bots.state.mcpInstalls,
+                connectors: stores.bots.state.connectors,
+                connectorsError: stores.bots.state.connectorsError,
                 onOpenQa: { router.push(.qaList) },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
@@ -276,6 +318,7 @@ public struct RootView: View {
                 onOpenDesignReference: { router.push(.designReference($0)) },
                 onPair: { router.isPairingPresented = true }
             )
+            .onAppear { stores.bots.send(.loadConnectors) }
         case .designReference(let reference):
             switch reference {
             case .statusBadges: StatusBadgesReferenceView()
