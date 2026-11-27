@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{
     ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
-    SET_COOKIE,
+    REFERER, SET_COOKIE,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -34,7 +34,7 @@ use af_desk_server::routes_wave0::{
     HostResumeResponse, ResumeHandler, command_resume_handler_with_budgets,
 };
 use af_desk_server::server::{ServerState, handle_connection, spawn_server};
-use af_desk_server::shadow_log::redact_uri_path;
+use af_desk_server::shadow_log::{redact_headers, redact_uri_path};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -228,10 +228,78 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         .parse()
         .expect("parse comma keep");
     assert_eq!(redact_uri_path(&comma_keep), "/api/bots/status?a=1,token=[REDACTED]");
+    let comma_pct_keep: http::Uri = "/api/bots/status?a=1,token=part,100%25"
+        .parse()
+        .expect("parse comma pct keep");
+    assert_eq!(
+        redact_uri_path(&comma_pct_keep),
+        "/api/bots/status?a=1,token=[REDACTED]"
+    );
+    let semi_pct_keep: http::Uri = "/api/bots/status?a=1;token=part;100%25"
+        .parse()
+        .expect("parse semi pct keep");
+    assert_eq!(
+        redact_uri_path(&semi_pct_keep),
+        "/api/bots/status?a=1;token=[REDACTED]"
+    );
+    let key_with_eq_redirect: http::Uri =
+        "/api/bots/status?redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET=ignored"
+            .parse()
+            .expect("parse key with encoded eq redirect");
+    let redacted_key_redirect = redact_uri_path(&key_with_eq_redirect);
+    assert!(!redacted_key_redirect.contains("SECRET"));
+    assert_eq!(redacted_key_redirect, "/api/bots/status?[REDACTED]=[REDACTED]");
+    let key_with_eq_token: http::Uri = "/api/bots/status?token%3DSEC1=SEC2"
+        .parse()
+        .expect("parse key with encoded eq token");
+    let redacted_key_token = redact_uri_path(&key_with_eq_token);
+    assert!(!redacted_key_token.contains("SEC1"));
+    assert!(!redacted_key_token.contains("SEC2"));
+    assert_eq!(redacted_key_token, "/api/bots/status?[REDACTED]=[REDACTED]");
     let safe_pct: http::Uri = "/api/bots/status?msg=100%25ok"
         .parse()
         .expect("parse safe pct");
     assert_eq!(redact_uri_path(&safe_pct), "/api/bots/status?msg=100%25ok");
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        REFERER,
+        HeaderValue::from_static(
+            "http://127.0.0.1:4100/dashboard?token=REF_SEC&redirect=https://x/cb?token=NEST_REF",
+        ),
+    );
+    hdrs.insert(
+        LOCATION,
+        HeaderValue::from_static("http://127.0.0.1:4100/cb#access_token=FRAG_SEC&ok=1"),
+    );
+    let redacted_hdrs = redact_headers(&hdrs);
+    let ref_val = redacted_hdrs.get("referer").expect("referer");
+    assert!(!ref_val.contains("REF_SEC"));
+    assert!(!ref_val.contains("NEST_REF"));
+    assert!(ref_val.contains("[REDACTED]"));
+    let loc_val = redacted_hdrs.get("location").expect("location");
+    assert!(!loc_val.contains("FRAG_SEC"));
+    assert!(loc_val.contains("access_token=[REDACTED]"));
+
+    let mut bearer_hdr = HeaderMap::new();
+    bearer_hdr.insert(
+        REFERER,
+        HeaderValue::from_static("http://127.0.0.1:4100/cb?auth=Bearer%20tok"),
+    );
+    let mut bearer_space_hdr = HeaderMap::new();
+    bearer_space_hdr.insert(
+        REFERER,
+        HeaderValue::from_static("http://127.0.0.1:4100/Bearer secret-tok"),
+    );
+    assert_eq!(
+        redact_headers(&bearer_space_hdr).get("referer").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert!(
+        redact_headers(&bearer_hdr)
+            .get("referer")
+            .is_some_and(|v| !v.contains("Bearer%20tok"))
+    );
 }
 
 #[test]
@@ -1515,8 +1583,14 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     let nested_shadow_req = send_http(
         port,
         Method::GET,
-        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&dbl=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253Dnested-dbl-sec6&user[token]=brk-sec7&token%C3%BC=uni-sec8&a=1,token=part-sec3,tail-sec4&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
-        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        "/api/bots/status?redirect=https://example.test/cb?token=nested-sec1&enc=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3Dnested-pct-sec2&dbl=https%253A%252F%252Fexample.test%252Fcb%253Ftoken%253Dnested-dbl-sec6&user[token]=brk-sec7&token%C3%BC=uni-sec8&a=1,token=part-sec3,tail-sec4&comma=1,token=part-comma,100%25&redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DKEY_SEC=ignored&deep=a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=depth8-sec5",
+        &[
+            (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+            (
+                REFERER.as_str(),
+                "http://127.0.0.1:4100/dashboard?token=REF_SEC&redirect=https://x/cb?token=NEST_REF",
+            ),
+        ],
         None,
     )
     .await;
@@ -1761,6 +1835,10 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(!raw_log.contains("uni-sec8"));
     assert!(!raw_log.contains("part-sec3"));
     assert!(!raw_log.contains("tail-sec4"));
+    assert!(!raw_log.contains("part-comma"));
+    assert!(!raw_log.contains("KEY_SEC"));
+    assert!(!raw_log.contains("REF_SEC"));
+    assert!(!raw_log.contains("NEST_REF"));
     assert!(!raw_log.contains("depth8-sec5"));
     let lines: Vec<&str> = raw_log.lines().collect();
     assert_eq!(lines.len(), 11);
@@ -2107,4 +2185,88 @@ async fn query_token_sets_uri_encoded_cookie_and_authenticates_non_unreserved_to
     )
     .await;
     assert_eq!(authed_status.status, 200);
+}
+
+#[tokio::test]
+async fn sse_downstream_abort_closes_upstream_within_500ms() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock sse upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (eof_tx, eof_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut up_stream, _) = upstream_listener.accept().await.expect("accept upstream");
+        let mut req_buf = vec![0u8; 4096];
+        let mut filled = 0usize;
+        loop {
+            let n = up_stream
+                .read(&mut req_buf[filled..])
+                .await
+                .expect("read upstream req");
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        up_stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: hello\n\n",
+            )
+            .await
+            .expect("write initial sse frame");
+        up_stream.flush().await.expect("flush initial sse frame");
+
+        let mut sink = [0u8; 64];
+        loop {
+            match up_stream.read(&mut sink).await {
+                Ok(0) | Err(_) => {
+                    let _ = eof_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let port = server.port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect sse client");
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await.expect("write sse req");
+    client.flush().await.expect("flush sse req");
+
+    let mut resp_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut chunk))
+            .await
+            .expect("initial sse timeout")
+            .expect("read initial sse");
+        assert!(n > 0);
+        resp_buf.extend_from_slice(&chunk[..n]);
+        if String::from_utf8_lossy(&resp_buf).contains("data: hello\n\n") {
+            break;
+        }
+    }
+
+    drop(client);
+
+    tokio::time::timeout(Duration::from_millis(500), eof_rx)
+        .await
+        .expect("upstream SSE socket did not close within 500ms after downstream abort")
+        .expect("eof channel dropped unexpectedly");
+
+    server.shutdown().await;
+    let _ = upstream_task.await;
 }

@@ -498,6 +498,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             } => {
                 match write_streamed_response(
                     &mut stream,
+                    &mut buf,
                     response,
                     upstream_conn,
                     is_head,

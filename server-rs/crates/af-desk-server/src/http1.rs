@@ -690,8 +690,9 @@ pub async fn write_buffered_response<S: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
-pub async fn write_streamed_response<S: AsyncWrite + Unpin>(
+pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    read_buf: &mut Vec<u8>,
     response: Response<Incoming>,
     mut upstream_conn: Option<PinnedUpstreamConn>,
     is_head: bool,
@@ -700,6 +701,11 @@ pub async fn write_streamed_response<S: AsyncWrite + Unpin>(
 ) -> std::io::Result<bool> {
     let (parts, mut body) = response.into_parts();
     let hop_headers = parse_connection_headers(&parts.headers);
+    let is_sse = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     let upstream_cl = parts
         .headers
         .get(CONTENT_LENGTH)
@@ -757,7 +763,9 @@ pub async fn write_streamed_response<S: AsyncWrite + Unpin>(
     }
 
     let mut conn_done = upstream_conn.is_none();
+    let mut probe = [0u8; 512];
     loop {
+        let watch_client = is_sse && read_buf.len() < MAX_HEADER_BYTES;
         let frame_res = tokio::select! {
             next_frame = body.frame() => match next_frame {
                 Some(res) => res,
@@ -774,6 +782,13 @@ pub async fn write_streamed_response<S: AsyncWrite + Unpin>(
                     return Ok(false);
                 }
                 continue;
+            },
+            read_res = stream.read(&mut probe), if watch_client => match read_res {
+                Ok(0) | Err(_) => return Ok(false),
+                Ok(n) => {
+                    read_buf.extend_from_slice(&probe[..n]);
+                    continue;
+                }
             }
         };
         let Ok(frame) = frame_res else {
