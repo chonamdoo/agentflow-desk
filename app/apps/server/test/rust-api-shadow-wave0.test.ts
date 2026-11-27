@@ -72,7 +72,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
   it("achieves 100% differential parity across Wave 0 HTTP, headers, WS, and proxy routes", async () => {
     if (!tsServer || !tokenFile) throw new Error("Server or token file not initialized");
-    expect(countCassetteCases(WAVE0_CASSETTE_PATH)).toBe(15);
+    expect(countCassetteCases(WAVE0_CASSETTE_PATH)).toBe(16);
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
@@ -88,8 +88,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
     expect(exitCode).toBe(0);
     expect(report.ok).toBe(true);
-    expect(report.total).toBe(15);
-    expect(report.matched).toBe(15);
+    expect(report.total).toBe(16);
+    expect(report.matched).toBe(16);
     expect(report.mismatched).toBe(0);
     expect(report.mismatches).toEqual([]);
   }, 15_000);

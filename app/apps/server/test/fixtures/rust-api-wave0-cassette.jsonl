@@ -13,3 +13,4 @@
 {"kind":"http","id":"bots-status-proxy","method":"GET","path":"/api/bots/status","headers":{},"auth":"bearer","body":null,"volatile":{}}
 {"kind":"ws","id":"ws-ticket-bad","path":"/ws?ticket=bad","auth":"none","send_frames":[],"volatile":{}}
 {"kind":"ws","id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{"$[3].afInboxVersion.revision":"number_non_negative"}}
+{"kind":"ws","id":"ws-unauth","path":"/ws","auth":"none","send_frames":[],"volatile":{}}
