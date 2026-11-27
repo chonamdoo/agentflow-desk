@@ -102,13 +102,27 @@ fn percent_decode_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn extract_trailing_key(decoded_k: &str) -> &str {
+    let bytes = decoded_k.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &decoded_k[start..]
+}
+
 pub fn redact_query_string(query: &str) -> String {
     query
         .split('&')
         .map(|pair| {
             if let Some((raw_k, raw_v)) = pair.split_once('=') {
                 let decoded_k = percent_decode_component(raw_k);
-                let normalized_k = decoded_k.trim_start_matches(['\'', '"', '(', '[', '{']);
+                let normalized_k = extract_trailing_key(&decoded_k);
                 if is_sensitive_query_param(normalized_k) {
                     let decoded_v = percent_decode_component(raw_v);
                     format!("{raw_k}={}", redacted_marker(&decoded_v))
@@ -139,10 +153,13 @@ fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String
     let mut rest = input;
     while !rest.is_empty() {
         if let Some(q_idx) = rest.find(['?', '#']) {
-            let (before, after_marker) = rest.split_at(q_idx + 1);
+            let (before, marker_and_after) = rest.split_at(q_idx);
+            let marker = &marker_and_after[..1];
+            let after_marker = &marker_and_after[1..];
             out.push_str(&redact_bare_query_tokens(before, is_boundary));
+            out.push_str(marker);
             let end = after_marker
-                .find(|ch| is_boundary(ch) || ch == '?' || ch == '#')
+                .find(|ch| is_boundary(ch) || ch == '#')
                 .unwrap_or(after_marker.len());
             let (query_part, tail) = after_marker.split_at(end);
             if query_part.contains('=') {
@@ -159,6 +176,10 @@ fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String
     out
 }
 
+fn is_bare_token_separator(ch: char, is_boundary: fn(char) -> bool) -> bool {
+    is_boundary(ch) || matches!(ch, ';' | ',')
+}
+
 fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> String {
     if !segment.contains('=') {
         return segment.to_string();
@@ -168,7 +189,7 @@ fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> Str
     let bytes = segment.as_bytes();
     while i < bytes.len() {
         let ch = segment[i..].chars().next().unwrap_or('\0');
-        if is_boundary(ch) {
+        if is_bare_token_separator(ch, is_boundary) {
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -176,7 +197,7 @@ fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> Str
         let token_start = i;
         while i < bytes.len() {
             let c = segment[i..].chars().next().unwrap_or('\0');
-            if is_boundary(c) {
+            if is_bare_token_separator(c, is_boundary) {
                 break;
             }
             i += c.len_utf8();
@@ -381,6 +402,44 @@ mod tests {
             assert!(
                 preview.contains("[REDACTED sha256:"),
                 "missing redaction marker in {preview}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_second_question_mark_values_and_delimiter_prefixed_keys() {
+        let cases = [
+            ("https://host/cb?token=part?tail&ok=1", &["part", "tail"][..]),
+            ("https://host/cb?a=1#ticket=mysecret", &["mysecret"][..]),
+            ("`key=sec_bt`", &["sec_bt"][..]),
+            ("<key=sec_lt", &["sec_lt"][..]),
+            ("err:key=sec_colon", &["sec_colon"][..]),
+            ("a=1;key=sec_semi", &["sec_semi"][..]),
+            ("a=1,code=sec_comma", &["sec_comma"][..]),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+
+            let json_out = format_json_preview("$", &json!({ "v": input }));
+            for leak in forbidden {
+                assert!(
+                    !json_out.contains(leak),
+                    "json leaked {leak} in {json_out} from {input}"
+                );
+            }
+            assert!(
+                json_out.contains("[REDACTED sha256:"),
+                "json missing redaction marker in {json_out} from {input}"
             );
         }
     }
