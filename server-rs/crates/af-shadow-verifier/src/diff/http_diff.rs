@@ -6,7 +6,7 @@ use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
 use crate::diff::redact::{format_bytes_preview, format_json_preview, redact_header_preview};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
-    diff_json_recursive, make_mismatch,
+    collect_raw_json_numbers, diff_json_recursive, make_mismatch,
 };
 
 fn is_csp_left_boundary(b: u8) -> bool {
@@ -58,6 +58,9 @@ fn replace_csp_authority_bounded(input: &str, host: &str) -> String {
 }
 
 fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) -> String {
+    if raw.starts_with('\0') {
+        return raw.to_string();
+    }
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -69,6 +72,9 @@ fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) ->
 }
 
 fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
+    if raw.starts_with('\0') {
+        return raw.to_string();
+    }
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -82,6 +88,9 @@ fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) 
 }
 
 fn normalize_origin_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
+    if raw.starts_with('\0') {
+        return raw.to_string();
+    }
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -109,11 +118,11 @@ pub(crate) fn compare_header_value(
     if legacy_val != candidate_val {
         let legacy_str = legacy_val
             .as_deref()
-            .map(|v| redact_header_preview(header_name, v))
+            .map(|v| redact_header_preview(header_name, v.trim_start_matches('\0')))
             .unwrap_or_else(|| "<none>".to_string());
         let candidate_str = candidate_val
             .as_deref()
-            .map(|v| redact_header_preview(header_name, v))
+            .map(|v| redact_header_preview(header_name, v.trim_start_matches('\0')))
             .unwrap_or_else(|| "<none>".to_string());
         let legacy_shape = if legacy_val.is_some() {
             "present"
@@ -246,6 +255,8 @@ pub fn compare_http_responses_with_options(
         volatile,
         visited_volatile: BTreeSet::new(),
         reported_paths: BTreeSet::new(),
+        raw_legacy_numbers: collect_raw_json_numbers(&legacy.body, "$"),
+        raw_candidate_numbers: collect_raw_json_numbers(&candidate.body, "$"),
         mismatches: Vec::new(),
     };
 
@@ -633,5 +644,24 @@ mod tests {
         );
         assert_eq!(prefix_mismatches.len(), 1);
         assert_eq!(prefix_mismatches[0].path, "$access-control-allow-origin");
+    }
+
+    #[test]
+    fn http_json_exact_numeric_precision_catches_f64_rounding() {
+        let round_legacy = json_snapshot(200, r#"{"x":1.0000000000000001,"big":9007199254740993}"#);
+        let round_cand = json_snapshot(200, r#"{"x":1,"big":9007199254740992.0}"#);
+        let mismatches =
+            compare_http_responses("http-num-prec", &round_legacy, &round_cand, &BTreeMap::new());
+        assert_eq!(mismatches.len(), 2);
+        assert_eq!(mismatches[0].path, "$.big");
+        assert_eq!(mismatches[0].legacy, "9007199254740993");
+        assert_eq!(mismatches[0].candidate, "9007199254740992.0");
+        assert_eq!(mismatches[1].path, "$.x");
+        assert_eq!(mismatches[1].legacy, "1.0000000000000001");
+        assert_eq!(mismatches[1].candidate, "1");
+
+        let equiv_a = json_snapshot(200, r#"{"a":1.0,"b":1e2,"c":-0.0}"#);
+        let equiv_b = json_snapshot(200, r#"{"a":1,"b":100.0,"c":0}"#);
+        assert!(compare_http_responses("http-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
     }
 }

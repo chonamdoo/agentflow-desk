@@ -7,7 +7,7 @@ use crate::diff::http_diff::{compare_header_value, compare_response_headers};
 use crate::diff::redact::{format_json_preview, redact_sensitive_text};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, Mismatch, WsFrameSnapshot, check_volatile_invariants,
-    diff_json_recursive, make_mismatch,
+    collect_raw_json_numbers, diff_json_recursive, make_mismatch,
 };
 
 pub fn compare_ws_transcripts_with_options(
@@ -24,6 +24,8 @@ pub fn compare_ws_transcripts_with_options(
         volatile,
         visited_volatile: BTreeSet::new(),
         reported_paths: BTreeSet::new(),
+        raw_legacy_numbers: None,
+        raw_candidate_numbers: None,
         mismatches: Vec::new(),
     };
 
@@ -73,6 +75,10 @@ pub fn compare_ws_transcripts_with_options(
             let candidate_json = serde_json::from_str::<Value>(&cf.text);
             match (legacy_json, candidate_json) {
                 (Ok(lv), Ok(cv)) => {
+                    ctx.raw_legacy_numbers =
+                        collect_raw_json_numbers(lf.text.as_bytes(), &frame_path);
+                    ctx.raw_candidate_numbers =
+                        collect_raw_json_numbers(cf.text.as_bytes(), &frame_path);
                     diff_json_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
                 }
                 (Ok(lv), Err(_)) => {
@@ -265,5 +271,36 @@ mod tests {
         assert_eq!(mismatches[0].kind, "ws_frame_text");
 
         assert!(compare_ws_transcripts("ws-bin-same", &legacy, &legacy, &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn ws_text_frame_exact_numeric_precision_catches_f64_rounding() {
+        let legacy = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"x":1.0000000000000001,"big":9007199254740993}"#.to_string(),
+        }];
+        let candidate = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"x":1,"big":9007199254740992.0}"#.to_string(),
+        }];
+        let mismatches =
+            compare_ws_transcripts("ws-num-prec", &legacy, &candidate, &BTreeMap::new());
+        assert_eq!(mismatches.len(), 2);
+        assert_eq!(mismatches[0].path, "$[0].big");
+        assert_eq!(mismatches[0].legacy, "9007199254740993");
+        assert_eq!(mismatches[0].candidate, "9007199254740992.0");
+        assert_eq!(mismatches[1].path, "$[0].x");
+        assert_eq!(mismatches[1].legacy, "1.0000000000000001");
+        assert_eq!(mismatches[1].candidate, "1");
+
+        let equiv_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"a":1.0,"b":1e2,"c":-0.0}"#.to_string(),
+        }];
+        let equiv_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"a":1,"b":100.0,"c":0}"#.to_string(),
+        }];
+        assert!(compare_ws_transcripts("ws-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
     }
 }

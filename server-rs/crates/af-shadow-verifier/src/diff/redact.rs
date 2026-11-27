@@ -362,8 +362,9 @@ fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) ->
 }
 
 pub fn redact_location_preview(raw: &str) -> String {
+    let cleaned = raw.trim_start_matches('\0');
     truncate_preview(
-        &redact_text_secrets_untruncated(raw, is_plain_query_boundary),
+        &redact_text_secrets_untruncated(cleaned, is_plain_query_boundary),
         200,
     )
 }
@@ -420,13 +421,14 @@ pub fn format_bytes_preview(bytes: &[u8]) -> String {
 }
 
 pub fn redact_header_preview(name: &str, value: &str) -> String {
+    let cleaned = value.trim_start_matches('\0');
     if name == "set-cookie" {
-        return redacted_marker(value);
+        return redacted_marker(cleaned);
     }
     if name == "location" {
-        return redact_location_preview(value);
+        return redact_location_preview(cleaned);
     }
-    redact_sensitive_text(value)
+    redact_sensitive_text(cleaned)
 }
 
 #[cfg(test)]

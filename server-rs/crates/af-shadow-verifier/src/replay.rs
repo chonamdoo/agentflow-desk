@@ -6,6 +6,7 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -160,10 +161,11 @@ fn apply_headers(
     Ok(())
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+fn sha256_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
@@ -177,7 +179,14 @@ pub(crate) fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, 
         let val = value
             .to_str()
             .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| format!("<hex:{}>", encode_hex_lower(value.as_bytes())));
+            .unwrap_or_else(|_| {
+                let bytes = value.as_bytes();
+                format!(
+                    "\x00<non-ascii:len={},sha256={}>",
+                    bytes.len(),
+                    sha256_hex_lower(bytes)
+                )
+            });
         out.entry(key).or_default().push(val);
     }
     let mut merged = BTreeMap::new();
@@ -1082,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_response_headers_distinguishes_non_ascii_location_bytes_of_same_length() {
+    fn collect_response_headers_hashes_non_ascii_without_secret_leak_or_ascii_collision() {
         let mut legacy_map = HeaderMap::new();
         legacy_map.insert("location", HeaderValue::from_bytes(b"/\xff").unwrap());
         let mut candidate_map = HeaderMap::new();
@@ -1090,22 +1099,15 @@ mod tests {
 
         let legacy_headers = collect_response_headers(&legacy_map);
         let candidate_headers = collect_response_headers(&candidate_map);
-        assert_ne!(
-            legacy_headers.get("location"),
-            candidate_headers.get("location")
-        );
-        assert_eq!(
-            legacy_headers.get("location").map(String::as_str),
-            Some("<hex:2fff>")
-        );
-        assert_eq!(
-            candidate_headers.get("location").map(String::as_str),
-            Some("<hex:2ffe>")
-        );
+        let legacy_loc = legacy_headers.get("location").unwrap();
+        let candidate_loc = candidate_headers.get("location").unwrap();
+        assert_ne!(legacy_loc, candidate_loc);
+        assert!(legacy_loc.starts_with("\x00<non-ascii:len=2,sha256="));
+        assert!(candidate_loc.starts_with("\x00<non-ascii:len=2,sha256="));
 
         let legacy_snap = HttpResponseSnapshot {
             status: 302,
-            headers: legacy_headers,
+            headers: legacy_headers.clone(),
             body: Vec::new(),
         };
         let candidate_snap = HttpResponseSnapshot {
@@ -1122,5 +1124,62 @@ mod tests {
         );
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].path, "$location");
+
+        let ascii_literal = legacy_loc.trim_start_matches('\0');
+        let mut ascii_map = HeaderMap::new();
+        ascii_map.insert("location", HeaderValue::from_str(ascii_literal).unwrap());
+        let ascii_headers = collect_response_headers(&ascii_map);
+        assert_ne!(ascii_headers.get("location"), Some(legacy_loc));
+        let ascii_snap = HttpResponseSnapshot {
+            status: 302,
+            headers: ascii_headers,
+            body: Vec::new(),
+        };
+        let collision_mismatches = compare_http_responses_with_options(
+            "non-ascii-vs-literal",
+            &legacy_snap,
+            &ascii_snap,
+            &BTreeMap::new(),
+            &HeaderCompareOptions::default(),
+        );
+        assert_eq!(collision_mismatches.len(), 1);
+        assert_eq!(collision_mismatches[0].path, "$location");
+
+        let mut secret_map = HeaderMap::new();
+        secret_map.insert(
+            "location",
+            HeaderValue::from_bytes(b"/cb?token=TOP_SECRET&\xff").unwrap(),
+        );
+        let secret_headers = collect_response_headers(&secret_map);
+        let secret_loc = secret_headers.get("location").unwrap();
+        assert!(!secret_loc.contains("TOP_SECRET"));
+        assert!(secret_loc.starts_with("\x00<non-ascii:len=22,sha256="));
+        let mut ok_map = HeaderMap::new();
+        ok_map.insert("location", HeaderValue::from_static("/ok"));
+        let secret_snap = HttpResponseSnapshot {
+            status: 302,
+            headers: secret_headers,
+            body: Vec::new(),
+        };
+        let ok_snap = HttpResponseSnapshot {
+            status: 302,
+            headers: collect_response_headers(&ok_map),
+            body: Vec::new(),
+        };
+        let secret_mismatches = compare_http_responses_with_options(
+            "non-ascii-secret",
+            &secret_snap,
+            &ok_snap,
+            &BTreeMap::new(),
+            &HeaderCompareOptions::default(),
+        );
+        assert_eq!(secret_mismatches.len(), 1);
+        assert!(!secret_mismatches[0].legacy.contains("TOP_SECRET"));
+        assert!(!secret_mismatches[0].legacy.starts_with('\0'));
+        assert!(
+            secret_mismatches[0]
+                .legacy
+                .starts_with("<non-ascii:len=22,sha256=")
+        );
     }
 }

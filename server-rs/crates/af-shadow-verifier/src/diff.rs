@@ -91,6 +91,8 @@ pub(crate) struct DiffContext<'a> {
     pub volatile: &'a BTreeMap<String, VolatileFieldRule>,
     pub visited_volatile: BTreeSet<String>,
     pub reported_paths: BTreeSet<String>,
+    pub raw_legacy_numbers: Option<BTreeMap<String, String>>,
+    pub raw_candidate_numbers: Option<BTreeMap<String, String>>,
     pub mismatches: Vec<Mismatch>,
 }
 
@@ -192,6 +194,310 @@ fn satisfies_volatile_rule(value: &Value, rule: VolatileFieldRule) -> bool {
         VolatileFieldRule::NonEmptyString => is_non_empty_string(value),
         VolatileFieldRule::IsoTimestamp => is_iso_timestamp(value),
     }
+}
+
+const MAX_JSON_NUMBER_SCAN_DEPTH: usize = 128;
+
+struct JsonNumberScanner<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonNumberScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Option<()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self.peek()?;
+            let d = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return None,
+            };
+            val = (val << 4) | d;
+            self.pos += 1;
+        }
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = self.peek()?;
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek()?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            self.expect_bytes(b"\\u")?;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                            out.push(char::from_u32(cp)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return None;
+            }
+            let ch = self.src[self.pos..].chars().next()?;
+            out.push(ch);
+            self.pos += ch.len_utf8();
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Some(&self.src[start..self.pos])
+    }
+
+    fn parse_array(
+        &mut self,
+        path: &str,
+        out: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) -> Option<()> {
+        self.expect_byte(b'[')?;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(());
+        }
+        let mut idx = 0usize;
+        loop {
+            let child_path = format!("{path}[{idx}]");
+            self.parse_value(&child_path, out, depth + 1)?;
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    idx += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        path: &str,
+        out: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) -> Option<()> {
+        self.expect_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect_byte(b':')?;
+            let child_path = format_child_path(path, &key);
+            self.parse_value(&child_path, out, depth + 1)?;
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_value(
+        &mut self,
+        path: &str,
+        out: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > MAX_JSON_NUMBER_SCAN_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => self.parse_object(path, out, depth),
+            b'[' => self.parse_array(path, out, depth),
+            b't' => self.expect_bytes(b"true"),
+            b'f' => self.expect_bytes(b"false"),
+            b'n' => self.expect_bytes(b"null"),
+            b'-' | b'0'..=b'9' => {
+                let raw = self.parse_number()?;
+                out.insert(path.to_string(), raw.to_string());
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn collect_raw_json_numbers(
+    bytes: &[u8],
+    root_prefix: &str,
+) -> Option<BTreeMap<String, String>> {
+    let src = std::str::from_utf8(bytes).ok()?;
+    let mut scanner = JsonNumberScanner::new(src);
+    let mut out = BTreeMap::new();
+    scanner.parse_value(root_prefix, &mut out, 0)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn canonical_decimal(raw: &str) -> Option<(bool, String, i64)> {
+    let (neg, rest) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let bytes = digits.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b != b'0') else {
+        return Some((false, String::new(), 0));
+    };
+    let last = bytes.iter().rposition(|&b| b != b'0')?;
+    let explicit_exp = match exp_str {
+        Some(s) => s.parse::<i64>().ok()?,
+        None => 0,
+    };
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let trailing_zeros = i64::try_from(bytes.len() - 1 - last).ok()?;
+    let exp10 = explicit_exp.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
+    Some((neg, digits[first..=last].to_string(), exp10))
+}
+
+fn raw_numbers_equal(raw_a: &str, raw_b: &str) -> Option<bool> {
+    if raw_a == raw_b {
+        return Some(true);
+    }
+    let ca = canonical_decimal(raw_a)?;
+    let cb = canonical_decimal(raw_b)?;
+    Some(ca == cb)
 }
 
 fn exact_int(n: &serde_json::Number) -> Option<i128> {
@@ -303,13 +609,27 @@ pub(crate) fn diff_json_recursive(
             }
         }
         (Value::Number(a), Value::Number(b)) => {
-            if !numbers_equal(a, b) {
+            let raw_a = ctx
+                .raw_legacy_numbers
+                .as_ref()
+                .and_then(|map| map.get(path))
+                .map(String::as_str);
+            let raw_b = ctx
+                .raw_candidate_numbers
+                .as_ref()
+                .and_then(|map| map.get(path))
+                .map(String::as_str);
+            let equal = match (raw_a, raw_b) {
+                (Some(ra), Some(rb)) => raw_numbers_equal(ra, rb).unwrap_or_else(|| numbers_equal(a, b)),
+                _ => numbers_equal(a, b),
+            };
+            if !equal {
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
                     path,
-                    a.to_string(),
-                    b.to_string(),
+                    raw_a.map(str::to_string).unwrap_or_else(|| a.to_string()),
+                    raw_b.map(str::to_string).unwrap_or_else(|| b.to_string()),
                     "number",
                     "number",
                 ));
@@ -464,5 +784,34 @@ mod tests {
         let int_1: serde_json::Number = serde_json::from_str("1").unwrap();
         let float_1: serde_json::Number = serde_json::from_str("1.0").unwrap();
         assert!(numbers_equal(&int_1, &float_1));
+    }
+
+    #[test]
+    fn raw_json_number_collector_and_canonical_decimal_preserve_exact_precision() {
+        assert_eq!(raw_numbers_equal("1.0", "1"), Some(true));
+        assert_eq!(raw_numbers_equal("1e2", "100.0"), Some(true));
+        assert_eq!(raw_numbers_equal("-0.0", "0"), Some(true));
+        assert_eq!(raw_numbers_equal("1.0000000000000001", "1"), Some(false));
+        assert_eq!(
+            raw_numbers_equal("9007199254740993", "9007199254740992.0"),
+            Some(false)
+        );
+
+        let raw = br#"{
+            "nested": {
+                "a\u0062": [ 1.0000000000000001 , 1e2 ],
+                "k\"q": -0.0
+            }
+        }"#;
+        let collected = collect_raw_json_numbers(raw, "$").unwrap();
+        assert_eq!(
+            collected.get("$.nested.ab[0]").map(String::as_str),
+            Some("1.0000000000000001")
+        );
+        assert_eq!(collected.get("$.nested.ab[1]").map(String::as_str), Some("1e2"));
+        assert_eq!(
+            collected.get(r#"$.nested["k\"q"]"#).map(String::as_str),
+            Some("-0.0")
+        );
     }
 }
