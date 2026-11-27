@@ -828,8 +828,16 @@ fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
     Ok(contents.trim().to_string())
 }
 
+fn is_ecma_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}')
+}
+
+pub fn trim_ecma_whitespace(s: &str) -> &str {
+    s.trim_matches(is_ecma_whitespace)
+}
+
 pub fn parse_env_bool_flag(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let trimmed = trim_ecma_whitespace(raw);
     if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
         Some(true)
     } else if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {
@@ -880,7 +888,7 @@ pub fn resolve_startup_host_mode(
             path: resolved_path.display().to_string(),
             source,
         })?;
-    let file_mode = HostMode::from_str(contents.trim())?;
+    let file_mode = HostMode::from_str(trim_ecma_whitespace(&contents))?;
 
     if let Some(explicit) = explicit_mode {
         if matches!(explicit, HostMode::Quarantine | HostMode::Adopting) {

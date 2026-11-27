@@ -116,7 +116,7 @@ fn contains_bearer_scheme(s: &str) -> bool {
     for idx in 0..bytes.len() {
         if bytes.len() - idx > 6
             && bytes[idx..idx + 6].eq_ignore_ascii_case(b"bearer")
-            && matches!(bytes[idx + 6], b' ' | b'\t' | b'\n' | b'\r')
+            && bytes[idx + 6].is_ascii_whitespace()
         {
             return true;
         }
@@ -328,7 +328,12 @@ fn redact_kv_pair(raw_k: &str, raw_v: &str, depth: usize) -> String {
     } else {
         redact_subsegment(raw_v, depth + 1)
     };
-    format!("{raw_k}={out_v}")
+    let out_k = if contains_bearer_or_cookie_token(raw_k) {
+        "[REDACTED]"
+    } else {
+        raw_k
+    };
+    format!("{out_k}={out_v}")
 }
 
 fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
@@ -391,6 +396,9 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
             }
         }
     }
+    if contains_bearer_or_cookie_token(raw_v) {
+        return "[REDACTED]".to_string();
+    }
     raw_v.to_string()
 }
 
@@ -402,6 +410,9 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
         .split('&')
         .map(|pair| {
             let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                if contains_bearer_or_cookie_token(pair) {
+                    return "[REDACTED]".to_string();
+                }
                 if has_encoded_assignment_fail_closed(pair) {
                     let decoded_pair = crate::auth::percent_decode_strict(pair);
                     if decoded_pair != pair {
@@ -422,24 +433,33 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
 fn redact_path_segments(path: &str) -> String {
     let resolved = crate::auth::resolve_pathname(path);
     let decoded = crate::auth::decode_hono_path(&resolved);
-    if let Some(rest) = decoded.strip_prefix("/api/remote-image/") {
-        let trimmed_rest = rest.trim_start_matches('/');
-        let (grant_id, tail) = match trimmed_rest.split_once('/') {
-            Some((id, suffix)) => (id, Some(suffix)),
-            None => (trimmed_rest, None),
-        };
-        if !grant_id.is_empty() {
-            let digest = sha256_hex(grant_id.as_bytes());
-            let short_hash = &digest[..12];
-            return match tail {
-                Some(suffix) => {
-                    format!("/api/remote-image/[REDACTED sha256:{short_hash}]/{suffix}")
-                }
-                None => format!("/api/remote-image/[REDACTED sha256:{short_hash}]"),
-            };
+    let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
+    let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
+    let mut changed = false;
+    let mut prev_remote_image = false;
+    for seg in segments {
+        if prev_remote_image {
+            let digest = sha256_hex(seg.as_bytes());
+            out_segments.push(format!("[REDACTED sha256:{}]", &digest[..12]));
+            changed = true;
+            prev_remote_image = false;
+        } else {
+            prev_remote_image = seg == "remote-image";
+            out_segments.push(seg.to_string());
         }
     }
-    path.to_string()
+    if !changed {
+        return path.to_string();
+    }
+    let mut out = if path.starts_with('/') {
+        format!("/{}", out_segments.join("/"))
+    } else {
+        out_segments.join("/")
+    };
+    if decoded.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 pub fn redact_uri_path(uri: &http::Uri) -> String {

@@ -24,20 +24,21 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
 use af_desk_server::auth::{
-    decode_hono_path, encode_uri_component, resolve_pathname, ui_content_security_policy,
+    decode_hono_path, encode_uri_component, is_loopback_ip, resolve_pathname,
+    ui_content_security_policy,
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
     Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_env_bool_flag,
     parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_lock_home,
     resolve_lock_home_for_mode, resolve_lock_home_with_ts_home_bases, resolve_os_home_without_env,
-    suffixes_equal_with_case_fold,
+    resolve_startup_host_mode, suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
 use af_desk_server::proxy::{
     UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
-    rewrite_host_for_upstream, translate_cookie_header, translate_cookie_header_bytes,
+    rewrite_host_for_upstream, translate_cookie_header_bytes,
 };
 #[cfg(unix)]
 use af_desk_server::routes_wave0::command_resume_handler_with_budgets;
@@ -383,6 +384,19 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         .expect("parse base remote image");
     assert_eq!(redact_uri_path(&grant_base), "/api/remote-image");
 
+    for q_uri in [
+        "/api/health?x=Bearer%09SYNTHETIC",
+        "/api/health?x=Bearer%0CSYNTHETIC",
+    ] {
+        let parsed: http::Uri = q_uri.parse().expect("parse bearer query uri");
+        let redacted = redact_uri_path(&parsed);
+        assert!(
+            !redacted.contains("SYNTHETIC"),
+            "leaked SYNTHETIC in {redacted}"
+        );
+        assert_eq!(redacted, "/api/health?x=[REDACTED]");
+    }
+
     let mut hdr_grant = HeaderMap::new();
     hdr_grant.insert(
         REFERER,
@@ -411,6 +425,29 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(
         loc_val.starts_with("/api/remote-image/[REDACTED sha256:"),
         "unexpected location redaction: {loc_val}"
+    );
+
+    let mut hdr_rel_grant = HeaderMap::new();
+    hdr_rel_grant.insert(
+        LOCATION,
+        HeaderValue::from_static("remote-image/grant-rel-555"),
+    );
+    hdr_rel_grant.insert(
+        REFERER,
+        HeaderValue::from_static("./remote-image/grant-rel-666"),
+    );
+    let redacted_rel_hdrs = redact_headers(&hdr_rel_grant);
+    let rel_loc = redacted_rel_hdrs.get("location").expect("rel location");
+    assert!(!rel_loc.contains("grant-rel-555"), "leaked in {rel_loc}");
+    assert!(
+        rel_loc.starts_with("remote-image/[REDACTED sha256:"),
+        "unexpected rel location: {rel_loc}"
+    );
+    let rel_ref = redacted_rel_hdrs.get("referer").expect("rel referer");
+    assert!(!rel_ref.contains("grant-rel-666"), "leaked in {rel_ref}");
+    assert!(
+        rel_ref.contains("remote-image/[REDACTED sha256:"),
+        "unexpected rel referer: {rel_ref}"
     );
 
     let mut hdr_tab_bearer = HeaderMap::new();
@@ -1140,24 +1177,24 @@ fn config_startup_guards_and_token_file() {
     let _ = std::fs::remove_dir_all(&cwd_home_dir);
 
     assert_eq!(
-        translate_cookie_header(
-            "codeden_token_4317=STALE; theme=dark; codeden_token_4200=VALID",
+        translate_cookie_header_bytes(
+            b"codeden_token_4317=STALE; theme=dark; codeden_token_4200=VALID",
             4200,
             4317
         ),
-        "theme=dark; codeden_token_4317=VALID"
+        b"theme=dark; codeden_token_4317=VALID"
     );
     assert_eq!(
-        translate_cookie_header(
-            "codeden_session_4317=STALE; ; codeden_session_4200=VALID",
+        translate_cookie_header_bytes(
+            b"codeden_session_4317=STALE; ; codeden_session_4200=VALID",
             4200,
             4317
         ),
-        "codeden_session_4317=VALID"
+        b"codeden_session_4317=VALID"
     );
     assert_eq!(
-        translate_cookie_header("codeden_token_4317=SAME; theme=light", 4317, 4317),
-        "codeden_token_4317=SAME; theme=light"
+        translate_cookie_header_bytes(b"codeden_token_4317=SAME; theme=light", 4317, 4317),
+        b"codeden_token_4317=SAME; theme=light"
     );
     assert_eq!(
         translate_cookie_header_bytes(
@@ -1172,10 +1209,19 @@ fn config_startup_guards_and_token_file() {
     assert_eq!(parse_env_bool_flag(" TRUE "), Some(true));
     assert_eq!(parse_env_bool_flag("\u{feff}1"), Some(true));
     assert_eq!(parse_env_bool_flag("\u{feff}false\u{feff}"), Some(false));
+    assert_eq!(parse_env_bool_flag("\u{0085}true"), None);
     assert_eq!(parse_env_bool_flag("0"), Some(false));
     assert_eq!(parse_env_bool_flag(" false "), Some(false));
     assert_eq!(parse_env_bool_flag("yes"), None);
     assert_eq!(parse_env_bool_flag(""), None);
+
+    let bom_mode_path = temp_path("bom-mode", "txt");
+    std::fs::write(&bom_mode_path, "\u{feff}boot-hold\n").expect("write bom mode");
+    assert_eq!(
+        resolve_startup_host_mode(true, None, Some(&bom_mode_path)).expect("resolve bom mode"),
+        HostMode::BootHold
+    );
+    let _ = std::fs::remove_file(bom_mode_path);
 
     let quarantine_mode_path = temp_path("quarantine-mode", "txt");
     std::fs::write(&quarantine_mode_path, "quarantine\n").expect("write quarantine mode");
@@ -1245,6 +1291,24 @@ async fn auth_csp_redirect_and_security_match_ts() {
     cfg.allowed_origins = vec!["http://localhost:5173".to_string()];
     let server = spawn_server(cfg, None).await.expect("spawn server");
     let port = server.port();
+
+    assert!(!is_loopback_ip("::7f00:1".parse().unwrap()));
+    assert!(is_loopback_ip("::1".parse().unwrap()));
+    assert!(is_loopback_ip("127.0.0.1".parse().unwrap()));
+    assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+
+    let mut non_ascii_cookie_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: note="
+    )
+    .into_bytes();
+    non_ascii_cookie_req.push(0xff);
+    non_ascii_cookie_req
+        .extend_from_slice(format!("; codeden_token_{port}={TEST_TOKEN}\r\n\r\n").as_bytes());
+    let non_ascii_cookie_resp = send_raw_http(port, &non_ascii_cookie_req).await;
+    assert!(
+        non_ascii_cookie_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 with non-ASCII sibling cookie, got: {non_ascii_cookie_resp}"
+    );
 
     let reply = send_http(port, Method::GET, "/api/host/status", &[], None).await;
     assert_eq!(reply.status, 401);

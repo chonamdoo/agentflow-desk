@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use bytes::Bytes;
 use http::header::{
@@ -99,17 +99,10 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return true;
-            }
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_loopback();
-            }
-            let segments = v6.segments();
-            segments[..6] == [0, 0, 0, 0, 0, 0]
-                && Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]))
-                    .is_loopback()
-                && !v6.is_unspecified()
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
         }
     }
 }
@@ -478,17 +471,30 @@ fn extract_bearer_header(parts: &Parts) -> BearerHeader {
     }
 }
 
+pub(crate) fn trim_ascii_cookie_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
 fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
     for value in parts.headers.get_all(COOKIE) {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        for pair in raw.split(';') {
-            let trimmed = pair.trim();
-            if let Some((name, val)) = trimmed.split_once('=')
-                && name.trim() == cookie_name
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let trimmed = trim_ascii_cookie_bytes(pair);
+            let Some(eq_idx) = trimmed.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let name = trim_ascii_cookie_bytes(&trimmed[..eq_idx]);
+            if name == cookie_name.as_bytes()
+                && let Ok(raw_val) =
+                    std::str::from_utf8(trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]))
             {
-                let raw_val = val.trim();
                 let unquoted = raw_val
                     .strip_prefix('"')
                     .and_then(|s| s.strip_suffix('"'))

@@ -876,30 +876,18 @@ pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -
 
 const PORT_SCOPED_COOKIE_PREFIXES: &[&str] = &["codeden_token_", "codeden_session_"];
 
-fn trim_ascii_cookie_ws(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t'))
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !matches!(b, b' ' | b'\t'))
-        .map_or(start, |idx| idx + 1);
-    &bytes[start..end]
-}
-
 pub fn translate_cookie_header_bytes(raw: &[u8], from_port: u16, to_port: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut first = true;
     for part in raw.split(|&b| b == b';') {
-        let trimmed = trim_ascii_cookie_ws(part);
+        let trimmed = crate::auth::trim_ascii_cookie_bytes(part);
         if trimmed.is_empty() {
             continue;
         }
         let mut translated: Option<Vec<u8>> = None;
         if let Some(eq_idx) = trimmed.iter().position(|&b| b == b'=') {
-            let key = trim_ascii_cookie_ws(&trimmed[..eq_idx]);
-            let val = trim_ascii_cookie_ws(&trimmed[eq_idx + 1..]);
+            let key = crate::auth::trim_ascii_cookie_bytes(&trimmed[..eq_idx]);
+            let val = crate::auth::trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]);
             let mut drop_entry = false;
             for prefix in PORT_SCOPED_COOKIE_PREFIXES {
                 if from_port != to_port && key == format!("{prefix}{to_port}").as_bytes() {
@@ -927,11 +915,6 @@ pub fn translate_cookie_header_bytes(raw: &[u8], from_port: u16, to_port: u16) -
         }
     }
     out
-}
-
-pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> String {
-    let bytes = translate_cookie_header_bytes(raw.as_bytes(), from_port, to_port);
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn is_exact_auth_set_cookie(raw: &[u8], rust_port: u16, upstream_port: u16) -> bool {
