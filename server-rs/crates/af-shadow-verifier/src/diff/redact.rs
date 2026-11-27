@@ -135,6 +135,27 @@ fn contains_assignment_hint(s: &str) -> bool {
     s.contains('=') || s.contains("%3d") || s.contains("%3D") || s.contains("%25")
 }
 
+fn has_encoded_assignment(raw: &str) -> bool {
+    if raw.contains('=') {
+        return true;
+    }
+    let mut cur = raw.to_string();
+    for _ in 0..MAX_QUERY_REDACT_DEPTH {
+        if !cur.contains('%') {
+            return false;
+        }
+        let next = percent_decode_component(&cur);
+        if next.contains('=') {
+            return true;
+        }
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    true
+}
+
 fn redact_subsegment(
     seg: &str,
     is_boundary: fn(char) -> bool,
@@ -170,7 +191,7 @@ fn redact_delimited_subpairs(
         if matches!(ch, ';' | ',') {
             let after = &raw_part[idx + ch.len_utf8()..];
             let next_end = after.find([';', ',']).unwrap_or(after.len());
-            if contains_assignment_hint(&after[..next_end]) {
+            if has_encoded_assignment(&after[..next_end]) {
                 out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
                 out.push(ch);
                 start = idx + ch.len_utf8();
@@ -210,12 +231,17 @@ fn redact_query_string_with_depth(
         .map(|pair| {
             if let Some((raw_k, raw_v)) = pair.split_once('=') {
                 let decoded_k = percent_decode_component(raw_k);
+                let redacted_k = if raw_k.contains('%') && has_encoded_assignment(raw_k) {
+                    redact_subsegment(raw_k, is_boundary, depth)
+                } else {
+                    raw_k.to_string()
+                };
                 if is_sensitive_key_match(&decoded_k) {
                     let decoded_v = percent_decode_component(raw_v);
-                    format!("{raw_k}={}", redacted_marker(&decoded_v))
+                    format!("{redacted_k}={}", redacted_marker(&decoded_v))
                 } else {
                     format!(
-                        "{raw_k}={}",
+                        "{redacted_k}={}",
                         redact_non_sensitive_value(raw_v, is_boundary, depth)
                     )
                 }
@@ -667,5 +693,56 @@ mod tests {
             "https://example.test/?monkey=VISIBLE&ok=1"
         );
         assert_eq!(redact_sensitive_text("100%25 ok"), "100%25 ok");
+        assert_eq!(
+            redact_sensitive_text("https://example.test/?a=1,b=100%25"),
+            "https://example.test/?a=1,b=100%25"
+        );
+    }
+
+    #[test]
+    fn redacts_delimited_percent_values_and_encoded_assignments_in_keys() {
+        let cases = [
+            (
+                "https://example.test/?a=1,token=part,100%25",
+                &["part", "100%25"][..],
+            ),
+            (
+                "https://example.test/?a=1;token=part;100%25",
+                &["part", "100%25"][..],
+            ),
+            (
+                "https://example.test/?redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET=ignored",
+                &["SECRET", "redirect%3D"][..],
+            ),
+            (
+                "https://example.test/?token%3DSEC1=SEC2",
+                &["SEC1", "SEC2"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+
+            let json_out = format_json_preview("$", &json!({ "v": input }));
+            for leak in forbidden {
+                assert!(
+                    !json_out.contains(leak),
+                    "json leaked {leak} in {json_out} from {input}"
+                );
+            }
+            assert!(
+                json_out.contains("[REDACTED sha256:"),
+                "json missing redaction marker in {json_out} from {input}"
+            );
+        }
     }
 }
