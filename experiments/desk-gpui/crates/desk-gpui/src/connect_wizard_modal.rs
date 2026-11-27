@@ -653,7 +653,7 @@ impl ConnectWizardModal {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
-        if mods.platform || mods.control {
+        if crate::theme::is_primary_shortcut_modifier(mods) {
             if key == "v"
                 && let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()

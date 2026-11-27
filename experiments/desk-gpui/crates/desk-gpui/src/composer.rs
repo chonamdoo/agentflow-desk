@@ -1006,7 +1006,7 @@ pub fn render_attach_button(
     disabled: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let shortcut = crate::theme::primary_shortcut_hint("U");
+    let shortcut = crate::theme::SHORTCUT_ATTACH_HINT;
     let mut btn = div()
         .id(id)
         .px(px(8.0))
