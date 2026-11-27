@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use af_shadow_verifier::cassette::load_cassette;
-use af_shadow_verifier::replay::replay_cases;
+use af_shadow_verifier::replay::{is_valid_bearer_header_token, replay_cases};
 
 const MIN_TOKEN_CHARS: usize = 32;
 
@@ -98,6 +98,11 @@ fn validate_token_length(source: &str, token: &str) -> Result<String, String> {
     if trimmed.encode_utf16().count() < MIN_TOKEN_CHARS {
         return Err(format!(
             "{source} must be at least {MIN_TOKEN_CHARS} characters"
+        ));
+    }
+    if !is_valid_bearer_header_token(trimmed) {
+        return Err(format!(
+            "{source} contains characters not valid in an HTTP Authorization header"
         ));
     }
     Ok(trimmed.to_string())
@@ -306,10 +311,14 @@ mod tests {
         assert!(!bom_tok.contains('\u{FEFF}'));
         let _ = fs::remove_file(&bom_path);
 
-        let sup_ok = "\u{10000}".repeat(16);
-        assert_eq!(validate_token_length("utf16-ok", &sup_ok).unwrap(), sup_ok);
+        let sup_non_ascii = "\u{10000}".repeat(16);
+        assert!(validate_token_length("non-ascii-header", &sup_non_ascii).is_err());
         let sup_short = "\u{10000}".repeat(15);
         assert!(validate_token_length("utf16-short", &sup_short).is_err());
+        let ctl_nul = "0123456789abcdef\x000123456789abcdef";
+        assert!(validate_token_length("ctl-nul", ctl_nul).is_err());
+        let ctl_del = "0123456789abcdef\x7f0123456789abcdef";
+        assert!(validate_token_length("ctl-del", ctl_del).is_err());
 
         let short_path = dir.join(format!("af-sv-token-short-{pid}.txt"));
         fs::write(&short_path, "too-short\n").expect("write");

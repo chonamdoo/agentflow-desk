@@ -299,14 +299,103 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
+fn is_http_ows(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn is_valid_media_type_params(params: &str) -> bool {
+    let bytes = params.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && is_http_ows(bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len() && is_http_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start || bytes.get(i) != Some(&b'=') {
+            return false;
+        }
+        i += 1;
+        if bytes.get(i) == Some(&b'"') {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i += 1;
+                    let Some(&esc) = bytes.get(i) else {
+                        return false;
+                    };
+                    if !(esc == b'\t' || esc == b' ' || (0x21..=0x7e).contains(&esc) || esc >= 0x80)
+                    {
+                        return false;
+                    }
+                    i += 1;
+                } else if b == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else if b == b'\t'
+                    || b == b' '
+                    || b == b'!'
+                    || (0x23..=0x5b).contains(&b)
+                    || (0x5d..=0x7e).contains(&b)
+                    || b >= 0x80
+                {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && is_http_tchar(bytes[i]) {
+                i += 1;
+            }
+            if i == val_start {
+                return false;
+            }
+        }
+        while i < bytes.len() && is_http_ows(bytes[i]) {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b';' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_json_media_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
         return false;
     };
-    let essence = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
+    let (essence_raw, params_opt) = match raw.split_once(';') {
+        Some((e, p)) => (e, Some(p)),
+        None => (raw, None),
+    };
+    if let Some(params) = params_opt
+        && !is_valid_media_type_params(params)
+    {
+        return false;
+    }
+    let essence = essence_raw
         .trim_matches(|c: char| c.is_ascii_whitespace())
         .to_ascii_lowercase();
     let Some((ty, sub)) = essence.split_once('/') else {
@@ -1377,6 +1466,14 @@ mod tests {
         for (raw, leak) in [
             (r#"{"token":S3"CRET"}"#, "CRET"),
             (r#"{"token":abc"SECRET"#, "SECRET"),
+            (r#"{"token":"S3"CRET"}"#, "CRET"),
+            (r#"{"token":[1]SECRET}"#, "SECRET"),
+            (r#"{"token":{"a":1}SECRET}"#, "SECRET"),
+            (r#"{"token":S3"C,RET"}"#, "RET"),
+            (
+                r#"{"token":"[REDACTED sha256:0123456789ab]"SECRET}"#,
+                "SECRET",
+            ),
         ] {
             let leg = HttpResponseSnapshot {
                 status: 200,
@@ -1398,7 +1495,13 @@ mod tests {
             assert!(m[0].legacy.contains("[REDACTED sha256:"));
         }
 
-        for bad_ct in ["text/plain, application/problem+json", "application/+json"] {
+        for bad_ct in [
+            "text/plain, application/problem+json",
+            "application/+json",
+            "application/json; charset=utf-8, text/plain",
+            r#"application/json; x="a,b", text/plain"#,
+            r#"application/json; charset="unclosed"#,
+        ] {
             let leg = HttpResponseSnapshot {
                 status: 200,
                 headers: BTreeMap::from([("content-type".to_string(), bad_ct.to_string())]),
@@ -1414,6 +1517,26 @@ mod tests {
             assert_eq!(m[0].kind, "body");
             assert_eq!(m[0].legacy, "1");
             assert_eq!(m[0].candidate, "1.0");
+        }
+
+        for good_ct in [
+            "application/json; charset=utf-8",
+            r#"application/json; charset="utf-8""#,
+        ] {
+            let leg = HttpResponseSnapshot {
+                status: 200,
+                headers: BTreeMap::from([("content-type".to_string(), good_ct.to_string())]),
+                body: b"1".to_vec(),
+            };
+            let cand = HttpResponseSnapshot {
+                status: 200,
+                headers: leg.headers.clone(),
+                body: b"1.0".to_vec(),
+            };
+            assert!(
+                compare_http_responses("http-good-json-ct", &leg, &cand, &BTreeMap::new())
+                    .is_empty()
+            );
         }
     }
 }

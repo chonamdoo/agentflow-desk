@@ -2,11 +2,35 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cassette::VolatileFieldRule;
 use crate::diff::http_diff::{compare_header_value, compare_response_headers};
-use crate::diff::redact::{format_json_doc_preview, redact_sensitive_text};
+use crate::diff::redact::{format_json_doc_preview, redact_sensitive_text, sha256_short_hex};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, Mismatch, WsFrameSnapshot, check_volatile_invariants,
     diff_json_doc_recursive, make_mismatch, parse_json_doc,
 };
+
+fn decode_even_ascii_hex(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn format_ws_non_text_preview(kind: &str, text: &str) -> String {
+    if matches!(kind, "binary" | "ping" | "pong") {
+        let decoded = decode_even_ascii_hex(text);
+        let raw = decoded.as_deref().unwrap_or(text.as_bytes());
+        let digest = sha256_short_hex(raw);
+        return format!("<{kind}:len={},sha256={digest}>", raw.len());
+    }
+    redact_sensitive_text(text)
+}
 
 pub fn compare_ws_transcripts_with_options(
     case_id: &str,
@@ -123,8 +147,8 @@ pub fn compare_ws_transcripts_with_options(
                 case_id,
                 "ws_frame_text",
                 &frame_path,
-                redact_sensitive_text(&lf.text),
-                redact_sensitive_text(&cf.text),
+                format_ws_non_text_preview(&lf.kind, &lf.text),
+                format_ws_non_text_preview(&cf.kind, &cf.text),
                 &lf.kind,
                 &cf.kind,
             ));
@@ -910,6 +934,29 @@ mod tests {
                 m[0].legacy
             );
             assert!(m[0].legacy.contains("[REDACTED sha256:"));
+        }
+
+        let bin_secret_hex: String =
+            br#"{"token":"SUPER_SECRET_BIN"}"#.iter().map(|b| format!("{b:02x}")).collect();
+        let other_hex: String = b"ok".iter().map(|b| format!("{b:02x}")).collect();
+        for kind in ["binary", "ping", "pong"] {
+            let leg = vec![WsFrameSnapshot {
+                kind: kind.to_string(),
+                text: bin_secret_hex.clone(),
+            }];
+            let cand = vec![WsFrameSnapshot {
+                kind: kind.to_string(),
+                text: other_hex.clone(),
+            }];
+            let m = compare_ws_transcripts("ws-bin-no-hex-leak", &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(m[0].legacy.starts_with(&format!("<{kind}:len=28,sha256=")));
+            assert!(
+                m[0].candidate
+                    .starts_with(&format!("<{kind}:len=2,sha256="))
+            );
+            assert!(!m[0].legacy.contains(&bin_secret_hex));
+            assert!(!m[0].legacy.contains("SUPER_SECRET_BIN"));
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::diff::JsonDoc;
 
 const MAX_QUERY_REDACT_DEPTH: usize = 8;
 
-fn sha256_short_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_short_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(12);
     for byte in digest.iter().take(6) {
@@ -611,48 +611,38 @@ fn consume_quoted_to_end(text: &str, start: usize) -> usize {
 
 fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     let bytes = text.as_bytes();
-    let Some(&first) = bytes.get(val_start) else {
-        return val_start;
-    };
-    if first == b'"' {
-        return consume_quoted_to_end(text, val_start);
-    }
-    if first == b'{' || first == b'[' {
-        let mut depth = 0usize;
-        let mut i = val_start;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'"' => i = consume_quoted_to_end(text, i),
-                b'{' | b'[' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b'}' | b']' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                    if depth == 0 {
-                        return i;
-                    }
-                }
-                _ => {
-                    let Some(ch) = text[i..].chars().next() else {
-                        break;
-                    };
-                    i += ch.len_utf8();
-                }
-            }
-        }
-        return bytes.len();
-    }
     let mut i = val_start;
     let mut trimmed_end = val_start;
-    while let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
-        if matches!(ch, ',' | '}' | ']') {
-            break;
-        }
-        i += ch.len_utf8();
-        if !is_json_like_ws(ch) {
-            trimmed_end = i;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = consume_quoted_to_end(text, i);
+                trimmed_end = i;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+                trimmed_end = i;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i += 1;
+                trimmed_end = i;
+            }
+            b',' if depth == 0 => break,
+            _ => {
+                let Some(ch) = text[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+                if !is_json_like_ws(ch) {
+                    trimmed_end = i;
+                }
+            }
         }
     }
     trimmed_end
@@ -1637,6 +1627,14 @@ mod tests {
         for (raw, leak) in [
             (r#"{"token":S3"CRET"}"#, "CRET"),
             (r#"{"token":abc"SECRET"#, "SECRET"),
+            (r#"{"token":"S3"CRET"}"#, "CRET"),
+            (r#"{"token":[1]SECRET}"#, "SECRET"),
+            (r#"{"token":{"a":1}SECRET}"#, "SECRET"),
+            (r#"{"token":S3"C,RET"}"#, "RET"),
+            (
+                r#"{"token":"[REDACTED sha256:0123456789ab]"SECRET}"#,
+                "SECRET",
+            ),
         ] {
             let plain = format_bytes_preview(raw.as_bytes());
             assert!(!plain.contains(leak), "leaked {leak} in {plain}");

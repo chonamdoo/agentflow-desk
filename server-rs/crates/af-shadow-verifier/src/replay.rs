@@ -109,6 +109,10 @@ pub(crate) fn join_request_path(base_path: &str, case_path: &str) -> String {
     }
 }
 
+pub fn is_valid_bearer_header_token(tok: &str) -> bool {
+    tok.is_ascii() && HeaderValue::from_str(&format!("Bearer {tok}")).is_ok()
+}
+
 fn apply_headers(
     case_id: &str,
     headers: &BTreeMap<String, String>,
@@ -153,6 +157,13 @@ fn apply_headers(
             .ok_or_else(|| ReplayError::MissingToken {
                 case_id: case_id.to_string(),
             })?;
+        if !is_valid_bearer_header_token(tok) {
+            return Err(ReplayError::InvalidHeader {
+                case_id: case_id.to_string(),
+                name: "authorization".to_string(),
+                message: "invalid bearer token header value".to_string(),
+            });
+        }
         let bearer = format!("Bearer {tok}");
         let header_value =
             HeaderValue::from_str(&bearer).map_err(|err| ReplayError::InvalidHeader {

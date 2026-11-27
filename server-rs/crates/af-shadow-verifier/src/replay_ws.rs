@@ -15,7 +15,10 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::cassette::{REDACTED_VALUE, RecordedWsCase, is_sensitive_header};
 use crate::diff::{HttpResponseSnapshot, WsFrameSnapshot};
-use crate::replay::{ParsedTarget, ReplayError, collect_response_headers, join_request_path};
+use crate::replay::{
+    ParsedTarget, ReplayError, collect_response_headers, is_valid_bearer_header_token,
+    join_request_path,
+};
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
@@ -157,7 +160,7 @@ fn build_ws_upgrade_request(
             .ok_or_else(|| ReplayError::MissingToken {
                 case_id: case.id.clone(),
             })?;
-        if !tok.is_ascii() || tok.contains('\r') || tok.contains('\n') {
+        if !is_valid_bearer_header_token(tok) {
             return Err(ReplayError::InvalidHeader {
                 case_id: case.id.clone(),
                 name: "authorization".to_string(),
@@ -680,4 +683,41 @@ pub(crate) async fn run_ws_session(
     }
 
     Ok(WsSessionOutcome::Upgraded { headers, frames })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ws_upgrade_request_rejects_invalid_header_bearer_tokens() {
+        let target = ParsedTarget {
+            host_header: "127.0.0.1:4317".to_string(),
+            port: 4317,
+            connect_addr: "127.0.0.1:4317".to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        let case = RecordedWsCase {
+            id: "ws-bearer-ctl".to_string(),
+            path: "/ws".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("bearer".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: None,
+            volatile: BTreeMap::new(),
+        };
+        assert!(
+            build_ws_upgrade_request(&target, &case, Some("ok_ascii_token_0123456789abcdef"), "k")
+                .is_ok()
+        );
+        for bad in [
+            "\u{10000}".repeat(16),
+            "0123456789abcdef\x000123456789abcdef".to_string(),
+            "0123456789abcdef\x7f0123456789abcdef".to_string(),
+        ] {
+            let err = build_ws_upgrade_request(&target, &case, Some(&bad), "k").unwrap_err();
+            assert!(matches!(err, ReplayError::InvalidHeader { .. }));
+        }
+    }
 }
