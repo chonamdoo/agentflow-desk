@@ -609,26 +609,103 @@ fn consume_quoted_to_end_checked(text: &str, start: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-fn is_valid_after_object_close(text: &str, pos: usize) -> bool {
+fn scan_json_number_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => {
+            i += 1;
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+fn is_valid_comma_sibling(text: &str, comma_pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let next = skip_json_ws(text, comma_pos + 1);
+    if is_valid_next_object_member(text, comma_pos + 1) {
+        return true;
+    }
+    match bytes.get(next) {
+        Some(b'{' | b'[' | b'}' | b']') => true,
+        Some(b'"') => {
+            let (end, closed, _) = scan_json_like_quoted_or_eof(text, next);
+            if !closed {
+                return false;
+            }
+            let after = skip_json_ws(text, end);
+            matches!(bytes.get(after), Some(b',' | b']'))
+        }
+        Some(b't' | b'f' | b'n') => {
+            let tail = &text[next..];
+            let kw_len = if tail.starts_with("true") || tail.starts_with("null") {
+                4
+            } else if tail.starts_with("false") {
+                5
+            } else {
+                return false;
+            };
+            let after = skip_json_ws(text, next + kw_len);
+            matches!(bytes.get(after), None | Some(b',' | b']'))
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            let Some(num_end) = scan_json_number_end(bytes, next) else {
+                return false;
+            };
+            let after = skip_json_ws(text, num_end);
+            matches!(bytes.get(after), None | Some(b',' | b']'))
+        }
+        _ => false,
+    }
+}
+
+fn check_after_object_close(text: &str, pos: usize) -> Result<(), usize> {
     let bytes = text.as_bytes();
     let mut cur = pos;
     loop {
         cur = skip_json_ws(text, cur);
         match bytes.get(cur) {
-            None => return true,
+            None => return Ok(()),
             Some(b'}' | b']') => {
                 cur += 1;
             }
             Some(b',') => {
-                let next = skip_json_ws(text, cur + 1);
-                return matches!(
-                    bytes.get(next),
-                    Some(
-                        b'"' | b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9' | b'}' | b']'
-                    )
-                );
+                if is_valid_comma_sibling(text, cur) {
+                    return Ok(());
+                }
+                return Err(cur + 1);
             }
-            Some(_) => return false,
+            Some(_) => return Err(cur),
         }
     }
 }
@@ -641,7 +718,7 @@ fn is_valid_next_object_member(text: &str, pos: usize) -> bool {
             let (end, closed, _) = scan_json_like_quoted_or_eof(text, after);
             closed && bytes.get(skip_json_ws(text, end)) == Some(&b':')
         }
-        Some(b'}') => is_valid_after_object_close(text, after + 1),
+        Some(b'}') => check_after_object_close(text, after + 1).is_ok(),
         _ => false,
     }
 }
@@ -681,12 +758,14 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
             }
             b'}' => {
                 if stack.is_empty() {
-                    if is_valid_after_object_close(text, i + 1) {
-                        break;
+                    match check_after_object_close(text, i + 1) {
+                        Ok(()) => break,
+                        Err(fail_pos) => {
+                            i = fail_pos.max(i + 1);
+                            trimmed_end = i;
+                            continue;
+                        }
                     }
-                    i += 1;
-                    trimmed_end = i;
-                    continue;
                 }
                 if stack.last() == Some(&b'}') {
                     stack.pop();
@@ -968,15 +1047,14 @@ fn resolve_url_dot_segments(norm_path: &str, preserve_leading: bool) -> String {
         stack.push(seg);
         ended_with_dot = false;
     }
-    let mut out = if preserve_leading {
+    if ended_with_dot {
+        stack.push("");
+    }
+    if preserve_leading {
         format!("/{}", stack.join("/"))
     } else {
         stack.join("/")
-    };
-    if ended_with_dot && !out.ends_with('/') {
-        out.push('/');
     }
-    out
 }
 
 fn redact_path_only(path: &str) -> (String, bool) {
@@ -1112,7 +1190,6 @@ fn is_remote_image_token_boundary(ch: char) -> bool {
                 | '['
                 | ']'
                 | ','
-                | ';'
                 | '?'
                 | '#'
                 | '&'
@@ -2195,5 +2272,40 @@ mod tests {
             "got {valid_double_close}"
         );
         assert!(!valid_double_close.contains("abc"));
+
+        for (raw, leak) in [
+            (r#"{"token":1},true_SECRET"#, "SECRET"),
+            (r#"{"token":1},falseHOOD"#, "falseHOOD"),
+            (r#"{"token":1},nullify"#, "nullify"),
+            (r#"{"token":1},123SECRET"#, "SECRET"),
+            (r#"{"token":S3},"CRET"}"#, "CRET"),
+            (r#"{"token":1}}}}}}}}}}SECRET"#, "SECRET"),
+        ] {
+            let out = format_bytes_preview(raw.as_bytes());
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
+        }
+
+        for (valid, expected_suffix) in [
+            (r#"{"a":{"token":"x"},"b":1}"#, r#"},"b":1}"#),
+            (r#"[{"token":"x"},"ok"]"#, r#"},"ok"]"#),
+            (r#"[{"token":"x"},true]"#, r#"},true]"#),
+            (r#"[{"token":"x"},123]"#, r#"},123]"#),
+            (r#"[{"token":"x"},{"ok":1}]"#, r#"},{"ok":1}]"#),
+        ] {
+            let out = redact_sensitive_text(valid);
+            assert!(out.ends_with(expected_suffix), "got {out}");
+            assert!(!out.contains("\"x\""));
+        }
+
+        let semi = redact_location_preview("/api/remote-image/a;b/../grant-semi");
+        assert!(!semi.contains("grant-semi"), "leaked in {semi}");
+        assert!(semi.contains("[REDACTED sha256:"));
+
+        let bs_enc = redact_location_preview("/api/remote-image/foo%5Cbar/../grant-bs-enc");
+        assert!(!bs_enc.contains("grant-bs-enc"), "leaked in {bs_enc}");
+        assert!(bs_enc.contains("[REDACTED sha256:"));
+
+        assert_eq!(resolve_url_dot_segments("/a///..", true), "/a//");
     }
 }
