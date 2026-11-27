@@ -551,22 +551,31 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
                 i = str_end;
                 continue;
             }
-            if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':') {
-                let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
-                if inner != decoded {
-                    push_json_escaped_str(&inner, &mut out);
-                    i = str_end;
-                    continue;
-                }
-            }
+            let rewritten_inner =
+                if depth < MAX_QUERY_REDACT_DEPTH && decoded.contains('"') && decoded.contains(':')
+                {
+                    let inner = redact_json_like_secrets_with_depth(&decoded, depth + 1);
+                    (inner != decoded).then_some(inner)
+                } else {
+                    None
+                };
             let q = str_end - 1;
             let (next_end, next_closed, _) = scan_json_like_quoted_or_eof(text, q);
             if next_closed && bytes.get(skip_json_ws(bytes, next_end)) == Some(&b':') {
-                out.push_str(&text[i..q]);
+                if let Some(inner) = rewritten_inner {
+                    out.push('"');
+                    push_json_escaped_inner(&inner, &mut out);
+                } else {
+                    out.push_str(&text[i..q]);
+                }
                 i = q;
                 continue;
             }
-            out.push_str(&text[i..str_end]);
+            if let Some(inner) = rewritten_inner {
+                push_json_escaped_str(&inner, &mut out);
+            } else {
+                out.push_str(&text[i..str_end]);
+            }
             i = str_end;
             continue;
         }
@@ -1095,6 +1104,10 @@ mod tests {
             (r#"{"pairing":{"code":"PAIR-1234"}}"#, &["PAIR-1234"][..]),
             (r#"{"code":"dc_secret_xyz","exitCode":42}"#, &["dc_secret_xyz"][..]),
             ("\"token\":\"\\é", &["\\é"][..]),
+            (r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#, &["\\\"A\\\"", "\\\"B\\\""][..]),
+            (r#"x" {\"token\":\"A\"} a," token":"B""#, &["\\\"A\\\"", "\"B\""][..]),
+            (r#"x"{\"token\":\"A\"}" secret":"LEAK""#, &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..]),
+            (r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#, &["S3C_A", "S3C_B"][..]),
         ];
         for (input, forbidden) in cases {
             let out = format_bytes_preview(input.as_bytes());

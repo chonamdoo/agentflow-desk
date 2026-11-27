@@ -557,5 +557,42 @@ mod tests {
         assert!(!unclosed_mismatches[0].legacy.contains("S3CRET"));
         assert!(!unclosed_mismatches[0].candidate.contains("OTHER"));
         assert!(unclosed_mismatches[0].legacy.contains("[REDACTED sha256:"));
+
+        let stray_cases = [
+            (r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#, &["\\\"A\\\"", "\\\"B\\\""][..]),
+            (r#"x" {\"token\":\"A\"} a," token":"B""#, &["\\\"A\\\"", "\"B\""][..]),
+            (r#"x"{\"token\":\"A\"}" secret":"LEAK""#, &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..]),
+            (r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#, &["S3C_A", "S3C_B"][..]),
+        ];
+        for (idx, (payload, forbidden)) in stray_cases.into_iter().enumerate() {
+            let leg = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: payload.to_string(),
+            }];
+            let cand = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: "ok".to_string(),
+            }];
+            let mismatches = compare_ws_transcripts(
+                &format!("ws-stray-peek-{idx}"),
+                &leg,
+                &cand,
+                &BTreeMap::new(),
+            );
+            assert_eq!(mismatches.len(), 1);
+            for leak in forbidden {
+                assert!(
+                    !mismatches[0].legacy.contains(leak),
+                    "ws legacy leaked {leak} in {}",
+                    mismatches[0].legacy
+                );
+            }
+            assert_eq!(
+                mismatches[0].legacy.matches("[REDACTED sha256:").count(),
+                2,
+                "expected two redactions in {}",
+                mismatches[0].legacy
+            );
+        }
     }
 }
