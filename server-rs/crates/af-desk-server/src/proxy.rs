@@ -3,7 +3,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, COOKIE, HOST, ORIGIN, SET_COOKIE, UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::Response;
@@ -639,6 +641,19 @@ fn format_ws_response_head(
             out.extend_from_slice(b"\r\n");
             continue;
         }
+        if code != 101 && name.eq_ignore_ascii_case("access-control-allow-origin") {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            if let Ok(existing) = std::str::from_utf8(val) {
+                let rewritten =
+                    rewrite_origin_for_upstream(existing, opts.upstream_port, opts.rust_port);
+                out.extend_from_slice(rewritten.as_bytes());
+            } else {
+                out.extend_from_slice(val);
+            }
+            out.extend_from_slice(b"\r\n");
+            continue;
+        }
         if name.eq_ignore_ascii_case("set-cookie") {
             if dedup_cookie && is_exact_auth_set_cookie(val, opts.rust_port, opts.upstream_port) {
                 continue;
@@ -687,12 +702,15 @@ pub fn rewrite_host_for_upstream(host: &str, from_port: u16, to_port: u16) -> St
 }
 
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
-    let hosts = ["127.0.0.1", "localhost", "[::1]", "10.0.2.2"];
-    for host in hosts {
-        let from_origin = format!("http://{host}:{from_port}");
-        if origin == from_origin {
-            return format!("http://{host}:{to_port}");
-        }
+    let from_suffix = format!(":{from_port}");
+    if let Some(rest) = origin.strip_prefix("http://")
+        && let Some(host) = rest.strip_suffix(&from_suffix)
+        && (host == "127.0.0.1"
+            || host == "[::1]"
+            || host == "10.0.2.2"
+            || host.eq_ignore_ascii_case("localhost"))
+    {
+        return format!("http://{host}:{to_port}");
     }
     origin.to_string()
 }
@@ -824,6 +842,26 @@ fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<
     for cookie_bytes in updated_cookies {
         if let Ok(val) = HeaderValue::from_bytes(&cookie_bytes) {
             headers.append(SET_COOKIE, val);
+        }
+    }
+
+    let mut rewritten_acaos: Vec<HeaderValue> = Vec::new();
+    for val in headers.get_all(&ACCESS_CONTROL_ALLOW_ORIGIN) {
+        if let Ok(existing) = val.to_str() {
+            let rewritten = rewrite_origin_for_upstream(existing, opts.from_port, opts.to_port);
+            if let Ok(new_val) = HeaderValue::from_str(&rewritten) {
+                rewritten_acaos.push(new_val);
+            } else {
+                rewritten_acaos.push(val.clone());
+            }
+        } else {
+            rewritten_acaos.push(val.clone());
+        }
+    }
+    if !rewritten_acaos.is_empty() {
+        headers.remove(&ACCESS_CONTROL_ALLOW_ORIGIN);
+        for val in rewritten_acaos {
+            headers.append(&ACCESS_CONTROL_ALLOW_ORIGIN, val);
         }
     }
 

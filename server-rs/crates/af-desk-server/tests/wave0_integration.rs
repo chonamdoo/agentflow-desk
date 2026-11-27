@@ -3453,3 +3453,339 @@ async fn query_token_only_does_not_inject_bearer_on_mobile_pair() {
     let _ = up_tx.send(());
     let _ = upstream_task.await;
 }
+
+#[tokio::test]
+async fn proxy_restores_access_control_allow_origin_across_http_and_ws() {
+    use af_desk_server::proxy::rewrite_origin_for_upstream;
+
+    assert_eq!(rewrite_origin_for_upstream("http://127.0.0.1:4200", 4200, 4100), "http://127.0.0.1:4100");
+    assert_eq!(rewrite_origin_for_upstream("http://localhost:4200", 4200, 4100), "http://localhost:4100");
+    assert_eq!(rewrite_origin_for_upstream("http://LOCALHOST:4200", 4200, 4100), "http://LOCALHOST:4100");
+    assert_eq!(rewrite_origin_for_upstream("http://[::1]:4200", 4200, 4100), "http://[::1]:4100");
+    assert_eq!(rewrite_origin_for_upstream("http://10.0.2.2:4200", 4200, 4100), "http://10.0.2.2:4100");
+    assert_eq!(rewrite_origin_for_upstream("http://127.0.0.1:42000", 4200, 4100), "http://127.0.0.1:42000");
+    assert_eq!(rewrite_origin_for_upstream("https://example.test", 4200, 4100), "https://example.test");
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind cors upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&buf);
+                        let path = head_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, acao, body) = match path {
+                            "/api/cors-127" => (
+                                "200 OK",
+                                format!("http://127.0.0.1:{upstream_port}"),
+                                "ok",
+                            ),
+                            "/api/cors-localhost" => (
+                                "200 OK",
+                                format!("http://LOCALHOST:{upstream_port}"),
+                                "ok",
+                            ),
+                            "/api/cors-10" => (
+                                "200 OK",
+                                format!("http://10.0.2.2:{upstream_port}"),
+                                "ok",
+                            ),
+                            "/api/cors-ext" => (
+                                "200 OK",
+                                "https://example.test".to_string(),
+                                "ok",
+                            ),
+                            _ => (
+                                "403 Forbidden",
+                                format!("http://10.0.2.2:{upstream_port}"),
+                                "nope",
+                            ),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: {acao}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn cors server");
+    let port = server.port();
+
+    let r_127 = send_http(
+        port,
+        Method::GET,
+        "/api/cors-127",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r_127.status, 200);
+    assert_eq!(
+        r_127.headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some(format!("http://127.0.0.1:{port}").as_str())
+    );
+
+    let r_loc = send_http(
+        port,
+        Method::GET,
+        "/api/cors-localhost",
+        &[
+            ("upgrade", "h2c"),
+            (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_loc.status, 200);
+    assert!(r_loc.headers.get("content-security-policy").is_none());
+    assert_eq!(
+        r_loc.headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some(format!("http://LOCALHOST:{port}").as_str())
+    );
+
+    let r_10 = send_http(
+        port,
+        Method::GET,
+        "/api/cors-10",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r_10.status, 200);
+    assert_eq!(
+        r_10.headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some(format!("http://10.0.2.2:{port}").as_str())
+    );
+
+    let r_ext = send_http(
+        port,
+        Method::GET,
+        "/api/cors-ext",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r_ext.status, 200);
+    assert_eq!(
+        r_ext.headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some("https://example.test")
+    );
+
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
+    let ws_req = format!(
+        "GET /ws?cors_reject=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    ws.write_all(ws_req.as_bytes()).await.expect("write ws");
+    ws.flush().await.expect("flush ws");
+    let mut ws_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_to_end(&mut ws_buf)).await;
+    let ws_text = String::from_utf8_lossy(&ws_buf);
+    assert!(ws_text.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(
+        ws_text
+            .to_ascii_lowercase()
+            .contains(&format!("access-control-allow-origin: http://10.0.2.2:{port}")),
+        "expected restored WS ACAO in: {ws_text}"
+    );
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn strangler_shutdown_proxy_exits_on_200_only() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_srv = Arc::clone(&calls);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind shutdown upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let seq_counter = Arc::clone(&calls_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (status, body) = if seq == 1 {
+                            ("403 Forbidden", "{\"error\":{\"code\":\"forbidden\"}}")
+                        } else {
+                            ("200 OK", "{\"ok\":true}")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::BootHold);
+    cfg.headless_host = true;
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn shutdown server");
+    let port = server.port();
+
+    let denied = send_http(
+        port,
+        Method::POST,
+        "/api/shutdown",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+    let health = send_http(port, Method::GET, "/api/health", &[], None).await;
+    assert_eq!(health.status, 200);
+    assert_eq!(server.current_host_mode(), HostMode::BootHold);
+
+    let ok_res = send_http(
+        port,
+        Method::POST,
+        "/api/shutdown",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(ok_res.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok_res.body).expect("parse 200 shutdown"),
+        json!({ "ok": true })
+    );
+    assert_eq!(server.current_host_mode(), HostMode::BootHold);
+
+    tokio::time::timeout(Duration::from_secs(2), server.wait())
+        .await
+        .expect("shutdown server exit timeout")
+        .expect("shutdown server exit clean");
+
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+
+    let stalled_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stalled shutdown upstream");
+    let stalled_port = stalled_listener.local_addr().expect("stalled addr").port();
+    let (stalled_tx, mut stalled_rx) = oneshot::channel::<()>();
+    let stalled_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = stalled_listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let Ok(n) = stream.read(&mut tmp).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_and_chunk = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na\r\ndata: ok\n\n\r\n";
+        let _ = stream.write_all(head_and_chunk).await;
+        let _ = stream.flush().await;
+        let _ = (&mut stalled_rx).await;
+    });
+
+    let mut stalled_cfg = test_config(0, HostMode::BootHold);
+    stalled_cfg.headless_host = true;
+    stalled_cfg.legacy_upstream = Some(format!("http://127.0.0.1:{stalled_port}"));
+    let stalled_server = spawn_server(stalled_cfg, None)
+        .await
+        .expect("spawn stalled shutdown server");
+    let s_port = stalled_server.port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", s_port))
+        .await
+        .expect("connect stalled shutdown client");
+    let req = format!(
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{s_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await.expect("write shutdown req");
+    client.flush().await.expect("flush shutdown req");
+
+    let mut resp_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut chunk))
+            .await
+            .expect("stalled shutdown chunk timeout")
+            .expect("read stalled shutdown chunk");
+        assert!(n > 0);
+        resp_buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&resp_buf);
+        if text.starts_with("HTTP/1.1 200 OK") && text.contains("data: ok\n\n") {
+            break;
+        }
+    }
+    assert_eq!(stalled_server.current_host_mode(), HostMode::BootHold);
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(4), stalled_server.wait())
+        .await
+        .expect("stalled streamed shutdown did not exit within 4s");
+    assert!(matches!(wait_res, Ok(())), "unexpected stalled exit: {wait_res:?}");
+
+    drop(client);
+    let _ = stalled_tx.send(());
+    let _ = stalled_task.await;
+}

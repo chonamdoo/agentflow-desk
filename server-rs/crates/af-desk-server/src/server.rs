@@ -453,6 +453,9 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
         let is_resume_call = head.parts.method == Method::POST
             && auth_parts.decoded_path == "/api/host/resume";
+        let is_shutdown_call = state.upstream.is_some()
+            && head.parts.method == Method::POST
+            && auth_parts.decoded_path == "/api/shutdown";
 
         let outcome = dispatch_authenticated(
             DispatchArgs {
@@ -469,15 +472,16 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         )
         .await;
 
-        let resume_succeeded = is_resume_call
-            && match &outcome {
-                ProxyOutcome::Buffered(r) => r.status() == StatusCode::OK,
-                ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
-            };
-        if resume_succeeded {
-            if state.upstream.is_some() {
-                state.host_state.mark_resumed(HostMode::Normal);
-            }
+        let status_is_ok = match &outcome {
+            ProxyOutcome::Buffered(r) => r.status() == StatusCode::OK,
+            ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
+        };
+        let resume_succeeded = is_resume_call && status_is_ok;
+        let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
+        if resume_succeeded && state.upstream.is_some() {
+            state.host_state.mark_resumed(HostMode::Normal);
+        }
+        if shutdown_triggered {
             let _ = state.resume_deadline_tx.send_if_modified(|current| {
                 if current.is_some() {
                     false
@@ -487,7 +491,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             });
         }
-        let conn_keep_alive = head.keep_alive && !resume_succeeded;
+        let conn_keep_alive = head.keep_alive && !shutdown_triggered;
 
         let write_outcome = match outcome {
             ProxyOutcome::Buffered(resp) => write_buffered_response(
@@ -513,7 +517,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             )
             .await,
         };
-        if resume_succeeded {
+        if shutdown_triggered {
             if write_outcome.is_ok() {
                 let _ = stream.flush().await;
                 let _ = stream.shutdown().await;
