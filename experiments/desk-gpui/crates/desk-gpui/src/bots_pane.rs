@@ -37,7 +37,7 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    motion, primary_action_style, radius, status_badge, status_pill, top_highlight_hairline,
+    motion, primary_action_style, radius, status_badge, status_pill,
 };
 use crate::thread_pane::{
     MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_inline_markdown,
@@ -3483,6 +3483,7 @@ impl BotsPane {
             .id("bots-edit-avatar-btn")
             .relative()
             .flex_shrink_0()
+            .rounded_full()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_bot_avatar_picker(bot_id_for_avatar.clone(), cx);
@@ -3846,7 +3847,6 @@ impl BotsPane {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .overflow_hidden()
                     .mt(px(12.0))
                     .flex()
                     .flex_col()
@@ -3861,7 +3861,6 @@ impl BotsPane {
                     .border_color(rgba(palette.line))
                     .shadow(palette.lift_1())
                     .text_center()
-                    .child(top_highlight_hairline(palette, false))
                     .child(render_bot_avatar(bot, state_tone, 44.0, palette.s1, palette))
                     .child(
                         div()
@@ -4129,7 +4128,6 @@ impl BotsPane {
                 let mut auth_card = div()
                     .id(("bots-send-preview-card", ix))
                     .relative()
-                    .overflow_hidden()
                     .flex_shrink_0()
                     .w_full()
                     .rounded(px(radius::XL))
@@ -4142,7 +4140,6 @@ impl BotsPane {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -4647,8 +4644,6 @@ impl BotsPane {
                 rgba(palette.line2)
             })
             .shadow(palette.lift_2())
-            .overflow_hidden()
-            .child(top_highlight_hairline(palette, true))
             .child(div().px(px(4.0)).pt(px(4.0)).child(BotsComposerInputHook {
                 pane: cx.entity().clone(),
                 palette,
@@ -5074,6 +5069,11 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-open-connections-link")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(radius::SM))
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .active(|s| s.bg(rgb(palette.s3)))
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
@@ -5208,6 +5208,11 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-diagnostics-toggle")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .active(|s| s.bg(rgb(palette.s3)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -6906,7 +6911,6 @@ fn render_chat_message_bubble(
             .child(
                 div()
                     .relative()
-                    .overflow_hidden()
                     .max_w(px(580.0))
                     .px(px(14.0))
                     .py(px(10.0))
@@ -6919,7 +6923,6 @@ fn render_chat_message_bubble(
                     .text_size(px(13.0))
                     .line_height(px(21.0))
                     .text_color(rgb(palette.fg))
-                    .child(top_highlight_hairline(palette, false))
                     .child(render_selectable_markdown_blocks(
                         ix,
                         0,
@@ -7061,7 +7064,6 @@ fn render_chat_message_bubble(
         .id(("bots-chat-msg", ix))
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .w_full()
         .px(px(16.0))
         .py(px(13.0))
@@ -7087,7 +7089,6 @@ fn render_chat_message_bubble(
                 cx.notify();
             });
         })
-        .child(top_highlight_hairline(palette, false))
         .child(body)
 }
 
@@ -7141,7 +7142,6 @@ fn render_run_card(
         .id(("bots-run-card", ix))
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .w_full()
         .flex()
         .flex_col()
@@ -7156,7 +7156,6 @@ fn render_run_card(
         .border_color(border)
         .shadow(palette.lift_1())
         .cursor_pointer()
-        .child(top_highlight_hairline(palette, is_selected))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let id = ctx_id.clone();
@@ -7797,7 +7796,6 @@ fn render_browser_activity_card(
     let mut card = div()
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .w_full()
         .p(px(14.0))
         .rounded(px(radius::XL))
@@ -7808,7 +7806,6 @@ fn render_browser_activity_card(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()

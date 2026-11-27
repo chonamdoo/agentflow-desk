@@ -13,7 +13,7 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    radius, status_badge, top_highlight_hairline,
+    radius, status_badge,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
@@ -342,6 +342,7 @@ impl NewSessionModal {
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -510,8 +511,10 @@ impl gpui::Element for ModalPromptHook {
         let runs = if !self.text.is_empty()
             && let Some(marked) = &self.marked
         {
-            let m_start = map_newline_offset(&self.text, marked.start);
-            let m_end = map_newline_offset(&self.text, marked.end);
+            let m_start = map_newline_offset(&self.text, marked.start).min(display.len());
+            let m_end = map_newline_offset(&self.text, marked.end)
+                .min(display.len())
+                .max(m_start);
             let mut r = Vec::new();
             if m_start > 0 {
                 r.push(TextRun {
@@ -564,7 +567,7 @@ impl gpui::Element for ModalPromptHook {
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
-            map_newline_offset(&self.text, self.selected.end)
+            map_newline_offset(&self.text, self.selected.end).min(single_line.len())
         };
         let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
         self.modal.update(cx, |m, _| {
@@ -594,10 +597,11 @@ impl gpui::Element for ModalPromptHook {
             let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
             let _ = line.paint(origin, px(20.0), window, cx);
             if self.focused {
+                let single_line_len = self.text.replace('\n', " ↵ ").len();
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
-                    map_newline_offset(&self.text, self.selected.end)
+                    map_newline_offset(&self.text, self.selected.end).min(single_line_len)
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
@@ -646,7 +650,6 @@ impl Render for NewSessionModal {
         let mut card = div()
             .id("new-session-modal")
             .relative()
-            .overflow_hidden()
             .key_context("NewSessionModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
@@ -662,7 +665,6 @@ impl Render for NewSessionModal {
             .flex()
             .flex_col()
             .gap_3p5()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()

@@ -9,7 +9,6 @@ use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
 use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
 use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
-    top_highlight_hairline,
 };
 
 /// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
@@ -20,7 +19,6 @@ pub fn render_remote_local_only_badge(palette: &'static ThemePalette) -> Div {
     let (fg, bg, border) = palette.badge_colors(StatusTone::Refusal);
     div()
         .relative()
-        .overflow_hidden()
         .flex_shrink_0()
         .px(px(9.0))
         .py(px(3.0))
@@ -32,7 +30,6 @@ pub fn render_remote_local_only_badge(palette: &'static ThemePalette) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .whitespace_nowrap()
-        .child(top_highlight_hairline(palette, false))
         .child(REMOTE_LOCAL_ONLY_BADGE)
 }
 
@@ -56,7 +53,6 @@ pub fn render_disconnect_banner(
     Some(
         div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -70,7 +66,6 @@ pub fn render_disconnect_banner(
             .border_b_1()
             .border_color(danger_border)
             .shadow(palette.lift_1())
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()
@@ -104,7 +99,6 @@ pub fn render_disconnect_banner(
                 div()
                     .id("disconnect-banner-reconnect-btn")
                     .relative()
-                    .overflow_hidden()
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(radius::MD))
@@ -144,7 +138,6 @@ pub fn render_host_mode_banner(
             };
             let mut banner = div()
                 .relative()
-                .overflow_hidden()
                 .w_full()
                 .flex_shrink_0()
                 .flex()
@@ -158,7 +151,6 @@ pub fn render_host_mode_banner(
                 .border_b_1()
                 .border_color(border)
                 .shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, false))
                 .child(
                     div()
                         .flex()
@@ -241,7 +233,6 @@ pub fn render_host_mode_banner(
             Some(
                 div()
                     .relative()
-                    .overflow_hidden()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
@@ -255,7 +246,6 @@ pub fn render_host_mode_banner(
                     .border_b_1()
                     .border_color(danger_border)
                     .shadow(palette.lift_1())
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -295,7 +285,6 @@ pub fn render_host_mode_banner(
             Some(
                 div()
                     .relative()
-                    .overflow_hidden()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
@@ -309,7 +298,6 @@ pub fn render_host_mode_banner(
                     .border_b_1()
                     .border_color(border)
                     .shadow(palette.lift_1())
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -391,7 +379,6 @@ pub fn render_abort_request_banner(
 
     let mut row = div()
         .relative()
-        .overflow_hidden()
         .w_full()
         .px(px(14.0))
         .py(px(12.0))
@@ -399,10 +386,7 @@ pub fn render_abort_request_banner(
         .bg(bg)
         .border_1()
         .border_color(border)
-        .when(!is_unknown_unfilled, |d| {
-            d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, false))
-        })
+        .when(!is_unknown_unfilled, |d| d.shadow(palette.lift_1()))
         .flex()
         .items_start()
         .justify_between()
@@ -535,7 +519,6 @@ pub fn render_remote_attach_card(
 
     let mut card = div()
         .relative()
-        .overflow_hidden()
         .w_full()
         .max_w(px(540.0))
         .p(px(20.0))
@@ -547,7 +530,6 @@ pub fn render_remote_attach_card(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(top_highlight_hairline(palette, true))
         .child(
             div()
                 .flex()
@@ -600,7 +582,6 @@ pub fn render_remote_attach_card(
         card = card.child(
             div()
                 .relative()
-                .overflow_hidden()
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -613,7 +594,6 @@ pub fn render_remote_attach_card(
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .child(top_highlight_hairline(palette, false))
                 .child(
                     div()
                         .min_w_0()
@@ -775,7 +755,6 @@ pub fn render_vm_runtime_notice(
     };
     div()
         .relative()
-        .overflow_hidden()
         .w_full()
         .flex_shrink_0()
         .px(px(16.0))
@@ -788,7 +767,6 @@ pub fn render_vm_runtime_notice(
         .justify_between()
         .flex_wrap()
         .gap(px(10.0))
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .min_w_0()

@@ -580,9 +580,7 @@ pub fn card_surface(palette: &ThemePalette) -> Div {
     card_surface_flat(palette)
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .shadow(palette.lift_1())
-        .child(top_highlight_hairline(palette, false))
 }
 
 pub fn card_surface_flat(palette: &ThemePalette) -> Div {
@@ -603,7 +601,6 @@ pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
         .border_color(palette.needs_rim_border())
         .rounded(px(radius::LG))
         .shadow(palette.lift_1())
-        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn well_surface(palette: &ThemePalette) -> Div {
@@ -618,25 +615,21 @@ pub fn elevated_surface(palette: &ThemePalette) -> Div {
     div()
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .bg(rgb(palette.surface_elevated))
         .border_1()
         .border_color(rgba(palette.border_strong))
         .rounded(px(radius::LG))
         .shadow(palette.lift_2())
-        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn popover_surface(palette: &ThemePalette) -> Div {
     div()
         .relative()
-        .overflow_hidden()
         .bg(rgb(palette.surface_popover))
         .border_1()
         .border_color(rgba(palette.border_strong))
         .rounded(px(radius::LG))
         .shadow(palette.lift_3())
-        .child(top_highlight_hairline(palette, true))
 }
 
 pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> Div {
@@ -965,5 +958,80 @@ mod tests {
             assert!(glyphs.insert(spec.glyph), "duplicate glyph for {s}");
             assert!(labels.insert(spec.label), "duplicate label for {s}");
         }
+    }
+
+    #[test]
+    fn top_highlight_hairline_is_zero_sized_absolute_and_invisible() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            for strong in [false, true] {
+                let mut hairline = top_highlight_hairline(palette, strong);
+                let style = hairline.style();
+                assert_eq!(style.position, Some(gpui::Position::Absolute));
+                assert_eq!(style.size.width, Some(gpui::Length::Definite(px(0.0).into())));
+                assert_eq!(
+                    style.size.height,
+                    Some(gpui::Length::Definite(px(0.0).into()))
+                );
+                assert!(style.background.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_surface_helpers_avoid_rectangular_overflow_mask_clipping() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let surfaces = [
+                ("card_surface", card_surface(palette)),
+                ("amber_rimmed_card", amber_rimmed_card(palette)),
+                ("elevated_surface", elevated_surface(palette)),
+                ("popover_surface", popover_surface(palette)),
+            ];
+            for (name, mut surface) in surfaces {
+                let style = surface.style();
+                assert_ne!(
+                    style.overflow.x,
+                    Some(gpui::Overflow::Hidden),
+                    "{name} must not set rectangular overflow_hidden mask over rounded/shadowed children"
+                );
+                assert_ne!(
+                    style.overflow.y,
+                    Some(gpui::Overflow::Hidden),
+                    "{name} must not set rectangular overflow_hidden mask over rounded/shadowed children"
+                );
+                assert!(
+                    style.corner_radii.top_left.is_some(),
+                    "{name} must preserve rounded corner_radii"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hover_and_active_style_refinements_preserve_corner_radii() {
+        use gpui::Refineable;
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let mut base_div = div()
+            .rounded(px(radius::MD))
+            .bg(rgba(0x00000000))
+            .border_1()
+            .border_color(rgba(0x00000000));
+        let mut hover_ref = gpui::StyleRefinement::default();
+        hover_ref = hover_ref.bg(palette.sidebar_hover_bg()).shadow(palette.lift_2());
+        let mut active_ref = gpui::StyleRefinement::default();
+        active_ref = active_ref.bg(palette.sidebar_active_bg()).shadow(palette.lift_1());
+
+        let mut resolved = gpui::Style::default();
+        resolved.refine(base_div.style());
+        resolved.refine(&hover_ref);
+        resolved.refine(&active_ref);
+
+        let expected = gpui::AbsoluteLength::Pixels(px(radius::MD));
+        assert_eq!(resolved.corner_radii.top_left, expected);
+        assert_eq!(resolved.corner_radii.top_right, expected);
+        assert_eq!(resolved.corner_radii.bottom_left, expected);
+        assert_eq!(resolved.corner_radii.bottom_right, expected);
     }
 }

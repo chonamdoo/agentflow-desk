@@ -13,7 +13,7 @@ use gpui::{
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill, top_highlight_hairline,
+    status_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +183,6 @@ impl ConnectionsPane {
                 .w_full()
                 .max_w(px(860.0))
                 .relative()
-                .overflow_hidden()
                 .rounded(px(radius::XL))
                 .bg(danger_bg)
                 .border_1()
@@ -193,7 +192,6 @@ impl ConnectionsPane {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(top_highlight_hairline(palette, false))
                 .child(icon_svg(IconName::Shield, 15.0, Hsla::from(danger_fg)))
                 .child(
                     div()
@@ -254,7 +252,6 @@ impl ConnectionsPane {
 
         let mut card = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -266,7 +263,6 @@ impl ConnectionsPane {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()

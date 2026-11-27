@@ -15,7 +15,7 @@ use crate::icons::{IconName, icon_svg};
 use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
-    kbd_chip, radius, top_highlight_hairline,
+    kbd_chip, radius,
 };
 
 actions!(desk_tasks, [TaskFilterPaste]);
@@ -162,6 +162,7 @@ pub struct SidebarCallbacks {
     pub on_select_session: SessionSelectHandler,
     pub on_new_session: NewSessionHandler,
     pub on_select_project: ProjectSelectHandler,
+    pub on_new_task_for_project: ProjectSelectHandler,
     pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
     pub on_add_bot: NavClickHandler,
@@ -871,6 +872,7 @@ impl Render for TaskListPane {
             .child(
                 div()
                     .id("sidebar-brand-trigger")
+                    .rounded(px(radius::SM))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -879,7 +881,6 @@ impl Render for TaskListPane {
                     .child(
                         div()
                             .relative()
-                            .overflow_hidden()
                             .size(px(23.0))
                             .rounded(px(6.5))
                             .bg(rgb(palette.brand_tile_bg))
@@ -915,7 +916,6 @@ impl Render for TaskListPane {
                 div()
                     .id("tasks-filter-box")
                     .relative()
-                    .overflow_hidden()
                     .h(px(33.0))
                     .flex()
                     .items_center()
@@ -938,7 +938,6 @@ impl Render for TaskListPane {
                             this.focus_filter(window, cx);
                         }),
                     )
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Search,
                         13.5,
@@ -1181,6 +1180,7 @@ impl Render for TaskListPane {
                             .size(px(22.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(rgb(palette.s2)))
+                            .active(|s| s.bg(rgb(palette.s3)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1207,9 +1207,12 @@ impl Render for TaskListPane {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
                 let live_badge = project_live_status_badge(project);
                 let pid = project.id.clone();
+                let pid_for_new_task = project.id.clone();
                 let on_project = self.callbacks.on_select_project.clone();
+                let on_new_task = self.callbacks.on_new_task_for_project.clone();
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-project", ix),
+                    ("sidebar-project-new-task", ix),
                     IconName::Folder,
                     None,
                     project.name.clone(),
@@ -1217,6 +1220,7 @@ impl Render for TaskListPane {
                     live_badge,
                     palette,
                     move || on_project(pid.clone()),
+                    move || on_new_task(pid_for_new_task.clone()),
                 ));
             }
         }
@@ -1315,7 +1319,6 @@ fn render_primary_sidebar_row(
     let mut row = div()
         .id(id)
         .relative()
-        .overflow_hidden()
         .w_full()
         .flex_shrink_0()
         .px(px(10.0))
@@ -1339,10 +1342,7 @@ fn render_primary_sidebar_row(
         } else {
             rgba(0x00000000)
         })
-        .when(active, |d| {
-            d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, true))
-        })
+        .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -1399,7 +1399,6 @@ fn render_sidebar_footer_icon_btn(
     div()
         .id(id)
         .relative()
-        .overflow_hidden()
         .size(px(26.0))
         .rounded(px(radius::SM))
         .flex()
@@ -1448,7 +1447,6 @@ fn render_sidebar_bot_row(
     let mut row = div()
         .id(id)
         .relative()
-        .overflow_hidden()
         .w_full()
         .flex_shrink_0()
         .px(px(10.0))
@@ -1472,10 +1470,7 @@ fn render_sidebar_bot_row(
         } else {
             rgba(0x00000000)
         })
-        .when(active, |d| {
-            d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, true))
-        })
+        .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -1538,6 +1533,7 @@ fn render_sidebar_bot_row(
 #[allow(clippy::too_many_arguments)]
 fn render_flat_entity_row(
     id: (&'static str, usize),
+    new_task_id: (&'static str, usize),
     icon: IconName,
     icon_tint: Option<gpui::Rgba>,
     label: String,
@@ -1545,6 +1541,7 @@ fn render_flat_entity_row(
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
+    on_new_task: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let icon_color = icon_tint.unwrap_or_else(|| {
         if active {
@@ -1556,7 +1553,6 @@ fn render_flat_entity_row(
     let mut row = div()
         .id(id)
         .relative()
-        .overflow_hidden()
         .w_full()
         .flex_shrink_0()
         .px(px(10.0))
@@ -1580,10 +1576,7 @@ fn render_flat_entity_row(
         } else {
             rgba(0x00000000)
         })
-        .when(active, |d| {
-            d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, true))
-        })
+        .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -1634,7 +1627,31 @@ fn render_flat_entity_row(
         );
     }
 
-    row
+    row.child(
+        div()
+            .id(new_task_id)
+            .size(px(22.0))
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .active(|s| s.bg(rgb(palette.s2)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                on_new_task();
+            })
+            .child(icon_svg(
+                IconName::Plus,
+                12.0,
+                Hsla::from(rgb(palette.fg3)),
+            )),
+    )
 }
 
 fn render_empty_sidebar(
@@ -1856,13 +1873,11 @@ fn render_task_row(
         .h(px(48.0))
         .w_full()
         .pb(px(3.0))
-        .overflow_hidden()
         .child(
             div()
                 .id(("task-row", ix))
                 .h_full()
                 .w_full()
-                .overflow_hidden()
                 .px_2p5()
                 .rounded_lg()
                 .bg(card_bg)

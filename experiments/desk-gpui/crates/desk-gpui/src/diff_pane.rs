@@ -552,99 +552,108 @@ fn render_file_row(
     is_sel: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<DiffPane>,
-) -> gpui::Stateful<gpui::Div> {
+) -> gpui::Div {
     let tone_hex = change_tone_hex(file.change, palette);
     let (dir, name) = split_file_path(&file.path);
 
     div()
-        .id(("diff-file", ix))
         .h(px(30.0))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px_3()
+        .w_full()
+        .px(px(4.0))
+        .py(px(1.5))
         .border_b_1()
         .border_color(rgba(palette.line))
-        .text_xs()
-        .cursor_pointer()
-        .bg(if is_sel {
-            rgb(palette.s2)
-        } else {
-            rgb(palette.s1)
-        })
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .on_click(cx.listener(move |pane, _, _, cx| {
-            pane.select_file(ix, cx);
-        }))
         .child(
             div()
-                .flex_1()
+                .id(("diff-file", ix))
+                .h_full()
+                .w_full()
+                .rounded(px(crate::theme::radius::SM))
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .size(px(18.0))
-                        .rounded_sm()
-                        .bg(palette.tint_bg(tone_hex))
-                        .border_1()
-                        .border_color(palette.tint_border(tone_hex))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(tone_hex))
-                        .child(change_badge(file.change)),
-                )
+                .px_2()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if is_sel {
+                    rgb(palette.s2)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .active(|s| s.bg(rgb(palette.s3)))
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    pane.select_file(ix, cx);
+                }))
                 .child(
                     div()
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_2()
                         .overflow_hidden()
-                        .whitespace_nowrap()
                         .child(
                             div()
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(rgb(palette.fg))
-                                .child(name.to_string()),
+                                .size(px(18.0))
+                                .rounded_sm()
+                                .bg(palette.tint_bg(tone_hex))
+                                .border_1()
+                                .border_color(palette.tint_border(tone_hex))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(tone_hex))
+                                .child(change_badge(file.change)),
                         )
-                        .when_some(dir, |d, dir_path| {
-                            d.child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_color(rgb(palette.fg4))
-                                    .child(dir_path.to_string()),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .child(
-                    div()
-                        .text_color(rgb(palette.diff_add))
-                        .child(format!("+{}", file.additions)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(palette.fg))
+                                        .child(name.to_string()),
+                                )
+                                .when_some(dir, |d, dir_path| {
+                                    d.child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_color(rgb(palette.fg4))
+                                            .child(dir_path.to_string()),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div()
-                        .text_color(rgb(palette.diff_del))
-                        .child(format!("−{}", file.deletions)),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .child(
+                            div()
+                                .text_color(rgb(palette.diff_add))
+                                .child(format!("+{}", file.additions)),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(palette.diff_del))
+                                .child(format!("−{}", file.deletions)),
+                        ),
                 ),
         )
 }

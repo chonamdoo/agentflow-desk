@@ -15,7 +15,7 @@ use crate::qa_state::{
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill, top_highlight_hairline,
+    status_pill,
 };
 
 #[derive(Clone)]
@@ -148,7 +148,6 @@ impl QaPane {
 
         let card = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .p(px(28.0))
             .rounded(px(radius::XL))
@@ -160,7 +159,6 @@ impl QaPane {
             .flex_col()
             .items_center()
             .gap(px(10.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .text_size(px(15.5))
@@ -262,7 +260,6 @@ impl QaPane {
 
         let mut card = div()
             .relative()
-            .overflow_hidden()
             .flex_1()
             .min_w(px(280.0))
             .p(px(16.0))
@@ -278,10 +275,7 @@ impl QaPane {
             } else {
                 rgba(palette.line)
             })
-            .when(!is_unknown, |d| {
-                d.shadow(palette.lift_1())
-                    .child(top_highlight_hairline(palette, false))
-            })
+            .when(!is_unknown, |d| d.shadow(palette.lift_1()))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -576,7 +570,6 @@ impl Render for QaPane {
 
         let node_strip_card = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .px(px(14.0))
             .py(px(11.0))
@@ -589,7 +582,6 @@ impl Render for QaPane {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()
@@ -630,7 +622,6 @@ impl Render for QaPane {
                 div()
                     .id("qa-refresh-btn")
                     .relative()
-                    .overflow_hidden()
                     .px(px(11.0))
                     .py(px(5.0))
                     .rounded(px(radius::MD))
@@ -647,7 +638,6 @@ impl Render for QaPane {
                     .on_click(move |_, _, _| {
                         on_refresh(pid_refresh.clone(), run_refresh.clone());
                     })
-                    .child(top_highlight_hairline(palette, false))
                     .child("새로고침"),
             );
 
@@ -691,7 +681,6 @@ impl Render for QaPane {
 
             let mut summary_card = div()
                 .relative()
-                .overflow_hidden()
                 .w_full()
                 .p(px(16.0))
                 .rounded(px(radius::XL))
@@ -702,7 +691,6 @@ impl Render for QaPane {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(top_highlight_hairline(palette, false))
                 .child(
                     div()
                         .flex()
@@ -754,7 +742,6 @@ impl Render for QaPane {
                 summary_card = summary_card.child(
                     div()
                         .relative()
-                        .overflow_hidden()
                         .w_full()
                         .flex_shrink_0()
                         .mt(px(4.0))
@@ -768,7 +755,6 @@ impl Render for QaPane {
                         .justify_between()
                         .flex_wrap()
                         .gap(px(10.0))
-                        .child(top_highlight_hairline(palette, false))
                         .child(
                             div()
                                 .flex()
@@ -827,7 +813,6 @@ impl Render for QaPane {
 
         let mut manual_card = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .p(px(16.0))
             .rounded(px(radius::XL))
@@ -838,7 +823,6 @@ impl Render for QaPane {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .flex()

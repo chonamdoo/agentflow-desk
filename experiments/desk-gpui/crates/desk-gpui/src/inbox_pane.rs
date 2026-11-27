@@ -14,7 +14,6 @@ use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, badge_for_inbox_kind,
     danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
-    top_highlight_hairline,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -338,7 +337,6 @@ impl Render for InboxPane {
                 div()
                     .id(("inbox-filter-pill", ix))
                     .relative()
-                    .overflow_hidden()
                     .px(px(12.0))
                     .py(px(5.0))
                     .rounded_full()
@@ -599,7 +597,6 @@ fn render_inbox_detail(
     let authority_box = div()
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .p(px(13.0))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
@@ -609,7 +606,6 @@ fn render_inbox_detail(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()
@@ -675,7 +671,6 @@ fn render_inbox_detail(
         .w_full()
         .flex_1()
         .min_h_0()
-        .overflow_hidden()
         .p(px(16.0))
         .shadow(palette.lift_2())
         .flex()
@@ -972,7 +967,6 @@ fn render_inbox_row(
         .h(px(116.0))
         .w_full()
         .pb(px(10.0))
-        .overflow_hidden()
         .child(
             div()
                 .id(("inbox-row", ix))
@@ -983,7 +977,6 @@ fn render_inbox_row(
                 .gap(px(12.0))
                 .h_full()
                 .w_full()
-                .overflow_hidden()
                 .px(px(15.0))
                 .py(px(12.0))
                 .rounded(px(radius::XL))
@@ -994,7 +987,6 @@ fn render_inbox_row(
                 .border_color(card_border)
                 .shadow(palette.lift_1())
                 .cursor_pointer()
-                .child(top_highlight_hairline(palette, is_selected))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_item_id =
                         if this.selected_item_id.as_deref() == Some(item_for_select.as_str()) {

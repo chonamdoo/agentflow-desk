@@ -24,7 +24,6 @@ use crate::task_pane::normalize_session_title;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
     badge_for_session_status, danger_pill_colors, primary_action_style, radius, status_badge,
-    top_highlight_hairline,
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
@@ -246,10 +245,25 @@ pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
 
+pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str) {
+    match project_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => (
+            format!("{name} · 새 작업"),
+            "새 작업 — 이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다.",
+        ),
+        None => (
+            "새 작업".to_string(),
+            "새 작업 — PM에게 할 일을 입력하면 바로 시작합니다.",
+        ),
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub show_header: bool,
+    pub new_task_draft: bool,
+    pub new_task_project_name: Option<String>,
     pub session_id: Option<String>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
@@ -293,6 +307,8 @@ impl ThreadPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             show_header: false,
+            new_task_draft: false,
+            new_task_project_name: None,
             session_id: None,
             displayed_session_id: None,
             session_title: "홈".to_string(),
@@ -389,7 +405,38 @@ impl ThreadPane {
         }
     }
 
+    pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
+        self.new_task_draft = true;
+        self.new_task_project_name = project_name;
+        self.session_id = None;
+        self.displayed_session_id = None;
+        self.items.clear();
+        self.pending_approvals.clear();
+        self.folded_approvals.clear();
+        self.search_match_indices.clear();
+        self.list_state.reset(0);
+        self.selected_item_id = None;
+        self.context_menu = None;
+        self.text_selection.borrow_mut().clear();
+        self.session_title = "새 작업".to_string();
+        self.session_status = "draft".to_string();
+        self.loading = false;
+        self.sending = false;
+        self.error_message = None;
+    }
+
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.search_focused = false;
+        self.text_selection.borrow_mut().clear();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
     pub fn begin_session_load(&mut self, sid: &str) {
+        self.new_task_draft = false;
+        self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         self.session_id = Some(sid.to_string());
         if changed {
@@ -411,6 +458,10 @@ impl ThreadPane {
 
     pub fn controls_ready(&self) -> bool {
         self.session_id.is_some() && self.displayed_session_id == self.session_id
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.controls_ready() || self.new_task_draft
     }
 
     pub fn restore_failed_draft(&mut self, text: &str) {
@@ -610,7 +661,7 @@ impl ThreadPane {
     }
 
     fn trigger_send(&mut self, cx: &mut Context<Self>) {
-        if self.sending || !self.controls_ready() {
+        if self.sending || !self.can_send() {
             return;
         }
         if let Some(text) = self.composer.take_for_send() {
@@ -936,6 +987,7 @@ struct ComposerInputHook {
     pane: Entity<ThreadPane>,
     palette: &'static ThemePalette,
     text: String,
+    placeholder: SharedString,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     focused: bool,
@@ -986,7 +1038,7 @@ impl gpui::Element for ComposerInputHook {
     ) -> Self::PrepaintState {
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
-            "메시지 또는 작업을 입력하세요…".into()
+            self.placeholder.clone()
         } else {
             single_line.clone().into()
         };
@@ -1210,10 +1262,11 @@ impl Render for ThreadPane {
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let controls_ready = self.controls_ready();
+        let can_send = self.can_send();
         let show_interrupt = controls_ready && can_interrupt_session(&self.session_status);
         let show_stop = controls_ready && can_stop_session(&self.session_status);
         let has_draft = !self.composer.text().trim().is_empty();
-        let send_enabled = !self.sending && controls_ready && has_draft;
+        let send_enabled = !self.sending && can_send && has_draft;
         let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
             .selected_item_id
@@ -1465,15 +1518,18 @@ impl Render for ThreadPane {
                 .text_color(rgb(palette.fg3))
                 .child("기록 불러오는 중…")
         } else if item_count == 0 {
-            let empty_heading = if self.is_search_filtering() {
-                "일치하는 대화가 없습니다"
+            let (empty_heading, empty_hint) = if self.is_search_filtering() {
+                (
+                    "일치하는 대화가 없습니다".to_string(),
+                    "다른 검색어를 입력하거나 Esc로 검색을 닫아 보세요.",
+                )
+            } else if self.new_task_draft {
+                new_task_empty_copy(self.new_task_project_name.as_deref())
             } else {
-                "대화 기록이 아직 없습니다"
-            };
-            let empty_hint = if self.is_search_filtering() {
-                "다른 검색어를 입력하거나 Esc로 검색을 닫아 보세요."
-            } else {
-                "아래 입력창에 지시를 입력해 바로 시작하세요."
+                (
+                    "대화 기록이 아직 없습니다".to_string(),
+                    "아래 입력창에 지시를 입력해 바로 시작하세요.",
+                )
             };
             div()
                 .flex_1()
@@ -1656,12 +1712,19 @@ impl Render for ThreadPane {
                 rgba(palette.line2)
             })
             .shadow(palette.lift_2())
-            .overflow_hidden()
-            .child(top_highlight_hairline(palette, true))
             .child(div().px_4().pt_3().pb_1().child(ComposerInputHook {
                 pane: cx.entity().clone(),
                 palette,
                 text: self.composer.text().to_string(),
+                placeholder: if self.new_task_draft {
+                    if self.new_task_project_name.is_some() {
+                        "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
+                    } else {
+                        "PM에게 새 작업을 지시하세요…".into()
+                    }
+                } else {
+                    "메시지 또는 작업을 입력하세요…".into()
+                },
                 selected: self.composer.selected_range(),
                 marked: self.composer.marked_range(),
                 focused: composer_focused,
@@ -2176,7 +2239,6 @@ fn render_user_message(
 
     let mut bubble = div()
         .relative()
-        .overflow_hidden()
         .max_w(px(560.0))
         .px_4()
         .py_2p5()
@@ -2191,8 +2253,7 @@ fn render_user_message(
         .gap_2()
         .text_size(px(14.0))
         .line_height(px(22.0))
-        .text_color(rgb(palette.fg))
-        .child(top_highlight_hairline(palette, false));
+        .text_color(rgb(palette.fg));
 
     let user_code_bg = palette.tint_bg(palette.ember);
     if paragraphs.is_empty() {
@@ -2522,7 +2583,6 @@ fn render_tool_row(
     let mut strip = div()
         .id(("thread-tool", ix))
         .relative()
-        .overflow_hidden()
         .w_full()
         .min_w_0()
         .px_3()
@@ -2543,7 +2603,6 @@ fn render_tool_row(
         .gap_2()
         .text_size(px(11.5))
         .cursor_pointer()
-        .child(top_highlight_hairline(palette, false))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let body = ctx_body.clone();
@@ -3062,5 +3121,16 @@ mod tests {
         let approved_line = approved.compact_summary_line();
         assert!(approved_line.contains("승인됨"));
         assert!(approved_line.contains("승인되어 실행을 진행합니다."));
+    }
+
+    #[test]
+    fn new_task_empty_copy_mentions_project_pm_and_avoids_jargon() {
+        let (heading, hint) = new_task_empty_copy(Some("agentflow-desk"));
+        assert_eq!(heading, "agentflow-desk · 새 작업");
+        assert!(hint.contains("이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다."));
+
+        let (fallback_heading, fallback_hint) = new_task_empty_copy(None);
+        assert_eq!(fallback_heading, "새 작업");
+        assert!(fallback_hint.contains("PM에게 할 일을 입력하면 바로 시작합니다."));
     }
 }

@@ -88,7 +88,7 @@ use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
 use crate::new_session_modal::{
-    NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
+    NewSessionModal, NewSessionPaste, NewSessionSubmit, ProjectOption, format_conflict_feedback,
 };
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
@@ -103,7 +103,6 @@ use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
     danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
-    top_highlight_hairline,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
@@ -232,6 +231,12 @@ struct DeskApp {
     provider_accounts_state: ProviderAccountsViewState,
     failover_toast: Option<FailoverToastState>,
     pending_bot_focus: bool,
+    pending_thread_focus: bool,
+    new_task_draft_mode: bool,
+    session_slot: Arc<Mutex<Option<String>>>,
+    draft_project_slot: Arc<Mutex<Option<String>>>,
+    draft_text_slot: Arc<Mutex<Option<String>>>,
+    pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -306,9 +311,16 @@ impl DeskApp {
             CliDiffScope::Uncommitted => DiffScopeChoice::Uncommitted,
         };
 
+        let pending_new_task_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let draft_text_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
         let task_ui_tx = backend.ui_tx.clone();
         let task_new_tx = backend.ui_tx.clone();
+        let task_new_project_slot = pending_new_task_project_slot.clone();
         let task_project_tx = backend.ui_tx.clone();
+        let task_project_new_task_tx = backend.ui_tx.clone();
+        let task_project_new_task_slot = pending_new_task_project_slot.clone();
         let task_add_project_tx = backend.ui_tx.clone();
         let task_bot_tx = backend.ui_tx.clone();
         let task_add_bot_tx = backend.ui_tx.clone();
@@ -327,10 +339,15 @@ impl DeskApp {
                         let _ = task_ui_tx.try_send(BackendMsg::SelectSession(sid));
                     }),
                     on_new_session: Arc::new(move || {
+                        *task_new_project_slot.lock().expect("new_task_proj") = None;
                         let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_select_project: Arc::new(move |pid| {
                         let _ = task_project_tx.try_send(BackendMsg::SelectProject(pid));
+                    }),
+                    on_new_task_for_project: Arc::new(move |pid| {
+                        *task_project_new_task_slot.lock().expect("new_task_proj") = Some(pid);
+                        let _ = task_project_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_add_project: Arc::new(move || {
                         let _ = task_add_project_tx.try_send(BackendMsg::OpenAddProjectModal);
@@ -371,12 +388,15 @@ impl DeskApp {
 
         let backend_for_send = backend.clone();
         let sid_for_send = session_slot.clone();
+        let draft_project_for_send = draft_project_slot.clone();
+        let draft_text_for_send = draft_text_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
+        let thread_new_task_project_slot = pending_new_task_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
@@ -384,6 +404,19 @@ impl DeskApp {
                 Arc::new(move |text| {
                     if let Some(sid) = sid_for_send.lock().expect("sid").clone() {
                         backend_for_send.send_message(sid, text);
+                    } else {
+                        let project_id = draft_project_for_send
+                            .lock()
+                            .expect("draft_project")
+                            .clone();
+                        *draft_text_for_send.lock().expect("draft_text") = Some(text.clone());
+                        backend_for_send.start_session(NewSessionSubmit {
+                            project_id,
+                            provider: None,
+                            account_id: None,
+                            create_worktree: false,
+                            text,
+                        });
                     }
                 }),
                 Arc::new(move || {
@@ -402,6 +435,7 @@ impl DeskApp {
             }));
             pane.set_context_callbacks(
                 Arc::new(move || {
+                    *thread_new_task_project_slot.lock().expect("new_task_proj") = None;
                     let _ = thread_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
                 }),
                 Arc::new(move || {
@@ -462,6 +496,7 @@ impl DeskApp {
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
+        let bot_new_session_project_slot = pending_new_task_project_slot.clone();
         let bot_routine_modal_tx = backend.ui_tx.clone();
         let bot_workflow_modal_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
@@ -498,6 +533,7 @@ impl DeskApp {
                         let _ = bot_confirm_tx.try_send(BackendMsg::NavigateConfirm);
                     }),
                     on_open_new_session: Arc::new(move || {
+                        *bot_new_session_project_slot.lock().expect("new_task_proj") = None;
                         let _ = bot_new_session_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_submit_genui: Arc::new(move |bot_id, block_id, values| {
@@ -959,6 +995,12 @@ impl DeskApp {
             provider_accounts_state: ProviderAccountsViewState::default(),
             failover_toast: None,
             pending_bot_focus: false,
+            pending_thread_focus: false,
+            new_task_draft_mode: false,
+            session_slot: session_slot.clone(),
+            draft_project_slot,
+            draft_text_slot,
+            pending_new_task_project_slot,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -1378,7 +1420,12 @@ impl DeskApp {
             .and_then(|id| self.terminal_tabs.iter().find(|t| t.tab_id == id))
     }
 
-    fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_new_project_task(
+        &mut self,
+        project_id: Option<String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.surface_state.can_start_work() {
             self.server_error = Some(if !self.surface_state.connection.connected {
                 "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
@@ -1389,13 +1436,50 @@ impl DeskApp {
             cx.notify();
             return;
         }
-        self.show_new_session_modal = true;
-        self.new_session_modal.update(cx, |modal, cx| {
-            modal.state.error_message = None;
-            modal.state.submitting = false;
-            modal.focus_handle.focus(window);
+        let target_pid = resolve_new_task_target_project(
+            project_id,
+            self.active_project_id.as_deref(),
+            &self.projects,
+        );
+        let project_name = target_pid
+            .as_deref()
+            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone());
+
+        self.show_new_session_modal = false;
+        self.new_task_draft_mode = true;
+        self.active_project_id = target_pid.clone();
+        self.active_session_id = None;
+        *self.session_slot.lock().expect("sid") = None;
+        *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
+        *self.draft_text_slot.lock().expect("draft_text") = None;
+        self.center_mode = if target_pid.is_some() {
+            CenterMode::Project
+        } else {
+            CenterMode::Home
+        };
+        self.last_workspace_mode = self.center_mode;
+        self.project_tab = ProjectTab::Chat;
+        self.diff_manual_override = None;
+        if !self.bench_enabled {
+            self.show_diff_pane = false;
+        }
+        self.pending_thread_focus = true;
+
+        self.task_pane.update(cx, |pane, cx| {
+            pane.active_session_id = None;
             cx.notify();
         });
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.begin_new_task_draft(project_name);
+            if let Some(w) = window {
+                pane.focus_composer(w, cx);
+            } else {
+                cx.notify();
+            }
+        });
+        self.sync_thread_pending_approvals(cx);
+        self.sync_sidebar_selection(cx);
         cx.notify();
     }
 
@@ -1694,6 +1778,8 @@ impl DeskApp {
                 }
             }
             BackendMsg::SelectSession(sid) => {
+                self.new_task_draft_mode = false;
+                *self.draft_text_slot.lock().expect("draft_text") = None;
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -1748,12 +1834,35 @@ impl DeskApp {
                     .find(|p| p.id == project_id)
                     .and_then(|p| p.primary_session_id.clone())
                 {
+                    self.new_task_draft_mode = false;
+                    *self.draft_text_slot.lock().expect("draft_text") = None;
                     let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                     self.active_session_id = Some(sid.clone());
                     *session_slot.lock().expect("sid") = Some(sid.clone());
                     if changed {
                         self.load_session_surfaces(&sid, cx);
                     }
+                } else {
+                    let project_name = self
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .map(|p| p.name.clone());
+                    self.new_task_draft_mode = true;
+                    self.active_session_id = None;
+                    *session_slot.lock().expect("sid") = None;
+                    *self.draft_project_slot.lock().expect("draft_project") =
+                        Some(project_id.clone());
+                    *self.draft_text_slot.lock().expect("draft_text") = None;
+                    self.pending_thread_focus = true;
+                    self.task_pane.update(cx, |pane, cx| {
+                        pane.active_session_id = None;
+                        cx.notify();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.begin_new_task_draft(project_name);
+                        cx.notify();
+                    });
                 }
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
@@ -2086,14 +2195,12 @@ impl DeskApp {
                 self.sync_thread_pending_approvals(cx);
             }
             BackendMsg::OpenNewSessionModal => {
-                self.show_new_session_modal = true;
-                self.pending_modal_focus = true;
-                self.new_session_modal.update(cx, |modal, cx| {
-                    modal.state.error_message = None;
-                    modal.state.submitting = false;
-                    cx.notify();
-                });
-                cx.notify();
+                let explicit_pid = self
+                    .pending_new_task_project_slot
+                    .lock()
+                    .expect("new_task_proj")
+                    .take();
+                self.begin_new_project_task(explicit_pid, None, cx);
             }
             BackendMsg::OpenAddBotModal => {
                 self.show_add_bot_modal = true;
@@ -2192,8 +2299,16 @@ impl DeskApp {
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
                 | Ok(StartSessionOutcome::Joined { session_id }) => {
                     self.show_new_session_modal = false;
+                    self.new_task_draft_mode = false;
+                    *self.draft_text_slot.lock().expect("draft_text") = None;
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.clear_after_submit();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.sending = false;
+                        pane.new_task_draft = false;
+                        pane.error_message = None;
+                        cx.notify();
                     });
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
@@ -2218,6 +2333,10 @@ impl DeskApp {
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.submitting = false;
                     });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.sending = false;
+                        cx.notify();
+                    });
                     cx.notify();
                 }
                 Ok(StartSessionOutcome::Conflict {
@@ -2234,6 +2353,17 @@ impl DeskApp {
                             .as_deref()
                             .or_else(|| first.map(|w| w.kind.as_str())),
                     );
+                    let failed_draft = self.draft_text_slot.lock().expect("draft_text").take();
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.sending = false;
+                        if let Some(draft) = failed_draft.as_deref() {
+                            pane.restore_failed_draft(draft);
+                        }
+                        if !self.show_new_session_modal {
+                            pane.error_message = Some(msg.clone());
+                        }
+                        cx.notify();
+                    });
                     self.new_session_modal.update(cx, |m, cx| {
                         m.state.submitting = false;
                         m.state.error_message = Some(msg);
@@ -2241,6 +2371,17 @@ impl DeskApp {
                     });
                 }
                 Err(err) => {
+                    let failed_draft = self.draft_text_slot.lock().expect("draft_text").take();
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.sending = false;
+                        if let Some(draft) = failed_draft.as_deref() {
+                            pane.restore_failed_draft(draft);
+                        }
+                        if !self.show_new_session_modal {
+                            pane.error_message = Some(err.clone());
+                        }
+                        cx.notify();
+                    });
                     self.new_session_modal.update(cx, |m, cx| {
                         m.state.submitting = false;
                         m.state.error_message = Some(err);
@@ -3274,6 +3415,7 @@ impl DeskApp {
             .collect();
 
         if self.active_session_id.is_none()
+            && !self.new_task_draft_mode
             && let Some(first_session) = sessions.first()
         {
             let sid = first_session.id.clone();
@@ -3802,7 +3944,6 @@ impl DeskApp {
                     .id("header-toggle-sidebar-btn")
                     .relative()
                     .flex_shrink_0()
-                    .overflow_hidden()
                     .size(px(28.0))
                     .rounded(px(radius::SM))
                     .bg(if sidebar_open {
@@ -3879,7 +4020,6 @@ impl DeskApp {
                 div()
                     .id("header-interrupt-btn")
                     .relative()
-                    .overflow_hidden()
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(radius::SM))
@@ -3930,7 +4070,6 @@ impl DeskApp {
                 div()
                     .id("header-mode-terminal")
                     .relative()
-                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -3981,7 +4120,6 @@ impl DeskApp {
                         div()
                             .id("new-terminal-btn")
                             .relative()
-                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -4039,7 +4177,6 @@ impl DeskApp {
                 let diff_toggle = div()
                     .id("header-toggle-diff-btn")
                     .relative()
-                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -4108,7 +4245,7 @@ impl DeskApp {
                         .whitespace_nowrap()
                         .flex_shrink_0()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_new_session_modal(window, cx);
+                            this.begin_new_project_task(None, Some(window), cx);
                         }))
                         .child(icon_svg(IconName::Plus, 11.5, Hsla::from(action_fg)))
                         .child("새 작업"),
@@ -4133,7 +4270,6 @@ impl DeskApp {
                 div()
                     .id("header-search-pill-btn")
                     .relative()
-                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -4360,11 +4496,14 @@ impl DeskApp {
                     .child(
                         div()
                             .id(("pty-tab-close", tid as usize))
+                            .p(px(1.5))
+                            .rounded(px(radius::XS))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_color(rgb(palette.text_disabled))
-                            .hover(|s| s.text_color(danger_fg))
+                            .hover(|s| s.bg(rgb(palette.s3)).text_color(danger_fg))
+                            .active(|s| s.bg(rgb(palette.s2)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.detach_terminal_tab(tid, cx);
@@ -4435,7 +4574,6 @@ impl DeskApp {
                 let mut card = div()
                     .id(("home-project-pill", ix))
                     .relative()
-                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -4511,7 +4649,6 @@ impl DeskApp {
                     div()
                         .id("home-summary-confirm-pill")
                         .relative()
-                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(5.0))
@@ -4761,7 +4898,8 @@ impl DeskApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_session_modal(window, cx);
+                                let pid = this.active_project_id.clone();
+                                this.begin_new_project_task(pid, Some(window), cx);
                             }))
                             .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
                             .child("새 작업"),
@@ -4802,13 +4940,38 @@ impl DeskApp {
                                     "새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다.",
                                 ),
                         )
+                        .child(
+                            div()
+                                .id("project-empty-new-task-btn")
+                                .mt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .text_color(action_fg)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .shadow(palette.lift_1())
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let pid = this.active_project_id.clone();
+                                    this.begin_new_project_task(pid, Some(window), cx);
+                                }))
+                                .child(icon_svg(IconName::Plus, 12.0, Hsla::from(action_fg)))
+                                .child("새 작업 시작"),
+                        )
                 } else {
                     let task_len = tasks.len();
                     let mut grouped = div()
                         .relative()
-                        .overflow_hidden()
                         .w_full()
                         .flex_shrink_0()
+                        .p(px(5.0))
                         .rounded(px(radius::XL))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -4816,7 +4979,7 @@ impl DeskApp {
                         .shadow(palette.lift_1())
                         .flex()
                         .flex_col()
-                        .child(top_highlight_hairline(palette, false));
+                        .gap(px(2.0));
 
                     for (ix, task) in tasks.into_iter().enumerate() {
                         let badge = if task.is_card_state {
@@ -4932,10 +5095,9 @@ impl DeskApp {
                             div()
                                 .id(("project-task-row", ix))
                                 .w_full()
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .when(ix == 0, |d| d.rounded_t(px(radius::XL - 1.0)))
-                                .when(ix + 1 == task_len, |d| d.rounded_b(px(radius::XL - 1.0)))
+                                .px(px(12.0))
+                                .py(px(11.0))
+                                .rounded(px(radius::LG))
                                 .bg(if is_selected {
                                     rgb(palette.s2)
                                 } else {
@@ -4943,9 +5105,6 @@ impl DeskApp {
                                 })
                                 .hover(|s| s.bg(rgb(palette.s2)))
                                 .active(|s| s.bg(rgb(palette.s3)))
-                                .when(has_bottom_divider, |d| {
-                                    d.border_b_1().border_color(rgba(palette.line))
-                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -4996,6 +5155,13 @@ impl DeskApp {
                                 )
                                 .child(trailing),
                         );
+                        if has_bottom_divider {
+                            grouped = grouped.child(
+                                div().px(px(12.0)).w_full().child(
+                                    div().w_full().h(px(1.0)).bg(rgba(palette.line)),
+                                ),
+                            );
+                        }
                     }
 
                     let list = div()
@@ -5088,8 +5254,11 @@ impl DeskApp {
                     .active(|s| s.shadow(palette.lift_1()))
             })
             .when(busy, |d| d.opacity(0.6))
-            .when(enabled, |d| {
-                d.border_1().border_color(rgba(palette.border_strong))
+            .border_1()
+            .border_color(if enabled {
+                rgba(palette.border_strong)
+            } else {
+                rgba(0x00000000)
             })
             .shadow(palette.lift_1())
             .text_size(px(11.5))
@@ -5129,7 +5298,6 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .w_full()
@@ -5299,6 +5467,7 @@ impl DeskApp {
             .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
+            .p(px(5.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -5306,7 +5475,7 @@ impl DeskApp {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .child(top_highlight_hairline(palette, false));
+            .gap(px(2.0));
         for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
             let suffix_owned = (*suffix).to_string();
             let has_divider = ix + 1 < web_len;
@@ -5314,15 +5483,11 @@ impl DeskApp {
                 div()
                     .id(("settings-web-link", ix))
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(13.0))
-                    .when(ix == 0, |d| d.rounded_t(px(radius::XL - 1.0)))
-                    .when(ix + 1 == web_len, |d| d.rounded_b(px(radius::XL - 1.0)))
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .rounded(px(radius::LG))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .active(|s| s.bg(rgb(palette.s3)))
-                    .when(has_divider, |d| {
-                        d.border_b_1().border_color(rgba(palette.line))
-                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -5378,6 +5543,13 @@ impl DeskApp {
                         Hsla::from(rgb(palette.text_tertiary)),
                     )),
             );
+            if has_divider {
+                web_links_box = web_links_box.child(
+                    div().px(px(12.0)).w_full().child(
+                        div().w_full().h(px(1.0)).bg(rgba(palette.line)),
+                    ),
+                );
+            }
         }
 
         let provider_accounts_section = {
@@ -5452,7 +5624,6 @@ impl DeskApp {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(top_highlight_hairline(palette, false))
                 .child(
                     div()
                         .flex()
@@ -5531,7 +5702,6 @@ impl DeskApp {
             .child(
                 div()
                     .relative()
-                    .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
                     .flex_shrink_0()
@@ -5545,7 +5715,6 @@ impl DeskApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -5569,7 +5738,6 @@ impl DeskApp {
                         div()
                             .id("settings-toggle-theme")
                             .relative()
-                            .overflow_hidden()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -5594,7 +5762,6 @@ impl DeskApp {
             .child(
                 div()
                     .relative()
-                    .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
                     .flex_shrink_0()
@@ -5608,7 +5775,6 @@ impl DeskApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -5695,7 +5861,6 @@ impl DeskApp {
 
         let mut diag_card = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
@@ -5708,10 +5873,14 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .id("settings-diagnostics-toggle")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::MD))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .active(|s| s.bg(rgb(palette.s3)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -5921,6 +6090,7 @@ impl DeskApp {
                                 div()
                                     .h_full()
                                     .w(px(32.0 * fill_ratio))
+                                    .rounded_full()
                                     .bg(rgb(pct_color)),
                             ),
                     )
@@ -6103,6 +6273,21 @@ fn status_bar_connection_copy(has_error: bool, _is_standalone: bool) -> &'static
     }
 }
 
+fn resolve_new_task_target_project(
+    explicit_project_id: Option<String>,
+    active_project_id: Option<&str>,
+    projects: &[ProjectOverview],
+) -> Option<String> {
+    explicit_project_id
+        .filter(|id| projects.iter().any(|p| &p.id == id))
+        .or_else(|| {
+            active_project_id
+                .filter(|id| projects.iter().any(|p| p.id == *id))
+                .map(str::to_string)
+        })
+        .or_else(|| projects.first().map(|p| p.id.clone()))
+}
+
 fn should_show_diff_after_load(
     bench_enabled: bool,
     manual_override: Option<bool>,
@@ -6151,6 +6336,11 @@ impl Render for DeskApp {
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
+                .update(cx, |pane, cx| pane.focus_composer(window, cx));
+        }
+        if self.pending_thread_focus {
+            self.pending_thread_focus = false;
+            self.thread_pane
                 .update(cx, |pane, cx| pane.focus_composer(window, cx));
         }
         if let Some(seq) = self.pending_task_ready_seq.take() {
@@ -6331,7 +6521,8 @@ impl Render for DeskApp {
                 this.open_web_ui(None, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
-                this.open_new_session_modal(window, cx);
+                let pid = this.active_project_id.clone();
+                this.begin_new_project_task(pid, Some(window), cx);
             }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
@@ -6374,6 +6565,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6386,6 +6578,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6398,6 +6591,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6410,6 +6604,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6422,6 +6617,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6434,6 +6630,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6446,6 +6643,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6458,6 +6656,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
@@ -6977,5 +7176,61 @@ mod tests {
         assert_eq!(SIDEBAR_WIDTH_PX, 260.0);
         assert_eq!(TOP_HEADER_HEIGHT_PX, 52.0);
         assert_eq!(STATUS_BAR_HEIGHT_PX, 30.0);
+    }
+
+    #[test]
+    fn resolves_new_task_target_project_in_priority_order() {
+        let projects = vec![
+            ProjectOverview {
+                id: "p-alpha".to_string(),
+                name: "Alpha".to_string(),
+                branch: None,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: Vec::new(),
+            },
+            ProjectOverview {
+                id: "p-beta".to_string(),
+                name: "Beta".to_string(),
+                branch: None,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_new_task_target_project(
+                Some("p-beta".to_string()),
+                Some("p-alpha"),
+                &projects
+            )
+            .as_deref(),
+            Some("p-beta")
+        );
+        assert_eq!(
+            resolve_new_task_target_project(None, Some("p-beta"), &projects).as_deref(),
+            Some("p-beta")
+        );
+        assert_eq!(
+            resolve_new_task_target_project(None, None, &projects).as_deref(),
+            Some("p-alpha")
+        );
+        assert_eq!(
+            resolve_new_task_target_project(
+                Some("missing".to_string()),
+                Some("p-beta"),
+                &projects
+            )
+            .as_deref(),
+            Some("p-beta")
+        );
+        assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
     }
 }
