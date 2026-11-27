@@ -35,6 +35,8 @@ pub struct RecordedWsCase {
     pub id: String,
     pub path: String,
     #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
     pub auth: Option<String>,
     #[serde(default)]
     pub send_frames: Vec<String>,
@@ -49,6 +51,28 @@ pub struct RecordedWsCase {
 pub enum CassetteCase {
     Http(RecordedHttpCase),
     Ws(RecordedWsCase),
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCassetteLine {
+    #[serde(default)]
+    kind: Option<String>,
+    id: String,
+    #[serde(default)]
+    method: Option<String>,
+    path: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    send_frames: Option<Vec<String>>,
+    #[serde(default)]
+    expected_frames: Option<usize>,
+    #[serde(default)]
+    volatile: BTreeMap<String, VolatileFieldRule>,
 }
 
 #[derive(Debug, Error)]
@@ -75,14 +99,21 @@ pub fn is_sensitive_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("set-cookie")
         || name.eq_ignore_ascii_case("x-api-key")
         || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-channel-token")
+        || name.eq_ignore_ascii_case("x-telegram-bot-api-secret-token")
 }
 
 pub fn is_forbidden_volatile_path(path: &str) -> bool {
-    path == "$.error"
-        || path == "$.error.code"
-        || path == "$.error.message"
-        || path.starts_with("$.error.")
-        || path.starts_with("$.error[")
+    path.split(['.', '[', ']'])
+        .map(|seg| seg.trim_matches('"'))
+        .any(|seg| {
+            !seg.is_empty()
+                && seg != "$"
+                && seg != "*"
+                && !seg.bytes().all(|b| b.is_ascii_digit())
+                && (seg.eq_ignore_ascii_case("error")
+                    || seg.to_ascii_lowercase().starts_with("error"))
+        })
 }
 
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -137,6 +168,87 @@ fn validate_volatile_rules(
     Ok(())
 }
 
+fn parse_raw_case(line_num: usize, raw: RawCassetteLine) -> Result<CassetteCase, CassetteError> {
+    let is_ws = match raw.kind.as_deref() {
+        Some("http") => {
+            if raw.send_frames.is_some() {
+                return Err(CassetteError::Parse {
+                    line: line_num,
+                    message: "http case must not specify send_frames".to_string(),
+                });
+            }
+            false
+        }
+        Some("ws") => {
+            if raw.method.is_some() {
+                return Err(CassetteError::Parse {
+                    line: line_num,
+                    message: "ws case must not specify method".to_string(),
+                });
+            }
+            true
+        }
+        Some(other) => {
+            return Err(CassetteError::Parse {
+                line: line_num,
+                message: format!("unknown cassette kind `{other}`"),
+            });
+        }
+        None => match (raw.method.is_some(), raw.send_frames.is_some()) {
+            (true, false) => false,
+            (false, true) => true,
+            (true, true) => {
+                return Err(CassetteError::Parse {
+                    line: line_num,
+                    message: "ambiguous cassette line has both method and send_frames".to_string(),
+                });
+            }
+            (false, false) => {
+                return Err(CassetteError::Parse {
+                    line: line_num,
+                    message: "ambiguous cassette line missing kind, method, and send_frames"
+                        .to_string(),
+                });
+            }
+        },
+    };
+
+    validate_auth(&raw.id, raw.auth.as_deref())?;
+    validate_volatile_rules(&raw.id, &raw.volatile)?;
+
+    if is_ws {
+        Ok(CassetteCase::Ws(RecordedWsCase {
+            id: raw.id,
+            path: raw.path,
+            headers: raw.headers,
+            auth: raw.auth,
+            send_frames: raw.send_frames.unwrap_or_default(),
+            expected_frames: raw.expected_frames,
+            volatile: raw.volatile,
+        }))
+    } else {
+        let method = raw.method.ok_or_else(|| CassetteError::Parse {
+            line: line_num,
+            message: "http case requires method".to_string(),
+        })?;
+        if method.trim().is_empty() {
+            return Err(CassetteError::Parse {
+                line: line_num,
+                message: "http case method must not be empty".to_string(),
+            });
+        }
+        Ok(CassetteCase::Http(RecordedHttpCase {
+            id: raw.id,
+            method,
+            path: raw.path,
+            headers: raw.headers,
+            auth: raw.auth,
+            body: raw.body,
+            volatile: raw.volatile,
+        }))
+    }
+}
+
 pub fn parse_cassette_jsonl(input: &str) -> Result<Vec<CassetteCase>, CassetteError> {
     let mut cases = Vec::new();
     for (idx, raw_line) in input.lines().enumerate() {
@@ -145,28 +257,12 @@ pub fn parse_cassette_jsonl(input: &str) -> Result<Vec<CassetteCase>, CassetteEr
             continue;
         }
         let line_num = idx + 1;
-        let case: CassetteCase =
+        let raw: RawCassetteLine =
             serde_json::from_str(trimmed).map_err(|err| CassetteError::Parse {
                 line: line_num,
                 message: err.to_string(),
             })?;
-        match &case {
-            CassetteCase::Http(http_case) => {
-                if http_case.method.trim().is_empty() {
-                    return Err(CassetteError::Parse {
-                        line: line_num,
-                        message: "http case method must not be empty".to_string(),
-                    });
-                }
-                validate_auth(&http_case.id, http_case.auth.as_deref())?;
-                validate_volatile_rules(&http_case.id, &http_case.volatile)?;
-            }
-            CassetteCase::Ws(ws_case) => {
-                validate_auth(&ws_case.id, ws_case.auth.as_deref())?;
-                validate_volatile_rules(&ws_case.id, &ws_case.volatile)?;
-            }
-        }
-        cases.push(case);
+        cases.push(parse_raw_case(line_num, raw)?);
     }
     if cases.is_empty() {
         return Err(CassetteError::Empty);
@@ -231,55 +327,52 @@ mod tests {
         let jsonl = r#"
 {"id":"health-public","method":"GET","path":"/api/health","auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
 {"id":"ws-events","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\"}"],"volatile":{"$.ts":"iso_timestamp"}}
+{"kind":"ws","id":"ws-explicit","path":"/ws","auth":"none"}
 "#;
         let cases = parse_cassette_jsonl(jsonl).expect("cassette parses");
-        assert_eq!(cases.len(), 2);
-        match &cases[0] {
-            CassetteCase::Http(c) => {
-                assert_eq!(c.id, "health-public");
-                assert_eq!(c.method, "GET");
-                assert!(c.headers.is_empty());
-                assert_eq!(
-                    c.volatile.get("$.uptimeSec"),
-                    Some(&VolatileFieldRule::NumberNonNegative)
-                );
-            }
-            CassetteCase::Ws(_) => panic!("expected http case"),
-        }
-        match &cases[1] {
-            CassetteCase::Ws(c) => {
-                assert_eq!(c.id, "ws-events");
-                assert_eq!(c.send_frames.len(), 1);
-                assert_eq!(
-                    c.volatile.get("$.ts"),
-                    Some(&VolatileFieldRule::IsoTimestamp)
-                );
-            }
-            CassetteCase::Http(_) => panic!("expected ws case"),
-        }
+        assert_eq!(cases.len(), 3);
+        assert!(matches!(&cases[0], CassetteCase::Http(c) if c.id == "health-public"));
+        assert!(matches!(&cases[1], CassetteCase::Ws(c) if c.id == "ws-events"));
+        assert!(matches!(&cases[2], CassetteCase::Ws(c) if c.id == "ws-explicit"));
     }
 
     #[test]
-    fn rejects_unknown_auth_mode() {
-        let jsonl = r#"{"id":"bad","method":"GET","path":"/api/health","auth":"basic"}"#;
+    fn rejects_ambiguous_lines_missing_method_and_send_frames() {
+        let jsonl = r#"{"id":"broken-http","path":"/api/health","auth":"none"}"#;
         let err = parse_cassette_jsonl(jsonl).unwrap_err();
-        assert!(matches!(err, CassetteError::InvalidAuth { .. }));
+        assert!(matches!(err, CassetteError::Parse { .. }));
     }
 
     #[test]
-    fn rejects_empty_cassette() {
-        let err = parse_cassette_jsonl("\n   \n").unwrap_err();
-        assert!(matches!(err, CassetteError::Empty));
+    fn rejects_unknown_auth_mode_and_empty_cassette() {
+        let jsonl = r#"{"id":"bad","method":"GET","path":"/api/health","auth":"basic"}"#;
+        assert!(matches!(
+            parse_cassette_jsonl(jsonl).unwrap_err(),
+            CassetteError::InvalidAuth { .. }
+        ));
+        assert!(matches!(
+            parse_cassette_jsonl("\n   \n").unwrap_err(),
+            CassetteError::Empty
+        ));
     }
 
     #[test]
-    fn rejects_volatile_rules_on_error_fields() {
-        for path in ["$.error", "$.error.code", "$.error.message"] {
+    fn rejects_volatile_rules_on_http_and_ws_error_fields() {
+        for path in [
+            "$.error",
+            "$.error.code",
+            "$.error.message",
+            "$[0].error",
+            "$[*].error.code",
+        ] {
             let jsonl = format!(
                 r#"{{"id":"err-case","method":"GET","path":"/api/host/status","volatile":{{"{path}":"non_empty_string"}}}}"#
             );
             let err = parse_cassette_jsonl(&jsonl).unwrap_err();
-            assert!(matches!(err, CassetteError::ForbiddenVolatilePath { .. }));
+            assert!(
+                matches!(err, CassetteError::ForbiddenVolatilePath { .. }),
+                "expected rejection for {path}"
+            );
         }
     }
 }

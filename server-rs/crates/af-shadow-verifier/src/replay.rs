@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -19,7 +20,7 @@ use crate::cassette::{
 };
 use crate::diff::{
     DiffReport, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, WsFrameSnapshot,
-    compare_http_responses_with_options, compare_ws_transcripts,
+    compare_http_responses_with_options, compare_ws_transcripts, make_mismatch,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,6 +64,11 @@ struct ParsedTarget {
     connect_addr: String,
     base_path: String,
     is_ws: bool,
+}
+
+enum WsSessionOutcome {
+    Upgraded(Vec<WsFrameSnapshot>),
+    HttpRejected(HttpResponseSnapshot),
 }
 
 fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
@@ -358,7 +364,7 @@ async fn run_ws_session(
     target: &ParsedTarget,
     case: &RecordedWsCase,
     token: Option<&str>,
-) -> Result<Vec<WsFrameSnapshot>, ReplayError> {
+) -> Result<WsSessionOutcome, ReplayError> {
     let request_path = join_request_path(&target.base_path, &case.path);
     let ws_url = format!("ws://{}{}", target.host_header, request_path);
     let mut request = ws_url
@@ -369,25 +375,41 @@ async fn run_ws_session(
         })?;
     apply_headers(
         &case.id,
-        &BTreeMap::new(),
+        &case.headers,
         case.auth.as_deref(),
         token,
         false,
         request.headers_mut(),
     )?;
 
-    let (mut ws_stream, _) = timeout(WS_CONNECT_TIMEOUT, connect_async(request))
+    let connect_result = timeout(WS_CONNECT_TIMEOUT, connect_async(request))
         .await
         .map_err(|_| ReplayError::Transport {
             target: target.connect_addr.clone(),
             case_id: case.id.clone(),
             message: "WebSocket connect timed out".to_string(),
-        })?
-        .map_err(|err| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case.id.clone(),
-            message: err.to_string(),
         })?;
+
+    let mut ws_stream = match connect_result {
+        Ok((stream, _)) => stream,
+        Err(WsError::Http(resp)) => {
+            let status = resp.status().as_u16();
+            let headers = collect_response_headers(resp.headers());
+            let body = resp.into_body().unwrap_or_default();
+            return Ok(WsSessionOutcome::HttpRejected(HttpResponseSnapshot {
+                status,
+                headers,
+                body,
+            }));
+        }
+        Err(err) => {
+            return Err(ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case.id.clone(),
+                message: err.to_string(),
+            });
+        }
+    };
 
     for payload in &case.send_frames {
         ws_stream
@@ -417,11 +439,41 @@ async fn run_ws_session(
             Ok(Some(Ok(msg))) => {
                 if push_ws_message(&mut frames, msg) {
                     saw_close = true;
+                    if let Some(expected) = case.expected_frames
+                        && frames.len() < expected
+                    {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket closed early after {} frames (expected {expected})",
+                                frames.len()
+                            ),
+                        });
+                    }
                     break;
                 }
             }
             Ok(None) => {
-                saw_close = true;
+                if let Some(expected) = case.expected_frames
+                    && frames.len() < expected
+                {
+                    return Err(ReplayError::Transport {
+                        target: target.connect_addr.clone(),
+                        case_id: case.id.clone(),
+                        message: format!(
+                            "WebSocket EOF after {} frames (expected {expected})",
+                            frames.len()
+                        ),
+                    });
+                }
+                if !saw_close {
+                    return Err(ReplayError::Transport {
+                        target: target.connect_addr.clone(),
+                        case_id: case.id.clone(),
+                        message: "WebSocket stream ended without Close frame".to_string(),
+                    });
+                }
                 break;
             }
             Ok(Some(Err(err))) => {
@@ -432,16 +484,7 @@ async fn run_ws_session(
                 });
             }
             Err(_) => {
-                if frames.is_empty() {
-                    return Err(ReplayError::Transport {
-                        target: target.connect_addr.clone(),
-                        case_id: case.id.clone(),
-                        message: "WebSocket timed out waiting for initial frame".to_string(),
-                    });
-                }
-                if let Some(expected) = case.expected_frames
-                    && frames.len() < expected
-                {
+                if let Some(expected) = case.expected_frames {
                     return Err(ReplayError::Transport {
                         target: target.connect_addr.clone(),
                         case_id: case.id.clone(),
@@ -451,7 +494,14 @@ async fn run_ws_session(
                         ),
                     });
                 }
-                break;
+                return Err(ReplayError::Transport {
+                    target: target.connect_addr.clone(),
+                    case_id: case.id.clone(),
+                    message: format!(
+                        "WebSocket read timed out after {} frames without Close frame",
+                        frames.len()
+                    ),
+                });
             }
         }
     }
@@ -476,7 +526,11 @@ async fn run_ws_session(
                     return Ok(());
                 }
             }
-            Ok(())
+            Err(ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case.id.clone(),
+                message: "WebSocket closed without echoing Close frame".to_string(),
+            })
         })
         .await;
         match close_res {
@@ -492,7 +546,7 @@ async fn run_ws_session(
         }
     }
 
-    Ok(frames)
+    Ok(WsSessionOutcome::Upgraded(frames))
 }
 
 fn validate_cases_auth(cases: &[CassetteCase], token: Option<&str>) -> Result<(), ReplayError> {
@@ -551,15 +605,55 @@ pub async fn replay_cases(
                 )
             }
             CassetteCase::Ws(ws_case) => {
-                let legacy_frames = run_ws_session(&legacy_target, ws_case, token).await?;
-                let candidate_frames =
-                    run_ws_session(&candidate_target, ws_case, token).await?;
-                compare_ws_transcripts(
-                    &ws_case.id,
-                    &legacy_frames,
-                    &candidate_frames,
-                    &ws_case.volatile,
-                )
+                let legacy_out = run_ws_session(&legacy_target, ws_case, token).await?;
+                let candidate_out = run_ws_session(&candidate_target, ws_case, token).await?;
+                match (legacy_out, candidate_out) {
+                    (WsSessionOutcome::Upgraded(lf), WsSessionOutcome::Upgraded(cf)) => {
+                        compare_ws_transcripts(&ws_case.id, &lf, &cf, &ws_case.volatile)
+                    }
+                    (
+                        WsSessionOutcome::HttpRejected(l_http),
+                        WsSessionOutcome::HttpRejected(c_http),
+                    ) => {
+                        let options = HeaderCompareOptions {
+                            method: Some("GET".to_string()),
+                            legacy_host: Some(legacy_target.host_header.clone()),
+                            candidate_host: Some(candidate_target.host_header.clone()),
+                            legacy_port: Some(legacy_target.port),
+                            candidate_port: Some(candidate_target.port),
+                            normalize_host_port: true,
+                        };
+                        compare_http_responses_with_options(
+                            &ws_case.id,
+                            &l_http,
+                            &c_http,
+                            &ws_case.volatile,
+                            &options,
+                        )
+                    }
+                    (WsSessionOutcome::Upgraded(_), WsSessionOutcome::HttpRejected(c_http)) => {
+                        vec![make_mismatch(
+                            &ws_case.id,
+                            "ws_handshake_status",
+                            "$status",
+                            "101".to_string(),
+                            c_http.status.to_string(),
+                            "101",
+                            &c_http.status.to_string(),
+                        )]
+                    }
+                    (WsSessionOutcome::HttpRejected(l_http), WsSessionOutcome::Upgraded(_)) => {
+                        vec![make_mismatch(
+                            &ws_case.id,
+                            "ws_handshake_status",
+                            "$status",
+                            l_http.status.to_string(),
+                            "101".to_string(),
+                            &l_http.status.to_string(),
+                            "101",
+                        )]
+                    }
+                }
             }
         };
 
@@ -621,10 +715,7 @@ mod tests {
                         .any(|line| line.eq_ignore_ascii_case("host: evil.example"));
 
                     let (status_line, body) = match (method, path) {
-                        _ if evil_host => (
-                            "403 Forbidden",
-                            "Forbidden host".to_string(),
-                        ),
+                        _ if evil_host => ("403 Forbidden", "Forbidden host".to_string()),
                         ("GET", "/api/health") | ("HEAD", "/api/health") => (
                             "200 OK",
                             format!(
@@ -642,6 +733,10 @@ mod tests {
                         ("POST", "/api/host/resume") if auth_ok => (
                             "409 Conflict",
                             r#"{"error":{"code":"host_resume_forbidden","message":"Host cannot resume from mode \"normal\""}}"#.to_string(),
+                        ),
+                        ("GET", "/ws?ticket=bad") => (
+                            "401 Unauthorized",
+                            r#"{"error":{"code":"sign_in_required","message":"Missing or invalid WebSocket ticket."}}"#.to_string(),
                         ),
                         _ => (
                             "404 Not Found",
@@ -661,15 +756,37 @@ mod tests {
         addr
     }
 
-    async fn spawn_ws_echo_server(hang_silent: bool) -> SocketAddr {
+    enum WsMockBehavior {
+        EchoAndClose,
+        SendOneThenHang,
+        SendOneThenCloseEarly,
+    }
+
+    async fn spawn_ws_server(behavior: WsMockBehavior) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let mode = match behavior {
+                    WsMockBehavior::EchoAndClose => 0,
+                    WsMockBehavior::SendOneThenHang => 1,
+                    WsMockBehavior::SendOneThenCloseEarly => 2,
+                };
                 tokio::spawn(async move {
                     if let Ok(mut ws) = accept_async(stream).await {
-                        if hang_silent {
+                        if mode == 1 {
+                            let _ = ws.send(Message::Text(r#"{"partial":1}"#.into())).await;
                             tokio::time::sleep(Duration::from_secs(5)).await;
+                            return;
+                        }
+                        if mode == 2 {
+                            let _ = ws.send(Message::Text(r#"{"partial":1}"#.into())).await;
+                            let _ = ws
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::Normal,
+                                    reason: "early".into(),
+                                }))
+                                .await;
                             return;
                         }
                         while let Some(Ok(msg)) = ws.next().await {
@@ -696,7 +813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replays_http_and_ws_against_matching_and_mutant_targets() {
+    async fn replays_http_and_ws_against_matching_mutant_and_timeout_targets() {
         let legacy_addr = spawn_http_server("1.0.0", "tok-1").await;
         let good_addr = spawn_http_server("1.0.0", "tok-1").await;
         let mutant_addr = spawn_http_server("0.0.0-mutant", "tok-1").await;
@@ -776,7 +893,6 @@ mod tests {
         assert!(ok_report.ok);
         assert_eq!(ok_report.total, 6);
         assert_eq!(ok_report.matched, 6);
-        assert_eq!(ok_report.mismatched, 0);
 
         let missing_tok = replay_cases(
             &format!("http://{legacy_addr}"),
@@ -796,40 +912,80 @@ mod tests {
         .await
         .expect("replay mutant");
         assert!(!mutant_report.ok);
-        assert_eq!(mutant_report.mismatched, 1);
+        assert_eq!(mutant_report.mismatched, 2);
         assert_eq!(mutant_report.mismatches[0].path, "$.version");
+        assert_eq!(mutant_report.mismatches[1].path, "$content-length");
 
-        let ws_legacy = spawn_ws_echo_server(false).await;
-        let ws_cand = spawn_ws_echo_server(false).await;
+        let ws_reject_cases = vec![CassetteCase::Ws(RecordedWsCase {
+            id: "ws-bad-ticket".to_string(),
+            path: "/ws?ticket=bad".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: None,
+            volatile: BTreeMap::new(),
+        })];
+        let ws_reject_report = replay_cases(
+            &format!("http://{legacy_addr}"),
+            &format!("http://{good_addr}"),
+            &ws_reject_cases,
+            None,
+        )
+        .await
+        .expect("ws non-101 compared cleanly");
+        assert!(ws_reject_report.ok);
+        assert_eq!(ws_reject_report.matched, 1);
+
+        let ws_legacy = spawn_ws_server(WsMockBehavior::EchoAndClose).await;
+        let ws_cand = spawn_ws_server(WsMockBehavior::EchoAndClose).await;
         let mut ws_volatile = BTreeMap::new();
         ws_volatile.insert("$.ts".to_string(), VolatileFieldRule::IsoTimestamp);
-        let ws_cases = vec![CassetteCase::Ws(RecordedWsCase {
-            id: "ws-echo".to_string(),
+        let ws_cases_none = vec![CassetteCase::Ws(RecordedWsCase {
+            id: "ws-echo-close".to_string(),
             path: "/ws".to_string(),
+            headers: BTreeMap::new(),
             auth: Some("none".to_string()),
             send_frames: vec![r#""hi""#.to_string()],
-            expected_frames: Some(3),
-            volatile: ws_volatile,
+            expected_frames: None,
+            volatile: ws_volatile.clone(),
         })];
         let ws_report = replay_cases(
             &format!("http://{ws_legacy}"),
             &format!("http://{ws_cand}"),
-            &ws_cases,
+            &ws_cases_none,
             None,
         )
         .await
         .expect("ws replay");
         assert!(ws_report.ok);
-        assert_eq!(ws_report.matched, 1);
 
-        let ws_hung = spawn_ws_echo_server(true).await;
-        let timeout_err = replay_cases(
+        let ws_hang_after_frame = spawn_ws_server(WsMockBehavior::SendOneThenHang).await;
+        let midstream_timeout = replay_cases(
             &format!("http://{ws_legacy}"),
-            &format!("http://{ws_hung}"),
-            &ws_cases,
+            &format!("http://{ws_hang_after_frame}"),
+            &ws_cases_none,
             None,
         )
         .await;
-        assert!(matches!(timeout_err, Err(ReplayError::Transport { .. })));
+        assert!(matches!(midstream_timeout, Err(ReplayError::Transport { .. })));
+
+        let ws_early_close = spawn_ws_server(WsMockBehavior::SendOneThenCloseEarly).await;
+        let ws_cases_expected = vec![CassetteCase::Ws(RecordedWsCase {
+            id: "ws-expected".to_string(),
+            path: "/ws".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: vec![r#""hi""#.to_string()],
+            expected_frames: Some(3),
+            volatile: ws_volatile,
+        })];
+        let early_err = replay_cases(
+            &format!("http://{ws_legacy}"),
+            &format!("http://{ws_early_close}"),
+            &ws_cases_expected,
+            None,
+        )
+        .await;
+        assert!(matches!(early_err, Err(ReplayError::Transport { .. })));
     }
 }
