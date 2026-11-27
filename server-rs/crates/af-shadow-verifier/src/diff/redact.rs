@@ -650,43 +650,46 @@ fn scan_json_number_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(i)
 }
 
-fn is_valid_comma_sibling(text: &str, comma_pos: usize) -> bool {
+fn scan_complete_json_container(text: &str, start: usize) -> Result<usize, usize> {
     let bytes = text.as_bytes();
-    let next = skip_json_ws(text, comma_pos + 1);
-    if is_valid_next_object_member(text, comma_pos + 1) {
-        return true;
-    }
-    match bytes.get(next) {
-        Some(b'{' | b'[' | b'}' | b']') => true,
-        Some(b'"') => {
-            let (end, closed, _) = scan_json_like_quoted_or_eof(text, next);
-            if !closed {
-                return false;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (q_end, closed) = consume_quoted_to_end_checked(text, i);
+                if !closed {
+                    return Err(q_end);
+                }
+                i = q_end;
             }
-            let after = skip_json_ws(text, end);
-            matches!(bytes.get(after), Some(b',' | b']'))
+            b'{' => {
+                stack.push(b'}');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+            }
+            b'}' | b']' => {
+                if stack.last().copied() != Some(bytes[i]) {
+                    return Err(i + 1);
+                }
+                stack.pop();
+                i += 1;
+                if stack.is_empty() {
+                    return Ok(i);
+                }
+            }
+            _ => {
+                let Some(ch) = text[i..].chars().next() else {
+                    return Err(i);
+                };
+                i += ch.len_utf8();
+            }
         }
-        Some(b't' | b'f' | b'n') => {
-            let tail = &text[next..];
-            let kw_len = if tail.starts_with("true") || tail.starts_with("null") {
-                4
-            } else if tail.starts_with("false") {
-                5
-            } else {
-                return false;
-            };
-            let after = skip_json_ws(text, next + kw_len);
-            matches!(bytes.get(after), None | Some(b',' | b']'))
-        }
-        Some(b'-' | b'0'..=b'9') => {
-            let Some(num_end) = scan_json_number_end(bytes, next) else {
-                return false;
-            };
-            let after = skip_json_ws(text, num_end);
-            matches!(bytes.get(after), None | Some(b',' | b']'))
-        }
-        _ => false,
     }
+    Err(bytes.len())
 }
 
 fn check_after_object_close(text: &str, pos: usize) -> Result<(), usize> {
@@ -700,10 +703,57 @@ fn check_after_object_close(text: &str, pos: usize) -> Result<(), usize> {
                 cur += 1;
             }
             Some(b',') => {
-                if is_valid_comma_sibling(text, cur) {
+                if is_valid_next_object_member(text, cur + 1) {
                     return Ok(());
                 }
-                return Err(cur + 1);
+                let next = skip_json_ws(text, cur + 1);
+                match bytes.get(next) {
+                    Some(b'{' | b'[') => {
+                        let end = scan_complete_json_container(text, next)?;
+                        let after = skip_json_ws(text, end);
+                        if !matches!(bytes.get(after), Some(b',' | b']')) {
+                            return Err(after.max(cur + 1));
+                        }
+                        cur = after;
+                    }
+                    Some(b'"') => {
+                        let (end, closed, _) = scan_json_like_quoted_or_eof(text, next);
+                        if !closed {
+                            return Err(end);
+                        }
+                        let after = skip_json_ws(text, end);
+                        if !matches!(bytes.get(after), Some(b',' | b']')) {
+                            return Err(after.max(cur + 1));
+                        }
+                        cur = after;
+                    }
+                    Some(b't' | b'f' | b'n') => {
+                        let tail = &text[next..];
+                        let kw_len = if tail.starts_with("true") || tail.starts_with("null") {
+                            4
+                        } else if tail.starts_with("false") {
+                            5
+                        } else {
+                            return Err(next.max(cur + 1));
+                        };
+                        let after = skip_json_ws(text, next + kw_len);
+                        if !matches!(bytes.get(after), Some(b',' | b']')) {
+                            return Err(after.max(cur + 1));
+                        }
+                        cur = after;
+                    }
+                    Some(b'-' | b'0'..=b'9') => {
+                        let Some(num_end) = scan_json_number_end(bytes, next) else {
+                            return Err(next.max(cur + 1));
+                        };
+                        let after = skip_json_ws(text, num_end);
+                        if !matches!(bytes.get(after), Some(b',' | b']')) {
+                            return Err(after.max(cur + 1));
+                        }
+                        cur = after;
+                    }
+                    _ => return Err(next.max(cur + 1)),
+                }
             }
             Some(_) => return Err(cur),
         }
@@ -713,14 +763,11 @@ fn check_after_object_close(text: &str, pos: usize) -> Result<(), usize> {
 fn is_valid_next_object_member(text: &str, pos: usize) -> bool {
     let bytes = text.as_bytes();
     let after = skip_json_ws(text, pos);
-    match bytes.get(after) {
-        Some(b'"') => {
-            let (end, closed, _) = scan_json_like_quoted_or_eof(text, after);
-            closed && bytes.get(skip_json_ws(text, end)) == Some(&b':')
-        }
-        Some(b'}') => check_after_object_close(text, after + 1).is_ok(),
-        _ => false,
+    if bytes.get(after) != Some(&b'"') {
+        return false;
     }
+    let (end, closed, _) = scan_json_like_quoted_or_eof(text, after);
+    closed && bytes.get(skip_json_ws(text, end)) == Some(&b':')
 }
 
 fn consume_json_like_value(text: &str, val_start: usize) -> usize {
@@ -1180,20 +1227,7 @@ fn is_remote_image_token_boundary(ch: char) -> bool {
     ch == ' '
         || matches!(
             ch,
-            '"' | '\''
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-                | '['
-                | ']'
-                | ','
-                | '?'
-                | '#'
-                | '&'
-                | '='
+            '"' | '<' | '>' | '{' | '}' | '[' | ']' | '?' | '#' | '&' | '='
         )
 }
 
@@ -1261,8 +1295,15 @@ fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) ->
 
 pub fn redact_location_preview(raw: &str) -> String {
     let cleaned = raw.replace('\0', "");
+    let pre_redacted = match cleaned.find(['?', '#']) {
+        Some(idx) => {
+            let (path_part, rest) = cleaned.split_at(idx);
+            format!("{}{}", redact_remote_image_token(path_part, 0), rest)
+        }
+        None => redact_remote_image_token(&cleaned, 0),
+    };
     truncate_preview(
-        &redact_text_secrets_untruncated(&cleaned, is_plain_query_boundary),
+        &redact_text_secrets_untruncated(&pre_redacted, is_plain_query_boundary),
         200,
     )
 }
@@ -2307,5 +2348,45 @@ mod tests {
         assert!(bs_enc.contains("[REDACTED sha256:"));
 
         assert_eq!(resolve_url_dot_segments("/a///..", true), "/a//");
+
+        for (raw, leak) in [
+            ("/api/remote-image/a&b=1/../grant-eq", "grant-eq"),
+            ("/api/remote-image/a,b/../grant-comma", "grant-comma"),
+            ("/api/remote-image/(a)/../grant-paren", "grant-paren"),
+            ("/api/remote-image/a'b/../grant-apos", "grant-apos"),
+        ] {
+            let out = redact_location_preview(raw);
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
+        }
+
+        let deep_repeat = format!("{{\"token\":1}}{}", ",}".repeat(20_000));
+        let deep_out = redact_sensitive_text(&deep_repeat);
+        assert!(deep_out.contains("[REDACTED sha256:"));
+
+        for (raw, leak) in [
+            (r#"{"token":1},]SECRET"#, "SECRET"),
+            (r#"{"token":1},{SECRET"#, "SECRET"),
+            (r#"{"token":1},123,SECRET"#, "SECRET"),
+            (r#"{"token":1},true,SECRET"#, "SECRET"),
+            (r#"{"token":1},"ok",SECRET"#, "SECRET"),
+        ] {
+            let out = format_bytes_preview(raw.as_bytes());
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
+        }
+
+        for (valid, expected_suffix) in [
+            (r#"{"a":{"token":"x"},"b":1}"#, r#"},"b":1}"#),
+            (
+                r#"[{"token":"x"},1,true,"ok",{"a":1}]"#,
+                r#"},1,true,"ok",{"a":1}]"#,
+            ),
+            (r#"[{"token":"x"},123]"#, r#"},123]"#),
+        ] {
+            let out = redact_sensitive_text(valid);
+            assert!(out.ends_with(expected_suffix), "got {out}");
+            assert!(!out.contains("\"x\""));
+        }
     }
 }
