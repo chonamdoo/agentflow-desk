@@ -371,7 +371,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
 
-  it("deletes an individual child task via 2-click inline confirm, calls archive API, and navigates away when active", async () => {
+  it("deletes an individual child task via centered AlertDialog confirm, calls archive API, and navigates away when active", async () => {
     const baseClient = createMockClient();
     const baseSnap = await baseClient.getSnapshot();
     const projectTemplate = baseSnap.projects[0] as Project;
@@ -436,33 +436,36 @@ describe("ProjectGroup sidebar narrow layout", () => {
     );
 
     const deleteBtn = await screen.findByTestId("sidebar-project-task-delete-sess-del-active");
-    expect(deleteBtn.getAttribute("data-confirming")).toBeNull();
-
-    // 1st click arms inline confirmation without calling archive API.
     fireEvent.click(deleteBtn);
-    const armedBtn = screen.getByTestId("sidebar-project-task-delete-sess-del-active");
-    expect(armedBtn.getAttribute("data-confirming")).toBe("true");
-    expect(armedBtn.textContent).toBe("삭제?");
+
+    const dialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
+    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
+    expect(dialog.textContent).toContain(
+      "이 작업은 정산 API 점검 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.",
+    );
+    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
     expect(archiveSession).not.toHaveBeenCalled();
 
-    // Cancel disarms confirmation without calling archive API.
-    fireEvent.click(screen.getByTestId("sidebar-project-task-delete-cancel-sess-del-active"));
-    expect(
-      screen
-        .getByTestId("sidebar-project-task-delete-sess-del-active")
-        .getAttribute("data-confirming"),
-    ).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "취소" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("delete-task-dialog-sess-del-active")).toBeNull();
+    });
     expect(archiveSession).not.toHaveBeenCalled();
 
-    // Re-arm and confirm on 2nd click -> calls POST /api/sessions/:id/archive and navigates to project page.
     fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
-    fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
+    const confirmDialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
+    const confirmBtn = within(confirmDialog).getByTestId("confirm-task-delete-btn");
+    expect(confirmBtn.textContent).toBe("삭제");
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(archiveSession).toHaveBeenCalledWith("sess-del-active", { force: false });
     });
     await waitFor(() => {
       expect(router.state.location.pathname).toBe(`/projects/${project.id}`);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("delete-task-dialog-sess-del-active")).toBeNull();
     });
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
@@ -527,12 +530,15 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(deleteTrigger);
 
     const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    expect(within(dialog).getByText("프로젝트 제거")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다",
+      "이 작업은 Core Engine을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
     );
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
 
-    fireEvent.click(within(dialog).getByTestId(`archive-project-confirm-${project.id}`));
+    const confirmBtn = within(dialog).getByTestId(`archive-project-confirm-${project.id}`);
+    expect(confirmBtn.textContent).toBe("제거");
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(afOp).toHaveBeenCalledWith("project-remove", { id: project.id });
@@ -587,11 +593,15 @@ describe("ProjectGroup sidebar narrow layout", () => {
 
     fireEvent.click(await screen.findByTestId(`sidebar-project-delete-${project.id}`));
     const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    expect(within(dialog).getByText("프로젝트 제거")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다",
+      "이 작업은 Legacy Portal을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
     );
+    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
 
-    fireEvent.click(within(dialog).getByTestId(`archive-project-confirm-${project.id}`));
+    const confirmBtn = within(dialog).getByTestId(`archive-project-confirm-${project.id}`);
+    expect(confirmBtn.textContent).toBe("제거");
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(archiveProject).toHaveBeenCalledWith(project.id);
@@ -679,7 +689,15 @@ describe("ProjectGroup sidebar narrow layout", () => {
 
     const deleteBtn = await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`);
     fireEvent.click(deleteBtn);
-    fireEvent.click(screen.getByTestId(`sidebar-project-task-delete-${pmSession.id}`));
+
+    const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
+    expect(within(dialog).getByText("대화 삭제")).toBeTruthy();
+    expect(dialog.textContent).toContain(
+      "이 작업은 Control Plane 대화 대화 기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다.",
+    );
+    expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
+
+    fireEvent.click(within(dialog).getByTestId("confirm-task-delete-btn"));
 
     await waitFor(() => {
       expect(startFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
@@ -722,12 +740,16 @@ describe("ProjectGroup sidebar narrow layout", () => {
     );
 
     fireEvent.click(await screen.findByTestId(`sidebar-project-task-delete-${pmSession.id}`));
-    fireEvent.click(screen.getByTestId(`sidebar-project-task-delete-${pmSession.id}`));
+    const busyDialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
+    fireEvent.click(within(busyDialog).getByTestId("confirm-task-delete-btn"));
 
     await waitFor(() => {
       expect(busyStartFresh).toHaveBeenCalledWith("pm", project.id, pmSession.id);
     });
     expect(archiveSession).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.queryByTestId(`delete-task-dialog-${pmSession.id}`)).toBeNull();
+    });
   });
 
   it("auto-ensures missing PMs once per active project when runner is connected in Sidebar", async () => {

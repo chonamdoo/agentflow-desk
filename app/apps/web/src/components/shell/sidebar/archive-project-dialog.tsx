@@ -59,11 +59,10 @@ export function ArchiveProjectDialog({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent data-testid={`archive-project-dialog-${project.id}`}>
         <AlertDialogHeader>
-          <AlertDialogTitle>{project.name} 프로젝트를 삭제할까요?</AlertDialogTitle>
+          <AlertDialogTitle>프로젝트 제거</AlertDialogTitle>
           <AlertDialogDescription>
-            AgentFlow 목록에서만 제거되며 로컬 폴더 파일은 삭제되지 않습니다. (
-            <span className="font-mono break-all">{project.path}</span>) 같은 폴더를 다시 추가하면
-            언제든 다시 연결할 수 있습니다.
+            이 작업은 <strong className="font-semibold text-foreground">{project.name}</strong>
+            을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {blockedByActiveSessions && (
@@ -86,7 +85,7 @@ export function ArchiveProjectDialog({
               void archive();
             }}
           >
-            프로젝트 삭제
+            제거
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

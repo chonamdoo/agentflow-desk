@@ -2,10 +2,20 @@ import { isSideChatSession, type Project, type Session, type Snapshot } from "@c
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2 } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -255,67 +265,61 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             {task.title}
           </span>
         </Link>
-        {confirming ? (
-          <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-              data-confirming="true"
-              disabled={deleting}
-              aria-label={`${task.title} 삭제 확인`}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setConfirming(false);
-                }
-              }}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                void handleDelete();
-              }}
-              className="flex h-5 shrink-0 items-center rounded-sm bg-destructive px-1.5 text-3xs font-semibold text-destructive-foreground transition-colors hover:bg-destructive/90 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none disabled:opacity-50"
-            >
-              삭제?
-            </button>
-            <button
-              type="button"
-              data-testid={`sidebar-project-task-delete-cancel-${task.sessionId}`}
-              disabled={deleting}
-              aria-label={`${task.title} 삭제 취소`}
-              title="취소"
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setConfirming(false);
-                }
-              }}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setConfirming(false);
-              }}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none disabled:opacity-50"
-            >
-              <X className="size-3" />
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-            aria-label={`${task.title} 삭제`}
-            title="대화 삭제"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setConfirming(true);
-            }}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
-          >
-            <Trash2 className="size-3" />
-          </button>
-        )}
+        <button
+          type="button"
+          data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+          aria-label={`${task.title} 삭제`}
+          title="대화 삭제"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setConfirming(true);
+          }}
+          className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
+        >
+          <Trash2 className="size-3" />
+        </button>
+        <AlertDialog
+          open={confirming}
+          onOpenChange={(nextOpen) => {
+            if (!deleting) setConfirming(nextOpen);
+          }}
+        >
+          <AlertDialogContent data-testid={`delete-task-dialog-${task.sessionId}`}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>대화 삭제</AlertDialogTitle>
+              <AlertDialogDescription>
+                {role === "pm" ? (
+                  <>
+                    이 작업은{" "}
+                    <strong className="font-semibold text-foreground">{task.title}</strong> 대화
+                    기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다.
+                  </>
+                ) : (
+                  <>
+                    이 작업은{" "}
+                    <strong className="font-semibold text-foreground">{task.title}</strong> 대화만
+                    삭제합니다. 파일은 디스크에 그대로 남아 있습니다.
+                  </>
+                )}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={deleting}>취소</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                data-testid="confirm-task-delete-btn"
+                disabled={deleting}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void handleDelete();
+                }}
+              >
+                삭제
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     );
   }
