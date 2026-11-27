@@ -178,8 +178,9 @@ pub use search::{
     TranscriptSearchRole,
 };
 pub use sessions::{
-    ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
-    WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
+    MessageAttachment, StartSessionOutcome, StartSessionRequest, WorkSummary,
+    WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{

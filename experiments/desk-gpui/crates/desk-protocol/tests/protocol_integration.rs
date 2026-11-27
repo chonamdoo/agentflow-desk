@@ -1811,6 +1811,7 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             purpose: Some("Add P3 modal".to_string()),
             title: Some("P3 Modal".to_string()),
             text: Some("Build it".to_string()),
+            attachments: Vec::new(),
             create_worktree: Some(true),
         })
         .await
@@ -1828,6 +1829,7 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             purpose: Some("conflict-trigger".to_string()),
             title: None,
             text: None,
+            attachments: Vec::new(),
             create_worktree: Some(false),
         })
         .await

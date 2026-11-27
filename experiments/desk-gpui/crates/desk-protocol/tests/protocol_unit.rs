@@ -618,6 +618,7 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         purpose: Some("Check inbox".to_string()),
         title: Some("P3 Session".to_string()),
         text: Some("Run cargo test".to_string()),
+        attachments: Vec::new(),
         create_worktree: Some(true),
     };
     assert_eq!(

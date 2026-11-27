@@ -820,6 +820,15 @@ impl BackendController {
     }
 
     pub fn send_message(&self, session_id: String, text: String) {
+        self.send_message_with_attachments(session_id, text, Vec::new());
+    }
+
+    pub fn send_message_with_attachments(
+        &self,
+        session_id: String,
+        text: String,
+        attachments: Vec<desk_protocol::MessageAttachment>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::MessageSent {
                 session_id,
@@ -832,7 +841,7 @@ impl BackendController {
         let draft = text.clone();
         self.runtime.spawn(async move {
             let res = client
-                .send_session_message(&session_id, &text, WhenBusy::Queue)
+                .send_session_message_with_attachments(&session_id, &text, &attachments, WhenBusy::Queue)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
@@ -975,6 +984,14 @@ impl BackendController {
     }
 
     pub fn start_session(&self, submit: NewSessionSubmit) {
+        self.start_session_with_attachments(submit, Vec::new());
+    }
+
+    pub fn start_session_with_attachments(
+        &self,
+        submit: NewSessionSubmit,
+        attachments: Vec<desk_protocol::MessageAttachment>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
                 "Not connected to Desk server".to_string(),
@@ -990,6 +1007,7 @@ impl BackendController {
                 purpose: None,
                 title: None,
                 text: Some(submit.text),
+                attachments,
                 create_worktree: Some(submit.create_worktree),
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
@@ -3724,10 +3742,26 @@ fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<Thr
 
     match &rec.item {
         Item::UserMessage(u) => {
-            let body = sanitize_user_prompt(&u.input.text);
-            if body.is_empty() {
-                return None;
-            }
+            let text_body = sanitize_user_prompt(&u.input.text);
+            let attach_labels: Vec<String> = u
+                .input
+                .attachments
+                .iter()
+                .map(|att| {
+                    let name = att
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| att.get("path").and_then(|v| v.as_str()))
+                        .unwrap_or("첨부 파일");
+                    format!("📎 {name}")
+                })
+                .collect();
+            let body = match (text_body.is_empty(), attach_labels.is_empty()) {
+                (true, true) => return None,
+                (false, true) => text_body,
+                (true, false) => attach_labels.join(" · "),
+                (false, false) => format!("{text_body}\n{}", attach_labels.join(" · ")),
+            };
             Some(ThreadItemView {
                 id,
                 badge: "나".to_string(),

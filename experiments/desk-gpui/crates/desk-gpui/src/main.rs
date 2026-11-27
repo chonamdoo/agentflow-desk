@@ -445,6 +445,31 @@ impl DeskApp {
                     }
                 }),
             );
+            let backend_for_send_att = backend.clone();
+            let sid_for_send_att = session_slot.clone();
+            let draft_project_for_send_att = draft_project_slot.clone();
+            let draft_text_for_send_att = draft_text_slot.clone();
+            pane.set_on_send_with_attachments(Arc::new(move |text, attachments| {
+                if let Some(sid) = sid_for_send_att.lock().expect("sid").clone() {
+                    backend_for_send_att.send_message_with_attachments(sid, text, attachments);
+                } else {
+                    let project_id = draft_project_for_send_att
+                        .lock()
+                        .expect("draft_project")
+                        .clone();
+                    *draft_text_for_send_att.lock().expect("draft_text") = Some(text.clone());
+                    backend_for_send_att.start_session_with_attachments(
+                        NewSessionSubmit {
+                            project_id,
+                            provider: None,
+                            account_id: None,
+                            create_worktree: false,
+                            text,
+                        },
+                        attachments,
+                    );
+                }
+            }));
             pane.set_on_decide_approval(Arc::new(move |item, approve| {
                 backend_for_thread_decide.decide_inbox(item, approve);
             }));

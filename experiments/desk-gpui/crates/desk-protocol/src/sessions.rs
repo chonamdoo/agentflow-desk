@@ -3,6 +3,51 @@ use serde_json::Value;
 
 use crate::types::Session;
 
+/// Source of bytes for an image attachment on a session message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImageAttachmentSource {
+    Base64 { data: String },
+    Path { path: String },
+    Artifact {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+    },
+}
+
+/// Source of bytes for an uploaded file attachment on a session message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileAttachmentSource {
+    Base64 { data: String },
+    Artifact {
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+    },
+}
+
+/// Image or file attachment sent with a session message or start request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageAttachment {
+    Image {
+        #[serde(rename = "mediaType")]
+        media_type: String,
+        source: ImageAttachmentSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    File {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(rename = "mediaType", skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<FileAttachmentSource>,
+    },
+}
+
 /// Request parameters for `POST /api/sessions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartSessionRequest {
@@ -12,13 +57,14 @@ pub struct StartSessionRequest {
     pub purpose: Option<String>,
     pub title: Option<String>,
     pub text: Option<String>,
+    pub attachments: Vec<MessageAttachment>,
     pub create_worktree: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct StartSessionInput<'a> {
     text: &'a str,
-    attachments: [(); 0],
+    attachments: &'a [MessageAttachment],
 }
 
 #[derive(Serialize)]
@@ -71,14 +117,15 @@ impl Serialize for StartSessionRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let input = self
-            .text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|text| StartSessionInput {
-                text,
-                attachments: [],
-            });
+        let trimmed_text = self.text.as_deref().filter(|s| !s.trim().is_empty());
+        let input = if trimmed_text.is_some() || !self.attachments.is_empty() {
+            Some(StartSessionInput {
+                text: trimmed_text.unwrap_or(""),
+                attachments: &self.attachments,
+            })
+        } else {
+            None
+        };
         let mode = self.create_worktree.map(|wt| {
             if wt {
                 "worktree"

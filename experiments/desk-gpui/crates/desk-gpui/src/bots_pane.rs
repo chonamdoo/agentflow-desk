@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,17 +15,22 @@ use desk_protocol::{
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    ScrollHandle, SharedString, Styled, StyledText, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, anchored, deferred, div, prelude::*, px, rgb,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign,
+    UTF16Selection, Window, WrappedLine, actions, anchored, deferred, div, prelude::*, px, rgb,
     rgba, size,
 };
 
 use crate::bot_avatars::{
     ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar,
 };
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
+    add_composer_attachments, build_composer_text_runs, clamp_composer_scroll,
+    compose_prompt_with_attachments, compute_wrapped_caret, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_attachment_chips,
+};
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
@@ -1136,12 +1142,17 @@ pub struct BotsPane {
     busy: bool,
     error_message: Option<String>,
     composer: ComposerBuffer,
+    pending_attachments: Vec<ComposerAttachment>,
+    last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
     runs_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
+    composer_scroll_y: Pixels,
+    composer_content_height: Pixels,
+    composer_viewport_height: Pixels,
     text_selection: SharedChatTextSelection,
     last_delta_seq_by_msg: HashMap<(String, String), u64>,
     stream_cleaners_by_msg: HashMap<(String, String), BotResponseStreamCleaner>,
@@ -1200,12 +1211,17 @@ impl BotsPane {
             busy: false,
             error_message: None,
             composer: ComposerBuffer::new(),
+            pending_attachments: Vec::new(),
+            last_submitted_draft: None,
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             composer_bounds: None,
             composer_caret_pos: None,
+            composer_scroll_y: px(0.0),
+            composer_content_height: px(COMPOSER_LINE_HEIGHT_PX),
+            composer_viewport_height: px(44.0),
             text_selection: ChatTextSelection::shared(),
             last_delta_seq_by_msg: HashMap::new(),
             stream_cleaners_by_msg: HashMap::new(),
@@ -1801,14 +1817,23 @@ impl BotsPane {
             return;
         }
         let now = self.now_ms();
-        if let Some(ref err_text) = error
-            && let Some(bot) = self.active_bot().cloned()
-            && let Some(turn) = self.working_turns_by_bot.get_mut(&bot.bot_id)
-            && turn.outcome.is_none()
-        {
-            turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
-            turn.outcome = Some(WorkingVisualState::Failed);
-            turn.error_detail = Some(err_text.clone());
+        if let Some(ref err_text) = error {
+            if let Some((orig_text, orig_attachments)) = self.last_submitted_draft.take() {
+                self.composer.restore_if_empty(&orig_text);
+                if self.pending_attachments.is_empty() && !orig_attachments.is_empty() {
+                    self.pending_attachments = orig_attachments;
+                }
+            }
+            if let Some(bot) = self.active_bot().cloned()
+                && let Some(turn) = self.working_turns_by_bot.get_mut(&bot.bot_id)
+                && turn.outcome.is_none()
+            {
+                turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
+                turn.outcome = Some(WorkingVisualState::Failed);
+                turn.error_detail = Some(err_text.clone());
+            }
+        } else {
+            self.last_submitted_draft = None;
         }
         self.error_message = error;
         cx.notify();
@@ -2258,6 +2283,62 @@ impl BotsPane {
         );
     }
 
+    fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.is_input_disabled() || paths.is_empty() {
+            return;
+        }
+        let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
+        if !errors.is_empty() {
+            self.error_message = Some(errors.join(" · "));
+        } else if added > 0 {
+            self.error_message = None;
+        }
+        cx.notify();
+    }
+
+    fn remove_attachment(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if remove_composer_attachment(&mut self.pending_attachments, path) {
+            cx.notify();
+        }
+    }
+
+    fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
+        if self.is_input_disabled() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("첨부할 파일 또는 사진 선택".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |pane, cx| {
+                pane.add_attachment_paths(&paths, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn scroll_composer_by(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
+        let max_scroll =
+            (self.composer_content_height - self.composer_viewport_height).max(px(0.0));
+        if max_scroll <= px(0.0) {
+            return;
+        }
+        let next = (self.composer_scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        if next != self.composer_scroll_y {
+            self.composer_scroll_y = next;
+            cx.notify();
+        }
+    }
+
     fn clear_prompt(&mut self, cx: &mut Context<Self>) {
         if self.is_input_disabled() {
             return;
@@ -2265,6 +2346,8 @@ impl BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill
             .clear_prompt(&mut self.composer, active_id.as_deref());
+        self.pending_attachments.clear();
+        self.composer_scroll_y = px(0.0);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -2288,13 +2371,13 @@ impl BotsPane {
         let Some(bot_id) = self.selected_bot_id.clone() else {
             return;
         };
-        let Some(raw) = self.composer.take_for_send() else {
+        let raw = self.composer.take_for_send().unwrap_or_default();
+        let attachments = std::mem::take(&mut self.pending_attachments);
+        let Some(outgoing) = compose_prompt_with_attachments(&raw, &attachments) else {
             return;
         };
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
+        self.last_submitted_draft = Some((raw, attachments));
+        self.composer_scroll_y = px(0.0);
         self.auto_fill.mark_manual_edit(Some(&bot_id));
         self.error_message = None;
         let now = self.now_ms();
@@ -2310,7 +2393,7 @@ impl BotsPane {
                 final_elapsed_ms: None,
                 outcome: None,
                 details_expanded: false,
-                last_prompt: Some(trimmed.clone()),
+                last_prompt: Some(outgoing.clone()),
                 streaming_message_id: None,
                 error_detail: None,
             },
@@ -2319,7 +2402,7 @@ impl BotsPane {
             policy.reset();
         }
         self.sync_liveness_poll_timer(cx);
-        (self.callbacks.on_run_prompt)(bot_id, trimmed);
+        (self.callbacks.on_run_prompt)(bot_id, outgoing);
         cx.notify();
     }
 
@@ -2506,6 +2589,15 @@ impl BotsPane {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            let in_search = self.search_open && self.search_focused;
+            if !in_search
+                && !ks.modifiers.shift
+                && !ks.modifiers.alt
+                && ks.key.eq_ignore_ascii_case("u")
+            {
+                self.open_attachment_picker(cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.search_open && self.search_focused {
@@ -2839,6 +2931,7 @@ impl EntityInputHandler for BotsPane {
 
 struct BotsComposerPrepaint {
     lines: Vec<WrappedLine>,
+    wrap_width: Pixels,
     caret_pos: Point<Pixels>,
     scroll_y: Pixels,
 }
@@ -2853,6 +2946,7 @@ struct BotsComposerInputHook {
     focused: bool,
     caret_visible: bool,
     disabled: bool,
+    scroll_y: Pixels,
 }
 
 impl IntoElement for BotsComposerInputHook {
@@ -2861,114 +2955,6 @@ impl IntoElement for BotsComposerInputHook {
     fn into_element(self) -> Self::Element {
         self
     }
-}
-
-fn build_composer_runs(
-    display_len: usize,
-    is_placeholder: bool,
-    marked: Option<&Range<usize>>,
-    palette: &'static ThemePalette,
-    disabled: bool,
-) -> Vec<TextRun> {
-    let font = gpui::font(".SystemUIFont");
-    let base_color = if is_placeholder || disabled {
-        rgb(palette.fg4).into()
-    } else {
-        rgb(palette.fg).into()
-    };
-
-    if is_placeholder {
-        return vec![TextRun {
-            len: display_len,
-            font,
-            color: base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    }
-
-    let Some(marked_range) = marked else {
-        return vec![TextRun {
-            len: display_len,
-            font,
-            color: base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    };
-
-    let m_start = marked_range.start.min(display_len);
-    let m_end = marked_range.end.min(display_len).max(m_start);
-    let mut runs = Vec::new();
-
-    if m_start > 0 {
-        runs.push(TextRun {
-            len: m_start,
-            font: font.clone(),
-            color: base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-    if m_end > m_start {
-        runs.push(TextRun {
-            len: m_end - m_start,
-            font: font.clone(),
-            color: rgb(palette.fg).into(),
-            background_color: Some(rgba(palette.ime_bg).into()),
-            underline: Some(UnderlineStyle {
-                color: Some(rgb(palette.term_cursor).into()),
-                thickness: px(2.0),
-                wavy: false,
-            }),
-            strikethrough: None,
-        });
-    }
-    if display_len > m_end {
-        runs.push(TextRun {
-            len: display_len - m_end,
-            font,
-            color: base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-    runs
-}
-
-fn compute_multiline_caret(
-    text: &str,
-    cursor_utf8: usize,
-    lines: &[WrappedLine],
-    origin: Point<Pixels>,
-    line_height: Pixels,
-) -> Point<Pixels> {
-    if text.is_empty() || lines.is_empty() {
-        return origin;
-    }
-    let clamped = text.floor_char_boundary(cursor_utf8.min(text.len()));
-    let mut byte_offset = 0usize;
-    let mut y = origin.y;
-
-    for (segment, line) in text.split('\n').zip(lines.iter()) {
-        let seg_end = byte_offset + segment.len();
-        if clamped >= byte_offset && clamped <= seg_end {
-            let local = (clamped - byte_offset).min(line.len());
-            let rel = line
-                .position_for_index(local, line_height)
-                .unwrap_or_else(|| gpui::point(px(0.0), px(0.0)));
-            return gpui::point(origin.x + rel.x, y + rel.y);
-        }
-        y += line.size(line_height).height;
-        byte_offset = seg_end + 1;
-    }
-
-    let last_y = y - line_height;
-    gpui::point(origin.x, last_y.max(origin.y))
 }
 
 impl gpui::Element for BotsComposerInputHook {
@@ -2988,14 +2974,61 @@ impl gpui::Element for BotsComposerInputHook {
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let rows = estimate_composer_rows(&self.text) as f32;
-        let height = rows * COMPOSER_LINE_HEIGHT_PX + COMPOSER_PAD_Y_PX * 2.0;
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(height).into();
-        (window.request_layout(style, [], cx), ())
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
+            self.placeholder.clone()
+        } else {
+            self.text.clone().into()
+        };
+        let text_for_fallback = self.text.clone();
+        let runs = build_composer_text_runs(
+            display.len(),
+            is_placeholder,
+            self.marked.as_ref(),
+            self.palette,
+            self.disabled,
+        );
+        let line_height = px(COMPOSER_LINE_HEIGHT_PX);
+        let min_height = px(COMPOSER_LINE_HEIGHT_PX + COMPOSER_PAD_Y_PX * 2.0);
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                let width = known_dimensions
+                    .width
+                    .or(match available_space.width {
+                        gpui::AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - 32.0));
+                let wrap_width = (width - px(COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+                let shaped_height = if is_placeholder {
+                    line_height
+                } else {
+                    match window.text_system().shape_text(
+                        display.clone(),
+                        px(COMPOSER_FONT_SIZE_PX),
+                        &runs,
+                        Some(wrap_width),
+                        None,
+                    ) {
+                        Ok(lines) => lines
+                            .iter()
+                            .fold(px(0.0), |acc, line| acc + line.size(line_height).height)
+                            .max(line_height),
+                        Err(_) => line_height * (estimate_composer_rows(&text_for_fallback) as f32),
+                    }
+                };
+                let height = (shaped_height + px(COMPOSER_PAD_Y_PX * 2.0))
+                    .max(min_height)
+                    .min(px(COMPOSER_MAX_HEIGHT_PX));
+                size(width, height)
+            },
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -3015,7 +3048,7 @@ impl gpui::Element for BotsComposerInputHook {
         };
         let wrap_width = (bounds.size.width - px(COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
-        let runs = build_composer_runs(
+        let runs = build_composer_text_runs(
             display.len(),
             is_placeholder,
             self.marked.as_ref(),
@@ -3034,27 +3067,37 @@ impl gpui::Element for BotsComposerInputHook {
             .map(|small| small.into_iter().collect())
             .unwrap_or_default();
 
-        let origin = gpui::point(
-            bounds.left() + px(COMPOSER_PAD_X_PX),
-            bounds.top() + px(COMPOSER_PAD_Y_PX),
-        );
+        let content_height = lines
+            .iter()
+            .fold(px(0.0), |acc, line| acc + line.size(line_height).height)
+            .max(line_height);
+        let viewport_top = bounds.top() + px(COMPOSER_PAD_Y_PX);
+        let viewport_bottom = bounds.bottom() - px(COMPOSER_PAD_Y_PX);
+        let viewport_height = (viewport_bottom - viewport_top).max(line_height);
+        let origin = gpui::point(bounds.left() + px(COMPOSER_PAD_X_PX), viewport_top);
         let raw_caret =
-            compute_multiline_caret(&self.text, self.selected.end, &lines, origin, line_height);
-        let visible_bottom = bounds.bottom() - px(COMPOSER_PAD_Y_PX);
-        let scroll_y = if raw_caret.y + line_height > visible_bottom {
-            (raw_caret.y + line_height) - visible_bottom
-        } else {
-            px(0.0)
-        };
+            compute_wrapped_caret(&self.text, self.selected.end, &lines, origin, line_height);
+        let scroll_y = clamp_composer_scroll(
+            raw_caret.y,
+            content_height,
+            viewport_top,
+            viewport_bottom,
+            line_height,
+            self.scroll_y,
+        );
         let caret_pos = gpui::point(raw_caret.x, raw_caret.y - scroll_y);
 
         self.pane.update(cx, |pane, _| {
             pane.composer_bounds = Some(bounds);
             pane.composer_caret_pos = Some(caret_pos);
+            pane.composer_scroll_y = scroll_y;
+            pane.composer_content_height = content_height;
+            pane.composer_viewport_height = viewport_height;
         });
 
         BotsComposerPrepaint {
             lines,
+            wrap_width,
             caret_pos,
             scroll_y,
         }
@@ -3092,24 +3135,23 @@ impl gpui::Element for BotsComposerInputHook {
                 bounds: content_bounds,
             }),
             |window| {
-                let mut y = bounds.top() + px(COMPOSER_PAD_Y_PX) - prepaint.scroll_y;
+                let start_y = bounds.top() + px(COMPOSER_PAD_Y_PX) - prepaint.scroll_y;
                 let origin_x = bounds.left() + px(COMPOSER_PAD_X_PX);
                 if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end
                 {
-                    let mut highlight_y = y;
-                    for line in &prepaint.lines {
-                        let line_sz = line.size(line_height);
-                        let w = line_sz.width.max(px(4.0));
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                gpui::point(origin_x, highlight_y),
-                                size(w, line_sz.height),
-                            ),
-                            selection_highlight_color(self.palette.mode),
-                        ));
-                        highlight_y += line_sz.height;
-                    }
+                    paint_wrapped_selection(
+                        &self.text,
+                        &self.selected,
+                        &prepaint.lines,
+                        origin_x,
+                        start_y,
+                        prepaint.wrap_width,
+                        line_height,
+                        selection_highlight_color(self.palette.mode),
+                        window,
+                    );
                 }
+                let mut y = start_y;
                 for line in &prepaint.lines {
                     let line_origin = gpui::point(origin_x, y);
                     let _ = line.paint_background(
@@ -3195,7 +3237,7 @@ impl gpui::Element for BotsSearchInputHook {
         } else {
             self.text.clone().into()
         };
-        let runs = build_composer_runs(
+        let runs = build_composer_text_runs(
             display.len(),
             is_placeholder,
             self.marked.as_ref(),
@@ -3311,6 +3353,9 @@ impl Render for BotsPane {
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }))
             .flex()
             .flex_col()
             .min_h_0()
@@ -4778,9 +4823,10 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let disabled = self.is_input_disabled();
-        let has_text = !self.composer.text().is_empty();
-        let can_submit =
-            !disabled && !self.composer.text().trim().is_empty() && !self.composer.is_composing();
+        let has_text = !self.composer.text().is_empty() || !self.pending_attachments.is_empty();
+        let can_submit = !disabled
+            && (!self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty())
+            && !self.composer.is_composing();
         let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
@@ -4874,14 +4920,20 @@ impl BotsPane {
             wrapper = wrapper.child(chips);
         }
 
+        let pane_for_attach = cx.entity().clone();
         let mut left_hints = div()
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(icon_svg(
-                IconName::Folder,
-                14.0,
-                Hsla::from(rgb(palette.fg4)),
+            .child(render_attach_button(
+                "bots-attach-btn",
+                palette,
+                disabled,
+                move |_, cx| {
+                    pane_for_attach.update(cx, |this, cx| {
+                        this.open_attachment_picker(cx);
+                    });
+                },
             ))
             .child(
                 div()
@@ -4982,7 +5034,11 @@ impl BotsPane {
             ));
         }
 
-        let card = div()
+        let drop_border = palette.active_border();
+        let drop_bg = palette.tint_bg(palette.ember);
+        let pane_for_remove = cx.entity().clone();
+        let mut card = div()
+            .id("bots-composer-card")
             .relative()
             .w_full()
             .flex()
@@ -4996,17 +5052,55 @@ impl BotsPane {
                 rgba(palette.line2)
             })
             .shadow(palette.lift_2())
-            .child(div().px(px(4.0)).pt(px(4.0)).child(BotsComposerInputHook {
-                pane: cx.entity().clone(),
-                palette,
-                text: current_text,
-                placeholder,
-                selected: self.composer.selected_range(),
-                marked: self.composer.marked_range(),
-                focused: is_focused,
-                caret_visible,
-                disabled,
-            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                if disabled {
+                    style
+                } else {
+                    style.border_color(drop_border).bg(drop_bg)
+                }
+            })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }));
+
+        if let Some(chips) = render_attachment_chips(
+            "bots-attach",
+            &self.pending_attachments,
+            palette,
+            disabled,
+            move |path, _, cx| {
+                pane_for_remove.update(cx, |this, cx| {
+                    this.remove_attachment(&path, cx);
+                });
+            },
+        ) {
+            card = card.child(chips);
+        }
+
+        let card = card
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(4.0))
+                    .pt(px(4.0))
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
+                        this.scroll_composer_by(delta_y, cx);
+                    }))
+                    .child(BotsComposerInputHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        text: current_text,
+                        placeholder,
+                        selected: self.composer.selected_range(),
+                        marked: self.composer.marked_range(),
+                        focused: is_focused,
+                        caret_visible,
+                        disabled,
+                        scroll_y: self.composer_scroll_y,
+                    }),
+            )
             .child(
                 div()
                     .flex()

@@ -20,7 +20,8 @@ use crate::mcp_marketplace::{
 };
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
-    ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
+    ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, StartSessionOutcome,
+    StartSessionRequest,
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
@@ -30,7 +31,7 @@ use crate::types::{
 #[derive(Serialize)]
 struct SendMessageInput<'a> {
     text: &'a str,
-    attachments: [(); 0],
+    attachments: &'a [MessageAttachment],
 }
 
 #[derive(Serialize)]
@@ -282,12 +283,21 @@ impl DeskClient {
         text: &str,
         when_busy: WhenBusy,
     ) -> Result<SendMessageResponse, DeskError> {
+        self.send_session_message_with_attachments(session_id, text, &[], when_busy)
+            .await
+    }
+
+    /// Calls `POST /api/sessions/:id/messages` with optional image or file attachments.
+    pub async fn send_session_message_with_attachments(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        when_busy: WhenBusy,
+    ) -> Result<SendMessageResponse, DeskError> {
         let url = self.session_url(session_id, "messages")?;
         let body = SendMessageBody {
-            input: SendMessageInput {
-                text,
-                attachments: [],
-            },
+            input: SendMessageInput { text, attachments },
             when_busy,
         };
         let response = self

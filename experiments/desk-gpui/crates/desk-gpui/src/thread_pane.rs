@@ -1,17 +1,27 @@
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use desk_protocol::{ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord};
+use desk_protocol::{
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
+};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Point, Rgba, SharedString, Styled, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollWheelEvent, SharedString, Styled,
+    StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
+    deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
+    add_composer_attachments, build_composer_text_runs, build_protocol_attachments,
+    clamp_composer_scroll, compose_prompt_with_attachments, compute_wrapped_caret,
+    estimate_wrapped_rows, paint_wrapped_selection, remove_composer_attachment,
+    render_attach_button, render_attachment_chips,
+};
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
 use crate::selectable_text::{
@@ -33,6 +43,11 @@ use crate::working_card::{
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
+const THREAD_COMPOSER_FONT_SIZE_PX: f32 = 14.0;
+const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = 22.0;
+const THREAD_COMPOSER_PAD_X_PX: f32 = 2.0;
+const THREAD_COMPOSER_PAD_Y_PX: f32 = 6.0;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = 40.0;
 
 actions!(
     desk_thread,
@@ -247,6 +262,8 @@ pub fn can_stop_session(status: &str) -> bool {
 }
 
 pub type SendMessageHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type SendMessageWithAttachmentsHandler =
+    Arc<dyn Fn(String, Vec<MessageAttachment>) + Send + Sync>;
 pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
@@ -277,6 +294,7 @@ pub struct ThreadPane {
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
     pub composer: ComposerBuffer,
+    pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
     pub sending: bool,
     pub error_message: Option<String>,
@@ -285,7 +303,11 @@ pub struct ThreadPane {
     cursor_blink: CursorBlink,
     list_state: ListState,
     composer_bounds: Option<Bounds<Pixels>>,
-    composer_caret_x: Option<Pixels>,
+    composer_caret_pos: Option<Point<Pixels>>,
+    composer_scroll_y: Pixels,
+    composer_content_height: Pixels,
+    composer_viewport_height: Pixels,
+    last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
     text_selection: SharedChatTextSelection,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
@@ -296,6 +318,7 @@ pub struct ThreadPane {
     context_menu: Option<ContextMenuTarget>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
+    on_send_with_attachments: Option<SendMessageWithAttachmentsHandler>,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
@@ -330,6 +353,7 @@ impl ThreadPane {
             items: Vec::new(),
             selected_item_id: None,
             composer: ComposerBuffer::new(),
+            pending_attachments: Vec::new(),
             loading: false,
             sending: false,
             error_message: None,
@@ -338,7 +362,11 @@ impl ThreadPane {
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             composer_bounds: None,
-            composer_caret_x: None,
+            composer_caret_pos: None,
+            composer_scroll_y: px(0.0),
+            composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+            composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
+            last_submitted_draft: None,
             text_selection: ChatTextSelection::shared(),
             copied_item_id: None,
             copy_feedback_gen: 0,
@@ -349,6 +377,7 @@ impl ThreadPane {
             context_menu: None,
             on_decide_approval: None,
             on_send,
+            on_send_with_attachments: None,
             on_interrupt,
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
@@ -366,6 +395,66 @@ impl ThreadPane {
 
     pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
         self.on_decide_approval = Some(handler);
+    }
+
+    pub fn set_on_send_with_attachments(&mut self, handler: SendMessageWithAttachmentsHandler) {
+        self.on_send_with_attachments = Some(handler);
+    }
+
+    pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.sending || paths.is_empty() {
+            return;
+        }
+        let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
+        if !errors.is_empty() {
+            self.error_message = Some(errors.join(" · "));
+        } else if added > 0 {
+            self.error_message = None;
+        }
+        cx.notify();
+    }
+
+    pub fn remove_attachment(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if remove_composer_attachment(&mut self.pending_attachments, path) {
+            cx.notify();
+        }
+    }
+
+    fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("첨부할 파일 또는 사진 선택".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |pane, cx| {
+                pane.add_attachment_paths(&paths, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn scroll_composer_by(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
+        let max_scroll =
+            (self.composer_content_height - self.composer_viewport_height).max(px(0.0));
+        if max_scroll <= px(0.0) {
+            return;
+        }
+        let next = (self.composer_scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        if next != self.composer_scroll_y {
+            self.composer_scroll_y = next;
+            cx.notify();
+        }
     }
 
     pub fn record_inline_approval_decision(&mut self, item: &InboxItemView, approved: bool) {
@@ -445,6 +534,9 @@ impl ThreadPane {
         self.loading = false;
         self.sending = false;
         self.error_message = None;
+        self.pending_attachments.clear();
+        self.last_submitted_draft = None;
+        self.composer_scroll_y = px(0.0);
         self.reset_working_tracking();
     }
 
@@ -609,6 +701,9 @@ impl ThreadPane {
             self.text_selection.borrow_mut().clear();
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
+            self.pending_attachments.clear();
+            self.last_submitted_draft = None;
+            self.composer_scroll_y = px(0.0);
             self.reset_working_tracking();
         }
         self.loading = true;
@@ -624,7 +719,14 @@ impl ThreadPane {
     }
 
     pub fn restore_failed_draft(&mut self, text: &str) {
-        self.composer.restore_if_empty(text);
+        if let Some((orig_text, orig_attachments)) = self.last_submitted_draft.take() {
+            self.composer.restore_if_empty(&orig_text);
+            if self.pending_attachments.is_empty() && !orig_attachments.is_empty() {
+                self.pending_attachments = orig_attachments;
+            }
+        } else {
+            self.composer.restore_if_empty(text);
+        }
     }
 
     fn is_near_bottom(&self) -> bool {
@@ -675,6 +777,7 @@ impl ThreadPane {
             self.selected_item_id = None;
         }
         self.loading = false;
+        self.last_submitted_draft = None;
         self.recompute_search_matches();
         let count = self.visible_item_count();
         if should_scroll || self.is_search_filtering() {
@@ -850,25 +953,84 @@ impl ThreadPane {
         if self.sending || !self.can_send() {
             return;
         }
-        if let Some(text) = self.composer.take_for_send() {
-            let now = Instant::now();
-            self.sending = true;
-            self.error_message = None;
-            self.working_started_at = Some(now);
-            self.working_last_activity_at = Some(now);
-            self.working_final_elapsed_ms = None;
-            self.working_stopped_by_user = false;
-            self.working_details_expanded = false;
-            self.working_last_prompt = Some(text.clone());
-            self.sync_working_timer(cx);
-            (self.on_send)(text);
-            cx.notify();
+        let raw_text = self.composer.take_for_send().unwrap_or_default();
+        let has_text = !raw_text.trim().is_empty();
+        let has_attachments = !self.pending_attachments.is_empty();
+        if !has_text && !has_attachments {
+            return;
         }
+
+        let attachments = std::mem::take(&mut self.pending_attachments);
+        self.last_submitted_draft = Some((raw_text.clone(), attachments.clone()));
+        self.composer_scroll_y = px(0.0);
+
+        let prompt_preview = compose_prompt_with_attachments(&raw_text, &attachments)
+            .unwrap_or_else(|| raw_text.clone());
+        let now = Instant::now();
+        self.sending = true;
+        self.error_message = None;
+        self.working_started_at = Some(now);
+        self.working_last_activity_at = Some(now);
+        self.working_final_elapsed_ms = None;
+        self.working_stopped_by_user = false;
+        self.working_details_expanded = false;
+        self.working_last_prompt = Some(prompt_preview.clone());
+        self.sync_working_timer(cx);
+
+        if attachments.is_empty() {
+            if let Some(handler) = &self.on_send_with_attachments {
+                handler(raw_text, Vec::new());
+            } else {
+                (self.on_send)(raw_text);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(handler) = self.on_send_with_attachments.clone() {
+            let attachments_for_bg = attachments.clone();
+            let text_for_send = raw_text;
+            cx.spawn(async move |this, cx| {
+                let encoded = cx
+                    .background_executor()
+                    .spawn(async move { build_protocol_attachments(&attachments_for_bg) })
+                    .await;
+                match encoded {
+                    Ok(wire_attachments) => {
+                        handler(text_for_send, wire_attachments);
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |pane, cx| {
+                            pane.sending = false;
+                            pane.error_message = Some(err);
+                            pane.restore_failed_draft(&text_for_send);
+                            pane.sync_working_timer(cx);
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        (self.on_send)(prompt_preview);
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            let in_search = self.search_open && self.search_focused;
+            if !in_search
+                && !ks.modifiers.shift
+                && !ks.modifiers.alt
+                && ks.key.eq_ignore_ascii_case("u")
+            {
+                self.open_attachment_picker(cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.search_open && self.search_focused {
@@ -1158,12 +1320,15 @@ impl EntityInputHandler for ThreadPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.composer_bounds.unwrap_or(element_bounds);
-        let x = self
-            .composer_caret_x
-            .unwrap_or_else(|| base.left() + px(2.0));
+        let pos = self.composer_caret_pos.unwrap_or_else(|| {
+            gpui::point(
+                base.left() + px(THREAD_COMPOSER_PAD_X_PX),
+                base.top() + px(THREAD_COMPOSER_PAD_Y_PX),
+            )
+        });
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(6.0)),
-            size(px(12.0), px(20.0)),
+            pos,
+            size(px(12.0), px(THREAD_COMPOSER_LINE_HEIGHT_PX)),
         ))
     }
 
@@ -1177,6 +1342,13 @@ impl EntityInputHandler for ThreadPane {
     }
 }
 
+struct ThreadComposerPrepaint {
+    lines: Vec<WrappedLine>,
+    wrap_width: Pixels,
+    caret_pos: Point<Pixels>,
+    scroll_y: Pixels,
+}
+
 struct ComposerInputHook {
     pane: Entity<ThreadPane>,
     palette: &'static ThemePalette,
@@ -1186,6 +1358,7 @@ struct ComposerInputHook {
     marked: Option<Range<usize>>,
     focused: bool,
     caret_visible: bool,
+    scroll_y: Pixels,
 }
 
 impl IntoElement for ComposerInputHook {
@@ -1198,7 +1371,7 @@ impl IntoElement for ComposerInputHook {
 
 impl gpui::Element for ComposerInputHook {
     type RequestLayoutState = ();
-    type PrepaintState = Option<gpui::ShapedLine>;
+    type PrepaintState = ThreadComposerPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1213,12 +1386,69 @@ impl gpui::Element for ComposerInputHook {
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(40.0).into();
-        (window.request_layout(style, [], cx), ())
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
+            self.placeholder.clone()
+        } else {
+            self.text.clone().into()
+        };
+        let text_for_fallback = self.text.clone();
+        let runs = build_composer_text_runs(
+            display.len(),
+            is_placeholder,
+            self.marked.as_ref(),
+            self.palette,
+            false,
+        );
+        let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                let width = known_dimensions
+                    .width
+                    .or(match available_space.width {
+                        gpui::AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - 64.0));
+                let wrap_width = (width - px(THREAD_COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+                let shaped_height = if is_placeholder {
+                    line_height
+                } else {
+                    match window.text_system().shape_text(
+                        display.clone(),
+                        px(THREAD_COMPOSER_FONT_SIZE_PX),
+                        &runs,
+                        Some(wrap_width),
+                        None,
+                    ) {
+                        Ok(lines) => lines
+                            .iter()
+                            .fold(px(0.0), |acc, line| acc + line.size(line_height).height)
+                            .max(line_height),
+                        Err(_) => {
+                            let rows = estimate_wrapped_rows(
+                                &text_for_fallback,
+                                f32::from(wrap_width),
+                                THREAD_COMPOSER_FONT_SIZE_PX,
+                                1,
+                                8,
+                            );
+                            line_height * (rows as f32)
+                        }
+                    }
+                };
+                let height = (shaped_height + px(THREAD_COMPOSER_PAD_Y_PX * 2.0))
+                    .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
+                    .min(px(COMPOSER_MAX_HEIGHT_PX));
+                size(width, height)
+            },
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -1230,85 +1460,67 @@ impl gpui::Element for ComposerInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let single_line = self.text.replace('\n', " ↵ ");
-        let display: SharedString = if single_line.is_empty() {
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
             self.placeholder.clone()
         } else {
-            single_line.clone().into()
+            self.text.clone().into()
         };
-        let color = if single_line.is_empty() {
-            rgb(self.palette.fg4).into()
-        } else {
-            rgb(self.palette.fg).into()
-        };
-        let font = gpui::font(".SystemUIFont");
-        let runs = if !self.text.is_empty()
-            && let Some(marked) = &self.marked
-        {
-            let m_start = map_newline_offset(&self.text, marked.start).min(display.len());
-            let m_end = map_newline_offset(&self.text, marked.end)
-                .min(display.len())
-                .max(m_start);
-            let mut r = Vec::new();
-            if m_start > 0 {
-                r.push(TextRun {
-                    len: m_start,
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            if m_end > m_start {
-                r.push(TextRun {
-                    len: m_end - m_start,
-                    font: font.clone(),
-                    color: rgb(self.palette.fg).into(),
-                    background_color: Some(rgba(self.palette.ime_bg).into()),
-                    underline: Some(UnderlineStyle {
-                        color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                });
-            }
-            if display.len() > m_end {
-                r.push(TextRun {
-                    len: display.len() - m_end,
-                    font,
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            r
-        } else {
-            vec![TextRun {
-                len: display.len(),
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }]
-        };
-        let shaped = window
+        let wrap_width = (bounds.size.width - px(THREAD_COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+        let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
+        let runs = build_composer_text_runs(
+            display.len(),
+            is_placeholder,
+            self.marked.as_ref(),
+            self.palette,
+            false,
+        );
+        let lines: Vec<WrappedLine> = window
             .text_system()
-            .shape_line(display, px(14.0), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else {
-            map_newline_offset(&self.text, self.selected.end).min(single_line.len())
-        };
-        let caret_x = bounds.left() + px(2.0) + shaped.x_for_index(cursor_utf8);
+            .shape_text(
+                display,
+                px(THREAD_COMPOSER_FONT_SIZE_PX),
+                &runs,
+                Some(wrap_width),
+                None,
+            )
+            .map(|small| small.into_iter().collect())
+            .unwrap_or_default();
+
+        let content_height = lines
+            .iter()
+            .fold(px(0.0), |acc, line| acc + line.size(line_height).height)
+            .max(line_height);
+        let viewport_top = bounds.top() + px(THREAD_COMPOSER_PAD_Y_PX);
+        let viewport_bottom = bounds.bottom() - px(THREAD_COMPOSER_PAD_Y_PX);
+        let viewport_height = (viewport_bottom - viewport_top).max(line_height);
+        let origin = gpui::point(bounds.left() + px(THREAD_COMPOSER_PAD_X_PX), viewport_top);
+        let raw_caret =
+            compute_wrapped_caret(&self.text, self.selected.end, &lines, origin, line_height);
+        let scroll_y = clamp_composer_scroll(
+            raw_caret.y,
+            content_height,
+            viewport_top,
+            viewport_bottom,
+            line_height,
+            self.scroll_y,
+        );
+        let caret_pos = gpui::point(raw_caret.x, raw_caret.y - scroll_y);
+
         self.pane.update(cx, |pane, _| {
             pane.composer_bounds = Some(bounds);
-            pane.composer_caret_x = Some(caret_x);
+            pane.composer_caret_pos = Some(caret_pos);
+            pane.composer_scroll_y = scroll_y;
+            pane.composer_content_height = content_height;
+            pane.composer_viewport_height = viewport_height;
         });
-        Some(shaped)
+
+        ThreadComposerPrepaint {
+            lines,
+            wrap_width,
+            caret_pos,
+            scroll_y,
+        }
     }
 
     fn paint(
@@ -1327,46 +1539,62 @@ impl gpui::Element for ComposerInputHook {
             ElementInputHandler::new(bounds, self.pane.clone()),
             cx,
         );
-        if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(2.0), bounds.top() + px(6.0));
-            if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end {
-                let single_line_len = self.text.replace('\n', " ↵ ").len();
-                let s_off = map_newline_offset(&self.text, self.selected.start).min(single_line_len);
-                let e_off = map_newline_offset(&self.text, self.selected.end).min(single_line_len);
-                let x0 = origin.x + line.x_for_index(s_off);
-                let x1 = origin.x + line.x_for_index(e_off);
-                if x1 > x0 {
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(x0, origin.y + px(1.0)), size(x1 - x0, px(18.0))),
+
+        let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
+        let content_bounds = Bounds::new(
+            gpui::point(bounds.left(), bounds.top() + px(2.0)),
+            size(
+                bounds.size.width,
+                (bounds.size.height - px(4.0)).max(px(0.0)),
+            ),
+        );
+        window.with_content_mask(
+            Some(gpui::ContentMask {
+                bounds: content_bounds,
+            }),
+            |window| {
+                let origin_x = bounds.left() + px(THREAD_COMPOSER_PAD_X_PX);
+                let start_y = bounds.top() + px(THREAD_COMPOSER_PAD_Y_PX) - prepaint.scroll_y;
+                if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end
+                {
+                    paint_wrapped_selection(
+                        &self.text,
+                        &self.selected,
+                        &prepaint.lines,
+                        origin_x,
+                        start_y,
+                        prepaint.wrap_width,
+                        line_height,
                         selection_highlight_color(self.palette.mode),
+                        window,
+                    );
+                }
+                let mut y = start_y;
+                for line in &prepaint.lines {
+                    let line_origin = gpui::point(origin_x, y);
+                    let _ = line.paint_background(
+                        line_origin,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let _ = line.paint(line_origin, line_height, TextAlign::Left, None, window, cx);
+                    y += line.size(line_height).height;
+                }
+                if self.caret_visible {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            gpui::point(prepaint.caret_pos.x, prepaint.caret_pos.y + px(2.0)),
+                            size(px(2.0), px(THREAD_COMPOSER_LINE_HEIGHT_PX - 4.0)),
+                        ),
+                        rgb(self.palette.term_cursor),
                     ));
                 }
-            }
-            let _ = line.paint(origin, px(22.0), window, cx);
-            if self.caret_visible {
-                let single_line_len = self.text.replace('\n', " ↵ ").len();
-                let cursor_utf8 = if self.text.is_empty() {
-                    0
-                } else {
-                    map_newline_offset(&self.text, self.selected.end).min(single_line_len)
-                };
-                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(
-                        gpui::point(cx_pos, origin.y + px(1.0)),
-                        size(px(2.0), px(18.0)),
-                    ),
-                    rgb(self.palette.term_cursor),
-                ));
-            }
-        }
+            },
+        );
     }
-}
-
-fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
-    let clamped = raw.floor_char_boundary(raw_offset.min(raw.len()));
-    let prefix = &raw[..clamped];
-    prefix.replace('\n', " ↵ ").len()
 }
 
 pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
@@ -1459,7 +1687,8 @@ impl Render for ThreadPane {
         let can_send = self.can_send();
         let show_interrupt = controls_ready && can_interrupt_session(&self.session_status);
         let show_stop = controls_ready && can_stop_session(&self.session_status);
-        let has_draft = !self.composer.text().trim().is_empty();
+        let has_draft =
+            !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let send_enabled = !self.sending && can_send && has_draft;
         let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
@@ -1477,6 +1706,9 @@ impl Render for ThreadPane {
             .on_action(cx.listener(Self::on_find_in_chat))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }))
             .flex()
             .flex_col()
             .min_h_0()
@@ -1935,7 +2167,12 @@ impl Render for ThreadPane {
             cx,
         );
 
-        let composer_card = div()
+        let drop_border = palette.active_border();
+        let drop_bg = palette.tint_bg(palette.ember);
+        let pane_for_attach = cx.entity().clone();
+        let pane_for_remove = cx.entity().clone();
+        let mut composer_card = div()
+            .id("thread-composer-card")
             .relative()
             .w_full()
             .flex()
@@ -1949,24 +2186,62 @@ impl Render for ThreadPane {
                 rgba(palette.line2)
             })
             .shadow(palette.lift_2())
-            .child(div().px_4().pt_3().pb_1().child(ComposerInputHook {
-                pane: cx.entity().clone(),
-                palette,
-                text: self.composer.text().to_string(),
-                placeholder: if self.new_task_draft {
-                    if self.new_task_project_name.is_some() {
-                        "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
-                    } else {
-                        "PM에게 새 작업을 지시하세요…".into()
-                    }
-                } else {
-                    "메시지 또는 작업을 입력하세요…".into()
-                },
-                selected: self.composer.selected_range(),
-                marked: self.composer.marked_range(),
-                focused: composer_focused,
-                caret_visible: composer_caret_visible,
-            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_color(drop_border).bg(drop_bg)
+            })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }));
+
+        if let Some(chips) = render_attachment_chips(
+            "thread-attach",
+            &self.pending_attachments,
+            palette,
+            self.sending,
+            move |path, _, cx| {
+                pane_for_remove.update(cx, |this, cx| {
+                    this.remove_attachment(&path, cx);
+                });
+            },
+        ) {
+            composer_card = composer_card.child(chips);
+        }
+
+        let composer_card = composer_card
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let delta_y = event
+                            .delta
+                            .pixel_delta(px(THREAD_COMPOSER_LINE_HEIGHT_PX))
+                            .y;
+                        this.scroll_composer_by(delta_y, cx);
+                    }))
+                    .child(ComposerInputHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        text: self.composer.text().to_string(),
+                        placeholder: if self.new_task_draft {
+                            if self.new_task_project_name.is_some() {
+                                "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
+                            } else {
+                                "PM에게 새 작업을 지시하세요…".into()
+                            }
+                        } else {
+                            "메시지 또는 작업을 입력하세요…".into()
+                        },
+                        selected: self.composer.selected_range(),
+                        marked: self.composer.marked_range(),
+                        focused: composer_focused,
+                        caret_visible: composer_caret_visible,
+                        scroll_y: self.composer_scroll_y,
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -1981,10 +2256,15 @@ impl Render for ThreadPane {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(icon_svg(
-                                IconName::Folder,
-                                14.0,
-                                Hsla::from(rgb(palette.fg4)),
+                            .child(render_attach_button(
+                                "thread-attach-btn",
+                                palette,
+                                self.sending,
+                                move |_, cx| {
+                                    pane_for_attach.update(cx, |this, cx| {
+                                        this.open_attachment_picker(cx);
+                                    });
+                                },
                             ))
                             .child(
                                 div()
@@ -3704,5 +3984,38 @@ mod tests {
         assert_eq!(done.formatted_elapsed(), "4.2초");
         assert_eq!(done.done_summary.as_deref(), Some("명령 1개 · 파일 1개"));
         assert!(!done.shows_steps());
+    }
+
+    #[test]
+    fn thread_composer_wrapping_clamps_height_and_builds_attachment_payload() {
+        let long_mixed = "입력창 오른쪽 테두리를 넘어서지 않고 깔끔하게 자동 줄바꿈이 되어야 하며 long_identifier_without_spaces_should_also_wrap_inside_composer_bounds.";
+        let rows_wide = estimate_wrapped_rows(long_mixed, 680.0, THREAD_COMPOSER_FONT_SIZE_PX, 1, 8);
+        let rows_narrow =
+            estimate_wrapped_rows(long_mixed, 240.0, THREAD_COMPOSER_FONT_SIZE_PX, 1, 8);
+        assert!(rows_narrow > rows_wide);
+        assert!(rows_narrow <= 8);
+
+        let dir = std::env::temp_dir().join(format!(
+            "agentflow-thread-attach-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let img = dir.join("capture.webp");
+        let doc = dir.join("spec.md");
+        std::fs::write(&img, b"RIFF").unwrap();
+        std::fs::write(&doc, b"# Spec\nbody").unwrap();
+
+        let mut pending = Vec::new();
+        let (added, errs) = add_composer_attachments(&mut pending, &[img.clone(), doc.clone()]);
+        assert_eq!(added, 2);
+        assert!(errs.is_empty());
+
+        let outgoing = compose_prompt_with_attachments("", &pending).unwrap();
+        assert!(outgoing.contains("capture.webp"));
+        assert!(outgoing.contains("spec.md"));
+
+        let wire = build_protocol_attachments(&pending).unwrap();
+        assert_eq!(wire.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
