@@ -476,7 +476,6 @@ impl DeskClient {
         })
     }
 
-    /// Calls `PATCH /api/sessions/:id` to update session model or reasoning effort.
     pub async fn update_session(
         &self,
         session_id: &str,

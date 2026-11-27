@@ -67,7 +67,7 @@ pub struct ExploreResult<S> {
 pub fn explore<S, C, Tr, Sk, Cy, Tm>(
     init: S,
     cfg: &C,
-    trace_mode: bool,
+    _trace_mode: bool,
     mut tr: Tr,
     mut sinks: Sk,
     cyc_class: Option<Cy>,
@@ -90,9 +90,7 @@ where
 
     state_to_id.insert(init.clone(), 0);
     state_table.push(init);
-    if trace_mode {
-        parent.push(None);
-    }
+    parent.push(None);
     prog.push(Vec::new());
     q.push_back(0);
 
@@ -130,9 +128,7 @@ where
                 let id = state_table.len();
                 state_to_id.insert(t.clone(), id);
                 state_table.push(t);
-                if trace_mode {
-                    parent.push(Some((sid, step.label)));
-                }
+                parent.push(Some((sid, step.label)));
                 prog.push(Vec::new());
                 q.push_back(id);
                 id

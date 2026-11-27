@@ -44,6 +44,7 @@ pub struct GenUiRenderContext<'a> {
     pub form_values: Option<&'a HashMap<String, String>>,
     pub selected_choice_id: Option<&'a str>,
     pub toggle_overrides: Option<&'a HashMap<String, bool>>,
+    pub banner_override: Option<&'a str>,
 }
 
 impl<'a> GenUiRenderContext<'a> {
@@ -61,6 +62,7 @@ impl<'a> GenUiRenderContext<'a> {
             form_values: None,
             selected_choice_id: None,
             toggle_overrides: None,
+            banner_override: None,
         }
     }
 }
@@ -216,6 +218,7 @@ pub struct GenUiFrame<'a> {
     palette: &'a ThemePalette,
     accent_hex: u32,
     live: bool,
+    banner_override: Option<&'a str>,
 }
 
 impl<'a> GenUiFrame<'a> {
@@ -226,6 +229,7 @@ impl<'a> GenUiFrame<'a> {
             palette,
             accent_hex: palette.agents[1],
             live: false,
+            banner_override: None,
         }
     }
 
@@ -241,10 +245,18 @@ impl<'a> GenUiFrame<'a> {
         self
     }
 
+    pub fn banner_override(mut self, banner: Option<&'a str>) -> Self {
+        self.banner_override = banner;
+        self
+    }
+
     /// Renders the frame wrapping `body` with the 3px left accent rail and provenance header.
     pub fn render(self, body: impl IntoElement) -> Div {
         let palette = self.palette;
-        let provenance = genui_provenance_banner(self.bot_name);
+        let provenance = self
+            .banner_override
+            .map(str::to_string)
+            .unwrap_or_else(|| genui_provenance_banner(self.bot_name));
 
         let mut header = div()
             .flex()
@@ -385,7 +397,63 @@ fn render_resolved_genui_view(
     GenUiFrame::new(ctx.bot_name, ctx.palette)
         .accent(ctx.accent_hex)
         .live(is_live)
+        .banner_override(ctx.banner_override)
         .render(body)
+}
+
+pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let content = match &parsed {
+        serde_json::Value::Object(map) => {
+            let has_kind = map
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_component_type = map
+                .get("componentType")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_a2ui = map.contains_key("a2ui")
+                || map
+                    .get("components")
+                    .is_some_and(serde_json::Value::is_array)
+                || map
+                    .get("messages")
+                    .is_some_and(serde_json::Value::is_array);
+            if !has_kind && !has_component_type && !has_a2ui {
+                return None;
+            }
+            parsed
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            serde_json::json!({ "a2ui": parsed })
+        }
+        _ => return None,
+    };
+
+    let mut wire = serde_json::Map::new();
+    wire.insert(
+        "blockId".to_string(),
+        serde_json::Value::String(block_id.to_string()),
+    );
+    wire.insert(
+        "botId".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    wire.insert(
+        "status".to_string(),
+        serde_json::Value::String("open".to_string()),
+    );
+    wire.insert("content".to_string(), content);
+    let block = serde_json::from_value::<GenUiBlock>(serde_json::Value::Object(wire)).ok()?;
+    if block.kind == GenUiKind::Form {
+        return None;
+    }
+    Some(block)
 }
 
 /// Convenience wrapper rendering a [`GenUiBlock`] with default accent and no local overrides.

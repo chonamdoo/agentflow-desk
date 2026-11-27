@@ -556,22 +556,31 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     );
     expect(lintRes.status, lintRes.stderr).toBe(0);
 
-    const gatesRes = spawnSync(
-      "cargo",
-      [
-        "run",
-        "--release",
-        "--quiet",
-        "--manifest-path",
-        join(repoRoot, "design/model/Cargo.toml"),
-        "--bin",
-        "gates_model",
-      ],
-      {
-        cwd: join(repoRoot, "design/model"),
-        encoding: "utf8",
-      },
-    );
+    const modelDir = join(repoRoot, "design/model");
+    const prebuiltGates = join(modelDir, "target/release/gates_model");
+    const gatesRes = existsSync(prebuiltGates)
+      ? spawnSync(prebuiltGates, [], {
+          cwd: modelDir,
+          encoding: "utf8",
+          timeout: 120_000,
+        })
+      : spawnSync(
+          "cargo",
+          [
+            "run",
+            "--release",
+            "--quiet",
+            "--manifest-path",
+            join(modelDir, "Cargo.toml"),
+            "--bin",
+            "gates_model",
+          ],
+          {
+            cwd: modelDir,
+            encoding: "utf8",
+            timeout: 120_000,
+          },
+        );
     expect(gatesRes.status, gatesRes.stderr).toBe(0);
     const expectedGates = readFileSync(join(repoRoot, "design/model/gates_output.txt"), "utf8");
     expect(gatesRes.stdout).toBe(expectedGates);

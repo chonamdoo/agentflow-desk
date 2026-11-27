@@ -63,28 +63,19 @@ pub struct StartSessionRequest {
     pub create_worktree: Option<bool>,
 }
 
-fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-/// Request payload for `PATCH /api/sessions/:id`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSessionRequest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
+        deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub model: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
+        deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub effort: Option<Option<String>>,
 }

@@ -13,7 +13,7 @@
 
 ## 0. 고장 모델 — 무엇을 견디고, 무엇에 기대고, 그 밖에서는 무엇을 약속하는가
 
-"중단은 막히지 않는다"는 이 절의 뜻으로만 쓴다. 뒤의 모든 절차와 시험은 이 절에서 나온다. 모델(`../model/abort_model.py`, `../model/gates_model.py`)의 공정성 가정 F1–F5와 같은 내용이다. **7판에서 네 곳을 좁히고 밝혔다**: 접수의 시점(내구화까지), 멈춘 감시자, 후속 호출의 위치(범위 밖), 등급 C·D에서의 접수.
+"중단은 막히지 않는다"는 이 절의 뜻으로만 쓴다. 뒤의 모든 절차와 시험은 이 절에서 나온다. 모델(`../model/src/bin/abort_model.rs`, `../model/src/bin/gates_model.rs`)의 공정성 가정 F1–F5와 같은 내용이다. **7판에서 네 곳을 좁히고 밝혔다**: 접수의 시점(내구화까지), 멈춘 감시자, 후속 호출의 위치(범위 밖), 등급 C·D에서의 접수.
 
 **접수의 정의.** 취소가 접수됐다는 것은 **표지가 공개되고 그 디렉터리가 `fsync`된 것**이다(§2.3). 명령이 종료 코드 0이나 4를 돌려줬으면 접수됐다. 그 전에 끊긴 취소는 접수되지 않았을 수 있다. 그때는 run이 그대로 보이고(프로세스는 0이다) 다시 누르면 된다.
 
@@ -1235,7 +1235,7 @@ gates:
 
 - **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk 봇 `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 봇 도메인(봇 턴, 루틴 디스패치, 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)만 즉시 정지**(`WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
 - **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
-- **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/abort_model.py`·`gates_model.py`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
+- **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/src/bin/abort_model.rs`·`gates_model.rs`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
 
 ### 26.4 서버 DB(`<home>/agentflow.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`, `C-1`)
 
@@ -1279,7 +1279,7 @@ gates:
 
 ## 27. 모바일 QA (#135)
 
-모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, Drizzle 스키마 `schema-qa.ts`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/qa_lease_model.py`)이 임대·결과·취소 불변식을 검증한다.
+모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, Drizzle 스키마 `schema-qa.ts`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
 
 ### 27.1 단일 코어 비침범
 

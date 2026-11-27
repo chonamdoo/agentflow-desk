@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
@@ -34,7 +34,8 @@ use crate::composer::{
 };
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
-    GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
+    GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
+    parse_inline_a2ui_block, render_genui_block, render_genui_block_default,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{
@@ -1119,6 +1120,19 @@ struct BotWorkingTurnState {
     error_detail: Option<String>,
 }
 
+enum BotInlineA2UiAction {
+    SelectChoice {
+        bot_id: String,
+        block_id: String,
+        label: String,
+    },
+    Toggle {
+        block_id: String,
+        toggle_id: String,
+        enabled: bool,
+    },
+}
+
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     theme_mode: ThemeMode,
@@ -1188,13 +1202,33 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
+    model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
     optimistic_bot_models: HashMap<String, ModelSelection>,
+    submitted_inline_a2ui_labels: HashMap<String, String>,
+    inline_a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
+    last_inline_a2ui_submit: Option<String>,
+    inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
+    _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
 }
 
 impl BotsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: BotsPaneCallbacks) -> Self {
+        let (inline_a2ui_tx, inline_a2ui_rx) =
+            async_channel::unbounded::<BotInlineA2UiAction>();
+        let inline_a2ui_task = cx.spawn(async move |this, cx| {
+            while let Ok(action) = inline_a2ui_rx.recv().await {
+                if this
+                    .update(cx, |pane, cx| {
+                        pane.handle_inline_a2ui_action(action, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -1264,8 +1298,14 @@ impl BotsPane {
             picker_providers: Vec::new(),
             model_picker_open: false,
             model_picker_tab_provider: None,
+            model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
             optimistic_bot_models: HashMap::new(),
+            submitted_inline_a2ui_labels: HashMap::new(),
+            inline_a2ui_toggle_overrides: HashMap::new(),
+            last_inline_a2ui_submit: None,
+            inline_a2ui_tx,
+            _inline_a2ui_task: inline_a2ui_task,
             callbacks,
         }
     }
@@ -1715,10 +1755,14 @@ impl BotsPane {
     pub fn set_bot_model_preference(
         &mut self,
         bot_id: &str,
+        detail_loaded: bool,
         pref: Option<BotProviderPreference>,
         binding: Option<BotProviderBinding>,
         cx: &mut Context<Self>,
     ) {
+        if !detail_loaded {
+            return;
+        }
         let resolved_harness = pref
             .as_ref()
             .and_then(|p| p.harness.as_deref())
@@ -1741,14 +1785,84 @@ impl BotsPane {
                 effort: None,
             };
             self.bot_model_pref_by_bot
-                .insert(bot_id.to_string(), sel.clone());
-            if self.optimistic_bot_models.get(bot_id) == Some(&sel) {
-                self.optimistic_bot_models.remove(bot_id);
-            }
+                .insert(bot_id.to_string(), sel);
         } else {
             self.bot_model_pref_by_bot.remove(bot_id);
         }
+        self.optimistic_bot_models.remove(bot_id);
         cx.notify();
+    }
+
+    pub fn rollback_bot_model_patch(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.optimistic_bot_models.remove(bot_id).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn rollback_failed_inline_a2ui(&mut self, cx: &mut Context<Self>) {
+        if let Some(block_id) = self.last_inline_a2ui_submit.take() {
+            self.submitted_inline_a2ui_labels.remove(&block_id);
+            cx.notify();
+        }
+    }
+
+    fn handle_inline_a2ui_action(
+        &mut self,
+        action: BotInlineA2UiAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BotInlineA2UiAction::SelectChoice {
+                bot_id,
+                block_id,
+                label,
+            } => {
+                if self.is_input_disabled() || label.trim().is_empty() {
+                    return;
+                }
+                self.submitted_inline_a2ui_labels
+                    .insert(block_id.clone(), label.clone());
+                self.last_inline_a2ui_submit = Some(block_id);
+                let now = self.now_ms();
+                self.quiet_watchers
+                    .entry(bot_id.clone())
+                    .or_default()
+                    .on_activity(now);
+                self.working_turns_by_bot.insert(
+                    bot_id.clone(),
+                    BotWorkingTurnState {
+                        started_at_ms: now,
+                        last_activity_ms: now,
+                        final_elapsed_ms: None,
+                        outcome: None,
+                        details_expanded: false,
+                        last_prompt: Some(label.clone()),
+                        streaming_message_id: None,
+                        error_detail: None,
+                    },
+                );
+                if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
+                    policy.reset();
+                }
+                self.sync_liveness_poll_timer(cx);
+                self.pending_scroll_to_bottom = true;
+                self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
+                self.scroll_chat_to_bottom();
+                (self.callbacks.on_run_prompt)(bot_id, label);
+                cx.notify();
+            }
+            BotInlineA2UiAction::Toggle {
+                block_id,
+                toggle_id,
+                enabled,
+            } => {
+                self.inline_a2ui_toggle_overrides
+                    .entry(block_id)
+                    .or_default()
+                    .insert(toggle_id, enabled);
+                cx.notify();
+            }
+        }
     }
 
     fn effective_bot_model_selection(&self, bot_id: &str) -> Option<ModelSelection> {
@@ -1797,7 +1911,7 @@ impl BotsPane {
     }
 
     fn select_bot_model(&mut self, bot_id: &str, next: ModelSelection, cx: &mut Context<Self>) {
-        let normalized = normalize_selection(&self.picker_providers, &next, false).unwrap_or(next);
+        let normalized = normalize_selection(&self.picker_providers, &next, false, false).unwrap_or(next);
         self.optimistic_bot_models
             .insert(bot_id.to_string(), normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
@@ -4461,12 +4575,19 @@ impl BotsPane {
                     continue;
                 }
                 let copied = self.copied_item_id.as_deref() == Some(msg.message_id.as_str());
+                let has_later_user_message = messages
+                    .get(ix + 1..)
+                    .is_some_and(|rest| {
+                        rest.iter()
+                            .any(|later| later.role.trim().eq_ignore_ascii_case("user"))
+                    });
                 feed_inner = feed_inner.child(render_chat_message_bubble(
                     ix,
                     bot,
                     bot_title,
                     msg,
                     copied,
+                    has_later_user_message,
                     palette,
                     self.text_selection.clone(),
                     self.focus_handle.clone(),
@@ -5331,22 +5452,19 @@ impl BotsPane {
                                 let pane_for_pick = cx.entity().clone();
                                 let bid_toggle = bot.bot_id.clone();
                                 let bid_pick = bot.bot_id.clone();
+                                let trigger_bounds = self.model_picker_trigger_bounds.clone();
+                                let popover_trigger_bounds =
+                                    self.model_picker_trigger_bounds.clone();
                                 d.child(
                                     div()
                                         .relative()
-                                        .when(self.model_picker_open, |wrap| {
-                                            wrap.on_mouse_down_out(move |_, _, app| {
-                                                pane_for_close.update(app, |this, cx| {
-                                                    this.close_model_picker(cx);
-                                                });
-                                            })
-                                        })
                                         .child(render_model_picker_trigger(
                                             "bots-model-picker-btn",
                                             label,
                                             self.model_picker_open,
                                             disabled,
                                             palette,
+                                            trigger_bounds,
                                             move |_, _, cx| {
                                                 let bid = bid_toggle.clone();
                                                 pane_for_toggle.update(cx, |this, cx| {
@@ -5368,6 +5486,7 @@ impl BotsPane {
                                                         false,
                                                         false,
                                                         palette,
+                                                        popover_trigger_bounds,
                                                         Arc::new(move |pid, _, app| {
                                                             pane_for_tab.update(app, |this, cx| {
                                                                 this.switch_model_picker_tab(pid, cx);
@@ -5377,6 +5496,11 @@ impl BotsPane {
                                                             let bid = bid_pick.clone();
                                                             pane_for_pick.update(app, |this, cx| {
                                                                 this.select_bot_model(&bid, sel, cx);
+                                                            });
+                                                        }),
+                                                        Arc::new(move |_, app| {
+                                                            pane_for_close.update(app, |this, cx| {
+                                                                this.close_model_picker(cx);
                                                             });
                                                         }),
                                                     )),
@@ -7510,7 +7634,240 @@ fn render_selectable_markdown_blocks(
             MessageBlock::Code {
                 lang,
                 content: code,
+                closed: _,
             } => {
+                let mut code_box = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .overflow_hidden();
+
+                if let Some(language) = lang {
+                    code_box = code_box.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_t(px(radius::MD - 1.0))
+                            .bg(rgb(palette.s1))
+                            .border_b_1()
+                            .border_color(rgba(palette.line))
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child(language),
+                    );
+                }
+
+                let display_code = if code.is_empty() {
+                    " ".to_string()
+                } else {
+                    code
+                };
+                code_box = code_box.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(11.5))
+                        .line_height(px(18.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(SelectableText::new(
+                            make_block_id(card_ix, section, b_ix),
+                            StyledText::new(display_code),
+                            selection.clone(),
+                            focus_handle.clone(),
+                            palette.mode,
+                        )),
+                );
+                container = container.child(code_box);
+            }
+        }
+    }
+
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_assistant_markdown_blocks(
+    card_ix: usize,
+    section: u8,
+    bot_id: &str,
+    bot_title: &str,
+    message_id: &str,
+    is_streaming_msg: bool,
+    has_later_user_message: bool,
+    can_submit_a2ui: bool,
+    content: &str,
+    palette: &'static ThemePalette,
+    base_color: gpui::Rgba,
+    code_bg: gpui::Rgba,
+    selection: SharedChatTextSelection,
+    focus_handle: FocusHandle,
+    submitted_a2ui_labels: &HashMap<String, String>,
+    toggle_overrides: &HashMap<String, HashMap<String, bool>>,
+    a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
+) -> gpui::Div {
+    let blocks = parse_message_blocks(content);
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+
+    if blocks.is_empty() {
+        return container.child(div().w_full().min_w_0().child(SelectableText::new(
+            make_block_id(card_ix, section, 0),
+            render_inline_markdown(content, palette, base_color, code_bg),
+            selection,
+            focus_handle,
+            palette.mode,
+        )));
+    }
+
+    for (b_ix, block) in blocks.into_iter().enumerate() {
+        match block {
+            MessageBlock::Prose(prose) => {
+                container = container.child(div().w_full().min_w_0().child(SelectableText::new(
+                    make_block_id(card_ix, section, b_ix),
+                    render_inline_markdown(&prose, palette, base_color, code_bg),
+                    selection.clone(),
+                    focus_handle.clone(),
+                    palette.mode,
+                )));
+            }
+            MessageBlock::Code {
+                lang,
+                content: code,
+                closed,
+            } => {
+                if lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
+                {
+                    let block_id = format!("{message_id}:a2ui:{b_ix}");
+                    if is_streaming_msg && !closed {
+                        container = container.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
+                    if let Some(label) = submitted_a2ui_labels.get(&block_id) {
+                        container = container.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.done))
+                                        .child("✓"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg2))
+                                        .child(format!("선택 완료 · {label}")),
+                                ),
+                        );
+                        continue;
+                    }
+                    if has_later_user_message {
+                        container = container.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("응답 완료"),
+                        );
+                        continue;
+                    }
+                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
+                        let callbacks = if can_submit_a2ui {
+                            let choice_tx = a2ui_tx.clone();
+                            let block_for_choice = a2ui_block.clone();
+                            let bot_id_owned = bot_id.to_string();
+                            let on_select_choice: GenUiChoiceHandler =
+                                Arc::new(move |bid: String, option_id: String| {
+                                    let label = block_for_choice
+                                        .options()
+                                        .into_iter()
+                                        .find(|opt| opt.id == option_id)
+                                        .map(|opt| opt.title.trim().to_string())
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or(option_id);
+                                    let _ = choice_tx.try_send(BotInlineA2UiAction::SelectChoice {
+                                        bot_id: bot_id_owned.clone(),
+                                        block_id: bid,
+                                        label,
+                                    });
+                                });
+                            let toggle_tx = a2ui_tx.clone();
+                            let on_toggle: GenUiToggleHandler =
+                                Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
+                                    let _ = toggle_tx.try_send(BotInlineA2UiAction::Toggle {
+                                        block_id: bid,
+                                        toggle_id,
+                                        enabled,
+                                    });
+                                });
+                            GenUiCallbacks {
+                                on_submit_form: None,
+                                on_select_choice: Some(on_select_choice),
+                                on_toggle: Some(on_toggle),
+                            }
+                        } else {
+                            GenUiCallbacks::default()
+                        };
+                        let mut ctx = GenUiRenderContext::new(bot_title, palette, &callbacks);
+                        ctx.banner_override =
+                            Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
+                        ctx.toggle_overrides = toggle_overrides.get(&block_id);
+                        container = container.child(render_genui_block(&a2ui_block, &ctx));
+                        continue;
+                    }
+                    if is_streaming_msg {
+                        container = container.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
+                }
+
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
@@ -7574,6 +7931,7 @@ fn render_chat_message_bubble(
     bot_title: &str,
     msg: &BotChatMessageView,
     copied: bool,
+    has_later_user_message: bool,
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
@@ -7723,6 +8081,28 @@ fn render_chat_message_bubble(
                 ),
         )
         .when(!effective_prose.is_empty(), |d| {
+            let pane_state = cx.entity().read(cx);
+            let is_streaming_msg = msg.created_label.as_deref() == Some("응답 중");
+            let can_submit_a2ui = !pane_state.is_input_disabled();
+            let rendered_blocks = render_bot_assistant_markdown_blocks(
+                ix,
+                1,
+                &bot.bot_id,
+                bot_title,
+                &msg.message_id,
+                is_streaming_msg,
+                has_later_user_message,
+                can_submit_a2ui,
+                &effective_prose,
+                palette,
+                rgb(palette.fg),
+                rgb(palette.s2),
+                selection.clone(),
+                focus_handle.clone(),
+                &pane_state.submitted_inline_a2ui_labels,
+                &pane_state.inline_a2ui_toggle_overrides,
+                &pane_state.inline_a2ui_tx,
+            );
             d.child(
                 div()
                     .w_full()
@@ -7730,16 +8110,7 @@ fn render_chat_message_bubble(
                     .text_size(px(13.5))
                     .line_height(px(22.0))
                     .text_color(rgb(palette.fg))
-                    .child(render_selectable_markdown_blocks(
-                        ix,
-                        1,
-                        &effective_prose,
-                        palette,
-                        rgb(palette.fg),
-                        rgb(palette.s2),
-                        selection.clone(),
-                        focus_handle.clone(),
-                    )),
+                    .child(rendered_blocks),
             )
         });
 
@@ -8737,21 +9108,17 @@ fn build_bot_working_card_data(
 
     if steps.is_empty()
         && let Some(run) = running_run
-    {
-        let summary = run
+        && let Some(summary) = run
             .summary
             .as_deref()
             .map(humanize_bot_summary)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| humanize_bot_summary(&run.prompt));
-        let detail = (!summary.is_empty()).then_some(summary);
-        if let Some(ref d) = detail {
-            commands.push(d.clone());
-        }
+    {
+        commands.push(summary.clone());
         steps.push(WorkingStep::running(
             WorkingStepKind::RunCommand,
             "명령 1개 실행 중",
-            detail,
+            Some(summary),
         ));
     }
 
@@ -8771,7 +9138,12 @@ fn build_bot_working_card_data(
     };
 
     let has_real_work = !browser_steps.is_empty() || !commands.is_empty();
-    if (is_active && has_streaming_reply && !has_real_work && !is_late)
+    if (is_active
+        && has_streaming_reply
+        && !has_real_work
+        && !is_late
+        && liveness != SessionLiveness::NeedsYou
+        && turn.and_then(|t| t.error_detail.as_ref()).is_none())
         || (visual_state == WorkingVisualState::Done && !has_real_work)
     {
         return None;

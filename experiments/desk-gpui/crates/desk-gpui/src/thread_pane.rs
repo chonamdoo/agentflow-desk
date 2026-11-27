@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiBlock, MessageAttachment,
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -25,8 +25,8 @@ use crate::composer::{
     render_attach_button, render_attachment_chips,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiRenderContext,
-    GenUiToggleHandler, render_genui_block,
+    GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
+    parse_inline_a2ui_block, render_genui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -95,6 +95,7 @@ pub(crate) enum MessageBlock {
     Code {
         lang: Option<String>,
         content: String,
+        closed: bool,
     },
 }
 
@@ -296,10 +297,6 @@ enum A2UiThreadAction {
         block_id: String,
         label: String,
     },
-    SubmitForm {
-        block_id: String,
-        summary: String,
-    },
     Toggle {
         block_id: String,
         toggle_id: String,
@@ -358,6 +355,7 @@ pub struct ThreadPane {
     model_selection: Option<ModelSelection>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
+    model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     lock_provider_for_session: bool,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
@@ -368,6 +366,7 @@ pub struct ThreadPane {
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels: HashMap<String, String>,
+    last_a2ui_submit: Option<(String, String)>,
     a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
     _a2ui_action_task: gpui::Task<()>,
@@ -442,6 +441,7 @@ impl ThreadPane {
             model_selection: None,
             model_picker_open: false,
             model_picker_tab_provider: None,
+            model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             lock_provider_for_session: false,
             working_started_at: None,
             working_last_activity_at: None,
@@ -452,6 +452,7 @@ impl ThreadPane {
             working_tick_gen: 0,
             working_tick_task: None,
             submitted_a2ui_labels: HashMap::new(),
+            last_a2ui_submit: None,
             a2ui_toggle_overrides: HashMap::new(),
             a2ui_action_tx,
             _a2ui_action_task: a2ui_action_task,
@@ -478,7 +479,7 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) {
         let normalized = selection.and_then(|sel| {
-            normalize_selection(&providers, &sel, true).or(Some(sel))
+            normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
         });
         let unchanged = self.picker_providers == providers
             && self.model_selection == normalized
@@ -525,7 +526,14 @@ impl ThreadPane {
     }
 
     fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
-        let normalized = normalize_selection(&self.picker_providers, &next, true).unwrap_or(next);
+        let Some(normalized) =
+            normalize_selection(&self.picker_providers, &next, true, self.lock_provider_for_session)
+                .or_else(|| (!self.lock_provider_for_session).then_some(next))
+        else {
+            self.model_picker_open = false;
+            cx.notify();
+            return;
+        };
         self.model_selection = Some(normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
         self.model_picker_open = false;
@@ -661,6 +669,7 @@ impl ThreadPane {
         self.last_submitted_draft = None;
         self.composer_scroll_y = px(0.0);
         self.submitted_a2ui_labels.clear();
+        self.last_a2ui_submit = None;
         self.a2ui_toggle_overrides.clear();
         self.reset_working_tracking();
     }
@@ -695,16 +704,10 @@ impl ThreadPane {
                 if self.sending || !self.can_send() {
                     return;
                 }
-                self.submitted_a2ui_labels.insert(block_id, label.clone());
-                self.submit_a2ui_reply(label, cx);
-            }
-            A2UiThreadAction::SubmitForm { block_id, summary } => {
-                if self.sending || !self.can_send() {
-                    return;
-                }
                 self.submitted_a2ui_labels
-                    .insert(block_id, summary.clone());
-                self.submit_a2ui_reply(summary, cx);
+                    .insert(block_id.clone(), label.clone());
+                self.last_a2ui_submit = Some((block_id, label.clone()));
+                self.submit_a2ui_reply(label, cx);
             }
             A2UiThreadAction::Toggle {
                 block_id,
@@ -891,6 +894,7 @@ impl ThreadPane {
             self.last_submitted_draft = None;
             self.composer_scroll_y = px(0.0);
             self.submitted_a2ui_labels.clear();
+            self.last_a2ui_submit = None;
             self.a2ui_toggle_overrides.clear();
             self.reset_working_tracking();
         }
@@ -907,6 +911,12 @@ impl ThreadPane {
     }
 
     pub fn restore_failed_draft(&mut self, text: &str) {
+        if let Some((block_id, sent_text)) = self.last_a2ui_submit.take()
+            && sent_text == text
+        {
+            self.submitted_a2ui_labels.remove(&block_id);
+            return;
+        }
         if let Some((orig_text, orig_attachments)) = self.last_submitted_draft.take() {
             self.composer.restore_if_empty(&orig_text);
             if self.pending_attachments.is_empty() && !orig_attachments.is_empty() {
@@ -1826,6 +1836,7 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
                 blocks.push(MessageBlock::Code {
                     lang: code_lang.take(),
                     content: code_lines.join("\n"),
+                    closed: true,
                 });
                 code_lines.clear();
                 in_code = false;
@@ -1841,6 +1852,7 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
         blocks.push(MessageBlock::Code {
             lang: code_lang.take(),
             content: code_lines.join("\n"),
+            closed: false,
         });
     } else {
         flush_prose(&mut prose_lines, &mut blocks);
@@ -2153,6 +2165,7 @@ impl Render for ThreadPane {
                         a2ui_toggle_overrides,
                         a2ui_tx,
                         can_submit_a2ui,
+                        has_later_user_message,
                     ) = {
                         let pane = pane_entity.read(cx);
                         let pair = pane.visible_item_at(visible_ix);
@@ -2163,6 +2176,13 @@ impl Render for ThreadPane {
                         });
                         let copied = item.as_ref().is_some_and(|it| {
                             pane.copied_item_id.as_deref() == Some(it.id.as_str())
+                        });
+                        let has_later_user_message = item.as_ref().is_some_and(|_| {
+                            pane.items
+                                .get(orig_ix + 1..)
+                                .is_some_and(|rest| {
+                                    rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
+                                })
                         });
                         (
                             orig_ix,
@@ -2176,6 +2196,7 @@ impl Render for ThreadPane {
                             pane.a2ui_toggle_overrides.clone(),
                             pane.a2ui_action_tx.clone(),
                             !pane.sending && pane.can_send(),
+                            has_later_user_message,
                         )
                     };
                     let Some(item) = item_opt else {
@@ -2195,6 +2216,7 @@ impl Render for ThreadPane {
                         &a2ui_toggle_overrides,
                         a2ui_tx,
                         can_submit_a2ui,
+                        has_later_user_message,
                     )
                 })
                 .size_full()
@@ -2480,22 +2502,18 @@ impl Render for ThreadPane {
                                 let pane_for_close = cx.entity().clone();
                                 let pane_for_tab = cx.entity().clone();
                                 let pane_for_sel = cx.entity().clone();
+                                let trigger_bounds = self.model_picker_trigger_bounds.clone();
+                                let popover_trigger_bounds = self.model_picker_trigger_bounds.clone();
                                 d.child(
                                     div()
                                         .relative()
-                                        .when(self.model_picker_open, |wrap| {
-                                            wrap.on_mouse_down_out(move |_, _, app| {
-                                                pane_for_close.update(app, |this, cx| {
-                                                    this.close_model_picker(cx);
-                                                });
-                                            })
-                                        })
                                         .child(render_model_picker_trigger(
                                             "thread-model-picker-btn",
                                             label,
                                             self.model_picker_open,
                                             false,
                                             palette,
+                                            trigger_bounds,
                                             move |_, _, cx| {
                                                 pane_for_picker.update(cx, |this, cx| {
                                                     this.toggle_model_picker(cx);
@@ -2518,6 +2536,7 @@ impl Render for ThreadPane {
                                                             self.lock_provider_for_session,
                                                             true,
                                                             palette,
+                                                            popover_trigger_bounds,
                                                             Arc::new(move |pid, _, app| {
                                                                 pane_for_tab.update(app, |this, cx| {
                                                                     this.switch_model_picker_tab(pid, cx);
@@ -2526,6 +2545,11 @@ impl Render for ThreadPane {
                                                             Arc::new(move |sel, _, app| {
                                                                 pane_for_sel.update(app, |this, cx| {
                                                                     this.select_model_option(sel, cx);
+                                                                });
+                                                            }),
+                                                            Arc::new(move |_, app| {
+                                                                pane_for_close.update(app, |this, cx| {
+                                                                    this.close_model_picker(cx);
                                                                 });
                                                             }),
                                                         )),
@@ -2946,6 +2970,7 @@ fn render_thread_item(
     a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
     a2ui_tx: async_channel::Sender<A2UiThreadAction>,
     can_submit_a2ui: bool,
+    has_later_user_message: bool,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
@@ -2964,6 +2989,7 @@ fn render_thread_item(
             a2ui_toggle_overrides,
             a2ui_tx,
             can_submit_a2ui,
+            has_later_user_message,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => {
@@ -3136,88 +3162,6 @@ fn render_user_message(
     .into_any_element()
 }
 
-pub(crate) fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let content = match &parsed {
-        serde_json::Value::Object(map) => {
-            let has_kind = map
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_component_type = map
-                .get("componentType")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_a2ui = map.contains_key("a2ui")
-                || map
-                    .get("components")
-                    .is_some_and(serde_json::Value::is_array)
-                || map
-                    .get("messages")
-                    .is_some_and(serde_json::Value::is_array);
-            if !has_kind && !has_component_type && !has_a2ui {
-                return None;
-            }
-            parsed
-        }
-        serde_json::Value::Array(items) if !items.is_empty() => {
-            serde_json::json!({ "a2ui": parsed })
-        }
-        _ => return None,
-    };
-
-    let mut wire = serde_json::Map::new();
-    wire.insert(
-        "blockId".to_string(),
-        serde_json::Value::String(block_id.to_string()),
-    );
-    wire.insert(
-        "botId".to_string(),
-        serde_json::Value::String(String::new()),
-    );
-    wire.insert(
-        "status".to_string(),
-        serde_json::Value::String("open".to_string()),
-    );
-    wire.insert("content".to_string(), content);
-    serde_json::from_value::<GenUiBlock>(serde_json::Value::Object(wire)).ok()
-}
-
-fn format_inline_a2ui_form_reply(
-    block: &GenUiBlock,
-    values: &HashMap<String, String>,
-) -> String {
-    let mut parts = Vec::new();
-    for field in block.fields() {
-        if let Some(val) = values.get(&field.id).map(|v| v.trim()).filter(|v| !v.is_empty()) {
-            let label = if field.label.trim().is_empty() {
-                field.id.as_str()
-            } else {
-                field.label.trim()
-            };
-            parts.push(format!("{label}: {val}"));
-        }
-    }
-    if parts.is_empty() {
-        let mut keys: Vec<&String> = values.keys().collect();
-        keys.sort();
-        for key in keys {
-            if let Some(val) = values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
-                parts.push(format!("{key}: {val}"));
-            }
-        }
-    }
-    if parts.is_empty() {
-        "제출 완료".to_string()
-    } else {
-        parts.join("\n")
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_message(
     ix: usize,
@@ -3231,6 +3175,7 @@ fn render_assistant_message(
     a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
     a2ui_tx: async_channel::Sender<A2UiThreadAction>,
     can_submit_a2ui: bool,
+    has_later_user_message: bool,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks = parse_message_blocks(&item.body);
@@ -3263,12 +3208,29 @@ fn render_assistant_message(
             MessageBlock::Code {
                 lang,
                 content: code,
+                closed,
             } => {
                 if lang
                     .as_deref()
                     .is_some_and(|l| l.eq_ignore_ascii_case("a2ui") || l.eq_ignore_ascii_case("genui"))
                 {
                     let block_id = format!("{}:a2ui:{}", item.id, b_ix);
+                    if is_streaming_item && !closed {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("선택 카드 준비 중…"),
+                        );
+                        continue;
+                    }
                     if let Some(label) = submitted_a2ui_labels.get(&block_id) {
                         content = content.child(
                             div()
@@ -3297,6 +3259,25 @@ fn render_assistant_message(
                         );
                         continue;
                     }
+                    if has_later_user_message {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child("응답 완료"),
+                        );
+                        continue;
+                    }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
                         let callbacks = if can_submit_a2ui {
                             let choice_tx = a2ui_tx.clone();
@@ -3315,18 +3296,6 @@ fn render_assistant_message(
                                         label,
                                     });
                                 });
-                            let form_tx = a2ui_tx.clone();
-                            let block_for_form = a2ui_block.clone();
-                            let on_submit_form: GenUiFormSubmitHandler = Arc::new(
-                                move |bid: String, values: HashMap<String, String>| {
-                                    let summary =
-                                        format_inline_a2ui_form_reply(&block_for_form, &values);
-                                    let _ = form_tx.try_send(A2UiThreadAction::SubmitForm {
-                                        block_id: bid,
-                                        summary,
-                                    });
-                                },
-                            );
                             let toggle_tx = a2ui_tx.clone();
                             let on_toggle: GenUiToggleHandler =
                                 Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
@@ -3337,7 +3306,7 @@ fn render_assistant_message(
                                     });
                                 });
                             GenUiCallbacks {
-                                on_submit_form: Some(on_submit_form),
+                                on_submit_form: None,
                                 on_select_choice: Some(on_select_choice),
                                 on_toggle: Some(on_toggle),
                             }
@@ -3345,6 +3314,8 @@ fn render_assistant_message(
                             GenUiCallbacks::default()
                         };
                         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                        ctx.banner_override =
+                            Some("모델이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
                         ctx.toggle_overrides = a2ui_toggle_overrides.get(&block_id);
                         content = content.child(render_genui_block(&a2ui_block, &ctx));
                         continue;
@@ -4178,7 +4149,10 @@ pub(crate) fn build_thread_working_card_data(
                 );
             }
             ThreadRoleKind::Assistant => {
-                if !item.body.trim().is_empty() && is_active {
+                if is_active
+                    && item.meta.as_deref() == Some("작성 중…")
+                    && !item.body.trim().is_empty()
+                {
                     has_streaming_reply = true;
                 }
             }
@@ -4190,11 +4164,17 @@ pub(crate) fn build_thread_working_card_data(
     }
 
     let is_late = is_active && silent_ms >= WORKING_LATE_THRESHOLD_MS;
+    let is_waiting = matches!(normalized_status.as_str(), "waiting" | "queued");
     let is_failed = !is_active && (is_failed_status || turn_error.is_some());
     let is_stopped = !is_active && !is_failed && is_stopped_status;
     let has_real_work = !commands.is_empty() || !files.is_empty();
 
-    if (is_active && has_streaming_reply && !has_real_work && !is_late)
+    if (is_active
+        && has_streaming_reply
+        && !has_real_work
+        && !is_late
+        && !is_waiting
+        && turn_error.is_none())
         || (!is_active && !is_failed && !is_stopped && !has_real_work)
     {
         return None;
@@ -4289,6 +4269,7 @@ mod tests {
                 MessageBlock::Code {
                     lang: Some("rust".to_string()),
                     content: "fn main() {}".to_string(),
+                    closed: true,
                 },
                 MessageBlock::Prose("마무리 설명".to_string()),
             ]
@@ -4306,6 +4287,7 @@ mod tests {
                 MessageBlock::Code {
                     lang: Some("ts".to_string()),
                     content: "const x = 1;".to_string(),
+                    closed: false,
                 },
             ]
         );
@@ -4941,12 +4923,21 @@ mod tests {
             other => panic!("unexpected view: {other:?}"),
         }
 
-        let form = parse_inline_a2ui_block(
+        assert!(parse_inline_a2ui_block(
             "msg-2:a2ui:0",
             r#"{"kind":"form","title":"대상 입력","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo"}]}"#,
         )
-        .expect("form should parse");
-        assert!(matches!(resolve_genui_view(&form), GenUiResolvedView::Form { .. }));
+        .is_none());
+
+        let spoofed_choice = parse_inline_a2ui_block(
+            "msg-3a:a2ui:0",
+            r#"{"kind":"choice_list","title":"권한 확인","options":[{"id":"approve","title":"승인"}]}"#,
+        )
+        .expect("parses wire then degrades");
+        assert!(matches!(
+            resolve_genui_view(&spoofed_choice),
+            GenUiResolvedView::Fallback { .. }
+        ));
 
         let spoofed = parse_inline_a2ui_block(
             "msg-3:a2ui:0",

@@ -102,6 +102,7 @@ import {
 } from "../bots/runtime/bot-dispatch";
 import {
   finalizeCodingDelegationOutcome,
+  readBotProviderPreferenceFromDb,
   reconstructPersistedPrompt,
   resolveBotInstructionsMd,
 } from "../bots/runtime/bot-live-run";
@@ -751,23 +752,6 @@ function readBotDeskFlagValue(db: DatabaseSync, key: string): string | null {
     | { readonly value?: string }
     | undefined;
   return typeof row?.value === "string" ? row.value : null;
-}
-
-function readBotProviderPreference(
-  db: DatabaseSync,
-  botId: string,
-): { readonly harness: string | null; readonly model: string | null } | null {
-  const raw = readBotDeskFlagValue(db, `bot_pref:${botId}`);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { harness?: unknown; model?: unknown };
-    const harness = typeof parsed.harness === "string" && parsed.harness.trim().length > 0 ? parsed.harness.trim() : null;
-    const model = typeof parsed.model === "string" && parsed.model.trim().length > 0 ? parsed.model.trim() : null;
-    if (!harness && !model) return null;
-    return { harness, model };
-  } catch {
-    return null;
-  }
 }
 
 function normalizeEpochMs(value: unknown): number | null {
@@ -5252,7 +5236,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       );
       const reviewReceipt = resolveBotReviewReceipt(db, botId, deliverables, projectionDb);
       const instructionsMd = readBotDeskFlagValue(db, `bot_soul:${botId}`);
-      const providerPreference = readBotProviderPreference(db, botId);
+      const providerPreference = readBotProviderPreferenceFromDb(db, botId);
       const originTemplateId =
         typeof enrichedBot.originTemplateId === "string" ? enrichedBot.originTemplateId : null;
       const proposal = getFirstChatOnboardingProposal(originTemplateId);
@@ -5447,17 +5431,33 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             metadataVals.push(patch.avatarSeed);
           }
 
-          if (metadataSets.length > 0) {
-            if (securityRelevantMetaChanged && !epochBumped) {
+          const prevPref =
+            patch.agentHarness !== undefined || patch.model !== undefined
+              ? readBotProviderPreferenceFromDb(db, botId)
+              : null;
+          const nextHarness =
+            patch.agentHarness !== undefined
+              ? patch.agentHarness?.trim() || null
+              : (prevPref?.harness ?? null);
+          const nextModel =
+            patch.model !== undefined ? patch.model?.trim() || null : (prevPref?.model ?? null);
+          const prefChanged =
+            (patch.agentHarness !== undefined || patch.model !== undefined) &&
+            (nextHarness !== (prevPref?.harness ?? null) || nextModel !== (prevPref?.model ?? null));
+
+          if (metadataSets.length > 0 || prefChanged) {
+            if ((securityRelevantMetaChanged || prefChanged) && !epochBumped) {
               metadataSets.push("policy_epoch = policy_epoch + 1");
               epochBumped = true;
             }
-            metadataSets.push("updated_at = ?");
-            metadataVals.push(nowMs, botId);
-            db.prepare(`UPDATE bots SET ${metadataSets.join(", ")} WHERE bot_id = ?`).run(
-              ...metadataVals,
-            );
-            if (securityRelevantMetaChanged) {
+            if (metadataSets.length > 0) {
+              metadataSets.push("updated_at = ?");
+              metadataVals.push(nowMs, botId);
+              db.prepare(`UPDATE bots SET ${metadataSets.join(", ")} WHERE bot_id = ?`).run(
+                ...metadataVals,
+              );
+            }
+            if (securityRelevantMetaChanged || prefChanged) {
               db.prepare(
                 "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND status IN ('pending', 'approved')",
               ).run(botId);
@@ -5469,10 +5469,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
           }
           if (patch.agentHarness !== undefined || patch.model !== undefined) {
-            const prevPref = readBotProviderPreference(db, botId);
-            const nextHarness =
-              patch.agentHarness !== undefined ? patch.agentHarness : (prevPref?.harness ?? null);
-            const nextModel = patch.model !== undefined ? patch.model : (prevPref?.model ?? null);
             if (!nextHarness && !nextModel) {
               if (hasTable(db, "desk_flags")) {
                 db.prepare("DELETE FROM desk_flags WHERE key = ?").run(`bot_pref:${botId}`);
@@ -5539,7 +5535,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           });
         }
 
-        const providerPreference = readBotProviderPreference(db, botId);
+        const providerPreference = readBotProviderPreferenceFromDb(db, botId);
         return c.json({
           bot: {
             ...updated,

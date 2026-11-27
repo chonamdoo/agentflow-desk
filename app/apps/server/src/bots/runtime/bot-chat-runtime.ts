@@ -28,8 +28,10 @@ import {
   type BotChatHistoryMessage,
   type BotModelBindingInfo,
   type BotModelExecutor,
+  readBotProviderPreferenceFromDb,
   resolveBotAllowedMcpTools,
   resolveBotInstructionsMd,
+  withBotA2UiGuidance,
 } from "./bot-live-run";
 import { hasSqliteTable, validateRunnableBot } from "./bot-run-shared";
 import { applyUiLocaleInstructions } from "./locale-instructions";
@@ -743,12 +745,14 @@ async function executeSerializedBotChatTurn(
   const combinedBase = [roleScopeBlock, baseInstructions, memoryBlock, discoveryBlock]
     .filter((part): part is string => Boolean(part && part.trim().length > 0))
     .join("\n\n");
-  const { instructionsMd } = applyUiLocaleInstructions(
+  const { instructionsMd: localizedInstructions } = applyUiLocaleInstructions(
     combinedBase.length > 0 ? combinedBase : undefined,
     opts.language,
   );
+  const instructionsMd = withBotA2UiGuidance(localizedInstructions ?? roleScopeBlock);
   const allowedMcpTools = resolveBotAllowedMcpTools(opts.db, bot.botId, opts.allowedMcpTools);
   const binding = resolveBindingForChat(opts.db, bot);
+  const botPref = readBotProviderPreferenceFromDb(opts.db, bot.botId);
 
   const assistantMessageId = `msg_${randomUUID().replaceAll("-", "")}`;
   let deltaSeq = 0;
@@ -804,8 +808,10 @@ async function executeSerializedBotChatTurn(
         binding,
         prompt: currentPrompt,
         history: workingHistory,
-        ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+        instructionsMd,
         allowedMcpTools,
+        ...(botPref?.harness ? { preferredHarness: botPref.harness } : {}),
+        ...(botPref?.model ? { preferredModel: botPref.model } : {}),
         projectId: opts.projectId,
         ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         stream: true,

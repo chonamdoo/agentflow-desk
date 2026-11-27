@@ -417,7 +417,8 @@ function validateRequestGuards(req: HttpTextExecutionRequest): {
       "host_cli_login authMode is not allowed for openai-compat harness",
     );
   }
-  const model = req.binding.model.trim();
+  const prefModel = !req.expectedBinding ? req.preferredModel?.trim() || undefined : undefined;
+  const model = prefModel ?? req.binding.model.trim();
   if (model.length === 0) {
     throw new HttpTextExecutionError("invalid_model", "Provider binding model must be non-empty");
   }

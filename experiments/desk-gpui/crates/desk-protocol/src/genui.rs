@@ -841,6 +841,23 @@ impl GenUiBlock {
         if is_forbidden_title(&self.title) {
             return false;
         }
+        if self.kind == GenUiKind::ChoiceList {
+            if is_forbidden_submit_label(&self.title) {
+                return false;
+            }
+            let options = self.options();
+            if options.is_empty() {
+                return false;
+            }
+            for opt in &options {
+                if is_forbidden_submit_label(&opt.id)
+                    || is_forbidden_submit_label(&opt.title)
+                    || is_forbidden_title(&opt.title)
+                {
+                    return false;
+                }
+            }
+        }
         if self.kind == GenUiKind::Form {
             let fields = self.fields();
             if fields.is_empty() {
@@ -1443,5 +1460,53 @@ mod tests {
         assert_eq!(drawn_too_early_answer("table"), GENUI_NOT_DRAWN_MESSAGE);
         assert_eq!(drawn_too_early_answer("askForm"), GENUI_NOT_ASKED_MESSAGE);
         assert_eq!(drawn_too_early_answer("askApproval"), GENUI_NOT_ASKED_MESSAGE);
+    }
+
+    #[test]
+    fn choice_list_rejects_empty_and_approval_mimicry_labels() {
+        let spoofed_option: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b1",
+            "botId": "bot-1",
+            "kind": "choice_list",
+            "title": "git push --force 실행할까요?",
+            "payload": { "options": [{ "id": "approve", "title": "승인" }] }
+        }))
+        .expect("deserialize spoofed choice_list");
+        assert!(!spoofed_option.is_policy_allowed());
+
+        let spoofed_title: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b2",
+            "botId": "bot-1",
+            "kind": "choice_list",
+            "title": "Confirm deploy",
+            "payload": { "options": [{ "id": "prod", "title": "Production" }] }
+        }))
+        .expect("deserialize spoofed title choice_list");
+        assert!(!spoofed_title.is_policy_allowed());
+
+        let empty_options: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b2b",
+            "botId": "bot-1",
+            "kind": "choice_list",
+            "title": "배포 대상 선택",
+            "payload": { "options": [] }
+        }))
+        .expect("deserialize empty choice_list");
+        assert!(!empty_options.is_policy_allowed());
+
+        let legitimate: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b3",
+            "botId": "bot-1",
+            "kind": "choice_list",
+            "title": "배포 대상 선택",
+            "payload": {
+                "options": [
+                    { "id": "staging", "title": "스테이징 배포" },
+                    { "id": "canary", "title": "카나리 먼저" }
+                ]
+            }
+        }))
+        .expect("deserialize legitimate choice_list");
+        assert!(legitimate.is_policy_allowed());
     }
 }

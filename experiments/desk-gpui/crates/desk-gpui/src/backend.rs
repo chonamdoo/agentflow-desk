@@ -217,8 +217,17 @@ pub enum BackendMsg {
         routines: Vec<BotRoutineSummary>,
         workflows: Vec<WorkflowDefinitionRecord>,
         workflow_runs: Vec<WorkflowRunRecord>,
+        detail_loaded: bool,
         provider_preference: Option<BotProviderPreference>,
         provider_binding: Option<BotProviderBinding>,
+    },
+    BotModelPatchFailed {
+        bot_id: String,
+        message: String,
+    },
+    SessionModelPatchFailed {
+        session_id: String,
+        message: String,
     },
     OpenRoutineModal {
         bot_id: String,
@@ -1190,7 +1199,12 @@ impl BackendController {
                 effort: Some(effort),
             };
             if let Err(err) = client.update_session(&session_id, &req).await {
-                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                let _ = tx
+                    .send(BackendMsg::SessionModelPatchFailed {
+                        session_id,
+                        message: err.to_string(),
+                    })
+                    .await;
                 return;
             }
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
@@ -1723,9 +1737,10 @@ impl BackendController {
         model: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::BotModelPatchFailed {
+                bot_id,
+                message: "Not connected to Desk server".to_string(),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1735,11 +1750,22 @@ impl BackendController {
                 model: Some(model),
                 ..Default::default()
             };
-            let result = match client.patch_bot(&bot_id, &patch).await {
-                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+            match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => {
+                    let result = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx
+                        .send(BackendMsg::BotModelPatchFailed {
+                            bot_id,
+                            message: msg.clone(),
+                        })
+                        .await;
+                    let _ = tx.send(BackendMsg::BotsActionResult(Err(msg))).await;
+                }
+            }
         });
     }
 
@@ -2865,6 +2891,7 @@ async fn fetch_and_emit_bot_scope(
     let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
+    let detail_loaded = detail_res.is_ok();
     let (routines, provider_preference, provider_binding) = if let Ok(detail) = detail_res {
         let _ = tx
             .send(BackendMsg::BotBrowserCapabilities {
@@ -2893,6 +2920,7 @@ async fn fetch_and_emit_bot_scope(
             routines,
             workflows,
             workflow_runs,
+            detail_loaded,
             provider_preference,
             provider_binding,
         })

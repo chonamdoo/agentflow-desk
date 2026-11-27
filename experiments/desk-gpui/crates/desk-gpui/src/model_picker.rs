@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::ProviderInfo;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    AnyElement, Bounds, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, canvas, div, px,
+    rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -168,11 +169,16 @@ pub fn normalize_selection(
     providers: &[PickerProvider],
     selection: &ModelSelection,
     show_effort: bool,
+    lock_provider: bool,
 ) -> Option<ModelSelection> {
-    let provider = providers
-        .iter()
-        .find(|p| p.id == selection.provider)
-        .or_else(|| providers.first())?;
+    let provider = if lock_provider {
+        providers.iter().find(|p| p.id == selection.provider)?
+    } else {
+        providers
+            .iter()
+            .find(|p| p.id == selection.provider)
+            .or_else(|| providers.first())?
+    };
     let model_opt = resolve_selected_model(provider, selection.model.as_deref());
     let model = model_opt.map(|m| m.id.clone()).or_else(|| selection.model.clone());
     let effort = if show_effort {
@@ -239,59 +245,72 @@ pub fn render_model_picker_trigger(
     open: bool,
     disabled: bool,
     palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Div {
     let id_shared: SharedString = id.into();
-    div()
-        .child(
-            div()
-                .id(id_shared)
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(radius::MD))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .bg(if open {
-                    rgb(palette.s3)
-                } else {
-                    rgb(palette.s2)
-                })
-                .when(!disabled, |d| d.hover(|s| s.bg(rgb(palette.s3))))
-                .border_1()
-                .border_color(if open {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line2)
-                })
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if disabled {
-                    rgb(palette.fg4)
-                } else if open {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .when(!disabled, |d| {
-                    d.cursor_pointer().on_click(move |ev, win, app| on_click(ev, win, app))
-                })
-                .child(
-                    div()
-                        .max_w(px(210.0))
-                        .truncate()
-                        .child(label),
+    let tb_canvas = trigger_bounds;
+    div().child(
+        div()
+            .id(id_shared)
+            .relative()
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(radius::MD))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .bg(if open {
+                rgb(palette.s3)
+            } else {
+                rgb(palette.s2)
+            })
+            .when(!disabled, |d| d.hover(|s| s.bg(rgb(palette.s3))))
+            .border_1()
+            .border_color(if open {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if disabled {
+                rgb(palette.fg4)
+            } else if open {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .when(!disabled, |d| {
+                d.cursor_pointer().on_click(move |ev, win, app| on_click(ev, win, app))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *tb_canvas.lock().expect("trigger_bounds") = Some(bounds);
+                    },
+                    |_, _, _, _| {},
                 )
-                .child(icon_svg(
-                    IconName::ChevronDown,
-                    12.0,
-                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
-                )),
-        )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .max_w(px(210.0))
+                    .truncate()
+                    .child(label),
+            )
+            .child(icon_svg(
+                IconName::ChevronDown,
+                12.0,
+                Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
+            )),
+    )
 }
 
 pub type ModelTabSwitchHandler = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
 pub type ModelSelectHandler = Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type ModelPickerCloseHandler = Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_picker_popover(
@@ -302,14 +321,15 @@ pub fn render_model_picker_popover(
     lock_provider_for_session: bool,
     show_effort: bool,
     palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     on_switch_tab: ModelTabSwitchHandler,
     on_select: ModelSelectHandler,
+    on_close: ModelPickerCloseHandler,
 ) -> AnyElement {
     let resolved_tab_id = if lock_provider_for_session {
         selection
             .map(|s| s.provider.as_str())
             .or(active_tab_provider)
-            .or_else(|| providers.first().map(|p| p.id.as_str()))
     } else {
         active_tab_provider
             .filter(|id| providers.iter().any(|p| p.id == *id))
@@ -317,17 +337,32 @@ pub fn render_model_picker_popover(
             .or_else(|| providers.first().map(|p| p.id.as_str()))
     };
 
-    let active_provider = resolved_tab_id
-        .and_then(|id| providers.iter().find(|p| p.id == id))
-        .or_else(|| providers.first());
+    let active_provider = if lock_provider_for_session {
+        resolved_tab_id.and_then(|id| providers.iter().find(|p| p.id == id))
+    } else {
+        resolved_tab_id
+            .and_then(|id| providers.iter().find(|p| p.id == id))
+            .or_else(|| providers.first())
+    };
 
     let selected_provider_id = selection.map(|s| s.provider.as_str());
     let selected_model_id = selection.and_then(|s| s.model.as_deref());
     let selected_effort = selection.and_then(|s| s.effort.as_deref());
 
+    let tb_out = trigger_bounds;
     let mut card = div()
         .id((id_prefix, 0usize))
         .occlude()
+        .on_mouse_down_out(move |ev, win, app| {
+            if tb_out
+                .lock()
+                .expect("trigger_bounds")
+                .is_some_and(|b| b.contains(&ev.position))
+            {
+                return;
+            }
+            on_close(win, app);
+        })
         .w(px(300.0))
         .max_w(px(340.0))
         .rounded(px(radius::LG))
@@ -604,6 +639,15 @@ pub fn render_model_picker_popover(
                 card = card.child(effort_row);
             }
         }
+    } else if lock_provider_for_session {
+        card = card.child(
+            div()
+                .px(px(8.0))
+                .py(px(10.0))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg3))
+                .child("이 세션의 공급자를 현재 사용할 수 없습니다."),
+        );
     }
 
     card.into_any_element()
@@ -698,5 +742,19 @@ mod tests {
             format_picker_trigger_label(&providers, Some(&fallback), true),
             "custom-model · 높음"
         );
+    }
+
+    #[test]
+    fn normalize_selection_respects_lock_provider_without_cross_provider_fallback() {
+        let providers = parse_picker_providers(&sample_providers());
+        let missing = ModelSelection {
+            provider: "missing-provider".to_string(),
+            model: Some("custom-1".to_string()),
+            effort: Some("high".to_string()),
+        };
+        assert_eq!(normalize_selection(&providers, &missing, true, true), None);
+        let unlocked = normalize_selection(&providers, &missing, true, false)
+            .expect("unlocked should fall back to first provider");
+        assert_eq!(unlocked.provider, "claude");
     }
 }
