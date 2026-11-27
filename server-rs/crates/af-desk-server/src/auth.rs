@@ -673,11 +673,11 @@ fn form_urlencode(input: &str) -> String {
     out
 }
 
-fn is_single_dot(seg: &str) -> bool {
+pub(crate) fn is_single_dot(seg: &str) -> bool {
     seg == "." || seg.eq_ignore_ascii_case("%2e")
 }
 
-fn is_double_dot(seg: &str) -> bool {
+pub(crate) fn is_double_dot(seg: &str) -> bool {
     seg == ".."
         || seg.eq_ignore_ascii_case(".%2e")
         || seg.eq_ignore_ascii_case("%2e.")

@@ -451,6 +451,11 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         ("/api/remote-image/grant-dotdot/../..", "grant-dotdot"),
         ("/api/remote-image/./grant-dot", "grant-dot"),
         ("/api/remote-image/foo/../grant-after", "grant-after"),
+        ("/api/remote-image//../grant-empty-seg", "grant-empty-seg"),
+        (
+            "/api/remote-image/grant-a/foo//../remote-image//../grant-b",
+            "grant-b",
+        ),
     ] {
         let parsed: http::Uri = nested_grant_uri.parse().expect("parse nested grant query");
         let redacted = redact_uri_path(&parsed);
@@ -610,6 +615,7 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
             "http://127.0.0.1:4317\\api\\re\tmote-image\\grant-tab-3",
             "grant-tab-3",
         ),
+        ("/api/remote-image//../grant-empty-seg", "grant-empty-seg"),
     ] {
         let mut h = HeaderMap::new();
         h.insert(REFERER, HeaderValue::from_static(hdr_url));
@@ -1755,22 +1761,140 @@ async fn auth_csp_redirect_and_security_match_ts() {
         "expected 401 on HTTP duplicate Authorization, got: {dup_auth_http_resp}"
     );
 
-    for bad_host in ["localhost:not-a-port", "127.0.0.1:99999"] {
+    for bad_host in [
+        "localhost:not-a-port",
+        "127.0.0.1:99999",
+        "127.0.0.1:",
+        "LOCALHOST:",
+        "[::1]:",
+        "[0::1]",
+        "[::ffff:127.0.0.1]:4317",
+        "0X7F.1:4317",
+    ] {
         let bad_host_req =
             format!("GET /api/health HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
         let bad_host_resp = send_raw_http(port, bad_host_req.as_bytes()).await;
+        let (head, body) = bad_host_resp
+            .split_once("\r\n\r\n")
+            .expect("CRLF terminator in 400 host response");
         assert!(
-            bad_host_resp.starts_with("HTTP/1.1 400"),
+            head.starts_with("HTTP/1.1 400"),
             "expected 400 for invalid host {bad_host}, got: {bad_host_resp}"
+        );
+        assert!(body.is_empty(), "expected empty body for {bad_host}");
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("content-security-policy:")
         );
     }
 
-    let bs_path_req =
-        format!("GET /api\\health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    let bs_path_resp = send_raw_http(port, bs_path_req.as_bytes()).await;
+    let http_missing_host = send_raw_http(port, b"GET /api/health HTTP/1.0\r\n\r\n").await;
+    let (mh_head, mh_body) = http_missing_host
+        .split_once("\r\n\r\n")
+        .expect("CRLF terminator in missing host 400");
     assert!(
-        bs_path_resp.starts_with("HTTP/1.1 400"),
-        "expected 400 for backslash in request path, got: {bs_path_resp}"
+        mh_head.starts_with("HTTP/1.1 400"),
+        "got: {http_missing_host}"
+    );
+    assert!(mh_body.is_empty());
+    assert!(
+        !mh_head
+            .to_ascii_lowercase()
+            .contains("content-security-policy:")
+    );
+
+    let ws_missing_host = send_raw_http(
+        port,
+        b"GET /ws HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ws_missing_host.starts_with("HTTP/1.1 403"),
+        "expected WS missing Host to reach 403 Forbidden host, got: {ws_missing_host}"
+    );
+
+    for (hdr, expected_status) in [("", "HTTP/1.1 400"), ("127.0.0.1:", "HTTP/1.1 400")] {
+        let http_req =
+            format!("GET /api/health HTTP/1.1\r\nHost: {hdr}\r\nConnection: close\r\n\r\n");
+        let http_res = send_raw_http(port, http_req.as_bytes()).await;
+        let (hh, hb) = http_res.split_once("\r\n\r\n").expect("CRLF");
+        assert!(
+            hh.starts_with(expected_status),
+            "HTTP Host {hdr:?}: {http_res}"
+        );
+        assert!(hb.is_empty());
+
+        let ws_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {hdr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        let ws_res = send_raw_http(port, ws_req.as_bytes()).await;
+        let (wh, wb) = ws_res.split_once("\r\n\r\n").expect("CRLF");
+        assert!(wh.starts_with(expected_status), "WS Host {hdr:?}: {ws_res}");
+        assert!(wb.is_empty());
+    }
+
+    let ws_type_err = send_raw_http(
+        port,
+        b"GET /ws HTTP/1.1\r\nHost: localhost:not-a-port\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await;
+    let (wt_head, wt_body) = ws_type_err.split_once("\r\n\r\n").expect("CRLF");
+    assert!(wt_head.starts_with("HTTP/1.1 500"), "got: {ws_type_err}");
+    assert!(wt_body.is_empty());
+    assert!(
+        !wt_head
+            .to_ascii_lowercase()
+            .contains("content-security-policy:")
+    );
+
+    let comma_host_resp = send_raw_http(
+        port,
+        b"GET /api/health HTTP/1.1\r\nHost: a,b\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        comma_host_resp.starts_with("HTTP/1.1 403") && comma_host_resp.contains("Forbidden host"),
+        "expected 403 Forbidden host for Host: a,b, got: {comma_host_resp}"
+    );
+
+    let abs_form_req = format!(
+        "GET http://127.0.0.1:{port}/api/health HTTP/1.1\r\nHost: localhost:99999\r\nConnection: close\r\n\r\n"
+    );
+    let abs_form_resp = send_raw_http(port, abs_form_req.as_bytes()).await;
+    assert!(
+        abs_form_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 for absolute-form with bogus Host, got: {abs_form_resp}"
+    );
+
+    for req_bytes in [
+        format!("GET /api\\health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+            .into_bytes(),
+        format!(
+            "GET /api\\health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        .into_bytes(),
+    ] {
+        let bs_path_resp = send_raw_http(port, &req_bytes).await;
+        let (bh, bb) = bs_path_resp.split_once("\r\n\r\n").expect("CRLF");
+        assert!(bh.starts_with("HTTP/1.1 400"), "got: {bs_path_resp}");
+        assert!(bb.is_empty());
+        assert!(!bh.to_ascii_lowercase().contains("content-security-policy:"));
+    }
+
+    let get_large_cl_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2097152\r\n\r\n"
+    );
+    let get_large_cl_resp = send_raw_http(port, get_large_cl_req.as_bytes()).await;
+    assert!(
+        get_large_cl_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 (not 413) for GET /api/health with Content-Length: 2097152, got: {get_large_cl_resp}"
+    );
+    assert!(
+        get_large_cl_resp
+            .to_ascii_lowercase()
+            .contains("connection: close"),
+        "expected connection: close on GET with positive Content-Length, got: {get_large_cl_resp}"
     );
 
     let dup_host_ok_req = format!(

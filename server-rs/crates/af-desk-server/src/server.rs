@@ -341,6 +341,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let csp_host = raw_host.as_deref();
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;
+        let is_get_or_head = is_head || head.parts.method == Method::GET;
         let skip_csp = has_upgrade_header(&head.parts);
 
         let auth_parts =
@@ -519,7 +520,10 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             });
         }
-        let conn_keep_alive = head.keep_alive && !shutdown_triggered;
+        let conn_keep_alive = head.keep_alive
+            && !shutdown_triggered
+            && !(is_get_or_head
+                && matches!(head.framing, crate::http1::BodyFraming::ContentLength(n) if n > 0));
 
         let write_outcome = match outcome {
             ProxyOutcome::Buffered(resp) => {

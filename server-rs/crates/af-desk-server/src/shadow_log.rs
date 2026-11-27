@@ -564,11 +564,19 @@ fn is_dot_segment(seg: &str) -> bool {
 }
 
 fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (String, bool) {
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
+    let body = if preserve_leading_slash {
+        path.strip_prefix('/').unwrap_or(path)
+    } else {
+        path
+    };
+    let mut out_segments: Vec<String> = Vec::new();
     let mut changed = false;
     let mut prev_remote_image = false;
-    for seg in segments {
+    for seg in body.split('/') {
+        if seg.is_empty() {
+            out_segments.push(String::new());
+            continue;
+        }
         if prev_remote_image {
             if is_redacted_sha_marker(seg) || is_dot_segment(seg) {
                 out_segments.push(seg.to_string());
@@ -586,15 +594,42 @@ fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (St
     if !changed {
         return (path.to_string(), false);
     }
-    let mut out = if preserve_leading_slash {
+    let out = if preserve_leading_slash {
         format!("/{}", out_segments.join("/"))
     } else {
         out_segments.join("/")
     };
-    if path.ends_with('/') && !out.ends_with('/') {
-        out.push('/');
-    }
     (out, true)
+}
+
+fn resolve_whatwg_dot_segments(norm_path: &str, preserve_leading: bool) -> String {
+    let body = if preserve_leading {
+        norm_path.strip_prefix('/').unwrap_or(norm_path)
+    } else {
+        norm_path
+    };
+    let last_seg = body.rsplit('/').next().unwrap_or("");
+    let ends_with_dot =
+        crate::auth::is_single_dot(last_seg) || crate::auth::is_double_dot(last_seg);
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        if crate::auth::is_single_dot(seg) {
+            continue;
+        }
+        if crate::auth::is_double_dot(seg) {
+            stack.pop();
+            continue;
+        }
+        stack.push(seg);
+    }
+    if ends_with_dot {
+        stack.push("");
+    }
+    if preserve_leading {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
 }
 
 fn redact_path_segments(path: &str) -> String {
@@ -602,7 +637,7 @@ fn redact_path_segments(path: &str) -> String {
         .replace('\\', "/");
     let preserve_leading = path.starts_with(['/', '\\']);
     let (step1_path, step1_changed) = redact_decoded_path_segments(&raw_decoded, preserve_leading);
-    let resolved = crate::auth::resolve_pathname(&step1_path);
+    let resolved = resolve_whatwg_dot_segments(&step1_path, preserve_leading);
     let resolved_decoded = crate::auth::decode_hono_path(&resolved);
     let (step2_path, step2_changed) =
         redact_decoded_path_segments(&resolved_decoded, preserve_leading);
@@ -610,14 +645,7 @@ fn redact_path_segments(path: &str) -> String {
         step2_path
     } else if step1_changed {
         if resolved_decoded.contains("[REDACTED sha256:") {
-            if preserve_leading {
-                resolved_decoded
-            } else {
-                resolved_decoded
-                    .strip_prefix('/')
-                    .unwrap_or(&resolved_decoded)
-                    .to_string()
-            }
+            resolved_decoded
         } else {
             step1_path
         }

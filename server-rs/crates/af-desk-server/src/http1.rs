@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -40,6 +40,17 @@ fn head_err(status: StatusCode, code: &str, message: &str, skip_csp: bool) -> He
     HeadError {
         response: json_error_opts(status, code, message, None, skip_csp),
         skip_csp,
+    }
+}
+
+fn hono_empty_err(status: StatusCode) -> HeadError {
+    let resp = Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+    HeadError {
+        response: resp,
+        skip_csp: true,
     }
 }
 
@@ -207,14 +218,10 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             skip_csp,
         )
     })?;
+
     let uri_path_part = uri_str.split('?').next().unwrap_or(&uri_str);
     if uri_path_part.contains('\\') {
-        return Err(head_err(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Backslash in request path",
-            skip_csp,
-        ));
+        return Err(hono_empty_err(StatusCode::BAD_REQUEST));
     }
     let uri: http::Uri = uri_str.parse().map_err(|_| {
         head_err(
@@ -224,23 +231,45 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             skip_csp,
         )
     })?;
-    if let Some(first_host_val) = header_map.get(HOST) {
-        let Ok(host_str) = first_host_val.to_str() else {
-            return Err(head_err(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Invalid host header",
-                skip_csp,
-            ));
-        };
-        let trimmed = host_str.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
-        if !trimmed.is_empty() && !is_valid_hono_url_host(trimmed) {
-            return Err(head_err(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Invalid host header",
-                skip_csp,
-            ));
+    let is_ws = header_map
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("websocket"));
+    let is_abs_form = uri_str.starts_with("http://") || uri_str.starts_with("https://");
+    if !is_abs_form {
+        match header_map.get(HOST) {
+            None => {
+                if !is_ws {
+                    return Err(hono_empty_err(StatusCode::BAD_REQUEST));
+                }
+            }
+            Some(first_host_val) => {
+                let Ok(host_str) = first_host_val.to_str() else {
+                    return Err(hono_empty_err(if is_ws {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    }));
+                };
+                let trimmed =
+                    host_str.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+                if trimmed.is_empty() {
+                    return Err(hono_empty_err(StatusCode::BAD_REQUEST));
+                }
+                match validate_hono_build_url_host(trimmed) {
+                    HostBuildResult::Ok => {}
+                    HostBuildResult::RequestError400 => {
+                        return Err(hono_empty_err(StatusCode::BAD_REQUEST));
+                    }
+                    HostBuildResult::UrlTypeError => {
+                        return Err(hono_empty_err(if is_ws {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }));
+                    }
+                }
+            }
         }
     }
 
@@ -272,55 +301,181 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
     }))
 }
 
-fn is_valid_hono_port(port: &str) -> bool {
-    port.is_empty() || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostBuildResult {
+    Ok,
+    RequestError400,
+    UrlTypeError,
 }
 
-fn is_valid_url_host_char(b: u8) -> bool {
+fn format_whatwg_ipv6(addr: std::net::Ipv6Addr) -> String {
+    let segs = addr.segments();
+    let mut best_start = None;
+    let mut best_len = 0usize;
+    let mut cur_start = None;
+    let mut cur_len = 0usize;
+    for (idx, &seg) in segs.iter().enumerate() {
+        if seg == 0 {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+                cur_len = 1;
+            } else {
+                cur_len += 1;
+            }
+            if cur_len > best_len && cur_len >= 2 {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_start = None;
+            cur_len = 0;
+        }
+    }
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < 8 {
+        if Some(idx) == best_start {
+            out.push_str("::");
+            idx += best_len;
+            continue;
+        }
+        if idx > 0 && !out.ends_with("::") {
+            out.push(':');
+        }
+        out.push_str(&format!("{:x}", segs[idx]));
+        idx += 1;
+    }
+    out
+}
+
+fn parse_whatwg_ipv4_part(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(hex_body) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if hex_body.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(hex_body, 16).ok();
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return u64::from_str_radix(&raw[1..], 8).ok();
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn is_whatwg_number_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex_body) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex_body.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn parse_whatwg_ipv4(stripped: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = stripped.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in parts {
+        numbers.push(parse_whatwg_ipv4_part(part)?);
+    }
+    let last = *numbers.last()?;
+    let limit = 256u64.pow((5 - numbers.len()) as u32);
+    if last >= limit {
+        return None;
+    }
+    for &n in &numbers[..numbers.len() - 1] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let mut ipv4_val = last;
+    for (idx, &n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        ipv4_val += n * 256u64.pow((3 - idx) as u32);
+    }
+    u32::try_from(ipv4_val).ok().map(std::net::Ipv4Addr::from)
+}
+
+fn is_valid_whatwg_host_char(b: u8) -> bool {
     b > 0x20
         && b != 0x7f
         && !matches!(
             b,
-            b'/' | b'\\'
-                | b'?'
-                | b'#'
-                | b'@'
-                | b'['
-                | b']'
-                | b':'
-                | b','
-                | b'<'
-                | b'>'
-                | b'"'
-                | b'|'
-                | b'^'
-                | b'%'
+            b'#' | b'/' | b':' | b'<' | b'>' | b'?' | b'@' | b'[' | b'\\' | b']' | b'^' | b'|'
         )
 }
 
-fn is_valid_hono_url_host(host: &str) -> bool {
+fn validate_whatwg_host_name(name: &str) -> HostBuildResult {
+    if name.is_empty() || !name.bytes().all(is_valid_whatwg_host_char) {
+        return HostBuildResult::UrlTypeError;
+    }
+    let stripped = name.strip_suffix('.').unwrap_or(name);
+    let last_label = stripped.rsplit('.').next().unwrap_or("");
+    if is_whatwg_number_label(last_label) {
+        let Some(ipv4) = parse_whatwg_ipv4(stripped) else {
+            return HostBuildResult::UrlTypeError;
+        };
+        if ipv4.to_string() != name.to_ascii_lowercase() {
+            return HostBuildResult::RequestError400;
+        }
+    }
+    HostBuildResult::Ok
+}
+
+fn validate_hono_build_url_host(host: &str) -> HostBuildResult {
     if let Some(after_open) = host.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
-            return false;
+            return HostBuildResult::UrlTypeError;
         };
         let ipv6_str = &after_open[..close_idx];
-        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
+        let Ok(addr) = ipv6_str.parse::<std::net::Ipv6Addr>() else {
+            return HostBuildResult::UrlTypeError;
+        };
         let rest = &after_open[close_idx + 1..];
-        if rest.is_empty() {
-            return true;
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return HostBuildResult::UrlTypeError;
+            };
+            if port.is_empty() {
+                return HostBuildResult::RequestError400;
+            }
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return HostBuildResult::UrlTypeError;
+            }
         }
-        return rest.strip_prefix(':').is_some_and(is_valid_hono_port);
+        if format_whatwg_ipv6(addr) != ipv6_str.to_ascii_lowercase() {
+            return HostBuildResult::RequestError400;
+        }
+        return HostBuildResult::Ok;
     }
     match host.split_once(':') {
         Some((name, port)) => {
-            !name.is_empty()
-                && name.bytes().all(is_valid_url_host_char)
-                && !port.contains(':')
-                && is_valid_hono_port(port)
+            if port.contains(':') {
+                return HostBuildResult::UrlTypeError;
+            }
+            let name_res = validate_whatwg_host_name(name);
+            if name_res == HostBuildResult::UrlTypeError {
+                return HostBuildResult::UrlTypeError;
+            }
+            if port.is_empty() {
+                return HostBuildResult::RequestError400;
+            }
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return HostBuildResult::UrlTypeError;
+            }
+            name_res
         }
-        None => !host.is_empty() && host.bytes().all(is_valid_url_host_char),
+        None => validate_whatwg_host_name(host),
     }
 }
 
@@ -475,6 +630,13 @@ pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
+    if matches!(parts.method, Method::GET | Method::HEAD)
+        && matches!(framing, BodyFraming::ContentLength(_))
+        && !crate::proxy::is_websocket_upgrade(&parts.headers)
+    {
+        return Ok(Bytes::new());
+    }
+
     if let BodyFraming::ContentLength(len) = framing
         && len > max_body_bytes
     {
