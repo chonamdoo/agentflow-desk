@@ -11,10 +11,7 @@ use crate::diff::{
 };
 
 fn is_csp_left_boundary(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b';' | b',' | b'\'' | b'"' | b'\r' | b'\n'
-    )
+    matches!(b, b' ' | b'\t' | b';' | b',' | b'\'' | b'"' | b'\r' | b'\n')
 }
 
 fn is_csp_right_delimiter(b: u8) -> bool {
@@ -232,9 +229,9 @@ pub(crate) fn compare_response_headers(
         .map(|s| s.trim().to_string());
     compare_header_value(case_id, "location", legacy_loc, candidate_loc, mismatches);
 
-    let legacy_cookie = legacy_headers
-        .get("set-cookie")
-        .map(|s| normalize_set_cookie_for_port(s, options.legacy_port, options.normalize_host_port));
+    let legacy_cookie = legacy_headers.get("set-cookie").map(|s| {
+        normalize_set_cookie_for_port(s, options.legacy_port, options.normalize_host_port)
+    });
     let candidate_cookie = candidate_headers.get("set-cookie").map(|s| {
         normalize_set_cookie_for_port(s, options.candidate_port, options.normalize_host_port)
     });
@@ -584,8 +581,14 @@ mod tests {
 
     #[test]
     fn status_nested_diff_and_volatile_checks() {
-        let legacy = json_snapshot(200, r#"{"meta":{"version":"1.2.3"},"items":[{"item":"a"}]}"#);
-        let candidate = json_snapshot(404, r#"{"meta":{"version":"0.0.0"},"items":[{"item":"b"}]}"#);
+        let legacy = json_snapshot(
+            200,
+            r#"{"meta":{"version":"1.2.3"},"items":[{"item":"a"}]}"#,
+        );
+        let candidate = json_snapshot(
+            404,
+            r#"{"meta":{"version":"0.0.0"},"items":[{"item":"b"}]}"#,
+        );
         let mismatches = compare_http_responses("nested", &legacy, &candidate, &BTreeMap::new());
         assert_eq!(mismatches.len(), 3);
         assert_eq!(mismatches[0].kind, "status");
@@ -597,7 +600,8 @@ mod tests {
             VolatileFieldRule::NumberNonNegative,
         );
         let both_missing = json_snapshot(200, r#"{"ok":true}"#);
-        let missing = compare_http_responses("vol-missing", &both_missing, &both_missing, &volatile);
+        let missing =
+            compare_http_responses("vol-missing", &both_missing, &both_missing, &volatile);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].kind, "volatile_missing");
     }
@@ -687,8 +691,12 @@ mod tests {
     fn http_json_exact_numeric_precision_catches_f64_rounding() {
         let round_legacy = json_snapshot(200, r#"{"x":1.0000000000000001,"big":9007199254740993}"#);
         let round_cand = json_snapshot(200, r#"{"x":1,"big":9007199254740992.0}"#);
-        let mismatches =
-            compare_http_responses("http-num-prec", &round_legacy, &round_cand, &BTreeMap::new());
+        let mismatches = compare_http_responses(
+            "http-num-prec",
+            &round_legacy,
+            &round_cand,
+            &BTreeMap::new(),
+        );
         assert_eq!(mismatches.len(), 2);
         assert_eq!(mismatches[0].path, "$.big");
         assert_eq!(mismatches[0].legacy, "9007199254740993");
@@ -699,7 +707,9 @@ mod tests {
 
         let equiv_a = json_snapshot(200, r#"{"a":1.0,"b":1e2,"c":-0.0}"#);
         let equiv_b = json_snapshot(200, r#"{"a":1,"b":100.0,"c":0}"#);
-        assert!(compare_http_responses("http-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
+        assert!(
+            compare_http_responses("http-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty()
+        );
 
         let sens_a = json_snapshot(200, r#"{"token":123456789,"secret":1.0000000000000001}"#);
         let sens_b = json_snapshot(200, r#"{"token":987654321,"secret":1}"#);
@@ -717,9 +727,7 @@ mod tests {
         volatile.insert("$.val".to_string(), VolatileFieldRule::NumberNonNegative);
         let neg_tiny = json_snapshot(200, r#"{"val":-1e-400}"#);
         let ok_zero = json_snapshot(200, r#"{"val":-0.0}"#);
-        assert!(
-            compare_http_responses("http-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty()
-        );
+        assert!(compare_http_responses("http-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty());
         let vol_mismatches =
             compare_http_responses("http-neg-tiny", &neg_tiny, &ok_zero, &volatile);
         assert_eq!(vol_mismatches.len(), 1);
@@ -786,7 +794,9 @@ mod tests {
             "/ok, \x00<non-ascii:len=2,sha256=aaaa>".to_string(),
         );
         let mut loc_b = json_snapshot(302, "");
-        loc_b.headers.insert("location".to_string(), "/ok".to_string());
+        loc_b
+            .headers
+            .insert("location".to_string(), "/ok".to_string());
         let loc_mismatches = compare_http_responses_with_options(
             "loc-mixed-nul",
             &loc_a,
@@ -856,12 +866,19 @@ mod tests {
         let mut tok_vol = BTreeMap::new();
         tok_vol.insert("$.token".to_string(), VolatileFieldRule::NumberNonNegative);
         let tok_neg = json_snapshot(200, r#"{"token":-1e400}"#);
-        let tok_vol_mismatches =
-            compare_http_responses("http-vol-tok", &tok_neg, &tok_a, &tok_vol);
+        let tok_vol_mismatches = compare_http_responses("http-vol-tok", &tok_neg, &tok_a, &tok_vol);
         assert_eq!(tok_vol_mismatches.len(), 1);
         assert_eq!(tok_vol_mismatches[0].kind, "volatile_rule");
-        assert!(tok_vol_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
-        assert!(tok_vol_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            tok_vol_mismatches[0]
+                .legacy
+                .starts_with("[REDACTED sha256:")
+        );
+        assert!(
+            tok_vol_mismatches[0]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
         assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
         assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
@@ -894,24 +911,16 @@ mod tests {
 
         let surr_str_a = json_snapshot(200, r#"{"token":"S3CRET","s":"\ud800"}"#);
         let surr_str_b = json_snapshot(200, r#"{"token":"OTHER","s":"\ud800"}"#);
-        let surr_str_mismatches = compare_http_responses(
-            "http-surr-str",
-            &surr_str_a,
-            &surr_str_b,
-            &BTreeMap::new(),
-        );
+        let surr_str_mismatches =
+            compare_http_responses("http-surr-str", &surr_str_a, &surr_str_b, &BTreeMap::new());
         assert_eq!(surr_str_mismatches.len(), 1);
         assert!(!surr_str_mismatches[0].legacy.contains("S3CRET"));
         assert!(!surr_str_mismatches[0].candidate.contains("OTHER"));
 
         let surr_num_a = json_snapshot(200, r#"{"token":12345,"s":"\ud800"}"#);
         let surr_num_b = json_snapshot(200, r#"{"token":67890,"s":"\ud800"}"#);
-        let surr_num_mismatches = compare_http_responses(
-            "http-surr-num",
-            &surr_num_a,
-            &surr_num_b,
-            &BTreeMap::new(),
-        );
+        let surr_num_mismatches =
+            compare_http_responses("http-surr-num", &surr_num_a, &surr_num_b, &BTreeMap::new());
         assert_eq!(surr_num_mismatches.len(), 1);
         assert!(!surr_num_mismatches[0].legacy.contains("12345"));
         assert!(!surr_num_mismatches[0].candidate.contains("67890"));
@@ -926,7 +935,11 @@ mod tests {
         assert_eq!(bool_mismatches[0].candidate, "false");
         assert_eq!(bool_mismatches[1].path, "$.token");
         assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
-        assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            bool_mismatches[1]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
 
         let nested_a = json_snapshot(200, r#"{"msg":"{\"token\":\"S3CRET\"}","s":"\ud800"}"#);
         let nested_b = json_snapshot(200, r#"{"msg":"{\"token\":\"OTHER\"}","s":"\ud800"}"#);
@@ -954,7 +967,10 @@ mod tests {
         let code_mismatches =
             compare_http_responses("http-codes", &code_a, &code_b, &BTreeMap::new());
         assert_eq!(code_mismatches.len(), 3);
-        let exit_m = code_mismatches.iter().find(|m| m.path == "$.exitCode").unwrap();
+        let exit_m = code_mismatches
+            .iter()
+            .find(|m| m.path == "$.exitCode")
+            .unwrap();
         assert_eq!(exit_m.legacy, "1");
         assert_eq!(exit_m.candidate, "2");
         for p in ["$.code", "$.pairing.code"] {
@@ -967,22 +983,30 @@ mod tests {
 
         let unclosed_a = json_snapshot(200, r#"{"msg":"{\"token\":\"S3CRET\""#);
         let unclosed_b = json_snapshot(200, r#"{"msg":"{\"token\":\"OTHER\""#);
-        let unclosed_mismatches = compare_http_responses(
-            "http-unclosed",
-            &unclosed_a,
-            &unclosed_b,
-            &BTreeMap::new(),
-        );
+        let unclosed_mismatches =
+            compare_http_responses("http-unclosed", &unclosed_a, &unclosed_b, &BTreeMap::new());
         assert_eq!(unclosed_mismatches.len(), 1);
         assert!(!unclosed_mismatches[0].legacy.contains("S3CRET"));
         assert!(!unclosed_mismatches[0].candidate.contains("OTHER"));
         assert!(unclosed_mismatches[0].legacy.contains("[REDACTED sha256:"));
 
         let stray_cases = [
-            (r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#, &["\\\"A\\\"", "\\\"B\\\""][..]),
-            (r#"x" {\"token\":\"A\"} a," token":"B""#, &["\\\"A\\\"", "\"B\""][..]),
-            (r#"x"{\"token\":\"A\"}" secret":"LEAK""#, &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..]),
-            (r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#, &["S3C_A", "S3C_B"][..]),
+            (
+                r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#,
+                &["\\\"A\\\"", "\\\"B\\\""][..],
+            ),
+            (
+                r#"x" {\"token\":\"A\"} a," token":"B""#,
+                &["\\\"A\\\"", "\"B\""][..],
+            ),
+            (
+                r#"x"{\"token\":\"A\"}" secret":"LEAK""#,
+                &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..],
+            ),
+            (
+                r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#,
+                &["S3C_A", "S3C_B"][..],
+            ),
         ];
         for (idx, (payload, forbidden)) in stray_cases.into_iter().enumerate() {
             let mut leg = json_snapshot(200, payload);
@@ -1030,7 +1054,10 @@ mod tests {
         }
         assert!(rej_key_mismatches[0].legacy.contains("[REDACTED sha256:"));
 
-        let valid_key_a = json_snapshot(200, r#"{"{\"code\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"}}"#);
+        let valid_key_a = json_snapshot(
+            200,
+            r#"{"{\"code\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"}}"#,
+        );
         let valid_key_b = json_snapshot(200, "null");
         let valid_key_mismatches = compare_http_responses(
             "http-valid-json-key",
@@ -1042,7 +1069,10 @@ mod tests {
         assert!(!valid_key_mismatches[0].legacy.contains("KEY_S3CRET"));
         assert!(!valid_key_mismatches[0].legacy.contains("INNER_S3CRET"));
         assert_eq!(
-            valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
+            valid_key_mismatches[0]
+                .legacy
+                .matches("[REDACTED sha256:")
+                .count(),
             2
         );
 
@@ -1085,8 +1115,16 @@ mod tests {
         assert_eq!(trimmed_mismatches.len(), 1);
         assert!(!trimmed_mismatches[0].legacy.contains("dc_secret"));
         assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
-        assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
-        assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            trimmed_mismatches[0]
+                .legacy
+                .starts_with("[REDACTED sha256:")
+        );
+        assert!(
+            trimmed_mismatches[0]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
 
         let sub_a = json_snapshot(200, r#"{"token":{"SECRET_SUBKEY":1}}"#);
         let sub_b = json_snapshot(200, r#"{"token":{"SECRET_SUBKEY":2}}"#);
@@ -1113,11 +1151,29 @@ mod tests {
             r#"{"u":"https://x\u003ftoken\u003dVAL_S3CRET","s":"\ud800""#,
         );
         let ok_plain = json_snapshot(200, "ok");
-        let esc_key_m = compare_http_responses("http-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
+        let esc_key_m =
+            compare_http_responses("http-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
         assert_eq!(esc_key_m.len(), 1);
         assert!(!esc_key_m[0].legacy.contains("ESC_S3CRET"));
-        let esc_val_m = compare_http_responses("http-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
+        let esc_val_m =
+            compare_http_responses("http-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
         assert_eq!(esc_val_m.len(), 1);
         assert!(!esc_val_m[0].legacy.contains("VAL_S3CRET"));
+
+        for colonless in [
+            r#"["Bearer\u0020NO_COLON_S3CRET""#,
+            r#"["/cb\u003ftoken\u003dNO_COLON_TOK""#,
+            "Bearer\tTAB_S3CRET",
+            "Bearer\nNL_S3CRET",
+        ] {
+            let snap = json_snapshot(200, colonless);
+            let m = compare_http_responses("http-colonless", &snap, &ok_plain, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(!m[0].legacy.contains("NO_COLON_S3CRET"));
+            assert!(!m[0].legacy.contains("NO_COLON_TOK"));
+            assert!(!m[0].legacy.contains("TAB_S3CRET"));
+            assert!(!m[0].legacy.contains("NL_S3CRET"));
+            assert!(m[0].legacy.contains("[REDACTED sha256:"));
+        }
     }
 }

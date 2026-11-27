@@ -33,7 +33,9 @@ pub fn compare_ws_transcripts_with_options(
         &mut ctx.mismatches,
     );
     for header_name in ["sec-websocket-protocol", "sec-websocket-extensions"] {
-        let legacy_val = legacy_headers.get(header_name).map(|s| s.trim().to_string());
+        let legacy_val = legacy_headers
+            .get(header_name)
+            .map(|s| s.trim().to_string());
         let candidate_val = candidate_headers
             .get(header_name)
             .map(|s| s.trim().to_string());
@@ -71,7 +73,14 @@ pub fn compare_ws_transcripts_with_options(
             let candidate_json = parse_json_doc(cf.text.as_bytes());
             match (legacy_json, candidate_json) {
                 (Some(lv), Some(cv)) => {
-                    diff_json_doc_recursive(&mut ctx, &frame_path, &frame_path, Some("$"), &lv, &cv);
+                    diff_json_doc_recursive(
+                        &mut ctx,
+                        &frame_path,
+                        &frame_path,
+                        Some("$"),
+                        &lv,
+                        &cv,
+                    );
                 }
                 (Some(lv), None) => {
                     ctx.mismatches.push(make_mismatch(
@@ -203,7 +212,11 @@ mod tests {
             text: r#"{"error":{"code":"bad"}}"#.to_string(),
         }];
         let forbidden = compare_ws_transcripts("ws-err", &err_frame, &err_frame, &forbidden_vol);
-        assert!(forbidden.iter().any(|m| m.kind == "forbidden_volatile_rule"));
+        assert!(
+            forbidden
+                .iter()
+                .any(|m| m.kind == "forbidden_volatile_rule")
+        );
     }
 
     #[test]
@@ -219,7 +232,10 @@ mod tests {
             "content-security-policy".to_string(),
             "default-src 'self'".to_string(),
         );
-        candidate_headers.insert("sec-websocket-protocol".to_string(), "superchat".to_string());
+        candidate_headers.insert(
+            "sec-websocket-protocol".to_string(),
+            "superchat".to_string(),
+        );
         candidate_headers.insert(
             "sec-websocket-extensions".to_string(),
             "permessage-deflate".to_string(),
@@ -258,11 +274,14 @@ mod tests {
             kind: "binary".to_string(),
             text: "1000".to_string(),
         }];
-        let mismatches = compare_ws_transcripts("ws-bin-diff", &legacy, &different, &BTreeMap::new());
+        let mismatches =
+            compare_ws_transcripts("ws-bin-diff", &legacy, &different, &BTreeMap::new());
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].kind, "ws_frame_text");
 
-        assert!(compare_ws_transcripts("ws-bin-same", &legacy, &legacy, &BTreeMap::new()).is_empty());
+        assert!(
+            compare_ws_transcripts("ws-bin-same", &legacy, &legacy, &BTreeMap::new()).is_empty()
+        );
     }
 
     #[test]
@@ -293,7 +312,9 @@ mod tests {
             kind: "text".to_string(),
             text: r#"{"a":1,"b":100.0,"c":0}"#.to_string(),
         }];
-        assert!(compare_ws_transcripts("ws-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
+        assert!(
+            compare_ws_transcripts("ws-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty()
+        );
 
         let sens_a = vec![WsFrameSnapshot {
             kind: "text".to_string(),
@@ -323,11 +344,8 @@ mod tests {
             kind: "text".to_string(),
             text: r#"{"val":-0.0}"#.to_string(),
         }];
-        assert!(
-            compare_ws_transcripts("ws-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty()
-        );
-        let vol_mismatches =
-            compare_ws_transcripts("ws-neg-tiny", &neg_tiny, &ok_zero, &volatile);
+        assert!(compare_ws_transcripts("ws-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty());
+        let vol_mismatches = compare_ws_transcripts("ws-neg-tiny", &neg_tiny, &ok_zero, &volatile);
         assert_eq!(vol_mismatches.len(), 1);
         assert_eq!(vol_mismatches[0].kind, "volatile_rule");
         assert_eq!(vol_mismatches[0].legacy, "-1e-400");
@@ -421,12 +439,19 @@ mod tests {
             kind: "text".to_string(),
             text: r#"{"token":-1e400}"#.to_string(),
         }];
-        let tok_vol_mismatches =
-            compare_ws_transcripts("ws-vol-tok", &tok_neg, &tok_a, &tok_vol);
+        let tok_vol_mismatches = compare_ws_transcripts("ws-vol-tok", &tok_neg, &tok_a, &tok_vol);
         assert_eq!(tok_vol_mismatches.len(), 1);
         assert_eq!(tok_vol_mismatches[0].kind, "volatile_rule");
-        assert!(tok_vol_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
-        assert!(tok_vol_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            tok_vol_mismatches[0]
+                .legacy
+                .starts_with("[REDACTED sha256:")
+        );
+        assert!(
+            tok_vol_mismatches[0]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
         assert!(!tok_vol_mismatches[0].legacy.contains("1e400"));
         assert!(!tok_vol_mismatches[0].candidate.contains("1e400"));
     }
@@ -487,7 +512,11 @@ mod tests {
         assert_eq!(bool_mismatches[0].candidate, "false");
         assert_eq!(bool_mismatches[1].path, "$[0].token");
         assert!(bool_mismatches[1].legacy.starts_with("[REDACTED sha256:"));
-        assert!(bool_mismatches[1].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            bool_mismatches[1]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
 
         let nested_a = vec![WsFrameSnapshot {
             kind: "text".to_string(),
@@ -559,10 +588,22 @@ mod tests {
         assert!(unclosed_mismatches[0].legacy.contains("[REDACTED sha256:"));
 
         let stray_cases = [
-            (r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#, &["\\\"A\\\"", "\\\"B\\\""][..]),
-            (r#"x" {\"token\":\"A\"} a," token":"B""#, &["\\\"A\\\"", "\"B\""][..]),
-            (r#"x"{\"token\":\"A\"}" secret":"LEAK""#, &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..]),
-            (r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#, &["S3C_A", "S3C_B"][..]),
+            (
+                r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#,
+                &["\\\"A\\\"", "\\\"B\\\""][..],
+            ),
+            (
+                r#"x" {\"token\":\"A\"} a," token":"B""#,
+                &["\\\"A\\\"", "\"B\""][..],
+            ),
+            (
+                r#"x"{\"token\":\"A\"}" secret":"LEAK""#,
+                &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..],
+            ),
+            (
+                r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#,
+                &["S3C_A", "S3C_B"][..],
+            ),
         ];
         for (idx, (payload, forbidden)) in stray_cases.into_iter().enumerate() {
             let leg = vec![WsFrameSnapshot {
@@ -634,7 +675,10 @@ mod tests {
         assert!(!valid_key_mismatches[0].legacy.contains("KEY_S3CRET"));
         assert!(!valid_key_mismatches[0].legacy.contains("INNER_S3CRET"));
         assert_eq!(
-            valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
+            valid_key_mismatches[0]
+                .legacy
+                .matches("[REDACTED sha256:")
+                .count(),
             2
         );
 
@@ -686,17 +730,21 @@ mod tests {
             kind: "text".to_string(),
             text: r#"{"code ":"dc_other"}"#.to_string(),
         }];
-        let trimmed_mismatches = compare_ws_transcripts(
-            "ws-trimmed-code",
-            &trimmed_a,
-            &trimmed_b,
-            &BTreeMap::new(),
-        );
+        let trimmed_mismatches =
+            compare_ws_transcripts("ws-trimmed-code", &trimmed_a, &trimmed_b, &BTreeMap::new());
         assert_eq!(trimmed_mismatches.len(), 1);
         assert!(!trimmed_mismatches[0].legacy.contains("dc_secret"));
         assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
-        assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
-        assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
+        assert!(
+            trimmed_mismatches[0]
+                .legacy
+                .starts_with("[REDACTED sha256:")
+        );
+        assert!(
+            trimmed_mismatches[0]
+                .candidate
+                .starts_with("[REDACTED sha256:")
+        );
 
         let sub_a = vec![WsFrameSnapshot {
             kind: "text".to_string(),
@@ -735,11 +783,32 @@ mod tests {
             kind: "text".to_string(),
             text: "ok".to_string(),
         }];
-        let esc_key_m = compare_ws_transcripts("ws-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
+        let esc_key_m =
+            compare_ws_transcripts("ws-esc-key", &esc_key_a, &ok_plain, &BTreeMap::new());
         assert_eq!(esc_key_m.len(), 1);
         assert!(!esc_key_m[0].legacy.contains("ESC_S3CRET"));
-        let esc_val_m = compare_ws_transcripts("ws-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
+        let esc_val_m =
+            compare_ws_transcripts("ws-esc-val", &esc_val_a, &ok_plain, &BTreeMap::new());
         assert_eq!(esc_val_m.len(), 1);
         assert!(!esc_val_m[0].legacy.contains("VAL_S3CRET"));
+
+        for colonless in [
+            r#"["Bearer\u0020NO_COLON_S3CRET""#,
+            r#"["/cb\u003ftoken\u003dNO_COLON_TOK""#,
+            "Bearer\tTAB_S3CRET",
+            "Bearer\nNL_S3CRET",
+        ] {
+            let frames = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: colonless.to_string(),
+            }];
+            let m = compare_ws_transcripts("ws-colonless", &frames, &ok_plain, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(!m[0].legacy.contains("NO_COLON_S3CRET"));
+            assert!(!m[0].legacy.contains("NO_COLON_TOK"));
+            assert!(!m[0].legacy.contains("TAB_S3CRET"));
+            assert!(!m[0].legacy.contains("NL_S3CRET"));
+            assert!(m[0].legacy.contains("[REDACTED sha256:"));
+        }
     }
 }

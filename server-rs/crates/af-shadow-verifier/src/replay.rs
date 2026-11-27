@@ -58,10 +58,12 @@ pub(crate) struct ParsedTarget {
 }
 
 fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
-    let uri: Uri = raw.parse().map_err(|err: http::uri::InvalidUri| ReplayError::InvalidUrl {
-        url: raw.to_string(),
-        message: err.to_string(),
-    })?;
+    let uri: Uri = raw
+        .parse()
+        .map_err(|err: http::uri::InvalidUri| ReplayError::InvalidUrl {
+            url: raw.to_string(),
+            message: err.to_string(),
+        })?;
     let scheme = uri.scheme_str().unwrap_or("http");
     let is_ws = match scheme {
         "http" => false,
@@ -132,11 +134,12 @@ fn apply_headers(
                 name: name.clone(),
                 message: err.to_string(),
             })?;
-        let header_value = HeaderValue::from_str(value).map_err(|err| ReplayError::InvalidHeader {
-            case_id: case_id.to_string(),
-            name: name.clone(),
-            message: err.to_string(),
-        })?;
+        let header_value =
+            HeaderValue::from_str(value).map_err(|err| ReplayError::InvalidHeader {
+                case_id: case_id.to_string(),
+                name: name.clone(),
+                message: err.to_string(),
+            })?;
         target_headers.insert(header_name, header_value);
     }
 
@@ -145,9 +148,11 @@ fn apply_headers(
     }
 
     if auth == Some("bearer") {
-        let tok = token.filter(|t| !t.is_empty()).ok_or_else(|| ReplayError::MissingToken {
-            case_id: case_id.to_string(),
-        })?;
+        let tok = token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| ReplayError::MissingToken {
+                case_id: case_id.to_string(),
+            })?;
         let bearer = format!("Bearer {tok}");
         let header_value =
             HeaderValue::from_str(&bearer).map_err(|err| ReplayError::InvalidHeader {
@@ -208,14 +213,16 @@ async fn send_http_request(
             message: "expected http target URL for HTTP case".to_string(),
         });
     }
-    let method: Method =
-        case.method
-            .parse()
-            .map_err(|err: http::method::InvalidMethod| ReplayError::InvalidMethod {
+    let method: Method = case
+        .method
+        .parse()
+        .map_err(
+            |err: http::method::InvalidMethod| ReplayError::InvalidMethod {
                 case_id: case.id.clone(),
                 method: case.method.clone(),
                 message: err.to_string(),
-            })?;
+            },
+        )?;
     let request_path = join_request_path(&target.base_path, &case.path);
     let body_bytes = case
         .body
@@ -234,12 +241,13 @@ async fn send_http_request(
                 case_id: case.id.clone(),
                 message: "failed to access request headers".to_string(),
             })?;
-        let host_val =
-            HeaderValue::from_str(&target.host_header).map_err(|err| ReplayError::InvalidHeader {
+        let host_val = HeaderValue::from_str(&target.host_header).map_err(|err| {
+            ReplayError::InvalidHeader {
                 case_id: case.id.clone(),
                 name: "host".to_string(),
                 message: err.to_string(),
-            })?;
+            }
+        })?;
         headers.insert(HOST, host_val);
         apply_headers(
             &case.id,
@@ -267,13 +275,14 @@ async fn send_http_request(
                 message: err.to_string(),
             })?;
         let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|err| ReplayError::Transport {
-                target: target.connect_addr.clone(),
-                case_id: case.id.clone(),
-                message: err.to_string(),
-            })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|err| ReplayError::Transport {
+                    target: target.connect_addr.clone(),
+                    case_id: case.id.clone(),
+                    message: err.to_string(),
+                })?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -347,8 +356,7 @@ pub async fn replay_cases(
         let case_mismatches = match case {
             CassetteCase::Http(http_case) => {
                 let legacy_res = send_http_request(&legacy_target, http_case, token).await?;
-                let candidate_res =
-                    send_http_request(&candidate_target, http_case, token).await?;
+                let candidate_res = send_http_request(&candidate_target, http_case, token).await?;
                 let options = HeaderCompareOptions {
                     method: Some(http_case.method.clone()),
                     legacy_host: Some(legacy_target.host_header.clone()),
@@ -405,10 +413,7 @@ pub async fn replay_cases(
                         &ws_case.volatile,
                         &options,
                     ),
-                    (
-                        WsSessionOutcome::Upgraded { .. },
-                        WsSessionOutcome::HttpRejected(c_http),
-                    ) => {
+                    (WsSessionOutcome::Upgraded { .. }, WsSessionOutcome::HttpRejected(c_http)) => {
                         vec![make_mismatch(
                             &ws_case.id,
                             "ws_handshake_status",
@@ -419,10 +424,7 @@ pub async fn replay_cases(
                             &c_http.status.to_string(),
                         )]
                     }
-                    (
-                        WsSessionOutcome::HttpRejected(l_http),
-                        WsSessionOutcome::Upgraded { .. },
-                    ) => {
+                    (WsSessionOutcome::HttpRejected(l_http), WsSessionOutcome::Upgraded { .. }) => {
                         vec![make_mismatch(
                             &ws_case.id,
                             "ws_handshake_status",
@@ -519,7 +521,8 @@ mod tests {
                                 let _ = stream.write_all(head.as_bytes()).await;
                                 let _ = stream.flush().await;
                                 tokio::time::sleep(Duration::from_millis(20)).await;
-                                let chunked = format!("{:x}\r\n{body}\r\n0\r\nX-Tr: 1\r\n\r\n", body.len());
+                                let chunked =
+                                    format!("{:x}\r\n{body}\r\n0\r\nX-Tr: 1\r\n\r\n", body.len());
                                 let _ = stream.write_all(chunked.as_bytes()).await;
                             }
                             2 => {
@@ -650,9 +653,8 @@ mod tests {
                                 if let Message::Text(txt) = msg {
                                     let _ = ws.send(Message::Text(r#"{"seq":1}"#.into())).await;
                                     let _ = ws.send(Message::Text(r#"{"seq":2}"#.into())).await;
-                                    let reply = format!(
-                                        r#"{{"echo":{txt},"ts":"2026-11-27T12:00:00Z"}}"#
-                                    );
+                                    let reply =
+                                        format!(r#"{{"echo":{txt},"ts":"2026-11-27T12:00:00Z"}}"#);
                                     let _ = ws.send(Message::Text(reply.into())).await;
                                     let _ = ws
                                         .close(Some(CloseFrame {
@@ -673,9 +675,8 @@ mod tests {
                         while let Some(Ok(msg)) = ws.next().await {
                             if let Message::Text(txt) = msg {
                                 let _ = ws.send(Message::Ping(Bytes::from_static(b"hb"))).await;
-                                let reply = format!(
-                                    r#"{{"echo":{txt},"ts":"2026-11-27T12:00:00Z"}}"#
-                                );
+                                let reply =
+                                    format!(r#"{{"echo":{txt},"ts":"2026-11-27T12:00:00Z"}}"#);
                                 let _ = ws.send(Message::Text(reply.into())).await;
                                 let _ = ws
                                     .close(Some(CloseFrame {
@@ -725,7 +726,9 @@ mod tests {
                     let accept = derive_accept_key(key.as_bytes());
                     let mut resp = String::new();
                     if send_early_hints {
-                        resp.push_str("HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n");
+                        resp.push_str(
+                            "HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n",
+                        );
                     }
                     resp.push_str(&format!(
                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {upgrade_header}\r\nConnection: {connection_header}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -754,23 +757,23 @@ mod tests {
 
     #[tokio::test]
     async fn replays_http_and_ws_against_matching_mutant_and_timeout_targets() {
-        let legacy_addr = spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::ContentLength).await;
+        let legacy_addr =
+            spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::ContentLength).await;
         let good_addr = spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::SplitChunked).await;
         let mutant_addr =
             spawn_http_server("0.0.0-mutant", "tok-1", WsRejectMockMode::SplitChunked).await;
-        let truncated_trailer_addr = spawn_http_server(
-            "1.0.0",
-            "tok-1",
-            WsRejectMockMode::TruncatedChunkedTrailer,
-        )
-        .await;
+        let truncated_trailer_addr =
+            spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::TruncatedChunkedTrailer).await;
 
         let mut volatile = BTreeMap::new();
         volatile.insert(
             "$.uptimeSec".to_string(),
             VolatileFieldRule::NumberNonNegative,
         );
-        volatile.insert("$.instanceId".to_string(), VolatileFieldRule::NonEmptyString);
+        volatile.insert(
+            "$.instanceId".to_string(),
+            VolatileFieldRule::NonEmptyString,
+        );
 
         let cases = vec![
             CassetteCase::Http(RecordedHttpCase {
@@ -900,14 +903,16 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(ws_truncated_err, Err(ReplayError::Transport { .. })));
+        assert!(matches!(
+            ws_truncated_err,
+            Err(ReplayError::Transport { .. })
+        ));
 
         let ws_103 = spawn_raw_ws_handshake_server(true, "WebSocket", "keep-alive, Upgrade").await;
         let ws_101 = spawn_raw_ws_handshake_server(false, "websocket", "Upgrade").await;
         let ws_bad_upgrade =
             spawn_raw_ws_handshake_server(false, "not-websocket-at-all", "Upgrade").await;
-        let ws_bad_conn =
-            spawn_raw_ws_handshake_server(false, "websocket", "downgrade").await;
+        let ws_bad_conn = spawn_raw_ws_handshake_server(false, "websocket", "downgrade").await;
         let ws_1xx_cases = vec![CassetteCase::Ws(RecordedWsCase {
             id: "ws-103".to_string(),
             path: "/ws".to_string(),
@@ -915,10 +920,7 @@ mod tests {
             auth: Some("none".to_string()),
             send_frames: Vec::new(),
             expected_frames: None,
-            volatile: BTreeMap::from([(
-                "$.ts".to_string(),
-                VolatileFieldRule::IsoTimestamp,
-            )]),
+            volatile: BTreeMap::from([("$.ts".to_string(), VolatileFieldRule::IsoTimestamp)]),
         })];
         let ws_103_ok = replay_cases(
             &format!("http://{ws_103}"),
@@ -981,7 +983,10 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(midstream_timeout, Err(ReplayError::Transport { .. })));
+        assert!(matches!(
+            midstream_timeout,
+            Err(ReplayError::Transport { .. })
+        ));
 
         let ws_three_legacy = spawn_ws_server(WsMockBehavior::SendThreeDataAndClose).await;
         let ws_early_close_1 = spawn_ws_server(WsMockBehavior::SendOneThenCloseEarly).await;

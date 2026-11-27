@@ -30,7 +30,9 @@ where
         return Err("missing subcommand; expected `replay`".to_string());
     };
     if subcommand != "replay" {
-        return Err(format!("unknown subcommand `{subcommand}`; expected `replay`"));
+        return Err(format!(
+            "unknown subcommand `{subcommand}`; expected `replay`"
+        ));
     }
 
     let mut legacy: Option<String> = None;

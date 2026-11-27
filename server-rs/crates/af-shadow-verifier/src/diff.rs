@@ -881,7 +881,10 @@ mod tests {
                 JsonDoc::Number("1e400".to_string()),
             ]))
         );
-        assert_eq!(nested.get("k\"q"), Some(&JsonDoc::Number("-0.0".to_string())));
+        assert_eq!(
+            nested.get("k\"q"),
+            Some(&JsonDoc::Number("-0.0".to_string()))
+        );
         assert_eq!(nested.get("dup"), Some(&JsonDoc::Number("2".to_string())));
 
         assert_eq!(
@@ -896,10 +899,7 @@ mod tests {
             raw_numbers_equal("10e-9223372036854775810", "1e-9223372036854775809"),
             Some(true)
         );
-        assert_eq!(
-            raw_numbers_equal("0e-9223372036854775809", "0"),
-            Some(true)
-        );
+        assert_eq!(raw_numbers_equal("0e-9223372036854775809", "0"), Some(true));
         assert!(parse_json_doc(br#"{"a":1} trailing"#).is_none());
         assert!(parse_json_doc(br#"{"bad":"\uD800"}"#).is_none());
     }

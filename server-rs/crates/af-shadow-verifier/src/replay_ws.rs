@@ -152,9 +152,11 @@ fn build_ws_upgrade_request(
         let _ = write!(&mut raw, "{name}: {value}\r\n");
     }
     if case.auth.as_deref() == Some("bearer") && !has_auth_override {
-        let tok = token.filter(|t| !t.is_empty()).ok_or_else(|| ReplayError::MissingToken {
-            case_id: case.id.clone(),
-        })?;
+        let tok = token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| ReplayError::MissingToken {
+                case_id: case.id.clone(),
+            })?;
         if !tok.is_ascii() || tok.contains('\r') || tok.contains('\n') {
             return Err(ReplayError::InvalidHeader {
                 case_id: case.id.clone(),
@@ -192,11 +194,14 @@ async fn read_http_head(
                 message: "WebSocket HTTP response headers exceeded 64 KiB".to_string(),
             });
         }
-        let n = stream.read(&mut chunk).await.map_err(|err| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
-            message: err.to_string(),
-        })?;
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case_id.to_string(),
+                message: err.to_string(),
+            })?;
         if n == 0 {
             return Err(ReplayError::Transport {
                 target: target.connect_addr.clone(),
@@ -272,11 +277,14 @@ async fn read_more(
     case_id: &str,
 ) -> Result<usize, ReplayError> {
     let mut chunk = [0u8; 4096];
-    let n = stream.read(&mut chunk).await.map_err(|err| ReplayError::Transport {
-        target: target.connect_addr.clone(),
-        case_id: case_id.to_string(),
-        message: err.to_string(),
-    })?;
+    let n = stream
+        .read(&mut chunk)
+        .await
+        .map_err(|err| ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case_id.to_string(),
+            message: err.to_string(),
+        })?;
     buf.extend_from_slice(&chunk[..n]);
     Ok(n)
 }
@@ -309,17 +317,19 @@ async fn decode_chunked_body(
                 });
             }
         };
-        let size_line = std::str::from_utf8(&buf[pos..line_end]).map_err(|_| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
-            message: "non-UTF8 chunk size".to_string(),
-        })?;
+        let size_line =
+            std::str::from_utf8(&buf[pos..line_end]).map_err(|_| ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case_id.to_string(),
+                message: "non-UTF8 chunk size".to_string(),
+            })?;
         let hex_size = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_size, 16).map_err(|_| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
-            message: format!("invalid chunk size `{hex_size}`"),
-        })?;
+        let chunk_len =
+            usize::from_str_radix(hex_size, 16).map_err(|_| ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case_id.to_string(),
+                message: format!("invalid chunk size `{hex_size}`"),
+            })?;
         pos = line_end + 2;
         if chunk_len == 0 {
             loop {
@@ -470,9 +480,10 @@ fn validate_101_headers(
     let upgrade_ok = headers
         .get("upgrade")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
-    let conn_ok = headers
-        .get("connection")
-        .is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")));
+    let conn_ok = headers.get("connection").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    });
     let accept_ok = headers
         .get("sec-websocket-accept")
         .is_some_and(|v| v.trim() == expected_accept);

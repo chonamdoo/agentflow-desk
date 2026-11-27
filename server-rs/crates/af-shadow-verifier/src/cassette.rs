@@ -378,9 +378,18 @@ mod tests {
         }
 
         let secret_paths = [
-            (r#"$.error["https://x?token=CASSETTE_S3CRET"].ts"#, "CASSETTE_S3CRET", false),
-            (r#"$.error["https://x?key=CASSETTE_S3CRET"].ts"#, "CASSETTE_S3CRET", true),
+            (
+                r#"$.error["https://x?token=CASSETTE_S3CRET"].ts"#,
+                "CASSETTE_S3CRET",
+                true,
+            ),
+            (
+                r#"$.error["https://x?key=CASSETTE_S3CRET"].ts"#,
+                "CASSETTE_S3CRET",
+                true,
+            ),
             ("$.error.token.CHILD_S3CRET", "CHILD_S3CRET", false),
+            ("$.error[token].CHILD_S3CRET", "CHILD_S3CRET", false),
         ];
         for (path, secret, expect_trailing_ts) in secret_paths {
             let escaped = serde_json::to_string(path).unwrap();
