@@ -142,12 +142,22 @@ pub enum BackendMsg {
         draft: String,
         result: Result<(), String>,
     },
-    InboxActionResult(Result<(), String>),
+    InboxActionResult {
+        item_id: String,
+        result: Result<(), String>,
+    },
+    OptimisticRemoveInboxItem(String),
+    OptimisticRemoveBotApproval(String),
     OpenNewSessionModal,
     OpenAddProjectModal,
     CloseAddProjectModal,
     AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
     DiscardProjectDraft(String),
+    RequestStartFreshProjectPm {
+        project_id: String,
+        session_id: String,
+    },
+    ProjectPmReset(Result<(String, Option<String>), String>),
     RequestArchiveSession {
         project_id: String,
         session_id: String,
@@ -897,16 +907,23 @@ impl BackendController {
     }
 
     pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
+        let item_id = item.id.clone();
         if item.is_af_managed() {
-            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
-                "자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
             return;
         }
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
                 let decision = if approve {
@@ -933,28 +950,46 @@ impl BackendController {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             };
-            let _ = tx.send(BackendMsg::InboxActionResult(res)).await;
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::InboxActionResult {
+                    item_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
     pub fn dismiss_inbox(&self, id: String) {
         if id.starts_with("af:") {
-            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
-                "자동 검증으로 관리되는 항목은 숨길 수 없습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id: id,
+                result: Err("자동 검증으로 관리되는 항목은 숨길 수 없습니다.".to_string()),
+            });
             return;
         }
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id: id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let res = client
-                .dismiss_inbox_items(vec![id], None)
+                .dismiss_inbox_items(vec![id.clone()], None)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::InboxActionResult(res)).await;
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::InboxActionResult {
+                    item_id: id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -1003,6 +1038,19 @@ impl BackendController {
         });
     }
 
+    pub fn ensure_orchestrator(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            if client.ensure_orchestrator().await.is_ok() {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
+        });
+    }
+
     pub fn ensure_project_pm(&self, project_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -1013,6 +1061,27 @@ impl BackendController {
             if client.ensure_project_pm(&project_id).await.is_ok() {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
+        });
+    }
+
+    pub fn start_fresh_project_pm(&self, project_id: String, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::ProjectPmReset(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.start_fresh_project_pm(&project_id, &session_id).await {
+                Ok(new_session_id) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok((project_id, new_session_id))
+                }
+                Err(err) => Err(format_start_fresh_pm_error(&err)),
+            };
+            let _ = tx.send(BackendMsg::ProjectPmReset(result)).await;
         });
     }
 
@@ -1929,6 +1998,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
+        let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let is_needs_you =
@@ -1996,6 +2066,7 @@ impl BackendController {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             };
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
             if let Ok(cards) = client.list_bot_approvals().await {
                 let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
@@ -2855,6 +2926,26 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     let span = exp_ms.saturating_sub(half);
     let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
     Duration::from_millis(jittered.min(max_ms))
+}
+
+fn format_start_fresh_pm_error(err: &DeskError) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("turn_running") {
+                return "진행 중인 답변이 끝난 뒤 대화를 비울 수 있습니다.".to_string();
+            }
+            if lower.contains("request_open") {
+                return "열려 있는 확인 요청을 먼저 처리해 주세요.".to_string();
+            }
+            format!("대화를 비우지 못했습니다 (HTTP {status}).")
+        }
+        _ => "대화를 비우지 못했습니다.".to_string(),
+    }
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
@@ -4842,6 +4933,23 @@ Idle: 2
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));
+
+        let turn_running = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"turn_running"}}"#.to_string(),
+        };
+        assert_eq!(
+            format_start_fresh_pm_error(&turn_running),
+            "진행 중인 답변이 끝난 뒤 대화를 비울 수 있습니다."
+        );
+        let request_open = DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"request_open"}}"#.to_string(),
+        };
+        assert_eq!(
+            format_start_fresh_pm_error(&request_open),
+            "열려 있는 확인 요청을 먼저 처리해 주세요."
+        );
     }
 
     #[tokio::test]

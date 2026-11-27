@@ -42,6 +42,7 @@ pub struct ProjectTaskSidebarItem {
     pub status_key: String,
     pub is_card_state: bool,
     pub is_draft: bool,
+    pub is_pm_role: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +242,7 @@ pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<Project
     }
     if project.working_count > 0 {
         return Some(ProjectLiveBadge {
-            label: format!("● 작업 중 {}", project.working_count),
+            label: format!("● {}", project.working_count),
             tone: StatusTone::Running,
         });
     }
@@ -327,7 +328,7 @@ pub type SessionSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NewSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ProjectSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type ProjectTaskSelectHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
-pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
 pub type BotSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NavClickHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -435,12 +436,14 @@ impl TaskListPane {
         &mut self,
         project_id: &str,
         session_id: &str,
+        is_pm_role: bool,
         cx: &mut Context<Self>,
     ) {
         if arm_or_confirm_task_delete(&mut self.armed_delete, project_id, session_id) {
             (self.callbacks.on_delete_project_task)(
                 project_id.to_string(),
                 session_id.to_string(),
+                is_pm_role,
             );
         }
         cx.notify();
@@ -2185,6 +2188,7 @@ fn render_sidebar_project_task_row(
     let task_pid = task.project_id.clone();
     let task_sid = task.session_id.clone();
     let task_is_draft = task.is_draft;
+    let task_is_pm_role = task.is_pm_role;
 
     let mut row = div()
         .id(row_id)
@@ -2346,7 +2350,7 @@ fn render_sidebar_project_task_row(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.handle_task_delete_click(&del_pid, &sid, cx);
+                    this.handle_task_delete_click(&del_pid, &sid, task_is_pm_role, cx);
                 }))
                 .child("삭제?")
         } else {
@@ -2366,7 +2370,7 @@ fn render_sidebar_project_task_row(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.handle_task_delete_click(&del_pid, &sid, cx);
+                    this.handle_task_delete_click(&del_pid, &sid, task_is_pm_role, cx);
                 }))
                 .child(icon_svg(
                     IconName::Trash,
@@ -2776,7 +2780,7 @@ mod tests {
         };
         assert_eq!(
             project_live_status_badge(&working).map(|b| (b.label, b.tone)),
-            Some(("● 작업 중 3".to_string(), StatusTone::Running))
+            Some(("● 3".to_string(), StatusTone::Running))
         );
 
         let held = ProjectSidebarItem {
@@ -2847,6 +2851,7 @@ mod tests {
                 status_key: "idle".to_string(),
                 is_card_state: false,
                 is_draft: false,
+                is_pm_role: false,
             })
             .collect();
 
@@ -2885,6 +2890,7 @@ mod tests {
             status_key: "draft".to_string(),
             is_card_state: false,
             is_draft: true,
+            is_pm_role: false,
         };
         let needs_card = ProjectTaskSidebarItem {
             id: "card-1".to_string(),
@@ -2894,6 +2900,7 @@ mod tests {
             status_key: "NEEDS_YOU".to_string(),
             is_card_state: true,
             is_draft: false,
+            is_pm_role: false,
         };
         let running_session = ProjectTaskSidebarItem {
             id: "sess-2".to_string(),
@@ -2903,6 +2910,7 @@ mod tests {
             status_key: "running".to_string(),
             is_card_state: false,
             is_draft: false,
+            is_pm_role: false,
         };
 
         // Draft child displays "새 작업" with amber/needs "초안" tag.
@@ -2998,6 +3006,7 @@ mod tests {
                 status_key: "idle".into(),
                 is_card_state: false,
                 is_draft: false,
+                is_pm_role: false,
             }],
         }];
 

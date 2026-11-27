@@ -55,6 +55,38 @@ struct DismissInboxBody {
     note: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RoleSessionIdRef {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct RoleSessionIdEnvelope {
+    #[serde(default)]
+    session: Option<RoleSessionIdRef>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartFreshRoleBody<'a> {
+    session_id: &'a str,
+}
+
+fn validate_orchestration_project_id(project_id: &str) -> Result<&str, DeskError> {
+    let clean_id = project_id.trim();
+    if clean_id.is_empty()
+        || clean_id.contains('\0')
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || matches!(clean_id, "." | "..")
+    {
+        return Err(DeskError::InvalidConfig(
+            "project_id must be a valid non-empty identifier".to_string(),
+        ));
+    }
+    Ok(clean_id)
+}
+
 /// Global self-improvement loop controls returned under `settings.factory`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -494,19 +526,21 @@ impl DeskClient {
         Ok(())
     }
 
+    /// Calls `POST /api/orchestration/orchestrator` to ensure the Home orchestrator session.
+    pub async fn ensure_orchestrator(&self) -> Result<Option<String>, DeskError> {
+        let url = self.config.http_url("api/orchestration/orchestrator")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: RoleSessionIdEnvelope = decode_json_response(response).await?;
+        Ok(envelope.session.map(|s| s.id))
+    }
+
     /// Calls `POST /api/orchestration/projects/:projectId/pm` to ensure the project's PM session.
     pub async fn ensure_project_pm(&self, project_id: &str) -> Result<(), DeskError> {
-        let clean_id = project_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('\0')
-            || clean_id.contains('/')
-            || clean_id.contains('\\')
-            || matches!(clean_id, "." | "..")
-        {
-            return Err(DeskError::InvalidConfig(
-                "project_id must be a valid non-empty identifier".to_string(),
-            ));
-        }
+        let clean_id = validate_orchestration_project_id(project_id)?;
         let mut url = self.config.http_url("api/orchestration/projects")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
@@ -519,6 +553,37 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let _: serde_json::Value = decode_json_response(response).await?;
         Ok(())
+    }
+
+    /// Calls `POST /api/orchestration/projects/:projectId/pm/start-fresh` to archive and reset the PM session.
+    pub async fn start_fresh_project_pm(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, DeskError> {
+        let clean_id = validate_orchestration_project_id(project_id)?;
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/orchestration/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(clean_id)
+            .push("pm")
+            .push("start-fresh");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&StartFreshRoleBody {
+                session_id: clean_sid,
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: RoleSessionIdEnvelope = decode_json_response(response).await?;
+        Ok(envelope.session.map(|s| s.id))
     }
 
     /// Calls `GET /api/search/transcripts` with validated search filters.
@@ -986,6 +1051,123 @@ mod tests {
 
         client.ensure_project_pm("ai_bot_trading").await.unwrap();
         client.ensure_project_pm("proj with space").await.unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_orchestrator_posts_expected_path_and_parses_session_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for body in [
+                json!({ "session": { "id": "orch-1" } }).to_string(),
+                json!({ "session": null }).to_string(),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with("POST /api/orchestration/orchestrator HTTP/1.1"),
+                    "unexpected ensure_orchestrator request: {req_text}"
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert_eq!(
+            client.ensure_orchestrator().await.unwrap().as_deref(),
+            Some("orch-1")
+        );
+        assert_eq!(client.ensure_orchestrator().await.unwrap(), None);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_fresh_project_pm_posts_expected_path_body_and_validates_inputs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for (expected_path, expected_sid, returned_sid) in [
+                (
+                    "/api/orchestration/projects/ai_bot_trading/pm/start-fresh",
+                    "sess-pm-1",
+                    "sess-pm-2",
+                ),
+                (
+                    "/api/orchestration/projects/proj%20with%20space/pm/start-fresh",
+                    "sess-pm-3",
+                    "sess-pm-4",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let expected_line = format!("POST {expected_path} HTTP/1.1");
+                assert!(
+                    req_text.starts_with(&expected_line),
+                    "unexpected start_fresh_project_pm request: {req_text}"
+                );
+                let req_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let req_json: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                assert_eq!(req_json, json!({ "sessionId": expected_sid }));
+
+                let resp_body = json!({
+                    "session": { "id": returned_sid },
+                    "archivedSessionId": expected_sid
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(client.start_fresh_project_pm("", "sess-1").await.is_err());
+        assert!(client.start_fresh_project_pm("proj/bad", "sess-1").await.is_err());
+        assert!(client.start_fresh_project_pm("proj-1", "   ").await.is_err());
+
+        assert_eq!(
+            client
+                .start_fresh_project_pm("ai_bot_trading", "sess-pm-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sess-pm-2")
+        );
+        assert_eq!(
+            client
+                .start_fresh_project_pm("proj with space", "sess-pm-3")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sess-pm-4")
+        );
 
         server.await.unwrap();
     }

@@ -1148,6 +1148,7 @@ pub struct BotsPane {
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
     runs_scroll: ScrollHandle,
+    pending_scroll_to_bottom: bool,
     inspector_scroll: ScrollHandle,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
@@ -1217,6 +1218,7 @@ impl BotsPane {
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
+            pending_scroll_to_bottom: false,
             inspector_scroll: ScrollHandle::new(),
             composer_bounds: None,
             composer_caret_pos: None,
@@ -1305,6 +1307,11 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn scroll_chat_to_bottom(&self) {
+        let max_y = self.runs_scroll.max_offset().height;
+        self.runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
+    }
+
     pub fn set_runs(&mut self, bot_id: &str, runs: Vec<BotRunItemView>, cx: &mut Context<Self>) {
         self.runs_by_bot.insert(bot_id.to_string(), runs);
         self.sync_liveness_watchers(cx);
@@ -1318,6 +1325,9 @@ impl BotsPane {
                 self.selected_run_id = None;
             }
             self.sync_auto_fill();
+            if self.pending_scroll_to_bottom {
+                self.scroll_chat_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -1335,6 +1345,9 @@ impl BotsPane {
         self.messages_by_bot.insert(bot_id.to_string(), messages);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
+            if self.pending_scroll_to_bottom {
+                self.scroll_chat_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -1403,6 +1416,9 @@ impl BotsPane {
                 work_titles: Vec::new(),
             });
         }
+        if self.selected_bot_id.as_deref() == Some(bot_id) && self.pending_scroll_to_bottom {
+            self.scroll_chat_to_bottom();
+        }
         cx.notify();
     }
 
@@ -1462,6 +1478,9 @@ impl BotsPane {
         self.sync_liveness_poll_timer(cx);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
+            if self.pending_scroll_to_bottom {
+                self.scroll_chat_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -1729,6 +1748,29 @@ impl BotsPane {
                 .any(|card| &card.card_id == id)
         });
         cx.notify();
+    }
+
+    pub fn remove_bot_approval_card_optimistic(
+        &mut self,
+        card_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for cards in self.approval_cards_by_bot.values_mut() {
+            let before = cards.len();
+            cards.retain(|c| c.card_id != card_id);
+            if cards.len() != before {
+                changed = true;
+            }
+        }
+        self.approval_cards_by_bot.retain(|_, cards| !cards.is_empty());
+        if !self.dismissed_confirm_card_ids.iter().any(|id| id == card_id) {
+            self.dismissed_confirm_card_ids.push(card_id.to_string());
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn approval_cards_for_bot(&self, bot_id: &str) -> &[BotApprovalCard] {
@@ -2403,6 +2445,8 @@ impl BotsPane {
             policy.reset();
         }
         self.sync_liveness_poll_timer(cx);
+        self.pending_scroll_to_bottom = true;
+        self.scroll_chat_to_bottom();
         (self.callbacks.on_run_prompt)(bot_id, outgoing);
         cx.notify();
     }
@@ -2553,21 +2597,14 @@ impl BotsPane {
                 if card.visual_state.is_active_turn() {
                     active_bot_ids.push(bot.bot_id.clone());
                 }
-                let pane_stop = cx.entity().clone();
                 let pane_retry = cx.entity().clone();
                 let pane_toggle = cx.entity().clone();
-                let bid_stop = bot.bot_id.clone();
                 let bid_retry = bot.bot_id.clone();
                 let bid_toggle = bot.bot_id.clone();
                 entries.push(WorkingRoomEntry {
                     card,
                     callbacks: WorkingCardCallbacks {
-                        on_stop: Some(Arc::new(move |cx| {
-                            let id = bid_stop.clone();
-                            pane_stop.update(cx, |this, cx| {
-                                this.stop_bot_working_turn(&id, cx);
-                            });
-                        })),
+                        on_stop: None,
                         on_retry: Some(Arc::new(move |cx| {
                             let id = bid_retry.clone();
                             pane_retry.update(cx, |this, cx| {
@@ -3334,6 +3371,14 @@ impl Render for BotsPane {
             self.notify_wake_at(self.now_ms());
         }
         self.was_window_active = window_active;
+        if self.pending_scroll_to_bottom {
+            self.pending_scroll_to_bottom = false;
+            let runs_scroll = self.runs_scroll.clone();
+            window.on_next_frame(move |_, _| {
+                let max_y = runs_scroll.max_offset().height;
+                runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
+            });
+        }
         let composer_disabled = self.is_input_disabled();
         let composer_caret_visible = CursorBlink::sync(
             self,
@@ -4308,19 +4353,12 @@ impl BotsPane {
         {
             feed_inner = feed_inner.child(render_working_room(&room_data, palette));
         } else if let Some(card_data) = working_card {
-            let pane_stop = cx.entity().clone();
             let pane_retry = cx.entity().clone();
             let pane_toggle = cx.entity().clone();
-            let bot_id_stop = bot.bot_id.clone();
             let bot_id_retry = bot.bot_id.clone();
             let bot_id_toggle = bot.bot_id.clone();
             let callbacks = WorkingCardCallbacks {
-                on_stop: Some(Arc::new(move |cx| {
-                    let id = bot_id_stop.clone();
-                    pane_stop.update(cx, |this, cx| {
-                        this.stop_bot_working_turn(&id, cx);
-                    });
-                })),
+                on_stop: None,
                 on_retry: Some(Arc::new(move |cx| {
                     let id = bot_id_retry.clone();
                     pane_retry.update(cx, |this, cx| {

@@ -10,7 +10,8 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollWheelEvent, SharedString, Styled,
+    MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
+    SharedString, Styled,
     StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
     deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
@@ -302,6 +303,8 @@ pub struct ThreadPane {
     pub folded_approvals: Vec<FoldedApprovalRecord>,
     cursor_blink: CursorBlink,
     list_state: ListState,
+    approvals_scroll_handle: ScrollHandle,
+    force_scroll_to_bottom: bool,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
     composer_scroll_y: Pixels,
@@ -361,6 +364,8 @@ impl ThreadPane {
             folded_approvals: Vec::new(),
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            approvals_scroll_handle: ScrollHandle::new(),
+            force_scroll_to_bottom: false,
             composer_bounds: None,
             composer_caret_pos: None,
             composer_scroll_y: px(0.0),
@@ -504,20 +509,9 @@ impl ThreadPane {
         self.on_toggle_diff = on_toggle_diff;
     }
 
-    pub fn trigger_interrupt(&self) {
-        if self.controls_ready() && can_interrupt_session(&self.session_status) {
-            (self.on_interrupt)();
-        }
-    }
-
-    pub fn trigger_stop(&self) {
-        if self.controls_ready() && can_stop_session(&self.session_status) {
-            (self.on_stop_session)();
-        }
-    }
-
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.new_task_draft = true;
+        self.force_scroll_to_bottom = false;
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.displayed_session_id = None;
@@ -696,6 +690,7 @@ impl ThreadPane {
         self.session_id = Some(sid.to_string());
         if changed {
             self.displayed_session_id = None;
+            self.force_scroll_to_bottom = false;
             self.items.clear();
             self.pending_approvals.clear();
             self.folded_approvals.clear();
@@ -743,11 +738,20 @@ impl ThreadPane {
         max_y <= 1.0 || (max_y - cur_y) <= 96.0
     }
 
+    fn snap_to_bottom(&mut self) {
+        let count = self.visible_item_count();
+        self.list_state.reset(count);
+        if count > 0 {
+            self.list_state.scroll_to_reveal_item(count - 1);
+        }
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let old_count = self.visible_item_count();
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
-        let should_scroll = !was_same_session || self.is_near_bottom();
+        let should_scroll =
+            should_scroll_on_items_update(was_same_session, self.is_near_bottom(), self.force_scroll_to_bottom);
         self.displayed_session_id = Some(sid);
         self.items = items;
         if let Some(last_user) = self
@@ -787,6 +791,12 @@ impl ThreadPane {
         let count = self.visible_item_count();
         if should_scroll || self.is_search_filtering() {
             self.list_state.reset(count);
+            if self.force_scroll_to_bottom && count > 0 {
+                self.list_state.scroll_to_reveal_item(count - 1);
+            }
+            if items_changed && self.force_scroll_to_bottom {
+                self.force_scroll_to_bottom = false;
+            }
         } else {
             self.list_state.splice(0..old_count, count);
         }
@@ -977,6 +987,8 @@ impl ThreadPane {
         self.working_details_expanded = false;
         self.working_last_prompt = Some(prompt_preview.clone());
         self.sync_working_timer(cx);
+        self.force_scroll_to_bottom = true;
+        self.snap_to_bottom();
 
         if attachments.is_empty() {
             if let Some(handler) = &self.on_send_with_attachments {
@@ -1680,14 +1692,9 @@ impl Render for ThreadPane {
         let composer_focused = is_focused && !self.search_focused;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let item_count = self.visible_item_count();
-        let on_interrupt = self.on_interrupt.clone();
-        let on_stop_session = self.on_stop_session.clone();
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let controls_ready = self.controls_ready();
         let can_send = self.can_send();
-        let show_interrupt = controls_ready && can_interrupt_session(&self.session_status);
-        let show_stop = controls_ready && can_stop_session(&self.session_status);
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let send_enabled = !self.sending && can_send && has_draft;
@@ -1749,51 +1756,6 @@ impl Render for ThreadPane {
                                     .child(display_title),
                             )
                             .child(status_badge(palette, status_spec)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .when(show_interrupt, |d| {
-                                d.child(
-                                    div()
-                                        .id("thread-interrupt-btn")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .text_color(rgb(palette.fg2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            on_interrupt();
-                                        })
-                                        .child("답변 멈추기"),
-                                )
-                            })
-                            .when(show_stop, |d| {
-                                d.child(
-                                    div()
-                                        .id("thread-stop-session-btn")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(danger_bg)
-                                        .border_1()
-                                        .border_color(danger_border)
-                                        .text_color(danger_fg)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            on_stop_session();
-                                        })
-                                        .child("작업 끝내기"),
-                                )
-                            }),
                     ),
             );
         }
@@ -2030,15 +1992,10 @@ impl Render for ThreadPane {
 
         let mut root = root.child(body);
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
-            let pane_stop = cx.entity().clone();
             let pane_retry = cx.entity().clone();
             let pane_toggle = cx.entity().clone();
             let callbacks = WorkingCardCallbacks {
-                on_stop: Some(Arc::new(move |cx| {
-                    pane_stop.update(cx, |this, cx| {
-                        this.stop_active_working_turn(cx);
-                    });
-                })),
+                on_stop: None,
                 on_retry: Some(Arc::new(move |cx| {
                     pane_retry.update(cx, |this, cx| {
                         this.retry_last_working_prompt(cx);
@@ -2333,12 +2290,21 @@ impl Render for ThreadPane {
 
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div().w_full().flex_shrink_0().flex().flex_col().gap(px(8.0));
-            for (ix, record) in self.folded_approvals.iter().enumerate() {
+            for (ix, record) in self.folded_approvals.iter().rev().take(1).enumerate() {
                 approvals_col = approvals_col.child(render_folded_approval_row(ix, record, palette));
             }
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+                let mut pending_scroll = div()
+                    .id("thread-pending-approvals-scroll")
+                    .track_scroll(&self.approvals_scroll_handle)
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0));
                 for (ix, item) in self.pending_approvals.iter().enumerate() {
                     let approve_item = item.clone();
                     let reject_item = item.clone();
@@ -2399,7 +2365,7 @@ impl Render for ThreadPane {
                                 .text_xs()
                                 .line_height(px(18.0))
                                 .text_color(rgb(palette.fg2))
-                                .child(item.body.clone()),
+                                .child(humanize_approval_reason_ko(&item.body)),
                         );
                     }
                     card = card.child(
@@ -2468,8 +2434,9 @@ impl Render for ThreadPane {
                                     .child("승인"),
                             ),
                     );
-                    approvals_col = approvals_col.child(card);
+                    pending_scroll = pending_scroll.child(card);
                 }
+                approvals_col = approvals_col.child(pending_scroll);
             }
             root = root.child(
                 div()
@@ -3027,7 +2994,10 @@ fn render_assistant_message(
 }
 
 fn is_visible_thread_item(item: &ThreadItemView) -> bool {
-    item.role_kind != ThreadRoleKind::HookSummary
+    !matches!(
+        item.role_kind,
+        ThreadRoleKind::HookSummary | ThreadRoleKind::Tool
+    )
 }
 
 fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
@@ -3072,6 +3042,14 @@ fn is_composer_turn_stoppable(
     controls_ready
         && (can_interrupt_session(session_status)
             || (sending && can_stop_session(session_status)))
+}
+
+fn should_scroll_on_items_update(
+    was_same_session: bool,
+    is_near_bottom: bool,
+    force_scroll_to_bottom: bool,
+) -> bool {
+    !was_same_session || is_near_bottom || force_scroll_to_bottom
 }
 
 pub(crate) fn render_composer_stop_button<F>(
@@ -3536,6 +3514,72 @@ fn is_file_read_tool_item(item: &ThreadItemView) -> bool {
         || badge_lower.contains("list")
 }
 
+pub fn humanize_approval_reason_ko(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('$') {
+                return line.to_string();
+            }
+            let normalized = trimmed.trim_end_matches('.');
+            let translated = match normalized {
+                "Supervised mode: every edit and command needs approval" => {
+                    "승인 확인 모드: 파일 수정이나 명령 실행 전 확인이 필요합니다."
+                }
+                "The agent is asking a question" => "에이전트가 확인 질문을 남겼습니다.",
+                "The agent finished planning" | "Grok finished planning" => {
+                    "계획 확인이 필요합니다."
+                }
+                "Claude asked for permission" => "실행 권한 확인이 필요합니다.",
+                "Writing files outside the workspace requires approval" => {
+                    "작업 폴더 밖 파일 수정에는 확인이 필요합니다."
+                }
+                _ => return line.to_string(),
+            };
+            translated.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn classify_tool_phase_label(item: &ThreadItemView, is_read: bool) -> &'static str {
+    let badge_lower = item.badge.trim().to_ascii_lowercase();
+    let body_lower = item.body.trim().to_ascii_lowercase();
+    if badge_lower.contains("get_all_status")
+        || badge_lower.contains("get_project_status")
+        || body_lower.contains("get_all_status")
+        || body_lower.contains("get_project_status")
+    {
+        return "프로젝트 상태 확인 중";
+    }
+    if badge_lower.contains("message_pm")
+        || badge_lower.contains("dispatch_bot")
+        || body_lower.contains("message_pm")
+    {
+        return "프로젝트 담당자에게 전달 중";
+    }
+    if is_read {
+        return "파일 살펴보는 중";
+    }
+    "작업 확인 중"
+}
+
+fn push_compact_working_step(steps: &mut Vec<WorkingStep>, step: WorkingStep) {
+    const MAX_VISIBLE_WORKING_STEPS: usize = 3;
+    if let Some(prev) = steps.last_mut()
+        && prev.label == step.label
+    {
+        prev.status = step.status;
+        prev.kind = step.kind;
+        return;
+    }
+    steps.push(step);
+    if steps.len() > MAX_VISIBLE_WORKING_STEPS {
+        let drop_count = steps.len() - MAX_VISIBLE_WORKING_STEPS;
+        steps.drain(..drop_count);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_thread_working_card_data(
     session_key: &str,
@@ -3605,38 +3649,46 @@ pub(crate) fn build_thread_working_card_data(
         match item.role_kind {
             ThreadRoleKind::Tool => {
                 let body_trimmed = item.body.trim();
-                let one_line = (!body_trimmed.is_empty()).then(|| compact_single_line(body_trimmed, 96));
-                if is_file_read_tool_item(item) {
+                let is_read = is_file_read_tool_item(item);
+                let kind = if is_read {
+                    WorkingStepKind::ReadFiles
+                } else {
+                    WorkingStepKind::RunCommand
+                };
+                if is_read {
                     if !body_trimmed.is_empty() {
                         files.push(WorkingFileEntry {
                             path: compact_single_line(body_trimmed, 96),
                             line_count_label: item.meta.clone(),
                         });
                     }
-                    steps.push(WorkingStep::done(
-                        WorkingStepKind::ReadFiles,
-                        "파일 읽음",
-                        one_line,
-                    ));
-                } else {
-                    if !body_trimmed.is_empty() {
-                        commands.push(body_trimmed.to_string());
-                    }
-                    steps.push(WorkingStep::done(
-                        WorkingStepKind::RunCommand,
-                        "명령 실행함",
-                        one_line,
-                    ));
+                } else if !body_trimmed.is_empty() {
+                    commands.push(body_trimmed.to_string());
                 }
+                let phase_label = classify_tool_phase_label(item, is_read);
+                let step = match item.meta.as_deref().map(str::trim) {
+                    Some(meta) if meta.starts_with("실패") => WorkingStep::failed(
+                        kind,
+                        if is_read { "파일 읽기 실패" } else { "명령 실패" },
+                        None,
+                    ),
+                    Some("취소됨") => WorkingStep::skipped(
+                        kind,
+                        if is_read { "파일 읽기 취소됨" } else { "명령 취소됨" },
+                        None,
+                    ),
+                    Some("실행 중") => WorkingStep::running(kind, phase_label, None),
+                    _ => WorkingStep::done(kind, phase_label, None),
+                };
+                push_compact_working_step(&mut steps, step);
             }
             ThreadRoleKind::Error => {
                 let reason = compact_single_line(item.body.trim(), 96);
-                turn_error = Some(reason.clone());
-                steps.push(WorkingStep::failed(
-                    WorkingStepKind::RunCommand,
-                    "명령 실패",
-                    (!reason.is_empty()).then_some(reason),
-                ));
+                turn_error = Some(reason);
+                push_compact_working_step(
+                    &mut steps,
+                    WorkingStep::failed(WorkingStepKind::RunCommand, "명령 실패", None),
+                );
             }
             ThreadRoleKind::Assistant => {
                 let trimmed = item.body.trim();
@@ -3658,13 +3710,9 @@ pub(crate) fn build_thread_working_card_data(
     if is_active {
         if let Some(last) = steps.last_mut()
             && streaming_prose.is_none()
+            && last.status == crate::working_card::WorkingStepStatus::Done
         {
             last.status = crate::working_card::WorkingStepStatus::Running;
-            if last.kind == WorkingStepKind::RunCommand {
-                last.label = "명령 실행 중".to_string();
-            } else if last.kind == WorkingStepKind::ReadFiles {
-                last.label = "파일 읽는 중".to_string();
-            }
         } else if steps.is_empty() {
             steps.push(WorkingStep::running(
                 WorkingStepKind::Thinking,
@@ -3674,6 +3722,7 @@ pub(crate) fn build_thread_working_card_data(
         }
     } else if is_stopped
         && let Some(last) = steps.last_mut()
+        && last.status != crate::working_card::WorkingStepStatus::Failed
     {
         last.status = crate::working_card::WorkingStepStatus::Skipped;
     }
@@ -3863,6 +3912,7 @@ mod tests {
             priority: "high".to_string(),
             title: "외부 보고서 전송".to_string(),
             body: "이메일 초안을 보냅니다.".to_string(),
+            project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
         };
@@ -4074,23 +4124,20 @@ mod tests {
             },
         ];
 
-        assert_eq!(visible_thread_item_count(&items), 3);
+        assert_eq!(visible_thread_item_count(&items), 2);
         assert_eq!(
             visible_thread_item_at(&items, 0).map(|(ix, it)| (ix, it.id.as_str())),
             Some((0, "u-1"))
         );
         assert_eq!(
             visible_thread_item_at(&items, 1).map(|(ix, it)| (ix, it.id.as_str())),
-            Some((2, "t-1"))
-        );
-        assert_eq!(
-            visible_thread_item_at(&items, 2).map(|(ix, it)| (ix, it.id.as_str())),
             Some((4, "a-1"))
         );
-        assert!(visible_thread_item_at(&items, 3).is_none());
+        assert!(visible_thread_item_at(&items, 2).is_none());
 
         assert!(search_matching_thread_indices(&items, "훅 실행").is_empty());
-        assert_eq!(search_matching_thread_indices(&items, "cargo"), vec![2]);
+        assert!(search_matching_thread_indices(&items, "cargo").is_empty());
+        assert_eq!(search_matching_thread_indices(&items, "빌드 확인"), vec![0]);
 
         let card = build_thread_working_card_data(
             "sess-hook",
@@ -4107,7 +4154,9 @@ mod tests {
         )
         .expect("working card should build");
         assert_eq!(card.steps.len(), 1);
-        assert_eq!(card.steps[0].label, "명령 실행함");
+        assert_eq!(card.steps[0].label, "작업 확인 중");
+        assert_eq!(card.steps[0].detail, None);
+        assert_eq!(card.details.commands, vec!["cargo test".to_string()]);
         assert!(!card.steps.iter().any(|s| s.label.contains("훅 실행")));
     }
 
@@ -4118,5 +4167,222 @@ mod tests {
         assert!(!is_composer_turn_stoppable(true, "idle", false));
         assert!(!is_composer_turn_stoppable(true, "completed", false));
         assert!(!is_composer_turn_stoppable(false, "working", true));
+    }
+
+    #[test]
+    fn working_card_maps_failed_cancelled_and_running_tool_items_accurately() {
+        use crate::working_card::WorkingStepStatus;
+
+        let base = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "테스트 실행".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "t-fail-1".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo test".to_string(),
+                meta: Some("실패".to_string()),
+            },
+            ThreadItemView {
+                id: "t-fail-exit".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "false".to_string(),
+                meta: Some("실패 (exit 1)".to_string()),
+            },
+            ThreadItemView {
+                id: "t-cancel".to_string(),
+                badge: "Read".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "src/main.rs".to_string(),
+                meta: Some("취소됨".to_string()),
+            },
+            ThreadItemView {
+                id: "t-run".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo check".to_string(),
+                meta: Some("실행 중".to_string()),
+            },
+        ];
+
+        let card = build_thread_working_card_data(
+            "sess-tools",
+            "working",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(2),
+        )
+        .expect("working card should build");
+
+        assert_eq!(card.steps.len(), 3);
+        assert_eq!(card.steps[0].status, WorkingStepStatus::Failed);
+        assert_eq!(card.steps[0].label, "명령 실패");
+        assert_eq!(card.steps[0].detail, None);
+        assert_eq!(card.steps[1].status, WorkingStepStatus::Skipped);
+        assert_eq!(card.steps[1].label, "파일 읽기 취소됨");
+        assert_eq!(card.steps[2].status, WorkingStepStatus::Running);
+        assert_eq!(card.steps[2].label, "작업 확인 중");
+        assert_eq!(card.steps[2].detail, None);
+        assert_eq!(card.details.commands.len(), 3);
+        assert_eq!(card.details.files.len(), 1);
+
+        let mcp_items = vec![
+            ThreadItemView {
+                id: "u-mcp".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "프로젝트 진행해 줘".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "m-1".to_string(),
+                badge: "mcp__agentflow__get_all_status".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "{}".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "m-2".to_string(),
+                badge: "mcp__agentflow__get_project_status".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "{\"projectId\":\"p1\"}".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "m-3".to_string(),
+                badge: "Read".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "src/lib.rs".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "m-4".to_string(),
+                badge: "mcp__agentflow__message_pm".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "PM에게 전달".to_string(),
+                meta: None,
+            },
+            ThreadItemView {
+                id: "m-5".to_string(),
+                badge: "Bash".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "cargo check".to_string(),
+                meta: Some("실행 중".to_string()),
+            },
+        ];
+        assert_eq!(visible_thread_item_count(&mcp_items), 1);
+        let mcp_card = build_thread_working_card_data(
+            "sess-mcp",
+            "working",
+            false,
+            &mcp_items,
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(2),
+        )
+        .expect("mcp working card should build");
+        assert_eq!(mcp_card.steps.len(), 3);
+        assert_eq!(mcp_card.steps[0].label, "파일 살펴보는 중");
+        assert_eq!(mcp_card.steps[1].label, "프로젝트 담당자에게 전달 중");
+        assert_eq!(mcp_card.steps[2].label, "작업 확인 중");
+        assert!(mcp_card.steps.iter().all(|s| s.detail.is_none()));
+
+        let failed_last = build_thread_working_card_data(
+            "sess-tools-fail-last",
+            "working",
+            false,
+            &items[..3],
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(2),
+        )
+        .expect("active card ending in failed tool should build");
+        assert_eq!(failed_last.steps.last().map(|s| s.status), Some(WorkingStepStatus::Failed));
+        assert_eq!(failed_last.steps.last().map(|s| s.label.as_str()), Some("명령 실패"));
+
+        let cancelled_last = build_thread_working_card_data(
+            "sess-tools-cancel-last",
+            "working",
+            false,
+            &items[..4],
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + Duration::from_secs(2),
+        )
+        .expect("active card ending in cancelled tool should build");
+        assert_eq!(
+            cancelled_last.steps.last().map(|s| s.status),
+            Some(WorkingStepStatus::Skipped)
+        );
+        assert_eq!(
+            cancelled_last.steps.last().map(|s| s.label.as_str()),
+            Some("파일 읽기 취소됨")
+        );
+    }
+
+    #[test]
+    fn humanizes_known_english_approval_reasons_while_preserving_commands() {
+        let input = "Supervised mode: every edit and command needs approval\n\n$ cargo test --workspace";
+        assert_eq!(
+            humanize_approval_reason_ko(input),
+            "승인 확인 모드: 파일 수정이나 명령 실행 전 확인이 필요합니다.\n\n$ cargo test --workspace"
+        );
+        assert_eq!(
+            humanize_approval_reason_ko("The agent is asking a question"),
+            "에이전트가 확인 질문을 남겼습니다."
+        );
+        assert_eq!(
+            humanize_approval_reason_ko("The agent finished planning"),
+            "계획 확인이 필요합니다."
+        );
+        assert_eq!(
+            humanize_approval_reason_ko("Claude asked for permission"),
+            "실행 권한 확인이 필요합니다."
+        );
+        assert_eq!(
+            humanize_approval_reason_ko("Writing files outside the workspace requires approval"),
+            "작업 폴더 밖 파일 수정에는 확인이 필요합니다."
+        );
+        assert_eq!(humanize_approval_reason_ko("이미 한글인 설명"), "이미 한글인 설명");
+    }
+
+    #[test]
+    fn trigger_send_forces_scroll_to_bottom_even_when_scrolled_up() {
+        assert!(should_scroll_on_items_update(true, false, true));
+        assert!(!should_scroll_on_items_update(true, false, false));
+        assert!(should_scroll_on_items_update(true, true, false));
+        assert!(should_scroll_on_items_update(false, false, false));
+
+        let list_state = gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(400.0));
+        list_state.reset(12);
+        list_state.scroll_to_reveal_item(0);
+        list_state.reset(13);
+        list_state.scroll_to_reveal_item(12);
+        assert!(list_state.logical_scroll_top().item_ix <= 13);
     }
 }

@@ -11,6 +11,7 @@ use gpui::{
 use crate::bots_pane::format_bot_approval_prompt;
 use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::thread_pane::humanize_approval_reason_ko;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, badge_for_inbox_kind,
     danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
@@ -68,6 +69,7 @@ pub struct InboxItemView {
     pub priority: String,
     pub title: String,
     pub body: String,
+    pub project_id: Option<String>,
     pub session_id: Option<String>,
     pub request_id: Option<String>,
 }
@@ -669,7 +671,7 @@ fn render_inbox_detail(
                 .child(if item.body.trim().is_empty() {
                     "추가 설명이 없습니다.".to_string()
                 } else {
-                    item.body.clone()
+                    humanize_approval_reason_ko(&item.body)
                 }),
         );
 
@@ -978,7 +980,7 @@ fn render_inbox_row(
     let body_preview = if item.body.trim().is_empty() {
         "세부 내용을 확인하려면 카드를 클릭하세요.".to_string()
     } else {
-        item.body.clone()
+        humanize_approval_reason_ko(&item.body)
     };
 
     div()
@@ -1344,6 +1346,7 @@ mod tests {
             priority: "high".to_string(),
             title: format!("Item {id}"),
             body: "body".to_string(),
+            project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
         }
