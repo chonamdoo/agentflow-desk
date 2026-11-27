@@ -108,7 +108,8 @@ pub fn redact_query_string(query: &str) -> String {
         .map(|pair| {
             if let Some((raw_k, raw_v)) = pair.split_once('=') {
                 let decoded_k = percent_decode_component(raw_k);
-                if is_sensitive_query_param(&decoded_k) {
+                let normalized_k = decoded_k.trim_start_matches(['\'', '"', '(', '[', '{']);
+                if is_sensitive_query_param(normalized_k) {
                     let decoded_v = percent_decode_component(raw_v);
                     format!("{raw_k}={}", redacted_marker(&decoded_v))
                 } else {
@@ -141,7 +142,7 @@ fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String
             let (before, after_marker) = rest.split_at(q_idx + 1);
             out.push_str(&redact_bare_query_tokens(before, is_boundary));
             let end = after_marker
-                .find(is_boundary)
+                .find(|ch| is_boundary(ch) || ch == '?' || ch == '#')
                 .unwrap_or(after_marker.len());
             let (query_part, tail) = after_marker.split_at(end);
             if query_part.contains('=') {
@@ -345,5 +346,42 @@ mod tests {
             assert!(!preview.contains(leak), "leaked {leak} in {preview}");
         }
         assert!(preview.contains("ok=1"));
+    }
+
+    #[test]
+    fn redacts_single_quoted_keys_urls_and_fragment_queries_in_plain_and_json() {
+        let plain_cases = [
+            "err: 'key=mysecret'",
+            "url: 'https://host/cb?key=mysecret'",
+            "https://host/cb?token=sec'ret_tail&ok=1",
+            "https://host/cb?a=1#ticket=mysecret",
+        ];
+        for input in plain_cases {
+            let out = redact_sensitive_text(input);
+            for leak in ["mysecret", "sec'ret_tail", "ret_tail"] {
+                assert!(!out.contains(leak), "leaked {leak} in {out} from {input}");
+            }
+            assert!(
+                out.contains("[REDACTED sha256:"),
+                "missing redaction marker in {out} from {input}"
+            );
+        }
+
+        let json_input = json!({
+            "a": "err: 'key=mysecret'",
+            "b": "url: 'https://host/cb?key=mysecret'",
+            "c": "https://host/cb?token=sec'ret_tail&ok=1",
+            "d": "https://host/cb?a=1#ticket=mysecret"
+        });
+        for field in ["a", "b", "c", "d"] {
+            let preview = format_json_preview("$", &json!({ "v": json_input[field] }));
+            for leak in ["mysecret", "sec'ret_tail", "ret_tail"] {
+                assert!(!preview.contains(leak), "leaked {leak} in {preview}");
+            }
+            assert!(
+                preview.contains("[REDACTED sha256:"),
+                "missing redaction marker in {preview}"
+            );
+        }
     }
 }

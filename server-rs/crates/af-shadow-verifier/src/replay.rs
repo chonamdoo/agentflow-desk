@@ -993,9 +993,9 @@ mod tests {
             }) => {
                 assert_eq!(target, ws_early_close_1.to_string());
                 assert_eq!(case_id, "ws-expected");
-                assert!(
-                    message.contains("closed early after 1 data frames (expected 3)"),
-                    "unexpected message: {message}"
+                assert_eq!(
+                    message,
+                    "WebSocket closed early after 1 data frames (expected 3)"
                 );
             }
             other => panic!("expected candidate early close transport error, got {other:?}"),
@@ -1016,9 +1016,9 @@ mod tests {
             }) => {
                 assert_eq!(target, ws_early_close_2.to_string());
                 assert_eq!(case_id, "ws-expected");
-                assert!(
-                    message.contains("closed early after 2 data frames (expected 3)"),
-                    "unexpected message: {message}"
+                assert_eq!(
+                    message,
+                    "WebSocket closed early after 2 data frames (expected 3)"
                 );
             }
             other => panic!("expected candidate early close transport error, got {other:?}"),
@@ -1039,9 +1039,9 @@ mod tests {
             }) => {
                 assert_eq!(target, ws_ping_pong_1_text.to_string());
                 assert_eq!(case_id, "ws-expected");
-                assert!(
-                    message.contains("closed early after 1 data frames (expected 3)"),
-                    "unexpected message: {message}"
+                assert_eq!(
+                    message,
+                    "WebSocket closed early after 1 data frames (expected 3)"
                 );
             }
             other => panic!("expected ping-not-counted early close error, got {other:?}"),
@@ -1062,9 +1062,9 @@ mod tests {
             }) => {
                 assert_eq!(target, ws_early_close_1.to_string());
                 assert_eq!(case_id, "ws-expected");
-                assert!(
-                    message.contains("closed early after 1 data frames (expected 3)"),
-                    "unexpected message: {message}"
+                assert_eq!(
+                    message,
+                    "WebSocket closed early after 1 data frames (expected 3)"
                 );
             }
             other => panic!("expected legacy early close transport error, got {other:?}"),
