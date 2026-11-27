@@ -215,25 +215,42 @@ fn redact_path_portion_fail_closed(raw: &str, depth: usize) -> String {
     }
 }
 
+fn strip_whatwg_url_ascii_tabs_newlines(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        std::borrow::Cow::Owned(
+            raw.chars()
+                .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
 fn redact_url_path_portion(base: &str) -> String {
-    if let Some(after) = base
+    let cleaned = strip_whatwg_url_ascii_tabs_newlines(base);
+    let target = cleaned.as_ref();
+    if let Some(after) = target
         .strip_prefix("//")
-        .or_else(|| base.strip_prefix("\\\\"))
-        .or_else(|| base.strip_prefix("/\\"))
-        .or_else(|| base.strip_prefix("\\/"))
+        .or_else(|| target.strip_prefix("\\\\"))
+        .or_else(|| target.strip_prefix("/\\"))
+        .or_else(|| target.strip_prefix("\\/"))
     {
         if let Some(slash_idx) = after.find(['/', '\\']) {
-            let prefix = &base[..2 + slash_idx];
+            let prefix = &target[..2 + slash_idx];
             let path_part = &after[slash_idx..];
-            return format!("{prefix}{}", redact_path_segments(path_part));
+            let redacted_path = redact_path_segments(path_part);
+            if redacted_path != path_part {
+                return format!("{prefix}{redacted_path}");
+            }
         }
         return base.to_string();
     }
-    if !base.starts_with(['/', '\\'])
-        && let Some(colon_idx) = base.find(':')
-        && !base[..colon_idx].contains(['/', '\\', '?', '#'])
+    if !target.starts_with(['/', '\\'])
+        && let Some(colon_idx) = target.find(':')
+        && !target[..colon_idx].contains(['/', '\\', '?', '#'])
     {
-        let rest_after_colon = &base[colon_idx + 1..];
+        let rest_after_colon = &target[colon_idx + 1..];
         if rest_after_colon.starts_with("//")
             || rest_after_colon.starts_with("\\\\")
             || rest_after_colon.starts_with("/\\")
@@ -241,14 +258,22 @@ fn redact_url_path_portion(base: &str) -> String {
         {
             let after_scheme = &rest_after_colon[2..];
             if let Some(slash_idx) = after_scheme.find(['/', '\\']) {
-                let prefix = &base[..colon_idx + 3 + slash_idx];
+                let prefix = &target[..colon_idx + 3 + slash_idx];
                 let path_part = &after_scheme[slash_idx..];
-                return format!("{prefix}{}", redact_path_segments(path_part));
+                let redacted_path = redact_path_segments(path_part);
+                if redacted_path != path_part {
+                    return format!("{prefix}{redacted_path}");
+                }
             }
             return base.to_string();
         }
     }
-    redact_path_segments(base)
+    let redacted = redact_path_segments(target);
+    if redacted != target {
+        redacted
+    } else {
+        base.to_string()
+    }
 }
 
 fn redact_url_value_with_depth(raw: &str, depth: usize) -> String {
@@ -573,7 +598,8 @@ fn redact_decoded_path_segments(path: &str, preserve_leading_slash: bool) -> (St
 }
 
 fn redact_path_segments(path: &str) -> String {
-    let raw_decoded = crate::auth::decode_hono_path(path).replace('\\', "/");
+    let raw_decoded = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::decode_hono_path(path))
+        .replace('\\', "/");
     let preserve_leading = path.starts_with(['/', '\\']);
     let (step1_path, step1_changed) = redact_decoded_path_segments(&raw_decoded, preserve_leading);
     let resolved = crate::auth::resolve_pathname(&step1_path);

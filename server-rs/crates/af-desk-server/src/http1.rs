@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -207,6 +207,15 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             skip_csp,
         )
     })?;
+    let uri_path_part = uri_str.split('?').next().unwrap_or(&uri_str);
+    if uri_path_part.contains('\\') {
+        return Err(head_err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Backslash in request path",
+            skip_csp,
+        ));
+    }
     let uri: http::Uri = uri_str.parse().map_err(|_| {
         head_err(
             StatusCode::BAD_REQUEST,
@@ -215,6 +224,25 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             skip_csp,
         )
     })?;
+    if let Some(first_host_val) = header_map.get(HOST) {
+        let Ok(host_str) = first_host_val.to_str() else {
+            return Err(head_err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid host header",
+                skip_csp,
+            ));
+        };
+        let trimmed = host_str.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if !trimmed.is_empty() && !is_valid_hono_url_host(trimmed) {
+            return Err(head_err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid host header",
+                skip_csp,
+            ));
+        }
+    }
 
     let mut builder = Request::builder()
         .method(method)
@@ -242,6 +270,58 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
         framing,
         keep_alive,
     }))
+}
+
+fn is_valid_hono_port(port: &str) -> bool {
+    port.is_empty() || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+}
+
+fn is_valid_url_host_char(b: u8) -> bool {
+    b > 0x20
+        && b != 0x7f
+        && !matches!(
+            b,
+            b'/' | b'\\'
+                | b'?'
+                | b'#'
+                | b'@'
+                | b'['
+                | b']'
+                | b':'
+                | b','
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'|'
+                | b'^'
+                | b'%'
+        )
+}
+
+fn is_valid_hono_url_host(host: &str) -> bool {
+    if let Some(after_open) = host.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return false;
+        };
+        let ipv6_str = &after_open[..close_idx];
+        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let rest = &after_open[close_idx + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        return rest.strip_prefix(':').is_some_and(is_valid_hono_port);
+    }
+    match host.split_once(':') {
+        Some((name, port)) => {
+            !name.is_empty()
+                && name.bytes().all(is_valid_url_host_char)
+                && !port.contains(':')
+                && is_valid_hono_port(port)
+        }
+        None => !host.is_empty() && host.bytes().all(is_valid_url_host_char),
+    }
 }
 
 fn determine_body_framing(

@@ -601,6 +601,15 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         ("/api\\remote-image\\grant-bs-2", "grant-bs-2"),
         ("/api/remote-image\\grant-bs-3", "grant-bs-3"),
         ("/api/remote-image%5Cgrant-bs-4", "grant-bs-4"),
+        (
+            "http://127.0.0.1:4317/api/re\tmote-image/grant-tab-1",
+            "grant-tab-1",
+        ),
+        ("/api/re%09mote-image/grant-tab-2", "grant-tab-2"),
+        (
+            "http://127.0.0.1:4317\\api\\re\tmote-image\\grant-tab-3",
+            "grant-tab-3",
+        ),
     ] {
         let mut h = HeaderMap::new();
         h.insert(REFERER, HeaderValue::from_static(hdr_url));
@@ -1681,15 +1690,88 @@ async fn auth_csp_redirect_and_security_match_ts() {
     nel_cfg.token = format!("\u{0085}{TEST_TOKEN}");
     let nel_server = spawn_server(nel_cfg, None).await.expect("spawn NEL server");
     let nel_port = nel_server.port();
-    let nel_req = format!(
+
+    let mut nel_latin1_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{nel_port}\r\nAuthorization: Bearer "
+    )
+    .into_bytes();
+    nel_latin1_req.push(0x85);
+    nel_latin1_req
+        .extend_from_slice(format!("{TEST_TOKEN}\r\nConnection: close\r\n\r\n").as_bytes());
+    let nel_latin1_resp = send_raw_http(nel_port, &nel_latin1_req).await;
+    assert!(
+        nel_latin1_resp.starts_with("HTTP/1.1 200"),
+        "expected Bearer raw Latin-1 0x85 preserved to authenticate 200, got: {nel_latin1_resp}"
+    );
+
+    let nel_utf8_req = format!(
         "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{nel_port}\r\nAuthorization: Bearer \u{0085}{TEST_TOKEN}\r\nConnection: close\r\n\r\n"
     );
-    let nel_resp = send_raw_http(nel_port, nel_req.as_bytes()).await;
+    let nel_utf8_resp = send_raw_http(nel_port, nel_utf8_req.as_bytes()).await;
     assert!(
-        nel_resp.starts_with("HTTP/1.1 200"),
-        "expected Bearer U+0085 preserved to authenticate 200, got: {nel_resp}"
+        nel_utf8_resp.starts_with("HTTP/1.1 401"),
+        "expected UTF-8 C2 85 to fail 401 under Latin-1 parity, got: {nel_utf8_resp}"
     );
     nel_server.shutdown().await;
+
+    let mut nbsp_latin1_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer "
+    )
+    .into_bytes();
+    nbsp_latin1_req.push(0xA0);
+    nbsp_latin1_req.extend_from_slice(TEST_TOKEN.as_bytes());
+    nbsp_latin1_req.push(0xA0);
+    nbsp_latin1_req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    let nbsp_latin1_resp = send_raw_http(port, &nbsp_latin1_req).await;
+    assert!(
+        nbsp_latin1_resp.starts_with("HTTP/1.1 200"),
+        "expected raw Latin-1 0xA0 trimmed to authenticate 200, got: {nbsp_latin1_resp}"
+    );
+
+    let nbsp_utf8_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer \u{00A0}{TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    let nbsp_utf8_resp = send_raw_http(port, nbsp_utf8_req.as_bytes()).await;
+    assert!(
+        nbsp_utf8_resp.starts_with("HTTP/1.1 401"),
+        "expected UTF-8 C2 A0 to fail 401 under Latin-1 parity, got: {nbsp_utf8_resp}"
+    );
+
+    let dup_auth_ws_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nAuthorization: Bearer bogus\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let dup_auth_ws_resp = send_raw_http(port, dup_auth_ws_req.as_bytes()).await;
+    assert!(
+        dup_auth_ws_resp.starts_with("HTTP/1.1 404"),
+        "expected 404 (auth passed via first Authorization) on WS upgrade, got: {dup_auth_ws_resp}"
+    );
+
+    let dup_auth_http_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nAuthorization: Bearer bogus\r\nConnection: close\r\n\r\n"
+    );
+    let dup_auth_http_resp = send_raw_http(port, dup_auth_http_req.as_bytes()).await;
+    assert!(
+        dup_auth_http_resp.starts_with("HTTP/1.1 401"),
+        "expected 401 on HTTP duplicate Authorization, got: {dup_auth_http_resp}"
+    );
+
+    for bad_host in ["localhost:not-a-port", "127.0.0.1:99999"] {
+        let bad_host_req =
+            format!("GET /api/health HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
+        let bad_host_resp = send_raw_http(port, bad_host_req.as_bytes()).await;
+        assert!(
+            bad_host_resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for invalid host {bad_host}, got: {bad_host_resp}"
+        );
+    }
+
+    let bs_path_req =
+        format!("GET /api\\health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let bs_path_resp = send_raw_http(port, bs_path_req.as_bytes()).await;
+    assert!(
+        bs_path_resp.starts_with("HTTP/1.1 400"),
+        "expected 400 for backslash in request path, got: {bs_path_resp}"
+    );
 
     let dup_host_ok_req = format!(
         "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"

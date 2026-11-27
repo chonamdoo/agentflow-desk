@@ -264,7 +264,7 @@ pub fn authorize_request(
     let decoded_path = decode_hono_path(&resolved_path);
     let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
 
-    let bearer_header = extract_bearer_header(parts);
+    let bearer_header = extract_bearer_header(parts, is_ws_upgrade);
     let is_cds_bearer = matches!(
         bearer_header,
         BearerHeader::Present(Some(ref bearer)) if bearer.starts_with("cds_")
@@ -483,23 +483,45 @@ enum BearerHeader {
     Present(Option<String>),
 }
 
-fn extract_bearer_header(parts: &Parts) -> BearerHeader {
+fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {
     let mut joined = Vec::new();
-    for (idx, val) in parts.headers.get_all(AUTHORIZATION).iter().enumerate() {
-        if idx > 0 {
-            joined.extend_from_slice(b", ");
+    if is_ws_upgrade {
+        let Some(val) = parts.headers.get(AUTHORIZATION) else {
+            return BearerHeader::Absent;
+        };
+        joined.extend_from_slice(trim_http_header_bytes(val.as_bytes()));
+    } else {
+        let mut any = false;
+        for val in parts.headers.get_all(AUTHORIZATION) {
+            if any {
+                joined.extend_from_slice(b", ");
+            }
+            any = true;
+            joined.extend_from_slice(trim_http_header_bytes(val.as_bytes()));
         }
-        joined.extend_from_slice(val.as_bytes());
+        if !any {
+            return BearerHeader::Absent;
+        }
     }
-    if joined.len() < 7 || !joined[..7].eq_ignore_ascii_case(b"bearer ") {
+    let decoded: String = joined.iter().map(|&b| char::from(b)).collect();
+    if decoded.len() < 7 || !decoded.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
         return BearerHeader::Absent;
     }
-    match std::str::from_utf8(&joined[7..]) {
-        Ok(rest) => {
-            BearerHeader::Present(Some(crate::config::trim_ecma_whitespace(rest).to_string()))
-        }
-        Err(_) => BearerHeader::Present(None),
-    }
+    BearerHeader::Present(Some(
+        crate::config::trim_ecma_whitespace(&decoded[7..]).to_string(),
+    ))
 }
 
 pub(crate) fn trim_ascii_cookie_bytes(bytes: &[u8]) -> &[u8] {
