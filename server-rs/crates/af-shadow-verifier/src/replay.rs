@@ -590,6 +590,7 @@ mod tests {
                             return;
                         }
                         if mode == 2 || mode == 3 {
+                            let _ = ws.next().await;
                             let _ = ws.send(Message::Text(r#"{"partial":1}"#.into())).await;
                             if mode == 3 {
                                 let _ = ws.send(Message::Text(r#"{"partial":2}"#.into())).await;
@@ -600,9 +601,15 @@ mod tests {
                                     reason: "early".into(),
                                 }))
                                 .await;
+                            while let Some(Ok(msg)) = ws.next().await {
+                                if matches!(msg, Message::Close(_)) {
+                                    break;
+                                }
+                            }
                             return;
                         }
                         if mode == 5 {
+                            let _ = ws.next().await;
                             let _ = ws.send(Message::Ping(Bytes::from_static(b"p1"))).await;
                             let _ = ws.send(Message::Pong(Bytes::from_static(b"p2"))).await;
                             let _ = ws.send(Message::Text(r#"{"only":1}"#.into())).await;
@@ -612,6 +619,11 @@ mod tests {
                                     reason: "early-with-ping".into(),
                                 }))
                                 .await;
+                            while let Some(Ok(msg)) = ws.next().await {
+                                if matches!(msg, Message::Close(_)) {
+                                    break;
+                                }
+                            }
                             return;
                         }
                         if mode == 4 {
@@ -629,6 +641,11 @@ mod tests {
                                             reason: "done".into(),
                                         }))
                                         .await;
+                                    while let Some(Ok(msg)) = ws.next().await {
+                                        if matches!(msg, Message::Close(_)) {
+                                            break;
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -647,6 +664,11 @@ mod tests {
                                         reason: "done".into(),
                                     }))
                                     .await;
+                                while let Some(Ok(msg)) = ws.next().await {
+                                    if matches!(msg, Message::Close(_)) {
+                                        break;
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -700,6 +722,11 @@ mod tests {
                             reason: "ok".into(),
                         }))
                         .await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
                 });
             }
         });
