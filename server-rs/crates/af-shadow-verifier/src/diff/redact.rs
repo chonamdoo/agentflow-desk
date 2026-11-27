@@ -609,6 +609,43 @@ fn consume_quoted_to_end_checked(text: &str, start: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
+fn is_valid_after_object_close(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut cur = pos;
+    loop {
+        cur = skip_json_ws(text, cur);
+        match bytes.get(cur) {
+            None => return true,
+            Some(b'}' | b']') => {
+                cur += 1;
+            }
+            Some(b',') => {
+                let next = skip_json_ws(text, cur + 1);
+                return matches!(
+                    bytes.get(next),
+                    Some(
+                        b'"' | b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9' | b'}' | b']'
+                    )
+                );
+            }
+            Some(_) => return false,
+        }
+    }
+}
+
+fn is_valid_next_object_member(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let after = skip_json_ws(text, pos);
+    match bytes.get(after) {
+        Some(b'"') => {
+            let (end, closed, _) = scan_json_like_quoted_or_eof(text, after);
+            closed && bytes.get(skip_json_ws(text, end)) == Some(&b':')
+        }
+        Some(b'}') => is_valid_after_object_close(text, after + 1),
+        _ => false,
+    }
+}
+
 fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = val_start;
@@ -644,7 +681,12 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
             }
             b'}' => {
                 if stack.is_empty() {
-                    break;
+                    if is_valid_after_object_close(text, i + 1) {
+                        break;
+                    }
+                    i += 1;
+                    trimmed_end = i;
+                    continue;
                 }
                 if stack.last() == Some(&b'}') {
                     stack.pop();
@@ -659,7 +701,13 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
                 i += 1;
                 trimmed_end = i;
             }
-            b',' if stack.is_empty() => break,
+            b',' if stack.is_empty() => {
+                if is_valid_next_object_member(text, i + 1) {
+                    break;
+                }
+                i += 1;
+                trimmed_end = i;
+            }
             _ => {
                 let Some(ch) = text[i..].chars().next() else {
                     break;
@@ -857,11 +905,18 @@ fn redact_path_segments_pass(
     preserve_leading: bool,
     preserve_trailing: bool,
 ) -> (String, bool) {
+    let trimmed = if preserve_leading {
+        norm_path.strip_prefix('/').unwrap_or(norm_path)
+    } else {
+        norm_path
+    };
     let mut out_segments: Vec<String> = Vec::new();
     let mut changed = false;
     let mut prev_remote_image = false;
-    for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
-        if prev_remote_image {
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            out_segments.push(String::new());
+        } else if prev_remote_image {
             if is_exact_redacted_marker(seg) || is_url_dot_segment(seg) {
                 out_segments.push(seg.to_string());
             } else {
@@ -889,11 +944,16 @@ fn redact_path_segments_pass(
 }
 
 fn resolve_url_dot_segments(norm_path: &str, preserve_leading: bool) -> String {
+    let trimmed = if preserve_leading {
+        norm_path.strip_prefix('/').unwrap_or(norm_path)
+    } else {
+        norm_path
+    };
     let mut stack: Vec<&str> = Vec::new();
-    let mut ended_with_dot_or_slash = norm_path.ends_with('/');
-    for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+    let mut ended_with_dot = false;
+    for seg in trimmed.split('/') {
         if seg == "." || seg.eq_ignore_ascii_case("%2e") {
-            ended_with_dot_or_slash = true;
+            ended_with_dot = true;
             continue;
         }
         if seg == ".."
@@ -902,21 +962,18 @@ fn resolve_url_dot_segments(norm_path: &str, preserve_leading: bool) -> String {
             || seg.eq_ignore_ascii_case("%2e.")
         {
             stack.pop();
-            ended_with_dot_or_slash = true;
+            ended_with_dot = true;
             continue;
         }
         stack.push(seg);
-        ended_with_dot_or_slash = false;
+        ended_with_dot = false;
     }
     let mut out = if preserve_leading {
         format!("/{}", stack.join("/"))
     } else {
         stack.join("/")
     };
-    if (norm_path.ends_with('/') || ended_with_dot_or_slash)
-        && !out.ends_with('/')
-        && !out.is_empty()
-    {
+    if ended_with_dot && !out.ends_with('/') {
         out.push('/');
     }
     out
@@ -2093,5 +2150,50 @@ mod tests {
 
         let untouched = "/api/sessions/abc%2Fdef?ok=1";
         assert_eq!(redact_remote_image_paths(untouched), untouched);
+
+        let empty_seg_1 = redact_location_preview("/api/remote-image//../grant-empty-seg");
+        assert!(
+            !empty_seg_1.contains("grant-empty-seg"),
+            "leaked in {empty_seg_1}"
+        );
+        assert!(empty_seg_1.contains("[REDACTED sha256:"));
+
+        let empty_seg_2 =
+            redact_location_preview("/api/remote-image/grant-a/foo//../remote-image//../grant-b");
+        assert!(!empty_seg_2.contains("grant-a"), "leaked in {empty_seg_2}");
+        assert!(!empty_seg_2.contains("grant-b"), "leaked in {empty_seg_2}");
+        assert!(empty_seg_2.contains("[REDACTED sha256:"));
+
+        for (raw, leak) in [
+            (r#"{"token":"S3"}CRET"}"#, "CRET"),
+            (r#"{"token":S3}CRET}"#, "CRET"),
+            (r#"{"token":"S3"}}SECRET"#, "SECRET"),
+            (r#"{"token":S3,CRET}"#, "CRET"),
+            (r#"{"token":"S3",CRET}"#, "CRET"),
+            (r#"{"token":S3,"CRET"}"#, "CRET"),
+        ] {
+            let out = format_bytes_preview(raw.as_bytes());
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
+        }
+
+        let valid_obj = redact_sensitive_text(r#"{"token":"abc","ok":1}"#);
+        assert!(valid_obj.ends_with(r#","ok":1}"#), "got {valid_obj}");
+        assert!(!valid_obj.contains("abc"));
+
+        let valid_nested = redact_sensitive_text(r#"{"a":{"token":"abc"},"b":1}"#);
+        assert!(valid_nested.ends_with(r#"},"b":1}"#), "got {valid_nested}");
+        assert!(!valid_nested.contains("abc"));
+
+        let valid_arr = redact_sensitive_text(r#"[{"token":"abc"},1]"#);
+        assert!(valid_arr.ends_with(r#"},1]"#), "got {valid_arr}");
+        assert!(!valid_arr.contains("abc"));
+
+        let valid_double_close = redact_sensitive_text(r#"{"a":{"token":"abc"}}"#);
+        assert!(
+            valid_double_close.ends_with("}}"),
+            "got {valid_double_close}"
+        );
+        assert!(!valid_double_close.contains("abc"));
     }
 }
