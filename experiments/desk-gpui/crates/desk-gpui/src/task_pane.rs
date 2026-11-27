@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,8 +15,8 @@ use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
-    kbd_chip, radius,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
+    badge_for_session_status, danger_pill_colors, kbd_chip, radius,
 };
 
 actions!(desk_tasks, [TaskFilterPaste]);
@@ -30,6 +31,19 @@ pub enum SidebarSelection {
     Settings,
 }
 
+pub const SIDEBAR_TASK_PREVIEW_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTaskSidebarItem {
+    pub id: String,
+    pub project_id: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub status_key: String,
+    pub is_card_state: bool,
+    pub is_draft: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSidebarItem {
     pub id: String,
@@ -39,6 +53,93 @@ pub struct ProjectSidebarItem {
     pub merge_ready_count: usize,
     pub pending_confirm_count: usize,
     pub held: bool,
+    pub tasks: Vec<ProjectTaskSidebarItem>,
+}
+
+pub fn project_task_status_spec(task: &ProjectTaskSidebarItem) -> StatusBadgeSpec {
+    if task.is_draft {
+        return StatusBadgeSpec {
+            glyph: "●",
+            label: "초안",
+            tone: StatusTone::Needs,
+        };
+    }
+    if task.is_card_state {
+        badge_for_card_state(&task.status_key)
+    } else {
+        badge_for_session_status(&task.status_key)
+    }
+}
+
+pub fn project_task_status_tag(task: &ProjectTaskSidebarItem) -> Option<(&'static str, StatusTone)> {
+    if task.is_draft {
+        return Some(("초안", StatusTone::Needs));
+    }
+    if task.is_card_state {
+        if task.status_key.trim().eq_ignore_ascii_case("NEEDS_YOU") {
+            return Some(("승인", StatusTone::Needs));
+        }
+    } else if matches!(
+        task.status_key.trim().to_ascii_lowercase().as_str(),
+        "needs_you" | "waiting" | "approval"
+    ) {
+        return Some(("승인", StatusTone::Needs));
+    }
+    None
+}
+
+pub fn is_project_task_active(
+    task: &ProjectTaskSidebarItem,
+    active_session_id: Option<&str>,
+    active_draft_project_id: Option<&str>,
+) -> bool {
+    if task.is_draft {
+        return active_draft_project_id == Some(task.project_id.as_str());
+    }
+    if active_draft_project_id.is_some() {
+        return false;
+    }
+    task.session_id
+        .as_deref()
+        .is_some_and(|sid| active_session_id == Some(sid))
+}
+
+pub fn visible_project_tasks(
+    tasks: &[ProjectTaskSidebarItem],
+    overflow_expanded: bool,
+) -> (&[ProjectTaskSidebarItem], usize) {
+    if overflow_expanded || tasks.len() <= SIDEBAR_TASK_PREVIEW_LIMIT {
+        (tasks, 0)
+    } else {
+        (
+            &tasks[..SIDEBAR_TASK_PREVIEW_LIMIT],
+            tasks.len() - SIDEBAR_TASK_PREVIEW_LIMIT,
+        )
+    }
+}
+
+pub fn toggle_project_collapsed(collapsed: &mut BTreeSet<String>, project_id: &str) -> bool {
+    if collapsed.contains(project_id) {
+        collapsed.remove(project_id);
+        false
+    } else {
+        collapsed.insert(project_id.to_string());
+        true
+    }
+}
+
+pub fn ensure_project_expanded(collapsed: &mut BTreeSet<String>, project_id: &str) -> bool {
+    collapsed.remove(project_id)
+}
+
+pub fn toggle_project_overflow(expanded_overflow: &mut BTreeSet<String>, project_id: &str) -> bool {
+    if expanded_overflow.contains(project_id) {
+        expanded_overflow.remove(project_id);
+        false
+    } else {
+        expanded_overflow.insert(project_id.to_string());
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +255,7 @@ pub enum TaskEntry {
 pub type SessionSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NewSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ProjectSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type ProjectTaskSelectHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 pub type BotSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NavClickHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -162,6 +264,7 @@ pub struct SidebarCallbacks {
     pub on_select_session: SessionSelectHandler,
     pub on_new_session: NewSessionHandler,
     pub on_select_project: ProjectSelectHandler,
+    pub on_select_project_task: ProjectTaskSelectHandler,
     pub on_new_task_for_project: ProjectSelectHandler,
     pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
@@ -181,11 +284,14 @@ pub struct TaskListPane {
     pub active_selection: SidebarSelection,
     pub confirm_count: usize,
     pub projects: Vec<ProjectSidebarItem>,
+    pub collapsed_projects: BTreeSet<String>,
+    pub expanded_overflow_projects: BTreeSet<String>,
     pub bots: Vec<BotSidebarItem>,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
     pub selected_index: usize,
     pub active_session_id: Option<String>,
+    pub active_draft_project_id: Option<String>,
     pub seq: u64,
     pub ws_state: String,
     pub resync_count: u64,
@@ -208,11 +314,14 @@ impl TaskListPane {
             active_selection: SidebarSelection::Home,
             confirm_count: 0,
             projects: Vec::new(),
+            collapsed_projects: BTreeSet::new(),
+            expanded_overflow_projects: BTreeSet::new(),
             bots: Vec::new(),
             runs: Vec::new(),
             sessions: Vec::new(),
             selected_index: 0,
             active_session_id: None,
+            active_draft_project_id: None,
             seq: 0,
             ws_state: "disconnected".to_string(),
             resync_count: 0,
@@ -226,6 +335,22 @@ impl TaskListPane {
             sidebar_scroll: ScrollHandle::new(),
             callbacks,
         }
+    }
+
+    pub fn toggle_project_collapse(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        toggle_project_collapsed(&mut self.collapsed_projects, project_id);
+        cx.notify();
+    }
+
+    pub fn expand_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if ensure_project_expanded(&mut self.collapsed_projects, project_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_project_overflow(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        toggle_project_overflow(&mut self.expanded_overflow_projects, project_id);
+        cx.notify();
     }
 
     pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1207,25 +1332,117 @@ impl Render for TaskListPane {
                     .child("등록된 프로젝트가 없습니다"),
             );
         } else {
-            for (ix, project) in self.projects.iter().enumerate() {
+            let active_sid = self.active_session_id.clone();
+            let active_draft_pid = self.active_draft_project_id.clone();
+            let projects_snapshot = self.projects.clone();
+            for (ix, project) in projects_snapshot.iter().enumerate() {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
+                let is_collapsed = self.collapsed_projects.contains(&project.id);
+                let overflow_expanded = self.expanded_overflow_projects.contains(&project.id);
+                let (visible_tasks, hidden_count) =
+                    visible_project_tasks(&project.tasks, overflow_expanded);
+                let has_visible_active_child = !is_collapsed
+                    && is_active
+                    && visible_tasks.iter().any(|t| {
+                        is_project_task_active(
+                            t,
+                            active_sid.as_deref(),
+                            active_draft_pid.as_deref(),
+                        )
+                    });
                 let live_badge = project_live_status_badge(project);
                 let pid = project.id.clone();
+                let pid_for_toggle = project.id.clone();
                 let pid_for_new_task = project.id.clone();
                 let on_project = self.callbacks.on_select_project.clone();
                 let on_new_task = self.callbacks.on_new_task_for_project.clone();
+
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-project", ix),
+                    ("sidebar-project-toggle", ix),
                     ("sidebar-project-new-task", ix),
                     IconName::Folder,
                     None,
                     project.name.clone(),
                     is_active,
+                    has_visible_active_child,
+                    is_collapsed,
+                    !project.tasks.is_empty(),
                     live_badge,
                     palette,
                     move || on_project(pid.clone()),
-                    move || on_new_task(pid_for_new_task.clone()),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_project_collapse(&pid_for_toggle, cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.expand_project(&pid_for_new_task, cx);
+                        on_new_task(pid_for_new_task.clone());
+                    }),
                 ));
+
+                if !is_collapsed && !project.tasks.is_empty() {
+                    let mut child_stack = div()
+                        .ml(px(16.0))
+                        .pl(px(8.0))
+                        .mt(px(2.0))
+                        .mb(px(4.0))
+                        .border_l_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+
+                    for task in visible_tasks {
+                        let task_active = is_active
+                            && is_project_task_active(
+                                task,
+                                active_sid.as_deref(),
+                                active_draft_pid.as_deref(),
+                            );
+                        child_stack = child_stack.child(render_sidebar_project_task_row(
+                            task,
+                            task_active,
+                            palette,
+                            cx,
+                        ));
+                    }
+
+                    if project.tasks.len() > SIDEBAR_TASK_PREVIEW_LIMIT {
+                        let pid_for_overflow = project.id.clone();
+                        let toggle_label = if overflow_expanded {
+                            "접기".to_string()
+                        } else {
+                            format!("더 보기 (+{hidden_count})")
+                        };
+                        child_stack = child_stack.child(
+                            div()
+                                .id(("sidebar-project-overflow", ix))
+                                .w_full()
+                                .flex_shrink_0()
+                                .rounded(px(radius::SM))
+                                .py(px(4.0))
+                                .px(px(8.0))
+                                .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                                .active(|s| s.bg(palette.sidebar_active_bg()))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_project_overflow(&pid_for_overflow, cx);
+                                }))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg4))
+                                .child(toggle_label),
+                        );
+                    }
+
+                    flat_nav = flat_nav.child(child_stack);
+                }
             }
         }
 
@@ -1537,16 +1754,22 @@ fn render_sidebar_bot_row(
 #[allow(clippy::too_many_arguments)]
 fn render_flat_entity_row(
     id: (&'static str, usize),
+    toggle_id: (&'static str, usize),
     new_task_id: (&'static str, usize),
     icon: IconName,
     icon_tint: Option<gpui::Rgba>,
     label: String,
     active: bool,
+    child_active: bool,
+    collapsed: bool,
+    has_tasks: bool,
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
-    on_new_task: impl Fn() + 'static,
+    on_toggle_collapse: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_new_task: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let row_highlighted = active && !child_active;
     let icon_color = icon_tint.unwrap_or_else(|| {
         if active {
             rgb(palette.fg)
@@ -1554,20 +1777,31 @@ fn render_flat_entity_row(
             rgb(palette.fg3)
         }
     });
+    let chevron_icon = if collapsed {
+        IconName::ChevronRight
+    } else {
+        IconName::ChevronDown
+    };
+    let chevron_color = if has_tasks {
+        rgb(palette.fg3)
+    } else {
+        rgb(palette.fg4)
+    };
     let mut row = div()
         .id(id)
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(10.0))
+        .pl(px(6.0))
+        .pr(px(8.0))
         .py(px(7.0))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .cursor_pointer()
-        .bg(if active {
+        .bg(if row_highlighted {
             palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
@@ -1575,12 +1809,12 @@ fn render_flat_entity_row(
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
         .border_1()
-        .border_color(if active {
+        .border_color(if row_highlighted {
             rgba(palette.line2)
         } else {
             rgba(0x00000000)
         })
-        .when(active, |d| d.shadow(palette.lift_1()))
+        .when(row_highlighted, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -1588,8 +1822,25 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(9.0))
-                .overflow_hidden()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .id(toggle_id)
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .active(|s| s.bg(rgb(palette.s2)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(on_toggle_collapse)
+                        .child(icon_svg(chevron_icon, 11.0, Hsla::from(chevron_color))),
+                )
                 .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
                 .child(
                     div()
@@ -1646,16 +1897,132 @@ fn render_flat_entity_row(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                on_new_task();
-            })
+            .on_click(on_new_task)
             .child(icon_svg(
                 IconName::Plus,
                 12.0,
                 Hsla::from(rgb(palette.fg3)),
             )),
     )
+}
+
+fn render_sidebar_project_task_row(
+    task: &ProjectTaskSidebarItem,
+    active: bool,
+    palette: &'static ThemePalette,
+    cx: &mut Context<TaskListPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let spec = project_task_status_spec(task);
+    let dot_hex = if task.is_draft {
+        palette.ember
+    } else {
+        palette.tone_hex(spec.tone)
+    };
+    let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
+    let task_pid = task.project_id.clone();
+    let task_sid = task.session_id.clone();
+    let task_is_draft = task.is_draft;
+
+    let mut row = div()
+        .id(row_id)
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(radius::SM))
+        .py(px(5.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(if active {
+            palette.sidebar_active_bg()
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.line2)
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |d| d.shadow(palette.lift_1()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.active_selection = SidebarSelection::Project(task_pid.clone());
+            if task_is_draft {
+                this.active_session_id = None;
+                this.active_draft_project_id = Some(task_pid.clone());
+            } else if let Some(sid) = &task_sid {
+                this.active_session_id = Some(sid.clone());
+                this.active_draft_project_id = None;
+            }
+            (this.callbacks.on_select_project_task)(task_pid.clone(), task_sid.clone());
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(dot_hex)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else if task.is_draft {
+                            rgb(palette.fg2)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .child(task.title.clone()),
+                ),
+        );
+
+    if let Some((tag_label, tag_tone)) = project_task_status_tag(task) {
+        let (fg, bg, border) = palette.badge_colors(tag_tone);
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(tag_label),
+        );
+    }
+
+    row
 }
 
 fn render_empty_sidebar(
@@ -2025,6 +2392,7 @@ mod tests {
             merge_ready_count: 0,
             pending_confirm_count: 0,
             held: false,
+            tasks: Vec::new(),
         };
         assert_eq!(project_live_status_badge(&quiet), None);
 
@@ -2089,5 +2457,131 @@ mod tests {
             bot_live_status_badge(&mixed_bot).map(|b| (b.label, b.tone)),
             Some(("맡김".to_string(), StatusTone::Idle))
         );
+    }
+
+    #[test]
+    fn toggles_project_collapse_and_expands_on_new_task() {
+        let mut collapsed = BTreeSet::new();
+        // Projects start expanded by default.
+        assert!(!collapsed.contains("proj-a"));
+
+        // First toggle collapses the project.
+        assert!(toggle_project_collapsed(&mut collapsed, "proj-a"));
+        assert!(collapsed.contains("proj-a"));
+
+        // Second toggle expands it again.
+        assert!(!toggle_project_collapsed(&mut collapsed, "proj-a"));
+        assert!(!collapsed.contains("proj-a"));
+
+        // Collapsing and then clicking `+` (ensure_project_expanded) re-expands cleanly.
+        assert!(toggle_project_collapsed(&mut collapsed, "proj-a"));
+        assert!(ensure_project_expanded(&mut collapsed, "proj-a"));
+        assert!(!collapsed.contains("proj-a"));
+        assert!(!ensure_project_expanded(&mut collapsed, "proj-a"));
+    }
+
+    #[test]
+    fn caps_visible_project_tasks_at_five_with_overflow_toggle() {
+        let tasks: Vec<ProjectTaskSidebarItem> = (1..=8)
+            .map(|i| ProjectTaskSidebarItem {
+                id: format!("t-{i}"),
+                project_id: "proj-a".to_string(),
+                session_id: Some(format!("s-{i}")),
+                title: format!("작업 {i}"),
+                status_key: "idle".to_string(),
+                is_card_state: false,
+                is_draft: false,
+            })
+            .collect();
+
+        let (visible, hidden) = visible_project_tasks(&tasks, false);
+        assert_eq!(visible.len(), SIDEBAR_TASK_PREVIEW_LIMIT);
+        assert_eq!(hidden, 3);
+        assert_eq!(visible[0].id, "t-1");
+        assert_eq!(visible[4].id, "t-5");
+
+        let mut expanded_overflow = BTreeSet::new();
+        assert!(toggle_project_overflow(&mut expanded_overflow, "proj-a"));
+        let (all_visible, hidden_after) =
+            visible_project_tasks(&tasks, expanded_overflow.contains("proj-a"));
+        assert_eq!(all_visible.len(), 8);
+        assert_eq!(hidden_after, 0);
+
+        assert!(!toggle_project_overflow(&mut expanded_overflow, "proj-a"));
+        let (capped_again, hidden_again) =
+            visible_project_tasks(&tasks, expanded_overflow.contains("proj-a"));
+        assert_eq!(capped_again.len(), 5);
+        assert_eq!(hidden_again, 3);
+
+        // Five or fewer tasks show no overflow toggle.
+        let (exact_five, zero_hidden) = visible_project_tasks(&tasks[..5], false);
+        assert_eq!(exact_five.len(), 5);
+        assert_eq!(zero_hidden, 0);
+    }
+
+    #[test]
+    fn highlights_active_task_and_draft_child_row_cleanly() {
+        let draft = ProjectTaskSidebarItem {
+            id: "draft:proj-a".to_string(),
+            project_id: "proj-a".to_string(),
+            session_id: None,
+            title: "새 작업".to_string(),
+            status_key: "draft".to_string(),
+            is_card_state: false,
+            is_draft: true,
+        };
+        let needs_card = ProjectTaskSidebarItem {
+            id: "card-1".to_string(),
+            project_id: "proj-a".to_string(),
+            session_id: Some("sess-1".to_string()),
+            title: "결제 승인 점검".to_string(),
+            status_key: "NEEDS_YOU".to_string(),
+            is_card_state: true,
+            is_draft: false,
+        };
+        let running_session = ProjectTaskSidebarItem {
+            id: "sess-2".to_string(),
+            project_id: "proj-a".to_string(),
+            session_id: Some("sess-2".to_string()),
+            title: "사이드바 트리 구현".to_string(),
+            status_key: "running".to_string(),
+            is_card_state: false,
+            is_draft: false,
+        };
+
+        // Draft child displays "새 작업" with amber/needs "초안" tag.
+        assert_eq!(draft.title, "새 작업");
+        assert_eq!(project_task_status_spec(&draft).tone, StatusTone::Needs);
+        assert_eq!(
+            project_task_status_tag(&draft),
+            Some(("초안", StatusTone::Needs))
+        );
+        assert_eq!(
+            project_task_status_tag(&needs_card),
+            Some(("승인", StatusTone::Needs))
+        );
+        assert_eq!(project_task_status_tag(&running_session), None);
+        assert_eq!(
+            project_task_status_spec(&running_session).tone,
+            StatusTone::Running
+        );
+
+        // Active draft highlights only the draft row of that project.
+        assert!(is_project_task_active(&draft, None, Some("proj-a")));
+        assert!(!is_project_task_active(&draft, None, Some("proj-b")));
+        assert!(!is_project_task_active(
+            &needs_card,
+            Some("sess-1"),
+            Some("proj-a")
+        ));
+
+        // Active session highlights only the matching session row.
+        assert!(!is_project_task_active(&draft, Some("sess-2"), None));
+        assert!(!is_project_task_active(&needs_card, Some("sess-2"), None));
+        assert!(is_project_task_active(
+            &running_session,
+            Some("sess-2"),
+            None
+        ));
     }
 }

@@ -97,8 +97,9 @@ use crate::remote_attach::RemoteAttachProgress;
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
-    BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
-    TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title, project_live_status_badge,
+    BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, SidebarCallbacks, SidebarSelection,
+    TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title,
+    project_live_status_badge,
 };
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::theme::{
@@ -191,6 +192,8 @@ const TOP_HEADER_HEIGHT_PX: f32 = 52.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
 
+type PendingProjectTaskSlot = Arc<Mutex<Option<(String, Option<String>)>>>;
+
 struct DeskApp {
     args: Args,
     task_pane: Entity<TaskListPane>,
@@ -238,6 +241,7 @@ struct DeskApp {
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_text_slot: Arc<Mutex<Option<String>>>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
+    pending_project_task_slot: PendingProjectTaskSlot,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -313,6 +317,7 @@ impl DeskApp {
         };
 
         let pending_new_task_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let pending_project_task_slot: PendingProjectTaskSlot = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_text_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -320,6 +325,9 @@ impl DeskApp {
         let task_new_tx = backend.ui_tx.clone();
         let task_new_project_slot = pending_new_task_project_slot.clone();
         let task_project_tx = backend.ui_tx.clone();
+        let task_project_clear_slot = pending_project_task_slot.clone();
+        let task_project_task_tx = backend.ui_tx.clone();
+        let task_project_task_slot = pending_project_task_slot.clone();
         let task_project_new_task_tx = backend.ui_tx.clone();
         let task_project_new_task_slot = pending_new_task_project_slot.clone();
         let task_add_project_tx = backend.ui_tx.clone();
@@ -344,7 +352,13 @@ impl DeskApp {
                         let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_select_project: Arc::new(move |pid| {
+                        *task_project_clear_slot.lock().expect("project_task") = None;
                         let _ = task_project_tx.try_send(BackendMsg::SelectProject(pid));
+                    }),
+                    on_select_project_task: Arc::new(move |pid, sid| {
+                        *task_project_task_slot.lock().expect("project_task") =
+                            Some((pid.clone(), sid));
+                        let _ = task_project_task_tx.try_send(BackendMsg::SelectProject(pid));
                     }),
                     on_new_task_for_project: Arc::new(move |pid| {
                         *task_project_new_task_slot.lock().expect("new_task_proj") = Some(pid);
@@ -1002,6 +1016,7 @@ impl DeskApp {
             draft_project_slot,
             draft_text_slot,
             pending_new_task_project_slot,
+            pending_project_task_slot,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -1469,6 +1484,10 @@ impl DeskApp {
 
         self.task_pane.update(cx, |pane, cx| {
             pane.active_session_id = None;
+            pane.active_draft_project_id = target_pid.clone();
+            if let Some(pid) = &target_pid {
+                pane.collapsed_projects.remove(pid);
+            }
             cx.notify();
         });
         self.thread_pane.update(cx, |pane, cx| {
@@ -1479,9 +1498,37 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
         cx.notify();
+    }
+
+    fn active_draft_project_id(&self) -> Option<String> {
+        if !self.new_task_draft_mode {
+            return None;
+        }
+        self.draft_project_slot
+            .lock()
+            .expect("draft_project")
+            .clone()
+            .or_else(|| self.active_project_id.clone())
+    }
+
+    fn build_sidebar_projects(&self) -> Vec<ProjectSidebarItem> {
+        build_sidebar_project_items(&self.projects, self.active_draft_project_id().as_deref())
+    }
+
+    fn sync_sidebar_projects(&self, cx: &mut Context<Self>) {
+        let sidebar_projects = self.build_sidebar_projects();
+        let active_sid = self.active_session_id.clone();
+        let active_draft_pid = self.active_draft_project_id();
+        self.task_pane.update(cx, |pane, cx| {
+            pane.projects = sidebar_projects;
+            pane.active_session_id = active_sid;
+            pane.active_draft_project_id = active_draft_pid;
+            cx.notify();
+        });
     }
 
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
@@ -1780,14 +1827,11 @@ impl DeskApp {
             }
             BackendMsg::SelectSession(sid) => {
                 self.new_task_draft_mode = false;
+                *self.draft_project_slot.lock().expect("draft_project") = None;
                 *self.draft_text_slot.lock().expect("draft_text") = None;
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
-                self.task_pane.update(cx, |pane, cx| {
-                    pane.active_session_id = Some(sid.clone());
-                    cx.notify();
-                });
                 if changed {
                     self.load_session_surfaces(&sid, cx);
                     if !self.pty_bootstrap_done {
@@ -1805,10 +1849,13 @@ impl DeskApp {
                     .find(|s| s.id == sid)
                     .and_then(|s| s.project_id.clone())
                 {
-                    self.active_project_id = Some(proj_id);
+                    self.active_project_id = Some(proj_id.clone());
                     self.center_mode = CenterMode::Project;
                     self.last_workspace_mode = CenterMode::Project;
                     self.project_tab = ProjectTab::Chat;
+                    self.task_pane.update(cx, |pane, _| {
+                        pane.collapsed_projects.remove(&proj_id);
+                    });
                 } else if matches!(
                     self.center_mode,
                     CenterMode::Confirm | CenterMode::Bots | CenterMode::Connections | CenterMode::Settings
@@ -1816,11 +1863,17 @@ impl DeskApp {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
                 }
+                self.sync_sidebar_projects(cx);
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::SelectProject(project_id) => {
+                let pending_task = self
+                    .pending_project_task_slot
+                    .lock()
+                    .expect("project_task")
+                    .take();
                 self.active_project_id = Some(project_id.clone());
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
@@ -1829,42 +1882,83 @@ impl DeskApp {
                 if !self.bench_enabled {
                     self.show_diff_pane = false;
                 }
-                if let Some(sid) = self
-                    .projects
-                    .iter()
-                    .find(|p| p.id == project_id)
-                    .and_then(|p| p.primary_session_id.clone())
-                {
-                    self.new_task_draft_mode = false;
-                    *self.draft_text_slot.lock().expect("draft_text") = None;
-                    let changed = self.active_session_id.as_deref() != Some(sid.as_str());
-                    self.active_session_id = Some(sid.clone());
-                    *session_slot.lock().expect("sid") = Some(sid.clone());
-                    if changed {
-                        self.load_session_surfaces(&sid, cx);
+
+                match pending_task {
+                    Some((pid, Some(sid))) if pid == project_id => {
+                        self.new_task_draft_mode = false;
+                        *self.draft_project_slot.lock().expect("draft_project") = None;
+                        *self.draft_text_slot.lock().expect("draft_text") = None;
+                        let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+                        self.active_session_id = Some(sid.clone());
+                        *session_slot.lock().expect("sid") = Some(sid.clone());
+                        if changed {
+                            self.load_session_surfaces(&sid, cx);
+                            if !self.pty_bootstrap_done {
+                                self.bootstrap_terminal_tabs(Some(&sid), cx);
+                            }
+                        } else {
+                            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.backend.request_thread(sid, t_gen);
+                        }
                     }
-                } else {
-                    let project_name = self
-                        .projects
-                        .iter()
-                        .find(|p| p.id == project_id)
-                        .map(|p| p.name.clone());
-                    self.new_task_draft_mode = true;
-                    self.active_session_id = None;
-                    *session_slot.lock().expect("sid") = None;
-                    *self.draft_project_slot.lock().expect("draft_project") =
-                        Some(project_id.clone());
-                    *self.draft_text_slot.lock().expect("draft_text") = None;
-                    self.pending_thread_focus = true;
-                    self.task_pane.update(cx, |pane, cx| {
-                        pane.active_session_id = None;
-                        cx.notify();
-                    });
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.begin_new_task_draft(project_name);
-                        cx.notify();
-                    });
+                    Some((pid, None)) if pid == project_id => {
+                        if self.active_draft_project_id().as_deref() == Some(project_id.as_str()) {
+                            let project_name = self
+                                .projects
+                                .iter()
+                                .find(|p| p.id == project_id)
+                                .map(|p| p.name.clone());
+                            self.new_task_draft_mode = true;
+                            self.active_session_id = None;
+                            *session_slot.lock().expect("sid") = None;
+                            *self.draft_project_slot.lock().expect("draft_project") =
+                                Some(project_id.clone());
+                            self.pending_thread_focus = true;
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.begin_new_task_draft(project_name);
+                                cx.notify();
+                            });
+                        } else {
+                            self.project_tab = ProjectTab::TasksPr;
+                        }
+                    }
+                    _ => {
+                        if let Some(sid) = self
+                            .projects
+                            .iter()
+                            .find(|p| p.id == project_id)
+                            .and_then(|p| p.primary_session_id.clone())
+                        {
+                            self.new_task_draft_mode = false;
+                            *self.draft_project_slot.lock().expect("draft_project") = None;
+                            *self.draft_text_slot.lock().expect("draft_text") = None;
+                            let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+                            self.active_session_id = Some(sid.clone());
+                            *session_slot.lock().expect("sid") = Some(sid.clone());
+                            if changed {
+                                self.load_session_surfaces(&sid, cx);
+                            }
+                        } else {
+                            let project_name = self
+                                .projects
+                                .iter()
+                                .find(|p| p.id == project_id)
+                                .map(|p| p.name.clone());
+                            self.new_task_draft_mode = true;
+                            self.active_session_id = None;
+                            *session_slot.lock().expect("sid") = None;
+                            *self.draft_project_slot.lock().expect("draft_project") =
+                                Some(project_id.clone());
+                            *self.draft_text_slot.lock().expect("draft_text") = None;
+                            self.pending_thread_focus = true;
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.begin_new_task_draft(project_name);
+                                cx.notify();
+                            });
+                        }
+                    }
                 }
+                self.sync_sidebar_projects(cx);
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -2306,6 +2400,7 @@ impl DeskApp {
                 | Ok(StartSessionOutcome::Joined { session_id }) => {
                     self.show_new_session_modal = false;
                     self.new_task_draft_mode = false;
+                    *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_text_slot.lock().expect("draft_text") = None;
                     self.new_session_modal.update(cx, |m, _| {
                         m.state.clear_after_submit();
@@ -2318,10 +2413,6 @@ impl DeskApp {
                     });
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
-                    self.task_pane.update(cx, |pane, cx| {
-                        pane.active_session_id = Some(session_id.clone());
-                        cx.notify();
-                    });
                     self.center_mode = if self.active_project_id.is_some() {
                         CenterMode::Project
                     } else {
@@ -2330,6 +2421,7 @@ impl DeskApp {
                     self.last_workspace_mode = self.center_mode;
                     self.project_tab = ProjectTab::Chat;
                     self.load_session_surfaces(&session_id, cx);
+                    self.sync_sidebar_projects(cx);
                     self.sync_thread_pending_approvals(cx);
                     self.sync_sidebar_selection(cx);
                     cx.notify();
@@ -3296,10 +3388,19 @@ impl DeskApp {
                 }
 
                 let mut primary_session_id: Option<String> = None;
-                for s in &snap.sessions {
-                    if s.project_id.as_deref() != Some(p.id.as_str()) || s.archived_at.is_some() {
-                        continue;
-                    }
+                let mut proj_sessions: Vec<&desk_protocol::Session> = snap
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        s.project_id.as_deref() == Some(p.id.as_str()) && s.archived_at.is_none()
+                    })
+                    .collect();
+                proj_sessions.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| b.created_at.cmp(&a.created_at))
+                });
+                for s in proj_sessions {
                     if primary_session_id.is_none() {
                         primary_session_id = Some(s.id.clone());
                     }
@@ -3406,19 +3507,8 @@ impl DeskApp {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
         }
 
-        let sidebar_projects: Vec<ProjectSidebarItem> = self
-            .projects
-            .iter()
-            .map(|p| ProjectSidebarItem {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                branch: p.branch.clone(),
-                working_count: p.working_count,
-                merge_ready_count: p.merge_ready_count,
-                pending_confirm_count: p.pending_confirm_count,
-                held: p.held,
-            })
-            .collect();
+        let sidebar_projects = self.build_sidebar_projects();
+        let active_draft_pid = self.active_draft_project_id();
 
         if self.active_session_id.is_none()
             && !self.new_task_draft_mode
@@ -3446,9 +3536,8 @@ impl DeskApp {
             pane.ws_state = ws_label;
             pane.resync_count = resync_count;
             pane.error_message = last_error;
-            if pane.active_session_id.is_none() {
-                pane.active_session_id = self.active_session_id.clone();
-            }
+            pane.active_session_id = self.active_session_id.clone();
+            pane.active_draft_project_id = active_draft_pid;
             pane.clamp_selection();
             cx.notify();
         });
@@ -4571,6 +4660,7 @@ impl DeskApp {
                     merge_ready_count: project.merge_ready_count,
                     pending_confirm_count: project.pending_confirm_count,
                     held: project.held,
+                    tasks: Vec::new(),
                 };
                 let live_badge = project_live_status_badge(&sidebar_item);
                 let (dot_color, status_text, status_tone) = match live_badge {
@@ -7020,6 +7110,84 @@ fn filter_session_pending_approvals(
         .collect()
 }
 
+fn sidebar_task_sort_tier(task: &ProjectTaskItem) -> u8 {
+    if task.is_card_state {
+        match task.status_key.trim().to_ascii_uppercase().as_str() {
+            "NEEDS_YOU" | "WORKING" | "RUNNING" | "QUEUED" | "ABORTING" => 1,
+            "MERGED" | "CANCELLED" | "ABORTED" => 3,
+            _ => 2,
+        }
+    } else {
+        match task.status_key.trim().to_ascii_lowercase().as_str() {
+            "needs_you" | "waiting" | "approval" | "active" | "working" | "running" | "busy"
+            | "starting" | "queued" => 1,
+            "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => 3,
+            _ => 2,
+        }
+    }
+}
+
+fn build_sidebar_project_items(
+    projects: &[ProjectOverview],
+    active_draft_project_id: Option<&str>,
+) -> Vec<ProjectSidebarItem> {
+    projects
+        .iter()
+        .map(|p| {
+            let mut tasks = Vec::new();
+            if active_draft_project_id == Some(p.id.as_str()) {
+                tasks.push(ProjectTaskSidebarItem {
+                    id: format!("draft:{}", p.id),
+                    project_id: p.id.clone(),
+                    session_id: None,
+                    title: "새 작업".to_string(),
+                    status_key: "draft".to_string(),
+                    is_card_state: false,
+                    is_draft: true,
+                });
+            }
+
+            let mut seen_sessions = std::collections::HashSet::new();
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut non_draft: Vec<&ProjectTaskItem> = Vec::new();
+            for t in &p.tasks {
+                if let Some(sid) = &t.session_id
+                    && !seen_sessions.insert(sid.as_str())
+                {
+                    continue;
+                }
+                if !seen_ids.insert(t.id.as_str()) {
+                    continue;
+                }
+                non_draft.push(t);
+            }
+            non_draft.sort_by_key(|t| sidebar_task_sort_tier(t));
+            for t in non_draft {
+                tasks.push(ProjectTaskSidebarItem {
+                    id: t.id.clone(),
+                    project_id: p.id.clone(),
+                    session_id: t.session_id.clone(),
+                    title: t.title.clone(),
+                    status_key: t.status_key.clone(),
+                    is_card_state: t.is_card_state,
+                    is_draft: false,
+                });
+            }
+
+            ProjectSidebarItem {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                branch: p.branch.clone(),
+                working_count: p.working_count,
+                merge_ready_count: p.merge_ready_count,
+                pending_confirm_count: p.pending_confirm_count,
+                held: p.held,
+                tasks,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7262,5 +7430,97 @@ mod tests {
             Some("p-beta")
         );
         assert_eq!(resolve_new_task_target_project(None, None, &[]), None);
+    }
+
+    #[test]
+    fn builds_sidebar_project_tasks_with_draft_first_dedup_and_active_priority() {
+        let projects = vec![ProjectOverview {
+            id: "p-alpha".to_string(),
+            name: "Alpha".to_string(),
+            branch: Some("main".to_string()),
+            held: false,
+            working_count: 1,
+            merge_ready_count: 0,
+            pending_confirm_count: 1,
+            primary_session_id: Some("s-running".to_string()),
+            tasks: vec![
+                ProjectTaskItem {
+                    id: "card-merged".to_string(),
+                    session_id: None,
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "옛 머지 작업".to_string(),
+                    origin: "터미널 CLI".to_string(),
+                    status_key: "MERGED".to_string(),
+                    is_card_state: true,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+                ProjectTaskItem {
+                    id: "card-needs".to_string(),
+                    session_id: Some("s-needs".to_string()),
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "결제 승인".to_string(),
+                    origin: "터미널 CLI".to_string(),
+                    status_key: "NEEDS_YOU".to_string(),
+                    is_card_state: true,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+                ProjectTaskItem {
+                    id: "s-needs".to_string(),
+                    session_id: Some("s-needs".to_string()),
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "결제 승인 중복 세션".to_string(),
+                    origin: "앱 대화".to_string(),
+                    status_key: "waiting".to_string(),
+                    is_card_state: false,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+                ProjectTaskItem {
+                    id: "s-idle".to_string(),
+                    session_id: Some("s-idle".to_string()),
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "최근 대기 작업".to_string(),
+                    origin: "앱 대화".to_string(),
+                    status_key: "idle".to_string(),
+                    is_card_state: false,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+                ProjectTaskItem {
+                    id: "s-running".to_string(),
+                    session_id: Some("s-running".to_string()),
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "진행 중 작업".to_string(),
+                    origin: "앱 대화".to_string(),
+                    status_key: "running".to_string(),
+                    is_card_state: false,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+            ],
+        }];
+
+        let items = build_sidebar_project_items(&projects, Some("p-alpha"));
+        assert_eq!(items.len(), 1);
+        let ids: Vec<&str> = items[0].tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["draft:p-alpha", "card-needs", "s-running", "s-idle", "card-merged"]
+        );
+        assert!(items[0].tasks[0].is_draft);
+        assert_eq!(items[0].tasks[0].title, "새 작업");
+        assert_eq!(items[0].tasks[1].session_id.as_deref(), Some("s-needs"));
     }
 }
