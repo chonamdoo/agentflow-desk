@@ -9,20 +9,29 @@ use crate::diff::{
     diff_json_recursive, make_mismatch,
 };
 
-fn is_csp_authority_delimiter(b: u8) -> bool {
+fn is_csp_left_boundary(b: u8) -> bool {
     matches!(
         b,
-        b' ' | b'\t' | b';' | b',' | b'/' | b'\'' | b'"' | b'\r' | b'\n'
+        b' ' | b'\t' | b';' | b',' | b'\'' | b'"' | b'\r' | b'\n'
     )
 }
 
-fn match_bounded_authority(rest: &str, pat: &str) -> bool {
+fn is_csp_right_delimiter(b: u8) -> bool {
+    is_csp_left_boundary(b) || b == b'/'
+}
+
+fn match_bounded_authority(input: &str, pos: usize, pat: &str) -> bool {
+    let bytes = input.as_bytes();
+    if pos > 0 && !is_csp_left_boundary(bytes[pos - 1]) {
+        return false;
+    }
+    let rest = &input[pos..];
     if !rest.starts_with(pat) {
         return false;
     }
     match rest.as_bytes().get(pat.len()) {
         None => true,
-        Some(&next_b) => is_csp_authority_delimiter(next_b),
+        Some(&next_b) => is_csp_right_delimiter(next_b),
     }
 }
 
@@ -32,14 +41,13 @@ fn replace_csp_authority_bounded(input: &str, host: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        let rest = &input[i..];
-        if match_bounded_authority(rest, &wss_pat) {
+        if match_bounded_authority(input, i, &wss_pat) {
             out.push_str("wss://<normalized_host>");
             i += wss_pat.len();
-        } else if match_bounded_authority(rest, &ws_pat) {
+        } else if match_bounded_authority(input, i, &ws_pat) {
             out.push_str("ws://<normalized_host>");
             i += ws_pat.len();
-        } else if let Some(ch) = rest.chars().next() {
+        } else if let Some(ch) = input[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -435,6 +443,26 @@ mod tests {
         );
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].path, "$content-security-policy");
+
+        let mut left_slash_legacy = json_snapshot(200, r#"{"ok":true}"#);
+        left_slash_legacy.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' https://example.test/ws://127.0.0.1:3000".to_string(),
+        );
+        let mut left_slash_candidate = json_snapshot(200, r#"{"ok":true}"#);
+        left_slash_candidate.headers.insert(
+            "content-security-policy".to_string(),
+            "connect-src 'self' https://example.test/ws://127.0.0.1:4000".to_string(),
+        );
+        let left_mismatches = compare_http_responses_with_options(
+            "csp-left-slash",
+            &left_slash_legacy,
+            &left_slash_candidate,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(left_mismatches.len(), 1);
+        assert_eq!(left_mismatches[0].path, "$content-security-policy");
     }
 
     #[test]
