@@ -7,6 +7,7 @@ import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
 import {
   assertResume502ByteParity,
+  assertSseStreamParity,
   BOOTHOLD_CASSETTE_PATH,
   buildNonAsciiOriginRequest,
   countCassetteCases,
@@ -94,6 +95,22 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     expect(report.matched).toBe(15);
     expect(report.mismatched).toBe(0);
     expect(report.mismatches).toEqual([]);
+  });
+
+  it("streams AG-UI SSE events incrementally with differential parity", async () => {
+    if (!tsServer || !tokenFile) {
+      throw new Error("TS legacy server or token file was not initialized");
+    }
+    const rust = await spawnRustCandidate({
+      version: CODEDEN_VERSION,
+      legacyUpstream: tsServer.url,
+      tokenFile,
+      handles: processHandles,
+    });
+    await assertSseStreamParity({
+      legacyUrl: tsServer.url,
+      candidateUrl: rust.url,
+    });
   });
 
   it("detects a version mutant with non-zero exit, exact mismatched=1, and SHA-256 fingerprint", async () => {

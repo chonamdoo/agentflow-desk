@@ -202,3 +202,129 @@ export async function assertResume502ByteParity(opts: {
     },
   });
 }
+
+interface ParsedSseEvent {
+  event: string | null;
+  data: Record<string, unknown>;
+}
+
+function parseSseEvents(raw: string): ParsedSseEvent[] {
+  const events: ParsedSseEvent[] = [];
+  for (const block of raw.split(/\r?\n\r?\n/)) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let eventName: string | null = null;
+    const dataLines: string[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+    expect(typeof parsed.timestamp).toBe("number");
+    expect(Number(parsed.timestamp)).toBeGreaterThan(0);
+    const { timestamp: _ts, ...rest } = parsed;
+    events.push({ event: eventName, data: rest });
+  }
+  return events;
+}
+
+function normalizeHostCsp(csp: string | null, baseUrl: string): string | null {
+  if (!csp) return null;
+  const host = new URL(baseUrl).host;
+  return csp.replaceAll(`ws://${host}`, "ws://<host>").replaceAll(`wss://${host}`, "wss://<host>");
+}
+
+export async function assertSseStreamParity(opts: {
+  legacyUrl: string;
+  candidateUrl: string;
+}): Promise<void> {
+  const createRes = await fetch(`${opts.legacyUrl}/api/bots`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      slug: `shadow-sse-bot-${Date.now()}`,
+      displayName: "Shadow SSE Bot",
+      role: "specialist",
+    }),
+  });
+  expect(createRes.status).toBe(201);
+  const created = (await createRes.json()) as { bot?: { botId?: string } };
+  const botId = created.bot?.botId;
+  expect(typeof botId).toBe("string");
+  if (!botId) {
+    throw new Error("POST /api/bots did not return bot.botId");
+  }
+
+  const sseHeaders = {
+    authorization: `Bearer ${TOKEN}`,
+    accept: "text/event-stream",
+  };
+  const [tsOnce, rustOnce] = await Promise.all([
+    fetch(`${opts.legacyUrl}/api/ag-ui/bots/${botId}/stream?once=1`, { headers: sseHeaders }),
+    fetch(`${opts.candidateUrl}/api/ag-ui/bots/${botId}/stream?once=1`, { headers: sseHeaders }),
+  ]);
+
+  expect(tsOnce.status).toBe(200);
+  expect(rustOnce.status).toBe(200);
+  expect(tsOnce.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+  expect(rustOnce.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+  expect(rustOnce.headers.get("cache-control")).toBe(tsOnce.headers.get("cache-control"));
+  expect(rustOnce.headers.get("x-accel-buffering")).toBe(tsOnce.headers.get("x-accel-buffering"));
+  const tsCsp = normalizeHostCsp(tsOnce.headers.get("content-security-policy"), opts.legacyUrl);
+  const rustCsp = normalizeHostCsp(
+    rustOnce.headers.get("content-security-policy"),
+    opts.candidateUrl,
+  );
+  expect(tsCsp).not.toBeNull();
+  expect(rustCsp).toBe(tsCsp);
+
+  const [tsBody, rustBody] = await Promise.all([tsOnce.text(), rustOnce.text()]);
+  const tsEvents = parseSseEvents(tsBody);
+  const rustEvents = parseSseEvents(rustBody);
+  expect(tsEvents.length).toBeGreaterThanOrEqual(1);
+  expect(rustEvents).toEqual(tsEvents);
+
+  const controller = new AbortController();
+  const liveRes = await fetch(`${opts.candidateUrl}/api/ag-ui/bots/${botId}/stream`, {
+    headers: sseHeaders,
+    signal: controller.signal,
+  });
+  expect(liveRes.status).toBe(200);
+  expect(liveRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+  const reader = liveRes.body?.getReader();
+  if (!reader) {
+    throw new Error("Live SSE response body reader unavailable");
+  }
+  try {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const deadline = Date.now() + 5_000;
+    while (!buffer.includes("\n\n") && Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, rejectTimeout) => {
+          setTimeout(() => rejectTimeout(new Error("Timed out waiting for live SSE chunk")), 5_000);
+        }),
+      ]);
+      expect(chunk.done).toBe(false);
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
+    const liveEvents = parseSseEvents(buffer);
+    expect(liveEvents.length).toBeGreaterThanOrEqual(1);
+    expect(liveEvents[0]?.data.type).toBe("STATE_SNAPSHOT");
+  } finally {
+    controller.abort();
+    await reader.cancel().catch((err: unknown) => {
+      if (err instanceof Error && err.name === "AbortError") return;
+      throw err;
+    });
+  }
+}
