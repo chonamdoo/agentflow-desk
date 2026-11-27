@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TRANSFER_ENCODING};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -223,6 +223,15 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
     if uri_path_part.contains('\\') {
         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
     }
+    let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
+    let is_abs_form = uri_str.starts_with("http://") || uri_str.starts_with("https://");
+    if is_abs_form && !is_valid_abs_form_url(&uri_str) {
+        return Err(hono_empty_err(if is_ws {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::BAD_REQUEST
+        }));
+    }
     let uri: http::Uri = uri_str.parse().map_err(|_| {
         head_err(
             StatusCode::BAD_REQUEST,
@@ -231,11 +240,6 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
             skip_csp,
         )
     })?;
-    let is_ws = header_map
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("websocket"));
-    let is_abs_form = uri_str.starts_with("http://") || uri_str.starts_with("https://");
     if !is_abs_form {
         match header_map.get(HOST) {
             None => {
@@ -415,9 +419,53 @@ fn is_valid_whatwg_host_char(b: u8) -> bool {
         )
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_whatwg_host(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded
+        .iter()
+        .any(|&b| !is_valid_whatwg_host_char(b) || b == b'%')
+    {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn validate_whatwg_host_name(name: &str) -> HostBuildResult {
     if name.is_empty() || !name.bytes().all(is_valid_whatwg_host_char) {
         return HostBuildResult::UrlTypeError;
+    }
+    if name.contains('%') {
+        let Some(decoded) = decode_percent_whatwg_host(name) else {
+            return HostBuildResult::UrlTypeError;
+        };
+        let stripped = decoded.strip_suffix('.').unwrap_or(&decoded);
+        let last_label = stripped.rsplit('.').next().unwrap_or("");
+        if is_whatwg_number_label(last_label) && parse_whatwg_ipv4(stripped).is_none() {
+            return HostBuildResult::UrlTypeError;
+        }
+        return HostBuildResult::RequestError400;
     }
     let stripped = name.strip_suffix('.').unwrap_or(name);
     let last_label = stripped.rsplit('.').next().unwrap_or("");
@@ -432,7 +480,88 @@ fn validate_whatwg_host_name(name: &str) -> HostBuildResult {
     HostBuildResult::Ok
 }
 
+fn is_hono_fast_valid_port(port: &str) -> bool {
+    let bytes = port.as_bytes();
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match bytes.first() {
+        Some(b'1'..=b'5') => bytes.len() == 4 || bytes.len() == 5,
+        Some(b'6'..=b'9') => bytes.len() == 4,
+        _ => false,
+    }
+}
+
+fn is_hono_fast_valid_host(host: &str) -> bool {
+    let (name, port_opt) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    match port_opt {
+        Some(port) => is_hono_fast_valid_port(port),
+        None => true,
+    }
+}
+
+fn is_valid_url_port(port: &str, allow_empty: bool) -> bool {
+    if port.is_empty() {
+        return allow_empty;
+    }
+    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_valid_abs_form_url(uri_str: &str) -> bool {
+    let Some((_, after_scheme)) = uri_str.split_once("://") else {
+        return false;
+    };
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return false;
+        };
+        if after_open[..close_idx]
+            .parse::<std::net::Ipv6Addr>()
+            .is_err()
+        {
+            return false;
+        }
+        let rest = &after_open[close_idx + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(port) = rest.strip_prefix(':') else {
+            return false;
+        };
+        return is_valid_url_port(port, true);
+    }
+    match host_port.split_once(':') {
+        Some((name, port)) => {
+            !port.contains(':')
+                && validate_whatwg_host_name(name) != HostBuildResult::UrlTypeError
+                && is_valid_url_port(port, true)
+        }
+        None => validate_whatwg_host_name(host_port) != HostBuildResult::UrlTypeError,
+    }
+}
+
 fn validate_hono_build_url_host(host: &str) -> HostBuildResult {
+    if is_hono_fast_valid_host(host) {
+        return HostBuildResult::Ok;
+    }
     if let Some(after_open) = host.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
             return HostBuildResult::UrlTypeError;
@@ -449,7 +578,7 @@ fn validate_hono_build_url_host(host: &str) -> HostBuildResult {
             if port.is_empty() {
                 return HostBuildResult::RequestError400;
             }
-            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            if !is_valid_url_port(port, false) {
                 return HostBuildResult::UrlTypeError;
             }
         }
@@ -470,7 +599,7 @@ fn validate_hono_build_url_host(host: &str) -> HostBuildResult {
             if port.is_empty() {
                 return HostBuildResult::RequestError400;
             }
-            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            if !is_valid_url_port(port, false) {
                 return HostBuildResult::UrlTypeError;
             }
             name_res
@@ -630,11 +759,32 @@ pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
-    if matches!(parts.method, Method::GET | Method::HEAD)
-        && matches!(framing, BodyFraming::ContentLength(_))
-        && !crate::proxy::is_websocket_upgrade(&parts.headers)
-    {
-        return Ok(Bytes::new());
+    read_http1_body_with_discard(
+        stream,
+        buf,
+        parts,
+        framing,
+        max_body_bytes,
+        csp_host,
+        skip_csp,
+    )
+    .await
+    .map(|(bytes, _)| bytes)
+}
+
+pub async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    parts: &Parts,
+    framing: BodyFraming,
+    max_body_bytes: usize,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
+    let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
+        && !crate::proxy::is_websocket_upgrade(&parts.headers);
+    if ignore_get_head_body_limit && let BodyFraming::ContentLength(len) = framing {
+        return Ok((Bytes::new(), len > 0));
     }
 
     if let BodyFraming::ContentLength(len) = framing
@@ -655,7 +805,15 @@ pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
     let deadline = tokio::time::Instant::now() + BODY_READ_TIMEOUT;
     match tokio::time::timeout_at(
         deadline,
-        read_body_inner(stream, buf, framing, max_body_bytes, csp_host, skip_csp),
+        read_body_inner(
+            stream,
+            buf,
+            framing,
+            max_body_bytes,
+            ignore_get_head_body_limit,
+            csp_host,
+            skip_csp,
+        ),
     )
     .await
     {
@@ -675,11 +833,12 @@ async fn read_body_inner<S: AsyncRead + Unpin>(
     buf: &mut Vec<u8>,
     framing: BodyFraming,
     max_body_bytes: usize,
+    ignore_get_head_body_limit: bool,
     csp_host: Option<&str>,
     skip_csp: bool,
-) -> Result<Bytes, Response<Full<Bytes>>> {
+) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
     match framing {
-        BodyFraming::Empty => Ok(Bytes::new()),
+        BodyFraming::Empty => Ok((Bytes::new(), false)),
         BodyFraming::ContentLength(len) => {
             while buf.len() < len {
                 let mut chunk = [0u8; 4096];
@@ -704,10 +863,18 @@ async fn read_body_inner<S: AsyncRead + Unpin>(
                 buf.extend_from_slice(&chunk[..n]);
             }
             let body: Vec<u8> = buf.drain(..len).collect();
-            Ok(Bytes::from(body))
+            Ok((Bytes::from(body), false))
         }
         BodyFraming::Chunked => {
-            read_chunked_body(stream, buf, max_body_bytes, csp_host, skip_csp).await
+            read_chunked_body(
+                stream,
+                buf,
+                max_body_bytes,
+                ignore_get_head_body_limit,
+                csp_host,
+                skip_csp,
+            )
+            .await
         }
     }
 }
@@ -716,16 +883,24 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
     max_body_bytes: usize,
+    ignore_get_head_body_limit: bool,
     csp_host: Option<&str>,
     skip_csp: bool,
-) -> Result<Bytes, Response<Full<Bytes>>> {
+) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
     let mut out = Vec::new();
     loop {
         let (consumed, chunk_size) = loop {
             match httparse::parse_chunk_size(buf) {
                 Ok(httparse::Status::Complete((idx, size))) => {
-                    let size_usize = usize::try_from(size)
-                        .map_err(|_| payload_too_large(max_body_bytes, csp_host, skip_csp))?;
+                    let size_usize = match usize::try_from(size) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            if ignore_get_head_body_limit {
+                                return Ok((Bytes::new(), true));
+                            }
+                            return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
+                        }
+                    };
                     break (idx, size_usize);
                 }
                 Ok(httparse::Status::Partial) => {
@@ -778,6 +953,9 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
         }
 
         if out.len().saturating_add(chunk_size) > max_body_bytes {
+            if ignore_get_head_body_limit {
+                return Ok((Bytes::new(), true));
+            }
             return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
         }
 
@@ -816,7 +994,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
         }
         buf.drain(..need);
     }
-    Ok(Bytes::from(out))
+    Ok((Bytes::from(out), false))
 }
 
 async fn drain_chunk_trailers<S: AsyncRead + Unpin>(

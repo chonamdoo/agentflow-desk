@@ -21,8 +21,8 @@ use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_request_body_li
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    MAX_HEADER_BYTES, finish_early_response, read_http1_body, read_http1_head,
-    write_buffered_response, write_streamed_response,
+    BodyFraming, MAX_HEADER_BYTES, finish_early_response, read_http1_body_with_discard,
+    read_http1_head, write_buffered_response, write_streamed_response,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
@@ -341,7 +341,6 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let csp_host = raw_host.as_deref();
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;
-        let is_get_or_head = is_head || head.parts.method == Method::GET;
         let skip_csp = has_upgrade_header(&head.parts);
 
         let auth_parts =
@@ -392,7 +391,44 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         } else {
             resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path)
         };
-        let body_bytes = match read_http1_body(
+        if !is_ws_upgrade
+            && !auth_parts.proxy_only
+            && state.host_state.current_mode() == HostMode::BootHold
+            && auth_parts.decoded_path.starts_with("/api/")
+            && is_boot_hold_blocked_start_path(head.parts.method.as_str(), &auth_parts.decoded_path)
+            && !matches!(head.framing, BodyFraming::ContentLength(len) if len > max_body_bytes)
+        {
+            if let Some(logger) = &state.shadow_logger {
+                logger
+                    .log_request(
+                        head.parts.method.as_str(),
+                        &head.parts.uri,
+                        &head.parts.headers,
+                        &[],
+                    )
+                    .await;
+            }
+            let resp = attach_cookie(
+                boot_hold_response(csp_host, skip_csp),
+                auth_parts.set_cookie,
+            );
+            if head.framing != BodyFraming::Empty {
+                let _ =
+                    write_buffered_response(&mut stream, resp, is_head, false, req_version).await;
+                finish_early_response(&mut stream).await;
+                break;
+            }
+            let ka = head.keep_alive;
+            let ok = write_buffered_response(&mut stream, resp, is_head, ka, req_version)
+                .await
+                .is_ok();
+            if !ok || !ka {
+                break;
+            }
+            is_keepalive_reuse = true;
+            continue;
+        }
+        let (body_bytes, body_discarded) = match read_http1_body_with_discard(
             &mut stream,
             &mut buf,
             &head.parts,
@@ -403,7 +439,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         )
         .await
         {
-            Ok(bytes) => bytes,
+            Ok(res) => res,
             Err(err_resp) => {
                 let err_resp = if is_ws_upgrade {
                     err_resp.map(|_| Full::new(Bytes::new()))
@@ -520,10 +556,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             });
         }
-        let conn_keep_alive = head.keep_alive
-            && !shutdown_triggered
-            && !(is_get_or_head
-                && matches!(head.framing, crate::http1::BodyFraming::ContentLength(n) if n > 0));
+        let conn_keep_alive = head.keep_alive && !shutdown_triggered && !body_discarded;
 
         let write_outcome = match outcome {
             ProxyOutcome::Buffered(resp) => {
@@ -558,7 +591,9 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let Ok(keep_alive) = write_outcome else {
             break;
         };
-
+        if body_discarded {
+            finish_early_response(&mut stream).await;
+        }
         if !keep_alive {
             break;
         }
