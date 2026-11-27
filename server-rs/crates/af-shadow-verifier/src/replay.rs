@@ -438,21 +438,33 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
 
     use super::*;
     use crate::cassette::{RecordedWsCase, VolatileFieldRule};
 
+    enum WsRejectMockMode {
+        ContentLength,
+        SplitChunked,
+        TruncatedChunkedTrailer,
+    }
+
     async fn spawn_http_server(
         version: &'static str,
         expected_token: &'static str,
-        split_ws_body: bool,
+        ws_reject_mode: WsRejectMockMode,
     ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let mode_tag = match ws_reject_mode {
+            WsRejectMockMode::ContentLength => 0u8,
+            WsRejectMockMode::SplitChunked => 1u8,
+            WsRejectMockMode::TruncatedChunkedTrailer => 2u8,
+        };
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -482,19 +494,29 @@ mod tests {
                         let body = format!(
                             r#"{{"error":{{"code":"sign_in_required","message":"Missing ticket ({version})"}}}}"#
                         );
-                        if split_ws_body {
-                            let head = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                            let _ = stream.write_all(head.as_bytes()).await;
-                            let _ = stream.flush().await;
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            let chunked = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
-                            let _ = stream.write_all(chunked.as_bytes()).await;
-                        } else {
-                            let raw = format!(
-                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes()).await;
+                        match mode_tag {
+                            1 => {
+                                let head = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let chunked = format!("{:x}\r\n{body}\r\n0\r\nX-Tr: 1\r\n\r\n", body.len());
+                                let _ = stream.write_all(chunked.as_bytes()).await;
+                            }
+                            2 => {
+                                let truncated = format!(
+                                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(truncated.as_bytes()).await;
+                            }
+                            _ => {
+                                let raw = format!(
+                                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                            }
                         }
                         let _ = stream.shutdown().await;
                         return;
@@ -540,9 +562,11 @@ mod tests {
 
     enum WsMockBehavior {
         EchoAndClose,
+        SendThreeDataAndClose,
         SendOneThenHang,
         SendOneThenCloseEarly,
         SendTwoThenCloseEarly,
+        SendPingPongOneTextThenClose,
     }
 
     async fn spawn_ws_server(behavior: WsMockBehavior) -> SocketAddr {
@@ -552,9 +576,11 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let mode = match behavior {
                     WsMockBehavior::EchoAndClose => 0,
+                    WsMockBehavior::SendThreeDataAndClose => 4,
                     WsMockBehavior::SendOneThenHang => 1,
                     WsMockBehavior::SendOneThenCloseEarly => 2,
                     WsMockBehavior::SendTwoThenCloseEarly => 3,
+                    WsMockBehavior::SendPingPongOneTextThenClose => 5,
                 };
                 tokio::spawn(async move {
                     if let Ok(mut ws) = accept_async(stream).await {
@@ -574,6 +600,38 @@ mod tests {
                                     reason: "early".into(),
                                 }))
                                 .await;
+                            return;
+                        }
+                        if mode == 5 {
+                            let _ = ws.send(Message::Ping(Bytes::from_static(b"p1"))).await;
+                            let _ = ws.send(Message::Pong(Bytes::from_static(b"p2"))).await;
+                            let _ = ws.send(Message::Text(r#"{"only":1}"#.into())).await;
+                            let _ = ws
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::Normal,
+                                    reason: "early-with-ping".into(),
+                                }))
+                                .await;
+                            return;
+                        }
+                        if mode == 4 {
+                            while let Some(Ok(msg)) = ws.next().await {
+                                if let Message::Text(txt) = msg {
+                                    let _ = ws.send(Message::Text(r#"{"seq":1}"#.into())).await;
+                                    let _ = ws.send(Message::Text(r#"{"seq":2}"#.into())).await;
+                                    let reply = format!(
+                                        r#"{{"echo":{txt},"ts":"2026-11-27T12:00:00Z"}}"#
+                                    );
+                                    let _ = ws.send(Message::Text(reply.into())).await;
+                                    let _ = ws
+                                        .close(Some(CloseFrame {
+                                            code: CloseCode::Normal,
+                                            reason: "done".into(),
+                                        }))
+                                        .await;
+                                    break;
+                                }
+                            }
                             return;
                         }
                         while let Some(Ok(msg)) = ws.next().await {
@@ -599,11 +657,67 @@ mod tests {
         addr
     }
 
+    async fn spawn_raw_ws_handshake_server(
+        send_early_hints: bool,
+        upgrade_header: &'static str,
+        connection_header: &'static str,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let key = req
+                        .split("\r\n")
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let accept = derive_accept_key(key.as_bytes());
+                    let mut resp = String::new();
+                    if send_early_hints {
+                        resp.push_str("HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n");
+                    }
+                    resp.push_str(&format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {upgrade_header}\r\nConnection: {connection_header}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ));
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                    let _ = ws
+                        .send(Message::Text(r#"{"ts":"2026-11-27T12:00:00Z"}"#.into()))
+                        .await;
+                    let _ = ws
+                        .close(Some(CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: "ok".into(),
+                        }))
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
     #[tokio::test]
     async fn replays_http_and_ws_against_matching_mutant_and_timeout_targets() {
-        let legacy_addr = spawn_http_server("1.0.0", "tok-1", false).await;
-        let good_addr = spawn_http_server("1.0.0", "tok-1", true).await;
-        let mutant_addr = spawn_http_server("0.0.0-mutant", "tok-1", true).await;
+        let legacy_addr = spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::ContentLength).await;
+        let good_addr = spawn_http_server("1.0.0", "tok-1", WsRejectMockMode::SplitChunked).await;
+        let mutant_addr =
+            spawn_http_server("0.0.0-mutant", "tok-1", WsRejectMockMode::SplitChunked).await;
+        let truncated_trailer_addr = spawn_http_server(
+            "1.0.0",
+            "tok-1",
+            WsRejectMockMode::TruncatedChunkedTrailer,
+        )
+        .await;
 
         let mut volatile = BTreeMap::new();
         volatile.insert(
@@ -733,6 +847,63 @@ mod tests {
         assert!(!ws_reject_diff.ok);
         assert_eq!(ws_reject_diff.mismatches[0].path, "$.error.message");
 
+        let ws_truncated_err = replay_cases(
+            &format!("http://{legacy_addr}"),
+            &format!("http://{truncated_trailer_addr}"),
+            &ws_reject_cases,
+            None,
+        )
+        .await;
+        assert!(matches!(ws_truncated_err, Err(ReplayError::Transport { .. })));
+
+        let ws_103 = spawn_raw_ws_handshake_server(true, "WebSocket", "keep-alive, Upgrade").await;
+        let ws_101 = spawn_raw_ws_handshake_server(false, "websocket", "Upgrade").await;
+        let ws_bad_upgrade =
+            spawn_raw_ws_handshake_server(false, "not-websocket-at-all", "Upgrade").await;
+        let ws_bad_conn =
+            spawn_raw_ws_handshake_server(false, "websocket", "downgrade").await;
+        let ws_1xx_cases = vec![CassetteCase::Ws(RecordedWsCase {
+            id: "ws-103".to_string(),
+            path: "/ws".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: None,
+            volatile: BTreeMap::from([(
+                "$.ts".to_string(),
+                VolatileFieldRule::IsoTimestamp,
+            )]),
+        })];
+        let ws_103_ok = replay_cases(
+            &format!("http://{ws_103}"),
+            &format!("http://{ws_101}"),
+            &ws_1xx_cases,
+            None,
+        )
+        .await
+        .expect("103 early hints skips to 101");
+        assert!(ws_103_ok.ok);
+        assert!(
+            replay_cases(
+                &format!("http://{ws_101}"),
+                &format!("http://{ws_bad_upgrade}"),
+                &ws_1xx_cases,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            replay_cases(
+                &format!("http://{ws_101}"),
+                &format!("http://{ws_bad_conn}"),
+                &ws_1xx_cases,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
         let ws_legacy = spawn_ws_server(WsMockBehavior::EchoAndClose).await;
         let ws_cand = spawn_ws_server(WsMockBehavior::EchoAndClose).await;
         let mut ws_volatile = BTreeMap::new();
@@ -766,8 +937,11 @@ mod tests {
         .await;
         assert!(matches!(midstream_timeout, Err(ReplayError::Transport { .. })));
 
+        let ws_three_legacy = spawn_ws_server(WsMockBehavior::SendThreeDataAndClose).await;
         let ws_early_close_1 = spawn_ws_server(WsMockBehavior::SendOneThenCloseEarly).await;
         let ws_early_close_2 = spawn_ws_server(WsMockBehavior::SendTwoThenCloseEarly).await;
+        let ws_ping_pong_1_text =
+            spawn_ws_server(WsMockBehavior::SendPingPongOneTextThenClose).await;
         let ws_cases_expected = vec![CassetteCase::Ws(RecordedWsCase {
             id: "ws-expected".to_string(),
             path: "/ws".to_string(),
@@ -777,21 +951,40 @@ mod tests {
             expected_frames: Some(3),
             volatile: ws_volatile,
         })];
-        let early_err_1 = replay_cases(
-            &format!("http://{ws_legacy}"),
+        let cand_early_1 = replay_cases(
+            &format!("http://{ws_three_legacy}"),
             &format!("http://{ws_early_close_1}"),
             &ws_cases_expected,
             None,
         )
         .await;
-        assert!(matches!(early_err_1, Err(ReplayError::Transport { .. })));
-        let early_err_2 = replay_cases(
-            &format!("http://{ws_legacy}"),
+        assert!(matches!(cand_early_1, Err(ReplayError::Transport { .. })));
+        let cand_early_2 = replay_cases(
+            &format!("http://{ws_three_legacy}"),
             &format!("http://{ws_early_close_2}"),
             &ws_cases_expected,
             None,
         )
         .await;
-        assert!(matches!(early_err_2, Err(ReplayError::Transport { .. })));
+        assert!(matches!(cand_early_2, Err(ReplayError::Transport { .. })));
+        let cand_ping_not_counted = replay_cases(
+            &format!("http://{ws_three_legacy}"),
+            &format!("http://{ws_ping_pong_1_text}"),
+            &ws_cases_expected,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            cand_ping_not_counted,
+            Err(ReplayError::Transport { .. })
+        ));
+        let legacy_early = replay_cases(
+            &format!("http://{ws_early_close_1}"),
+            &format!("http://{ws_three_legacy}"),
+            &ws_cases_expected,
+            None,
+        )
+        .await;
+        assert!(matches!(legacy_early, Err(ReplayError::Transport { .. })));
     }
 }

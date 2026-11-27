@@ -35,7 +35,7 @@ fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) 
         .replace(&format!("codeden_session_{p}="), "codeden_session_<port>=")
 }
 
-fn compare_header_value(
+pub(crate) fn compare_header_value(
     case_id: &str,
     header_name: &str,
     legacy_val: Option<String>,

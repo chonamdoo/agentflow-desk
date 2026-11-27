@@ -25,6 +25,7 @@ const WS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_WS_REJECTION_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 256;
+const MAX_INTERMEDIATE_1XX: usize = 16;
 
 pub(crate) enum WsSessionOutcome {
     Upgraded {
@@ -65,7 +66,6 @@ fn push_ws_message(
             false
         }
         Message::Ping(data) => {
-            *data_frames += 1;
             frames.push(WsFrameSnapshot {
                 kind: "ping".to_string(),
                 text: format_binary_hex(&data),
@@ -73,7 +73,6 @@ fn push_ws_message(
             false
         }
         Message::Pong(data) => {
-            *data_frames += 1;
             frames.push(WsFrameSnapshot {
                 kind: "pong".to_string(),
                 text: format_binary_hex(&data),
@@ -177,13 +176,13 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 async fn read_http_head(
     stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
     target: &ParsedTarget,
     case_id: &str,
-) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), ReplayError> {
-    let mut buf = Vec::with_capacity(4096);
+) -> Result<(u16, BTreeMap<String, String>), ReplayError> {
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        if let Some(end) = find_header_end(&buf) {
+        if let Some(end) = find_header_end(buf) {
             break end;
         }
         if buf.len() >= MAX_WS_HEADER_BYTES {
@@ -242,8 +241,28 @@ async fn read_http_head(
         }
     }
     let headers = collect_response_headers(&header_map);
-    let leftover = buf[header_end..].to_vec();
-    Ok((status, headers, leftover))
+    buf.drain(..header_end);
+    Ok((status, headers))
+}
+
+async fn read_final_ws_http_head(
+    stream: &mut TcpStream,
+    target: &ParsedTarget,
+    case_id: &str,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), ReplayError> {
+    let mut buf = Vec::with_capacity(4096);
+    for _ in 0..=MAX_INTERMEDIATE_1XX {
+        let (status, headers) = read_http_head(stream, &mut buf, target, case_id).await?;
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        return Ok((status, headers, buf));
+    }
+    Err(ReplayError::Transport {
+        target: target.connect_addr.clone(),
+        case_id: case_id.to_string(),
+        message: "too many intermediate 1xx responses during WebSocket handshake".to_string(),
+    })
 }
 
 async fn read_more(
@@ -303,7 +322,31 @@ async fn decode_chunked_body(
         })?;
         pos = line_end + 2;
         if chunk_len == 0 {
-            return Ok(body);
+            loop {
+                let trailer_end = loop {
+                    if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                        break pos + rel;
+                    }
+                    if buf.len() - pos > 8192 {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case_id.to_string(),
+                            message: "chunked trailer line too long".to_string(),
+                        });
+                    }
+                    if read_more(stream, &mut buf, target, case_id).await? == 0 {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case_id.to_string(),
+                            message: "unexpected EOF reading chunked trailers".to_string(),
+                        });
+                    }
+                };
+                if trailer_end == pos {
+                    return Ok(body);
+                }
+                pos = trailer_end + 2;
+            }
         }
         if body.len().saturating_add(chunk_len) > MAX_WS_REJECTION_BODY_BYTES {
             return Err(ReplayError::Transport {
@@ -426,10 +469,10 @@ fn validate_101_headers(
 ) -> Result<(), ReplayError> {
     let upgrade_ok = headers
         .get("upgrade")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("websocket"));
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
     let conn_ok = headers
         .get("connection")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+        .is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")));
     let accept_ok = headers
         .get("sec-websocket-accept")
         .is_some_and(|v| v.trim() == expected_accept);
@@ -468,7 +511,8 @@ pub(crate) async fn run_ws_session(
                 case_id: case.id.clone(),
                 message: err.to_string(),
             })?;
-        let (status, headers, leftover) = read_http_head(&mut stream, target, &case.id).await?;
+        let (status, headers, leftover) =
+            read_final_ws_http_head(&mut stream, target, &case.id).await?;
         Ok::<_, ReplayError>((stream, status, headers, leftover))
     })
     .await

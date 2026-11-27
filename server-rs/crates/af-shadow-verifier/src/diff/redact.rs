@@ -122,11 +122,15 @@ pub fn redact_query_string(query: &str) -> String {
         .join("&")
 }
 
-fn is_query_boundary(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+fn is_plain_query_boundary(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'')
 }
 
-fn redact_embedded_queries(input: &str) -> String {
+fn is_json_string_query_boundary(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control()
+}
+
+fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String {
     if !input.contains('=') {
         return input.to_string();
     }
@@ -135,9 +139,9 @@ fn redact_embedded_queries(input: &str) -> String {
     while !rest.is_empty() {
         if let Some(q_idx) = rest.find(['?', '#']) {
             let (before, after_marker) = rest.split_at(q_idx + 1);
-            out.push_str(&redact_bare_query_tokens(before));
+            out.push_str(&redact_bare_query_tokens(before, is_boundary));
             let end = after_marker
-                .find(is_query_boundary)
+                .find(is_boundary)
                 .unwrap_or(after_marker.len());
             let (query_part, tail) = after_marker.split_at(end);
             if query_part.contains('=') {
@@ -147,14 +151,14 @@ fn redact_embedded_queries(input: &str) -> String {
             }
             rest = tail;
         } else {
-            out.push_str(&redact_bare_query_tokens(rest));
+            out.push_str(&redact_bare_query_tokens(rest, is_boundary));
             break;
         }
     }
     out
 }
 
-fn redact_bare_query_tokens(segment: &str) -> String {
+fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> String {
     if !segment.contains('=') {
         return segment.to_string();
     }
@@ -163,7 +167,7 @@ fn redact_bare_query_tokens(segment: &str) -> String {
     let bytes = segment.as_bytes();
     while i < bytes.len() {
         let ch = segment[i..].chars().next().unwrap_or('\0');
-        if is_query_boundary(ch) {
+        if is_boundary(ch) {
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -171,7 +175,7 @@ fn redact_bare_query_tokens(segment: &str) -> String {
         let token_start = i;
         while i < bytes.len() {
             let c = segment[i..].chars().next().unwrap_or('\0');
-            if is_query_boundary(c) {
+            if is_boundary(c) {
                 break;
             }
             i += c.len_utf8();
@@ -186,16 +190,19 @@ fn redact_bare_query_tokens(segment: &str) -> String {
     out
 }
 
-fn redact_text_secrets_untruncated(text: &str) -> String {
+fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("bearer ") || lower.contains("codeden_token_") {
         return redacted_marker(text);
     }
-    redact_embedded_queries(text)
+    redact_embedded_queries(text, is_boundary)
 }
 
 pub fn redact_location_preview(raw: &str) -> String {
-    truncate_preview(&redact_text_secrets_untruncated(raw), 200)
+    truncate_preview(
+        &redact_text_secrets_untruncated(raw, is_plain_query_boundary),
+        200,
+    )
 }
 
 pub fn redact_json_value(value: &Value) -> Value {
@@ -213,7 +220,10 @@ pub fn redact_json_value(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
-        Value::String(s) => Value::String(redact_text_secrets_untruncated(s)),
+        Value::String(s) => Value::String(redact_text_secrets_untruncated(
+            s,
+            is_json_string_query_boundary,
+        )),
         other => other.clone(),
     }
 }
@@ -230,7 +240,10 @@ pub fn format_json_preview(path: &str, value: &Value) -> String {
 }
 
 pub fn redact_sensitive_text(text: &str) -> String {
-    truncate_preview(&redact_text_secrets_untruncated(text), 200)
+    truncate_preview(
+        &redact_text_secrets_untruncated(text, is_plain_query_boundary),
+        200,
+    )
 }
 
 pub fn format_bytes_preview(bytes: &[u8]) -> String {
@@ -300,5 +313,27 @@ mod tests {
             assert!(!preview.contains(secret), "leaked {secret} in {preview}");
         }
         assert!(preview.contains("visible"));
+    }
+
+    #[test]
+    fn redacts_query_values_containing_parens_brackets_and_braces() {
+        let plain = "https://cb.example/hook?token=sec)ret]val}tail&ok=1";
+        let redacted_plain = redact_sensitive_text(plain);
+        for leak in ["sec)", "ret]", "val}", "tail"] {
+            assert!(
+                !redacted_plain.contains(leak),
+                "leaked {leak} in {redacted_plain}"
+            );
+        }
+        assert!(redacted_plain.contains("ok=1"));
+
+        let obj = json!({
+            "redirect": "https://cb.example/hook?token=sec)ret]val}tail&ok=1"
+        });
+        let preview = format_json_preview("$", &obj);
+        for leak in ["sec)", "ret]", "val}", "tail"] {
+            assert!(!preview.contains(leak), "leaked {leak} in {preview}");
+        }
+        assert!(preview.contains("ok=1"));
     }
 }

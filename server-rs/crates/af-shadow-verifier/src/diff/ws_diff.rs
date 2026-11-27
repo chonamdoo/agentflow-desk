@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::cassette::VolatileFieldRule;
-use crate::diff::http_diff::compare_response_headers;
+use crate::diff::http_diff::{compare_header_value, compare_response_headers};
 use crate::diff::redact::{format_json_preview, redact_sensitive_text};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, Mismatch, WsFrameSnapshot, check_volatile_invariants,
@@ -34,6 +34,19 @@ pub fn compare_ws_transcripts_with_options(
         options,
         &mut ctx.mismatches,
     );
+    for header_name in ["sec-websocket-protocol", "sec-websocket-extensions"] {
+        let legacy_val = legacy_headers.get(header_name).map(|s| s.trim().to_string());
+        let candidate_val = candidate_headers
+            .get(header_name)
+            .map(|s| s.trim().to_string());
+        compare_header_value(
+            case_id,
+            header_name,
+            legacy_val,
+            candidate_val,
+            &mut ctx.mismatches,
+        );
+    }
 
     let shared = legacy.len().min(candidate.len());
 
@@ -184,16 +197,22 @@ mod tests {
     }
 
     #[test]
-    fn catches_101_csp_leak_and_set_cookie_mismatch() {
+    fn catches_101_csp_protocol_and_extensions_mismatches() {
         let frames = vec![WsFrameSnapshot {
             kind: "text".to_string(),
             text: r#"{"ok":true}"#.to_string(),
         }];
-        let legacy_headers = BTreeMap::new();
+        let mut legacy_headers = BTreeMap::new();
+        legacy_headers.insert("sec-websocket-protocol".to_string(), "chat".to_string());
         let mut candidate_headers = BTreeMap::new();
         candidate_headers.insert(
             "content-security-policy".to_string(),
             "default-src 'self'".to_string(),
+        );
+        candidate_headers.insert("sec-websocket-protocol".to_string(), "superchat".to_string());
+        candidate_headers.insert(
+            "sec-websocket-extensions".to_string(),
+            "permessage-deflate".to_string(),
         );
         let opts = HeaderCompareOptions {
             legacy_host: Some("127.0.0.1:4100".to_string()),
@@ -204,7 +223,7 @@ mod tests {
             ..Default::default()
         };
         let mismatches = compare_ws_transcripts_with_options(
-            "ws-101-csp",
+            "ws-101-headers",
             &legacy_headers,
             &frames,
             &candidate_headers,
@@ -212,7 +231,10 @@ mod tests {
             &BTreeMap::new(),
             &opts,
         );
-        assert_eq!(mismatches.len(), 1);
-        assert_eq!(mismatches[0].path, "$content-security-policy");
+        let paths: Vec<&str> = mismatches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(mismatches.len(), 3);
+        assert!(paths.contains(&"$content-security-policy"));
+        assert!(paths.contains(&"$sec-websocket-protocol"));
+        assert!(paths.contains(&"$sec-websocket-extensions"));
     }
 }
