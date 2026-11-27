@@ -796,4 +796,80 @@ describe("WorkingCard", () => {
     });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
   });
+
+  it("forces Transcript to scroll to bottom and re-enables bottom-stickiness when scrollToBottomSignal increments", async () => {
+    let transcript = emptyTranscript("s-scroll");
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "thread.started", thread: { id: "th-scroll" } },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      { type: "turn.started", threadId: "th-scroll", turnId: "t-scroll-1" },
+      { ts: "2026-11-27T06:00:00.000Z" },
+    );
+    transcript = applyAgentEvent(
+      transcript,
+      {
+        type: "item.completed",
+        threadId: "th-scroll",
+        turnId: "t-scroll-1",
+        item: {
+          id: "u-1",
+          kind: "user_message",
+          status: "completed",
+          input: { text: "첫 질문", attachments: [] },
+        },
+      },
+      { ts: "2026-11-27T06:00:01.000Z" },
+    );
+
+    const { rerender, client, queryClient } = renderWithClient(
+      <Transcript
+        transcript={transcript}
+        threadId="th-scroll"
+        sessionId="s-scroll"
+        scrollToBottomSignal={0}
+      />,
+    );
+
+    const scroller = screen.getByTestId("transcript-scroll") as HTMLDivElement;
+    const scrollToMock = vi.fn();
+    scroller.scrollTo = scrollToMock;
+    Object.defineProperty(scroller, "scrollHeight", { value: 1200, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(scroller, "scrollTop", {
+      value: 100,
+      writable: true,
+      configurable: true,
+    });
+
+    fireEvent.scroll(scroller);
+    expect(screen.getByRole("button", { name: /Latest/i })).toBeTruthy();
+
+    scrollToMock.mockClear();
+    const { ClientProvider } = await import("@/lib/api");
+    const { QueryClientProvider } = await import("@tanstack/react-query");
+    const { TooltipProvider } = await import("@/components/ui/tooltip");
+    rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <Transcript
+              transcript={transcript}
+              threadId="th-scroll"
+              sessionId="s-scroll"
+              scrollToBottomSignal={1}
+            />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 1200, behavior: "auto" });
+    });
+    expect(screen.queryByRole("button", { name: /Latest/i })).toBeNull();
+  });
 });

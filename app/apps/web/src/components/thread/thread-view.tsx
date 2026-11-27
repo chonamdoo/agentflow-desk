@@ -33,9 +33,11 @@ import { Transcript } from "./transcript";
 function FollowupChips({
   sessionId,
   suggestions,
+  onSent,
 }: {
   sessionId: string;
   suggestions: FollowupSuggestion[];
+  onSent?: () => void;
 }) {
   const client = useClient();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
@@ -53,8 +55,10 @@ function FollowupChips({
           type="button"
           title={s.prompt}
           onClick={() => {
-            if (sendOnClick) send.mutate(s.prompt);
-            else {
+            if (sendOnClick) {
+              onSent?.();
+              send.mutate(s.prompt);
+            } else {
               setText(sessionId, s.prompt);
               focus();
             }
@@ -129,6 +133,7 @@ export function ThreadView({
     return { pendingQuestion: latestQuestion, runningSubagents: subagents };
   }, [transcript, threadId]);
   const [dismissedRequestId, setDismissedRequestId] = useState<string | null>(null);
+  const [scrollSignal, setScrollSignal] = useState(0);
   const client = useClient();
   const stopSubagents = useMutation({
     mutationFn: () => client.interrupt(sessionId),
@@ -209,6 +214,7 @@ export function ThreadView({
           focusItemId={focusItemId}
           earlier={history ? undefined : earlier}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
+          scrollToBottomSignal={history ? undefined : scrollSignal}
         />
       ) : firstMessage ? (
         <FirstMessage input={firstMessage} status={session.status} />
@@ -225,7 +231,11 @@ export function ThreadView({
         ) : (
           <>
             {followups && !running && !archived && (
-              <FollowupChips sessionId={sessionId} suggestions={followups} />
+              <FollowupChips
+                sessionId={sessionId}
+                suggestions={followups}
+                onSent={() => setScrollSignal((n) => n + 1)}
+              />
             )}
             {runningSubagents.length > 0 && (
               <div
@@ -264,6 +274,7 @@ export function ThreadView({
               session={session}
               running={running}
               checking={checking}
+              onMessageSent={() => setScrollSignal((n) => n + 1)}
               pinnedBanner={
                 pinnedQuestion ? (
                   <div

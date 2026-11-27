@@ -48,6 +48,7 @@ export function Transcript({
   footer,
   earlier,
   showTimestamps = false,
+  scrollToBottomSignal,
   className,
   contentClassName,
 }: {
@@ -59,6 +60,7 @@ export function Transcript({
   /** The root turns before the loaded ones, loaded on demand. */
   earlier?: EarlierTurns;
   showTimestamps?: boolean;
+  scrollToBottomSignal?: number;
   className?: string;
   contentClassName?: string;
 }) {
@@ -170,6 +172,20 @@ export function Transcript({
       if (el) scrollElementToBottom(el, false);
     }
   }, [total]);
+
+  useEffect(() => {
+    if (!scrollToBottomSignal) return;
+    stick.current = true;
+    setAtBottom(true);
+    setFocus(null);
+    const snap = () => {
+      const el = scrollRef.current;
+      if (el) scrollElementToBottom(el, false);
+    };
+    snap();
+    const frame = requestAnimationFrame(snap);
+    return () => cancelAnimationFrame(frame);
+  }, [scrollToBottomSignal]);
 
   return (
     <div className={cn("relative min-h-0 flex-1", className)}>

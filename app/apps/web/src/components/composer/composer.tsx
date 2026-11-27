@@ -284,6 +284,7 @@ export function SessionComposer({
   pinnedBanner,
   allowSideChat,
   compact = false,
+  onMessageSent,
 }: {
   session: Session;
   running: boolean;
@@ -291,6 +292,7 @@ export function SessionComposer({
   pinnedBanner?: ReactNode;
   allowSideChat?: boolean;
   compact?: boolean;
+  onMessageSent?: () => void;
 }) {
   const client = useClient();
   const { t } = useI18n();
@@ -387,6 +389,7 @@ export function SessionComposer({
           sideChat.mutate({ question: parsed.question, rawText: input.text });
           return;
         }
+        onMessageSent?.();
         send.mutate({ sendMode, input });
       }}
       onStop={() => stop.mutate()}

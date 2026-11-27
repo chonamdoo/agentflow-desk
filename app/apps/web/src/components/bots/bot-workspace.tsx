@@ -558,6 +558,8 @@ export function BotWorkspace({
   const { lang, t } = useI18n();
   const slashListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
+  const botRunsListRef = useRef<HTMLDivElement>(null);
+  const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
   const [internalSelectedBotId, setInternalSelectedBotId] = useState<string>(
     orderedBots[0]?.botId ?? "",
@@ -1235,6 +1237,71 @@ export function BotWorkspace({
     setSlashDismissedAt(null);
   }, [setRunPrompt]);
 
+  const scrollBotChatToBottom = useCallback(() => {
+    const listEl = botRunsListRef.current;
+    if (!listEl) return;
+    const scrollTarget = (el: HTMLElement) => {
+      if (typeof el.scrollTo === "function") {
+        el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+      }
+      el.scrollTop = el.scrollHeight;
+    };
+    if (listEl.scrollHeight > listEl.clientHeight) {
+      scrollTarget(listEl);
+    }
+    let parent = listEl.parentElement;
+    while (parent) {
+      const style = window.getComputedStyle(parent);
+      const isScrollable =
+        style.overflowY === "auto" ||
+        style.overflowY === "scroll" ||
+        parent.scrollHeight > parent.clientHeight;
+      if (isScrollable && parent.scrollHeight > parent.clientHeight) {
+        scrollTarget(parent);
+        break;
+      }
+      parent = parent.parentElement;
+    }
+  }, []);
+
+  useEffect(() => {
+    botScrollStickRef.current = true;
+    void activeBot?.botId;
+    const listEl = botRunsListRef.current;
+    if (!listEl) return;
+    let scrollEl: HTMLElement | null = listEl;
+    if (listEl.scrollHeight <= listEl.clientHeight) {
+      let parent = listEl.parentElement;
+      scrollEl = null;
+      while (parent) {
+        const style = window.getComputedStyle(parent);
+        if (style.overflowY === "auto" || style.overflowY === "scroll") {
+          scrollEl = parent;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+    }
+    if (!scrollEl) return;
+    const onScroll = () => {
+      botScrollStickRef.current =
+        scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 48;
+    };
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => scrollEl.removeEventListener("scroll", onScroll);
+  }, [activeBot?.botId]);
+
+  const botFeedVersion =
+    chronologicalMessages.length +
+    chronologicalRuns.length +
+    (streamingChatMessage?.content.length ?? 0) +
+    (runBusy ? 1 : 0);
+
+  useEffect(() => {
+    if (botFeedVersion === 0 || !botScrollStickRef.current) return;
+    scrollBotChatToBottom();
+  }, [botFeedVersion, scrollBotChatToBottom]);
+
   const submitDirectRun = useCallback(() => {
     if (!activeBot || estopActive || runBusy) {
       return;
@@ -1269,6 +1336,9 @@ export function BotWorkspace({
     if (activeBot.status === "paused" || !onRunBot) {
       return;
     }
+    botScrollStickRef.current = true;
+    scrollBotChatToBottom();
+    requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
     const submittedDraft = runPrompt;
     setRunPromptByBotId((prev) => ({ ...prev, [submittedBotId]: "" }));
@@ -1294,7 +1364,16 @@ export function BotWorkspace({
     } else if (result === false) {
       restoreSubmittedDraft();
     }
-  }, [activeBot, clearRunPromptInput, estopActive, onRunBot, onToggleBotState, runBusy, runPrompt]);
+  }, [
+    activeBot,
+    clearRunPromptInput,
+    estopActive,
+    onRunBot,
+    onToggleBotState,
+    runBusy,
+    runPrompt,
+    scrollBotChatToBottom,
+  ]);
 
   const handleRunPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -1848,6 +1927,7 @@ export function BotWorkspace({
             />
 
             <div
+              ref={botRunsListRef}
               data-testid="bot-runs-list"
               className="flex min-h-[200px] flex-col gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
             >

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
@@ -571,5 +571,44 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     );
     expect(screen.queryByTestId("bot-run-stop-btn")).toBeNull();
     expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
+  });
+
+  it("forces bots chat scroll container to bottom on message submit even after scrolling up", async () => {
+    const onRunBot = vi.fn(async () => true);
+    render(
+      <div style={{ overflowY: "auto", height: 300 }} data-testid="bots-scroll-parent">
+        <BotWorkspace
+          bots={[SAMPLE_BOTS[1] as BotRosterItem]}
+          rooms={[]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          onDispatchTicket={() => {}}
+          onRunBot={onRunBot}
+        />
+      </div>,
+      { wrapper: clientWrapper },
+    );
+
+    const scrollParent = screen.getByTestId("bots-scroll-parent") as HTMLDivElement;
+    const scrollToMock = vi.fn();
+    scrollParent.scrollTo = scrollToMock;
+    Object.defineProperty(scrollParent, "scrollHeight", { value: 1500, configurable: true });
+    Object.defineProperty(scrollParent, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(scrollParent, "scrollTop", {
+      value: 50,
+      writable: true,
+      configurable: true,
+    });
+
+    fireEvent.scroll(scrollParent);
+    const input = screen.getByTestId("bot-run-prompt-input");
+    fireEvent.change(input, { target: { value: "최신 상태 알려줘" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(onRunBot).toHaveBeenCalledWith("bot-chief", "최신 상태 알려줘");
+    });
+    expect(scrollToMock).toHaveBeenCalledWith({ top: 1500, behavior: "auto" });
   });
 });
