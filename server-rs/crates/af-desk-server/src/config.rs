@@ -202,14 +202,14 @@ impl Config {
                 legacy_homes.push(env_path);
             }
         }
-        let user_homes = resolve_user_home_dirs();
-        let lock_home = resolve_lock_home_with_ts_home_bases(
+        let user_home_res = resolve_user_home_resolution();
+        let lock_home = resolve_lock_home_with_home_resolution(
             lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
             &legacy_homes,
-            &user_homes,
+            &user_home_res,
             legacy_upstream.is_some(),
         )?;
 
@@ -375,24 +375,44 @@ pub fn resolve_os_home_without_env() -> Option<PathBuf> {
     }
 }
 
-pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
+pub struct UserHomeResolution {
+    pub dirs: Vec<PathBuf>,
+    pub account_home_resolved: bool,
+}
+
+pub fn resolve_user_home_resolution() -> UserHomeResolution {
     #[cfg(unix)]
     {
         match std::env::var_os("HOME") {
-            Some(v) if !v.is_empty() => vec![PathBuf::from(v)],
+            Some(v) if !v.is_empty() => UserHomeResolution {
+                dirs: vec![PathBuf::from(v)],
+                account_home_resolved: true,
+            },
             Some(_) => {
-                let mut out = Vec::new();
+                let mut dirs = Vec::new();
                 if let Ok(cwd) = std::env::current_dir() {
-                    out.push(cwd);
+                    dirs.push(cwd);
                 }
-                if let Some(os_home) = resolve_os_home_without_env()
-                    && !out.contains(&os_home)
+                let os_home = resolve_os_home_without_env();
+                let account_home_resolved = os_home.is_some();
+                if let Some(os_home) = os_home
+                    && !dirs.contains(&os_home)
                 {
-                    out.push(os_home);
+                    dirs.push(os_home);
                 }
-                out
+                UserHomeResolution {
+                    dirs,
+                    account_home_resolved,
+                }
             }
-            None => resolve_os_home_without_env().into_iter().collect(),
+            None => {
+                let dirs: Vec<PathBuf> = resolve_os_home_without_env().into_iter().collect();
+                let account_home_resolved = !dirs.is_empty();
+                UserHomeResolution {
+                    dirs,
+                    account_home_resolved,
+                }
+            }
         }
     }
     #[cfg(not(unix))]
@@ -424,19 +444,28 @@ pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
                 None => {}
             }
         }
+        let mut account_home_resolved = !out.is_empty();
         if include_cwd
             && let Ok(cwd) = std::env::current_dir()
             && !out.contains(&cwd)
         {
             out.push(cwd);
         }
-        if let Some(os_home) = resolve_os_home_without_env()
-            && !out.contains(&os_home)
-        {
-            out.push(os_home);
+        if let Some(os_home) = resolve_os_home_without_env() {
+            account_home_resolved = true;
+            if !out.contains(&os_home) {
+                out.push(os_home);
+            }
         }
-        out
+        UserHomeResolution {
+            dirs: out,
+            account_home_resolved,
+        }
     }
+}
+
+pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
+    resolve_user_home_resolution().dirs
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -701,14 +730,14 @@ pub fn resolve_lock_home_for_mode(
     env_codeden_home: Option<&str>,
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
-    let user_homes = resolve_user_home_dirs();
-    resolve_lock_home_with_ts_home_bases(
+    let res = resolve_user_home_resolution();
+    resolve_lock_home_with_home_resolution(
         cli_lock_home,
         env_lock_home,
         env_afdesk_home,
         env_codeden_home,
         &[],
-        &user_homes,
+        &res,
         requires_dedicated,
     )
 }
@@ -720,6 +749,30 @@ pub fn resolve_lock_home_with_ts_home_bases(
     env_codeden_home: Option<&str>,
     legacy_homes: &[PathBuf],
     user_homes: &[PathBuf],
+    requires_dedicated: bool,
+) -> Result<PathBuf, ConfigError> {
+    let home_res = UserHomeResolution {
+        dirs: user_homes.to_vec(),
+        account_home_resolved: !user_homes.iter().all(|p| p.as_os_str().is_empty()),
+    };
+    resolve_lock_home_with_home_resolution(
+        cli_lock_home,
+        env_lock_home,
+        env_afdesk_home,
+        env_codeden_home,
+        legacy_homes,
+        &home_res,
+        requires_dedicated,
+    )
+}
+
+pub fn resolve_lock_home_with_home_resolution(
+    cli_lock_home: Option<PathBuf>,
+    env_lock_home: Option<&str>,
+    env_afdesk_home: Option<&str>,
+    env_codeden_home: Option<&str>,
+    legacy_homes: &[PathBuf],
+    home_res: &UserHomeResolution,
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
     let resolved = if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
@@ -748,22 +801,22 @@ pub fn resolve_lock_home_with_ts_home_bases(
                 return Err(ConfigError::StranglerLockHomeSharesTsHome);
             }
         }
-        let non_empty_homes: Vec<&PathBuf> = user_homes
+        let non_empty_homes: Vec<&PathBuf> = home_res
+            .dirs
             .iter()
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
-        if non_empty_homes.is_empty() {
-            if lock_home_ends_with_default_ts_dir(&resolved) {
-                return Err(ConfigError::StranglerLockHomeSharesTsHome);
-            }
-        } else {
-            for uh in non_empty_homes {
-                for default_dir in [uh.join(".agentflow-desk"), uh.join(".codeden")] {
-                    if paths_refer_to_same_dir(&resolved, &default_dir) {
-                        return Err(ConfigError::StranglerLockHomeSharesTsHome);
-                    }
+        for uh in &non_empty_homes {
+            for default_dir in [uh.join(".agentflow-desk"), uh.join(".codeden")] {
+                if paths_refer_to_same_dir(&resolved, &default_dir) {
+                    return Err(ConfigError::StranglerLockHomeSharesTsHome);
                 }
             }
+        }
+        if (non_empty_homes.is_empty() || !home_res.account_home_resolved)
+            && lock_home_ends_with_default_ts_dir(&resolved)
+        {
+            return Err(ConfigError::StranglerLockHomeSharesTsHome);
         }
     }
     Ok(resolved)
@@ -773,7 +826,7 @@ fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
     let raw = if let Some(path) = token_file {
         read_secure_token_file(path)?
     } else if let Ok(env_tok) = std::env::var(TOKEN_ENV_VAR) {
-        env_tok.trim().to_string()
+        trim_ecma_whitespace(&env_tok).to_string()
     } else {
         return Err(ConfigError::MissingRequired("--token-file or AFDESK_TOKEN"));
     };
@@ -825,7 +878,7 @@ fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
             path: path.display().to_string(),
             source,
         })?;
-    Ok(contents.trim().to_string())
+    Ok(trim_ecma_whitespace(&contents).to_string())
 }
 
 fn is_ecma_whitespace(c: char) -> bool {

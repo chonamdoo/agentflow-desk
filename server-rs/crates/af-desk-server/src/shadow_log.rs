@@ -151,21 +151,66 @@ fn contains_bearer_or_cookie_token(raw: &str) -> bool {
     contains_bearer_or_cookie_token_with_fallback(raw, true)
 }
 
-fn redact_url_query_or_frag(segment: &str) -> String {
+fn redact_url_query_or_frag(segment: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH || contains_bearer_or_cookie_token(segment) {
+        return "[REDACTED]".to_string();
+    }
     if let Some((before_q, after_q)) = segment.split_once('?')
         && !before_q.contains('=')
         && !has_encoded_assignment_fail_closed(before_q)
     {
         return format!(
             "{}?{}",
-            redact_url_path_portion(before_q),
-            redact_query_string_with_depth(after_q, 0)
+            redact_path_portion_fail_closed(before_q, depth + 1),
+            redact_query_string_with_depth(after_q, depth + 1)
         );
     }
     if !segment.contains('=') && !has_encoded_assignment_fail_closed(segment) {
-        return redact_url_path_portion(segment);
+        return redact_path_portion_fail_closed(segment, depth + 1);
     }
-    redact_query_string_with_depth(segment, 0)
+    redact_query_string_with_depth(segment, depth + 1)
+}
+
+fn redact_path_portion_fail_closed(raw: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return "[REDACTED]".to_string();
+    }
+    if raw.contains('#') {
+        return redact_url_value_with_depth(raw, depth + 1);
+    }
+    let direct = redact_url_path_portion(raw);
+    if direct != raw {
+        return direct;
+    }
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut cur = std::borrow::Cow::Borrowed(raw);
+    for _ in 0..MAX_QUERY_REDACT_DEPTH {
+        if !cur.contains('%') {
+            return raw.to_string();
+        }
+        let decoded = crate::auth::percent_decode_strict(&cur);
+        if decoded == cur {
+            return raw.to_string();
+        }
+        if contains_bearer_or_cookie_token(&decoded) {
+            return "[REDACTED]".to_string();
+        }
+        if decoded.contains('#') || decoded.contains('?') {
+            let r = redact_url_value_with_depth(&decoded, depth + 1);
+            if r != decoded {
+                return r;
+            }
+        } else {
+            let r = redact_url_path_portion(&decoded);
+            if r != decoded {
+                return r;
+            }
+        }
+        cur = std::borrow::Cow::Owned(decoded);
+    }
+    "[REDACTED]".to_string()
 }
 
 fn redact_url_path_portion(base: &str) -> String {
@@ -192,8 +237,8 @@ fn redact_url_path_portion(base: &str) -> String {
     redact_path_segments(base)
 }
 
-fn redact_url_value(raw: &str) -> String {
-    if contains_bearer_or_cookie_token(raw) {
+fn redact_url_value_with_depth(raw: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH || contains_bearer_or_cookie_token(raw) {
         return "[REDACTED]".to_string();
     }
     let (before_hash, opt_frag) = match raw.split_once('#') {
@@ -203,16 +248,23 @@ fn redact_url_value(raw: &str) -> String {
     let redacted_head = if let Some((base, q)) = before_hash.split_once('?') {
         format!(
             "{}?{}",
-            redact_url_path_portion(base),
-            redact_query_string_with_depth(q, 0)
+            redact_path_portion_fail_closed(base, depth + 1),
+            redact_query_string_with_depth(q, depth + 1)
         )
     } else {
-        redact_url_path_portion(before_hash)
+        redact_path_portion_fail_closed(before_hash, depth + 1)
     };
     match opt_frag {
-        Some(frag) => format!("{redacted_head}#{}", redact_url_query_or_frag(frag)),
+        Some(frag) => format!(
+            "{redacted_head}#{}",
+            redact_url_query_or_frag(frag, depth + 1)
+        ),
         None => redacted_head,
     }
+}
+
+fn redact_url_value(raw: &str) -> String {
+    redact_url_value_with_depth(raw, 0)
 }
 
 pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -340,9 +392,11 @@ fn redact_kv_pair(raw_k: &str, raw_v: &str, depth: usize) -> String {
         redact_subsegment(raw_v, depth + 1)
     };
     let out_k = if contains_bearer_or_cookie_token(raw_k) {
-        "[REDACTED]"
+        "[REDACTED]".to_string()
+    } else if let Some((kb, ka)) = raw_k.split_once('?') {
+        format!("{}?{}", redact_path_portion_fail_closed(kb, depth + 1), ka)
     } else {
-        raw_k
+        redact_path_portion_fail_closed(raw_k, depth + 1)
     };
     format!("{out_k}={out_v}")
 }
@@ -375,7 +429,7 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
                 out.push_str(seg);
             }
         } else {
-            out.push_str(&redact_url_path_portion(seg));
+            out.push_str(&redact_path_portion_fail_closed(seg, depth + 1));
         }
         match sep {
             Some(ch) => {
@@ -398,7 +452,7 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
     if let Some((prefix, nested_q)) = raw_v.split_once('?') {
         let redacted_prefix =
             if !prefix.contains('=') && !has_encoded_assignment_fail_closed(prefix) {
-                redact_url_path_portion(prefix)
+                redact_path_portion_fail_closed(prefix, depth + 1)
             } else {
                 redact_delimited_subpairs(prefix, depth + 1)
             };
@@ -417,20 +471,7 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
             }
         }
     }
-    let direct_path = redact_url_path_portion(raw_v);
-    if direct_path != raw_v {
-        return direct_path;
-    }
-    if raw_v.contains('%') {
-        let decoded_v = crate::auth::percent_decode_strict(raw_v);
-        if decoded_v != raw_v {
-            let decoded_path = redact_url_path_portion(&decoded_v);
-            if decoded_path != decoded_v {
-                return decoded_path;
-            }
-        }
-    }
-    raw_v.to_string()
+    redact_path_portion_fail_closed(raw_v, depth + 1)
 }
 
 fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
@@ -447,13 +488,17 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
                 if has_encoded_assignment_fail_closed(pair) {
                     let decoded_pair = crate::auth::percent_decode_strict(pair);
                     if decoded_pair != pair {
-                        let redacted = redact_query_string_with_depth(&decoded_pair, depth + 1);
+                        let redacted = redact_url_query_or_frag(&decoded_pair, depth + 1);
                         if redacted != decoded_pair {
                             return "[REDACTED]".to_string();
                         }
                     }
+                    return pair.to_string();
                 }
-                return pair.to_string();
+                if pair.contains('?') {
+                    return redact_subsegment(pair, depth + 1);
+                }
+                return redact_path_portion_fail_closed(pair, depth + 1);
             };
             redact_kv_pair(raw_k, raw_v, depth)
         })
@@ -494,7 +539,7 @@ fn redact_path_segments(path: &str) -> String {
 }
 
 pub fn redact_uri_path(uri: &http::Uri) -> String {
-    let path = redact_path_segments(uri.path());
+    let path = redact_path_portion_fail_closed(uri.path(), 0);
     let Some(query) = uri.query() else {
         return path;
     };

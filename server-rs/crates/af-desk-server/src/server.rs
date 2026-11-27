@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{HOST, SET_COOKIE};
+use http::header::SET_COOKIE;
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::Full;
 use hyper::Response;
@@ -332,12 +332,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         };
 
-        let raw_host = head
-            .parts
-            .headers
-            .get(HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+        let raw_host = crate::auth::joined_host_header(&head.parts.headers);
         let csp_host = raw_host.as_deref();
         let req_version = head.parts.version;
         let is_head = head.parts.method == Method::HEAD;

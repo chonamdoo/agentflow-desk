@@ -25,14 +25,15 @@ use tokio::sync::{Mutex, Notify, oneshot};
 
 use af_desk_server::auth::{
     decode_hono_path, encode_uri_component, is_loopback_ip, resolve_pathname,
-    ui_content_security_policy,
+    try_decode_uri_component, ui_content_security_policy,
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
-    Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_env_bool_flag,
+    Config, ConfigError, HostMode, UserHomeResolution, parse_dscl_nfs_home, parse_env_bool_flag,
     parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_host_mode_file_path,
-    resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_ts_home_bases,
-    resolve_os_home_without_env, resolve_startup_host_mode, suffixes_equal_with_case_fold,
+    resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_home_resolution,
+    resolve_lock_home_with_ts_home_bases, resolve_os_home_without_env, resolve_startup_host_mode,
+    suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -411,38 +412,100 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         assert_eq!(redacted, expected_q);
     }
 
-    for nested_grant_uri in [
-        "/api/auth?next=/api/remote-image/grant-q-888",
-        "/api/auth?next=http://127.0.0.1:4317/api/remote-image/grant-q-888",
-        "/api/auth?next=%2Fapi%2Fremote-image%2Fgrant-q-888",
+    for (nested_grant_uri, grant_needle) in [
+        (
+            "/api/auth?next=/api/remote-image/grant-q-888",
+            "grant-q-888",
+        ),
+        (
+            "/api/auth?next=http://127.0.0.1:4317/api/remote-image/grant-q-888",
+            "grant-q-888",
+        ),
+        (
+            "/api/auth?next=%2Fapi%2Fremote-image%2Fgrant-q-888",
+            "grant-q-888",
+        ),
+        ("/api/health?/api/remote-image/grant-q-888", "grant-q-888"),
+        (
+            "/api/health?%2Fapi%2Fremote-image%2Fgrant-q-889",
+            "grant-q-889",
+        ),
+        (
+            "/api/health?x=%2Fapi%2Fremote-image%2Fgrant-sub;a=b",
+            "grant-sub",
+        ),
+        (
+            "/api/health?x=%2Fapi%2Fremote-image%2Fgrant-sub,a=b",
+            "grant-sub",
+        ),
+        (
+            "/api/health?next=%252Fapi%252Fremote-image%252Fgrant-dbl",
+            "grant-dbl",
+        ),
+        (
+            "/api/health?next=%2Fapi%2Fremote-image%2Fgrant-nq?foo=bar",
+            "grant-nq",
+        ),
+        (
+            "/api/health?next=%2Fapi%2Fremote-image%2Fgrant-nq2%3Ftoken%3Dsec",
+            "grant-nq2",
+        ),
     ] {
         let parsed: http::Uri = nested_grant_uri.parse().expect("parse nested grant query");
         let redacted = redact_uri_path(&parsed);
         assert!(
-            !redacted.contains("grant-q-888"),
-            "leaked grant-q-888 in {redacted}"
+            !redacted.contains(grant_needle),
+            "leaked {grant_needle} in {redacted}"
         );
         assert!(
-            redacted.contains("[REDACTED sha256:"),
+            !redacted.contains("sec"),
+            "leaked nested secret in {redacted}"
+        );
+        assert!(
+            redacted.contains("[REDACTED"),
             "missing redaction marker in {redacted}"
         );
     }
 
-    let mut hdr_frag_grant = HeaderMap::new();
-    hdr_frag_grant.insert(
-        REFERER,
-        HeaderValue::from_static("http://127.0.0.1:4317/dashboard#/remote-image/grant-f-999"),
+    let mut deep_grant = "/api/remote-image/grant-deep-9".to_string();
+    for _ in 0..9 {
+        deep_grant = encode_uri_component(&deep_grant);
+    }
+    let deep_grant_uri: http::Uri = format!("/api/health?next={deep_grant}")
+        .parse()
+        .expect("parse deep encoded grant");
+    assert_eq!(
+        redact_uri_path(&deep_grant_uri),
+        "/api/health?next=[REDACTED]"
     );
-    let redacted_frag_grant = redact_headers(&hdr_frag_grant);
-    let frag_ref = redacted_frag_grant.get("referer").expect("frag referer");
-    assert!(
-        !frag_ref.contains("grant-f-999"),
-        "leaked grant-f-999 in {frag_ref}"
-    );
-    assert!(
-        frag_ref.contains("#/remote-image/[REDACTED sha256:"),
-        "unexpected frag grant redaction: {frag_ref}"
-    );
+
+    for (frag_grant_uri, frag_needle) in [
+        (
+            "http://127.0.0.1:4317/dashboard#/remote-image/grant-f-999",
+            "grant-f-999",
+        ),
+        (
+            "http://127.0.0.1:4317/dashboard#%2Fremote-image%2Fgrant-frag",
+            "grant-frag",
+        ),
+        (
+            "http://127.0.0.1:4317/dashboard#%2Fremote-image%2Fgrant-frag2?a=1",
+            "grant-frag2",
+        ),
+    ] {
+        let mut hdr_frag_grant = HeaderMap::new();
+        hdr_frag_grant.insert(REFERER, HeaderValue::from_static(frag_grant_uri));
+        let redacted_frag_grant = redact_headers(&hdr_frag_grant);
+        let frag_ref = redacted_frag_grant.get("referer").expect("frag referer");
+        assert!(
+            !frag_ref.contains(frag_needle),
+            "leaked {frag_needle} in {frag_ref}"
+        );
+        assert!(
+            frag_ref.contains("/remote-image/[REDACTED sha256:"),
+            "unexpected frag grant redaction: {frag_ref}"
+        );
+    }
 
     let mut hdr_grant = HeaderMap::new();
     hdr_grant.insert(
@@ -1315,6 +1378,77 @@ fn config_startup_guards_and_token_file() {
     );
     let _ = std::fs::remove_file(quarantine_mode_path);
 
+    let cwd_for_res = temp_path("lock-res-cwd", "dir");
+    let unresolved_home_res = UserHomeResolution {
+        dirs: vec![cwd_for_res.clone()],
+        account_home_resolved: false,
+    };
+    assert!(matches!(
+        resolve_lock_home_with_home_resolution(
+            Some(cwd_for_res.join(".agentflow-desk")),
+            None,
+            None,
+            None,
+            &[],
+            &unresolved_home_res,
+            true,
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_home_resolution(
+            Some(PathBuf::from("/other/place/.agentflow-desk")),
+            None,
+            None,
+            None,
+            &[],
+            &unresolved_home_res,
+            true,
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_home_resolution(
+            Some(PathBuf::from("/other/place/.codeden")),
+            None,
+            None,
+            None,
+            &[],
+            &unresolved_home_res,
+            true,
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert_eq!(
+        resolve_lock_home_with_home_resolution(
+            Some(PathBuf::from("/other/place/dedicated-lock")),
+            None,
+            None,
+            None,
+            &[],
+            &unresolved_home_res,
+            true,
+        )
+        .expect("allow dedicated lock path"),
+        PathBuf::from("/other/place/dedicated-lock")
+    );
+
+    let bom_tok_path = temp_path("bom-tok", "txt");
+    write_token_file(&bom_tok_path, &format!("\u{feff}{TEST_TOKEN}\n"));
+    let bom_tok_lock = temp_path("bom-tok-lock", "dir");
+    let bom_tok_cfg = Config::from_args(vec![
+        "af-desk-server".into(),
+        "--port".into(),
+        "0".into(),
+        "--token-file".into(),
+        bom_tok_path.display().to_string(),
+        "--lock-home".into(),
+        bom_tok_lock.display().to_string(),
+    ])
+    .expect("parse bom token file config");
+    assert_eq!(bom_tok_cfg.token, TEST_TOKEN);
+    let _ = std::fs::remove_file(bom_tok_path);
+
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
 }
@@ -1404,6 +1538,34 @@ async fn auth_csp_redirect_and_security_match_ts() {
             "expected 200 when skipping invalid cookie {bad_cookie_val:?}, got: {invalid_first_resp}"
         );
     }
+
+    let single_quote_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: codeden_token_{port}=\"; codeden_token_{port}={TEST_TOKEN}\r\n\r\n"
+    );
+    let single_quote_resp = send_raw_http(port, single_quote_req.as_bytes()).await;
+    assert!(
+        single_quote_resp.starts_with("HTTP/1.1 401"),
+        "expected 401 for single-quote cookie matching Hono, got: {single_quote_resp}"
+    );
+
+    assert_eq!(try_decode_uri_component("abc%FFxyz"), "abc%FFxyz");
+    assert_eq!(try_decode_uri_component("a%20b%2Fc"), "a b/c");
+
+    let dup_host_req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    let dup_host_resp = send_raw_http(port, dup_host_req.as_bytes()).await;
+    assert!(
+        dup_host_resp.starts_with("HTTP/1.1 403"),
+        "expected 403 for duplicate Host header, got: {dup_host_resp}"
+    );
+    assert!(dup_host_resp.contains("Forbidden host"));
+    assert!(
+        dup_host_resp
+            .to_ascii_lowercase()
+            .contains("connect-src 'self';"),
+        "expected fallback connect-src 'self' CSP on duplicate Host, got: {dup_host_resp}"
+    );
 
     let reply = send_http(port, Method::GET, "/api/host/status", &[], None).await;
     assert_eq!(reply.status, 401);

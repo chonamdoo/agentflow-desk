@@ -6,7 +6,7 @@ use http::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
 };
 use http::request::Parts;
-use http::{HeaderName, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use subtle::ConstantTimeEq;
@@ -163,16 +163,29 @@ pub fn has_upgrade_header(parts: &Parts) -> bool {
     )
 }
 
+pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
+    let mut values = Vec::new();
+    for val in headers.get_all(HOST) {
+        let Ok(raw) = val.to_str() else {
+            return None;
+        };
+        values.push(raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')));
+    }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(", "))
+    }
+}
+
 pub fn authorize_request(
     parts: &Parts,
     peer_ip: IpAddr,
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
-    let raw_host_header = parts
-        .headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok());
+    let raw_host_owned = joined_host_header(&parts.headers);
+    let raw_host_header = raw_host_owned.as_deref();
     let skip_csp = has_upgrade_header(parts);
 
     if !is_loopback_ip(peer_ip) {
@@ -198,7 +211,8 @@ pub fn authorize_request(
     let raw_host = raw_host_header.unwrap_or("");
     let normalized_host = normalize_host_header(raw_host);
     let host_name = hostname_of(&normalized_host);
-    if normalized_host.is_empty() || !is_loopback_host(&host_name) {
+    if normalized_host.is_empty() || normalized_host.contains(',') || !is_loopback_host(&host_name)
+    {
         return AuthDecision::Respond(text_response(
             StatusCode::FORBIDDEN,
             "Forbidden host",
@@ -505,15 +519,21 @@ fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
                 continue;
             }
             let raw_val_bytes = trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]);
-            let unquoted_bytes = raw_val_bytes
-                .strip_prefix(b"\"")
-                .and_then(|s| s.strip_suffix(b"\""))
-                .unwrap_or(raw_val_bytes);
+            let unquoted_bytes =
+                if raw_val_bytes.starts_with(b"\"") && raw_val_bytes.ends_with(b"\"") {
+                    if raw_val_bytes.len() <= 1 {
+                        b""
+                    } else {
+                        &raw_val_bytes[1..raw_val_bytes.len() - 1]
+                    }
+                } else {
+                    raw_val_bytes
+                };
             if !is_valid_hono_cookie_value(unquoted_bytes) {
                 continue;
             }
             if let Ok(unquoted) = std::str::from_utf8(unquoted_bytes) {
-                return Some(percent_decode_strict(unquoted));
+                return Some(try_decode_uri_component(unquoted));
             }
         }
     }
@@ -729,6 +749,63 @@ pub fn percent_decode(input: &str) -> String {
 
 pub fn percent_decode_strict(input: &str) -> String {
     decode_percent_bytes(input, false)
+}
+
+fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+            {
+                out.push((hi << 4) | lo);
+                idx += 3;
+                continue;
+            }
+            return Err(());
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+pub fn try_decode_uri_component(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    if let Ok(decoded) = decode_uri_component_strict(bytes) {
+        return decoded;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && hex_val(bytes[idx + 1]).is_some()
+            && hex_val(bytes[idx + 2]).is_some()
+        {
+            let run_start = idx;
+            while idx + 2 < bytes.len()
+                && bytes[idx] == b'%'
+                && hex_val(bytes[idx + 1]).is_some()
+                && hex_val(bytes[idx + 2]).is_some()
+            {
+                idx += 3;
+            }
+            match decode_uri_component_strict(&bytes[run_start..idx]) {
+                Ok(decoded) => out.push_str(&decoded),
+                Err(()) => out.push_str(&input[run_start..idx]),
+            }
+            continue;
+        }
+        let ch = input[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
 }
 
 fn decode_percent_bytes(input: &str, plus_as_space: bool) -> String {
