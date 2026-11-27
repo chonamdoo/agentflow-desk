@@ -34,7 +34,8 @@ use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
     Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_passwd_home_for_uid,
     paths_refer_to_same_dir, resolve_lock_home, resolve_lock_home_for_mode,
-    resolve_lock_home_with_ts_homes, resolve_os_home_without_env, suffixes_equal_with_case_fold,
+    resolve_lock_home_with_ts_home_bases, resolve_lock_home_with_ts_homes,
+    resolve_os_home_without_env, suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -606,6 +607,43 @@ fn config_startup_guards_and_token_file() {
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
+    assert!(matches!(
+        resolve_lock_home_with_ts_home_bases(
+            Some(PathBuf::from("/tmp/unknown-user/.agentflow-desk/.")),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_ts_home_bases(
+            Some(PathBuf::from("/tmp/unknown-user/.codeden")),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+    assert_eq!(
+        resolve_lock_home_with_ts_home_bases(
+            Some(PathBuf::from("/tmp/dedicated-lock")),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            true
+        )
+        .expect("empty user_homes permits dedicated lock dir"),
+        PathBuf::from("/tmp/dedicated-lock")
+    );
     if std::env::var_os("AFDESK_LOCK_HOME").is_none()
         && std::env::var_os("AFDESK_HOME").is_none()
         && std::env::var_os("CODEDEN_HOME").is_none()
@@ -913,6 +951,36 @@ fn config_startup_guards_and_token_file() {
         String::from_utf8_lossy(&shared_default_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
+
+    let cwd_home_dir = temp_path("cwd-empty-home", "dir");
+    std::fs::create_dir_all(&cwd_home_dir).expect("create cwd_home_dir");
+    let empty_home_ts_dir = cwd_home_dir.join(".agentflow-desk");
+    let empty_home_out = Command::new(bin)
+        .current_dir(&cwd_home_dir)
+        .env_remove("AFDESK_HOME")
+        .env_remove("CODEDEN_HOME")
+        .env_remove("AFDESK_LOCK_HOME")
+        .env_remove("AFDESK_LEGACY_HOME")
+        .env("HOME", "")
+        .env("USERPROFILE", "")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+            "--lock-home",
+            empty_home_ts_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run af-desk-server strangler with empty HOME cwd/.agentflow-desk collision");
+    assert!(!empty_home_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_home_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with TS data home")
+    );
+    let _ = std::fs::remove_dir_all(&cwd_home_dir);
 
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
@@ -4654,7 +4722,55 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &sym_top_sub.join("../home"),
         &real_sub.join("../home")
     ));
-    assert!(resolve_os_home_without_env().is_some_and(|p| p.is_absolute()));
+
+    let abs_dangling_target = base.join("missing-abs-ts-home");
+    let abs_dangling_link = base.join("sym-dangling-abs");
+    std::os::unix::fs::symlink(&abs_dangling_target, &abs_dangling_link)
+        .expect("create abs dangling symlink");
+    assert!(paths_refer_to_same_dir(&abs_dangling_link, &abs_dangling_target));
+    assert!(paths_refer_to_same_dir(
+        &abs_dangling_link.join("sub"),
+        &abs_dangling_target.join("sub")
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_ts_homes(
+            Some(abs_dangling_link.clone()),
+            None,
+            abs_dangling_target.to_str(),
+            None,
+            None,
+            None,
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+
+    let rel_dangling_target = base.join("missing-rel-ts-home");
+    let rel_dangling_link = base.join("sym-dangling-rel");
+    std::os::unix::fs::symlink(Path::new("missing-rel-ts-home"), &rel_dangling_link)
+        .expect("create rel dangling symlink");
+    assert!(paths_refer_to_same_dir(&rel_dangling_link, &rel_dangling_target));
+    assert!(paths_refer_to_same_dir(
+        &rel_dangling_link.join("sub"),
+        &rel_dangling_target.join("sub")
+    ));
+    assert!(matches!(
+        resolve_lock_home_with_ts_homes(
+            Some(rel_dangling_link.join("sub")),
+            None,
+            None,
+            None,
+            Some(&rel_dangling_target.join("sub")),
+            None,
+            true
+        ),
+        Err(ConfigError::StranglerLockHomeSharesTsHome)
+    ));
+
+    if let Some(os_home) = resolve_os_home_without_env() {
+        assert!(!os_home.as_os_str().is_empty());
+        assert!(os_home.is_absolute());
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -4690,7 +4806,7 @@ fn config_home_resolution_case_fold_and_os_home_parsers() {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    let passwd_sample = "# comment\nroot:x:0:0:root:/var/root:/bin/sh\nalice:x:501:20:Alice:/Users/alice:/bin/zsh\nempty:x:502:20:::/bin/false\n";
+    let passwd_sample = "# comment\n+\n+::::::\nshort:x:1\nroot:x:0:0:root:/var/root:/bin/sh\nalice:x:501:20:Alice:/Users/alice:/bin/zsh\nempty:x:502:20:::/bin/false\n";
     assert_eq!(
         parse_passwd_home_for_uid(passwd_sample, 501),
         Some(PathBuf::from("/Users/alice"))
@@ -4708,7 +4824,10 @@ fn config_home_resolution_case_fold_and_os_home_parsers() {
     );
     assert_eq!(parse_dscl_nfs_home("OtherKey: /tmp\n"), None);
 
-    let _ = resolve_os_home_without_env();
+    if let Some(os_home) = resolve_os_home_without_env() {
+        assert!(!os_home.as_os_str().is_empty());
+        assert!(os_home.is_absolute());
+    }
 }
 
 #[tokio::test]

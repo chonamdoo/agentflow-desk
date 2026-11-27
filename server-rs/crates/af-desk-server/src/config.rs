@@ -195,14 +195,14 @@ impl Config {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             });
-        let user_home = resolve_user_home_dir();
-        let lock_home = resolve_lock_home_with_ts_homes(
+        let user_homes = resolve_user_home_dirs();
+        let lock_home = resolve_lock_home_with_ts_home_bases(
             lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
             effective_legacy_home.as_deref(),
-            user_home.as_deref(),
+            &user_homes,
             legacy_upstream.is_some(),
         )?;
 
@@ -243,6 +243,8 @@ pub fn resolve_lock_home(
     )
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
 pub fn parse_passwd_home_for_uid(passwd: &str, uid: u32) -> Option<PathBuf> {
     for line in passwd.lines() {
         let trimmed = line.trim();
@@ -250,12 +252,16 @@ pub fn parse_passwd_home_for_uid(passwd: &str, uid: u32) -> Option<PathBuf> {
             continue;
         }
         let mut fields = trimmed.split(':');
-        let _user = fields.next()?;
-        let _pass = fields.next()?;
-        let uid_str = fields.next()?;
-        let _gid = fields.next()?;
-        let _gecos = fields.next()?;
-        let home = fields.next()?;
+        let (Some(_), Some(_), Some(uid_str), Some(_), Some(_), Some(home)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
         if uid_str.parse::<u32>().ok() == Some(uid) && !home.is_empty() {
             return Some(PathBuf::from(home));
         }
@@ -283,10 +289,10 @@ pub fn parse_dscl_nfs_home(stdout: &str) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn run_id_command(arg: &str) -> Option<String> {
-    for bin in ["/usr/bin/id", "id"] {
+fn run_command_stdout(bins: &[&str], args: &[&str]) -> Option<String> {
+    for bin in bins {
         match Command::new(bin)
-            .arg(arg)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -315,31 +321,40 @@ fn current_unix_uid() -> Option<u32> {
             return Some(meta.uid());
         }
     }
-    run_id_command("-u")?.parse::<u32>().ok()
+    run_command_stdout(&["/usr/bin/id", "id"], &["-u"])?
+        .parse::<u32>()
+        .ok()
 }
 
 pub fn resolve_os_home_without_env() -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        if let Some(uid) = current_unix_uid()
-            && let Ok(passwd) = fs::read_to_string("/etc/passwd")
-            && let Some(home) = parse_passwd_home_for_uid(&passwd, uid)
-        {
-            return Some(home);
+        if let Some(uid) = current_unix_uid() {
+            let uid_arg = uid.to_string();
+            if let Some(getent_line) =
+                run_command_stdout(&["/usr/bin/getent", "/bin/getent", "getent"], &["passwd", &uid_arg])
+                && let Some(home) = parse_passwd_home_for_uid(&getent_line, uid)
+            {
+                return Some(home);
+            }
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd")
+                && let Some(home) = parse_passwd_home_for_uid(&passwd, uid)
+            {
+                return Some(home);
+            }
         }
         #[cfg(target_os = "macos")]
         {
-            if let Some(user) = run_id_command("-un")
-                && let Ok(out) = Command::new("/usr/bin/dscl")
-                    .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output()
-                && out.status.success()
-                && let Some(home) = parse_dscl_nfs_home(&String::from_utf8_lossy(&out.stdout))
-            {
-                return Some(home);
+            if let Some(user) = run_command_stdout(&["/usr/bin/id", "id"], &["-un"]) {
+                let target = format!("/Users/{user}");
+                for node in ["/Search", "."] {
+                    if let Some(out) =
+                        run_command_stdout(&["/usr/bin/dscl"], &[node, "-read", &target, "NFSHomeDirectory"])
+                        && let Some(home) = parse_dscl_nfs_home(&out)
+                    {
+                        return Some(home);
+                    }
+                }
             }
         }
         None
@@ -350,32 +365,72 @@ pub fn resolve_os_home_without_env() -> Option<PathBuf> {
     }
 }
 
-pub fn resolve_user_home_dir() -> Option<PathBuf> {
+pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
-        std::env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(resolve_os_home_without_env)
+        match std::env::var_os("HOME") {
+            Some(v) if !v.is_empty() => vec![PathBuf::from(v)],
+            Some(_) => {
+                let mut out = Vec::new();
+                if let Ok(cwd) = std::env::current_dir() {
+                    out.push(cwd);
+                }
+                if let Some(os_home) = resolve_os_home_without_env()
+                    && !out.contains(&os_home)
+                {
+                    out.push(os_home);
+                }
+                out
+            }
+            None => resolve_os_home_without_env().into_iter().collect(),
+        }
     }
     #[cfg(not(unix))]
     {
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(profile));
+        let mut out = Vec::new();
+        let mut include_cwd = false;
+        match std::env::var_os("USERPROFILE") {
+            Some(v) if !v.is_empty() => out.push(PathBuf::from(v)),
+            Some(_) => include_cwd = true,
+            None => {}
         }
-        if let (Some(drive), Some(path)) = (
-            std::env::var_os("HOMEDRIVE").filter(|s| !s.is_empty()),
-            std::env::var_os("HOMEPATH").filter(|s| !s.is_empty()),
-        ) {
-            let mut combined = PathBuf::from(drive);
-            combined.push(path);
-            return Some(combined);
+        if out.is_empty() {
+            if let (Some(drive), Some(path)) = (
+                std::env::var_os("HOMEDRIVE").filter(|s| !s.is_empty()),
+                std::env::var_os("HOMEPATH").filter(|s| !s.is_empty()),
+            ) {
+                let mut combined = PathBuf::from(drive);
+                combined.push(path);
+                out.push(combined);
+            }
+            match std::env::var_os("HOME") {
+                Some(v) if !v.is_empty() => {
+                    let p = PathBuf::from(v);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+                Some(_) => include_cwd = true,
+                None => {}
+            }
         }
-        std::env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(resolve_os_home_without_env)
+        if include_cwd
+            && let Ok(cwd) = std::env::current_dir()
+            && !out.contains(&cwd)
+        {
+            out.push(cwd);
+        }
+        if let Some(os_home) = resolve_os_home_without_env()
+            && !out.contains(&os_home)
+        {
+            out.push(os_home);
+        }
+        out
     }
+}
+
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    resolve_user_home_dirs().into_iter().next()
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -488,17 +543,91 @@ fn split_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
     (existing, suffix)
 }
 
+enum QueueComp {
+    PrefixRoot(std::ffi::OsString),
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn components_to_queue(path: &Path) -> Vec<QueueComp> {
+    use std::path::Component;
+
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                out.push(QueueComp::PrefixRoot(comp.as_os_str().to_os_string()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => out.push(QueueComp::Parent),
+            Component::Normal(part) => out.push(QueueComp::Normal(part.to_os_string())),
+        }
+    }
+    out
+}
+
+fn expand_path_symlinks(path: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut queue: VecDeque<QueueComp> = components_to_queue(&abs).into();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            QueueComp::PrefixRoot(r) => resolved.push(r),
+            QueueComp::Parent => {
+                if resolved.file_name().is_some() {
+                    resolved.pop();
+                }
+            }
+            QueueComp::Normal(part) => {
+                let candidate = resolved.join(&part);
+                if hops < MAX_SYMLINK_HOPS
+                    && let Ok(meta) = fs::symlink_metadata(&candidate)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&candidate)
+                {
+                    hops += 1;
+                    let target_comps = components_to_queue(&target);
+                    if target.is_absolute()
+                        || matches!(target_comps.first(), Some(QueueComp::PrefixRoot(_)))
+                    {
+                        resolved.clear();
+                    }
+                    for c in target_comps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                    continue;
+                }
+                resolved = candidate;
+            }
+        }
+    }
+    resolved
+}
+
 fn same_dir_resolved(a: &Path, b: &Path) -> bool {
+    let exp_a = expand_path_symlinks(a);
+    let exp_b = expand_path_symlinks(b);
     let case_insensitive = cfg!(any(target_os = "macos", windows));
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
 
-        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(&exp_a), fs::metadata(&exp_b)) {
             return ma.dev() == mb.dev() && ma.ino() == mb.ino();
         }
-        let (anc_a, suf_a) = split_existing_ancestor(a);
-        let (anc_b, suf_b) = split_existing_ancestor(b);
+        let (anc_a, suf_a) = split_existing_ancestor(&exp_a);
+        let (anc_b, suf_b) = split_existing_ancestor(&exp_b);
         if !suffixes_equal_with_case_fold(&suf_a, &suf_b, case_insensitive) {
             return false;
         }
@@ -511,11 +640,11 @@ fn same_dir_resolved(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(&exp_a), fs::canonicalize(&exp_b)) {
             return ca == cb;
         }
-        let (anc_a, suf_a) = split_existing_ancestor(a);
-        let (anc_b, suf_b) = split_existing_ancestor(b);
+        let (anc_a, suf_a) = split_existing_ancestor(&exp_a);
+        let (anc_b, suf_b) = split_existing_ancestor(&exp_b);
         if !suffixes_equal_with_case_fold(&suf_a, &suf_b, case_insensitive) {
             return false;
         }
@@ -537,6 +666,25 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
         || same_dir_resolved(&lex_a, b)
 }
 
+fn lock_home_ends_with_default_ts_dir(path: &Path) -> bool {
+    let case_insensitive = cfg!(any(target_os = "macos", windows));
+    let candidates = [normalize_lexical(path), normalize_lexical(&expand_path_symlinks(path))];
+    for cand in candidates {
+        if let Some(name) = cand.file_name() {
+            let raw = name.to_string_lossy();
+            let norm = if case_insensitive {
+                raw.to_lowercase()
+            } else {
+                raw.into_owned()
+            };
+            if norm == ".agentflow-desk" || norm == ".codeden" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn resolve_lock_home_for_mode(
     cli_lock_home: Option<PathBuf>,
     env_lock_home: Option<&str>,
@@ -544,14 +692,14 @@ pub fn resolve_lock_home_for_mode(
     env_codeden_home: Option<&str>,
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
-    let user_home = resolve_user_home_dir();
-    resolve_lock_home_with_ts_homes(
+    let user_homes = resolve_user_home_dirs();
+    resolve_lock_home_with_ts_home_bases(
         cli_lock_home,
         env_lock_home,
         env_afdesk_home,
         env_codeden_home,
         None,
-        user_home.as_deref(),
+        &user_homes,
         requires_dedicated,
     )
 }
@@ -563,6 +711,27 @@ pub fn resolve_lock_home_with_ts_homes(
     env_codeden_home: Option<&str>,
     legacy_home: Option<&Path>,
     user_home: Option<&Path>,
+    requires_dedicated: bool,
+) -> Result<PathBuf, ConfigError> {
+    let user_homes: Vec<PathBuf> = user_home.map(Path::to_path_buf).into_iter().collect();
+    resolve_lock_home_with_ts_home_bases(
+        cli_lock_home,
+        env_lock_home,
+        env_afdesk_home,
+        env_codeden_home,
+        legacy_home,
+        &user_homes,
+        requires_dedicated,
+    )
+}
+
+pub fn resolve_lock_home_with_ts_home_bases(
+    cli_lock_home: Option<PathBuf>,
+    env_lock_home: Option<&str>,
+    env_afdesk_home: Option<&str>,
+    env_codeden_home: Option<&str>,
+    legacy_home: Option<&Path>,
+    user_homes: &[PathBuf],
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
     let resolved = if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
@@ -591,10 +760,18 @@ pub fn resolve_lock_home_with_ts_homes(
         {
             return Err(ConfigError::StranglerLockHomeSharesTsHome);
         }
-        if let Some(uh) = user_home.filter(|p| !p.as_os_str().is_empty()) {
-            for default_dir in [uh.join(".agentflow-desk"), uh.join(".codeden")] {
-                if paths_refer_to_same_dir(&resolved, &default_dir) {
-                    return Err(ConfigError::StranglerLockHomeSharesTsHome);
+        let non_empty_homes: Vec<&PathBuf> =
+            user_homes.iter().filter(|p| !p.as_os_str().is_empty()).collect();
+        if non_empty_homes.is_empty() {
+            if lock_home_ends_with_default_ts_dir(&resolved) {
+                return Err(ConfigError::StranglerLockHomeSharesTsHome);
+            }
+        } else {
+            for uh in non_empty_homes {
+                for default_dir in [uh.join(".agentflow-desk"), uh.join(".codeden")] {
+                    if paths_refer_to_same_dir(&resolved, &default_dir) {
+                        return Err(ConfigError::StranglerLockHomeSharesTsHome);
+                    }
                 }
             }
         }
