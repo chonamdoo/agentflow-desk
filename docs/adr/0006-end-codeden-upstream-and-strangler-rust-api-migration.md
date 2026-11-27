@@ -49,7 +49,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 3. **프로세스·보안·잠금 계약 보존:**
    - 서버 생존 기간 `<home>/desk.server.lock` 커널/PID 배타 잠금(`ADR-0002` §1 C-1)을 보존한다.
    - `app/apps/server/src/security.ts` 및 `server-network.ts`의 인증·인가 경계(`publicPaths`: `/api/health`, `/mcp`, `/.well-known/afdesk/environment`; `loopbackOnlyPaths`; 루프백 토큰·쿠키·Bearer; `401`/`403`/`404` JSON·HTML 본문)와 `host-mode.ts`의 `boot-hold` 14개 시작 차단 패턴(`409 host_boot_hold`)을 바이트 단위로 일치시킨다.
-   - **Wave 0 vs Wave 1 인그레스 경계:** Wave 0은 **루프백 인그레스(`127.0.0.1`)**를 대상으로 하며 비루프백 피어는 fail-closed(`403 Network access is off`)로 차단한다. **Tailscale, SSH-attach 및 `remoteGate` 원격 인그레스**는 **Wave 1** 범위로 명시적으로 이관한다(Wave 0에서는 fail-closed `403`).
+   - **Wave 0 vs Wave 1 인그레스·재개 경계:** Wave 0은 **루프백 인그레스(`127.0.0.1`)**를 대상으로 하며 비루프백 피어는 fail-closed(`403 Network access is off`)로 차단한다(`cds_` 모바일 Bearer 요청은 레거시 TS로 프록시한다). Wave 0 단독 Rust `POST /api/host/resume`은 재개 헬퍼(`--resume-cmd`)를 실행하고 systemd 재시작을 위해 정상 종료(`{"ok":true,"mode":"normal","restarting":true}`, exit 0)하며, SQLite `host.mode_changed` 영속 기록은 Wave 2/3 상태 이관 전까지 TS 서버가 단독 소유한다. **Tailscale, SSH-attach 및 `remoteGate` 원격 인그레스**는 **Wave 1** 범위로 명시적으로 이관한다(Wave 0에서는 fail-closed `403`).
 4. **코드 품질 및 제품 용어 불변식 보존:**
    - `ADR-0001`(`no-comments`·8원칙·10점검), `ADR-0003`, `ADR-0005` 부록의 확정 한글 UI 용어 정본(서버는 `statusCode`/`reasonCode`와 구조화 근거를 반환하고, 기본 UI에 내부 프로토콜 식별자를 노출하지 않음)을 보존한다.
 
