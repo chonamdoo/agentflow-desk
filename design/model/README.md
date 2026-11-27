@@ -4,6 +4,8 @@
 - `output.txt`: `abort_model`(모델 1–4 + #135 모델 12)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
+- `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
+- `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
 
 ## 실행
 
@@ -13,6 +15,8 @@ diff /tmp/out.txt design/model/output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model -- --trace | less
 cargo run --release --manifest-path design/model/Cargo.toml --bin qa_lease_model > /tmp/qa.txt; echo "rc=$?"
 diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin custom_workflow_model > /tmp/cw.txt; echo "rc=$?"
+diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
 ```
 
 ## 무엇을 보는가
@@ -79,7 +83,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(세 바이너리를 합쳐 91개: `abort_model` 48 + `gates_model` 34 + `qa_lease_model` 9). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(네 바이너리를 합쳐 106개: `abort_model` 48 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -97,6 +101,22 @@ diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 - 설계(모든 장치 켬): 202 상태·632 전이, 반례 0, 순환 0.
 - 겹침 확인: 시계 점프 조기 만료(209 상태, 반례 0), 노드 저널 배타 예약 끔(202 상태, 반례 0 — 서버가 실행 중 만료를 되돌리지 않으므로 거절 가지에 닿지 않는다).
 - 변이 9개 모두 지정한 기대 성질이 나오는지(그리고 `qa_requeue_running`에서 Q1은 나오지 않는지) 검사한다. `qa_overwrite`는 그림자 변수 `res0`으로 덮어쓴 상태를 실제로 검사한다(274 상태·888 전이, Q2).
+
+## 커스텀 워크플로우 조합 모델 (`src/bin/custom_workflow_model.rs`, ADR-0007, #166)
+
+`afdesk/5`의 v2 커스텀 YAML phase 조합(`V19` 완화 + `V07`/`V12`/`V14`/`V21` 사전·런타임 검증 + Step 0 스냅샷→`bundle.pinned.graph.definition` 핀 고정·다이제스트 검증 + `afdesk/5` §25.4 자동 갱신 및 `78` `kit_too_old`/`kit_upgrade_blocked` + 내장 보고 그래프 사람 전용 `Approval` vs 커스텀 PR `review → spec_check → done` + `abort.intent`/`commit.gate`)을 검증하는 모델이다(`SPEC/CONTRACTS.md` §2.1, §3.4, §14, §25.4). `src/lib.rs`의 탐색기(`explore`, `found`, `report`, `trace`)를 공유한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin custom_workflow_model > /tmp/cw.txt; echo "rc=$?"
+diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
+```
+
+| 모델 | 다루는 것 | 상태 | 성질 | 변이 |
+|---|---|---|---|---|
+| 14 | v2 커스텀 YAML 조합(`V19` 완화), `afdesk/5` 자동 갱신·`78` 차단, Step 0 스냅샷·`bundle.pinned.graph.definition` 고정·변조 차단, `V07`/`V12`/`V14`/`V21`, 내장 보고 `Approval` vs 커스텀 PR 완료, `abort.intent`/`commit.gate` | 360 | I1 I2 I3 I4 I5 I6 I7 C | 15 / 15 |
+
+- 설계(모든 장치 켬): 360 상태·714 전이, 반례 0, 순환 0.
+- 변이 15개(`no_v14_rounds_cap`, `no_v14_prestart_guard`, `no_commit_gate`, `no_terminal_lock`, `no_step0_snapshot_pin`, `no_bundle_pin`, `no_pin_digest_check`, `worker_self_approve`, `no_approval_gate`, `no_v12_stage_guard`, `no_v12_approval_guard`, `no_v21_guard`, `no_v07_forward_dag`, `no_kit_cap_guard`, `no_kit_upgrade_block`) 모두 지정한 기대 성질(`I1`–`I7`) 반례가 나온다.
 
 ## 설계가 바뀔 때
 
