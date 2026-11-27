@@ -80,6 +80,71 @@ public struct ApprovalSummary: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Server-authored preview of an external message/post awaiting owner confirmation (`CH-6`).
+public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
+    public let connectorId: String
+    public let kind: String
+    public let accountLabel: String
+    public let recipientsOrTarget: [String]
+    public let subject: String?
+    public let bodyPreview: String
+    public let attachmentCount: Int
+    public let attachmentSha256s: [String]
+    public let threadId: String?
+    public let payloadSha256: String
+
+    public init(
+        connectorId: String,
+        kind: String,
+        accountLabel: String,
+        recipientsOrTarget: [String],
+        subject: String? = nil,
+        bodyPreview: String,
+        attachmentCount: Int = 0,
+        attachmentSha256s: [String] = [],
+        threadId: String? = nil,
+        payloadSha256: String
+    ) {
+        self.connectorId = connectorId
+        self.kind = kind
+        self.accountLabel = accountLabel
+        self.recipientsOrTarget = recipientsOrTarget
+        self.subject = subject
+        self.bodyPreview = bodyPreview
+        self.attachmentCount = attachmentCount
+        self.attachmentSha256s = attachmentSha256s
+        self.threadId = threadId
+        self.payloadSha256 = payloadSha256
+    }
+
+    public var kindDisplayLabelKo: String {
+        switch kind.lowercased() {
+        case "slack": return "Slack"
+        case "telegram": return "Telegram"
+        case "discord": return "Discord"
+        case "whatsapp": return "WhatsApp"
+        case "gmail": return "Gmail"
+        case "imap_smtp": return "IMAP / SMTP"
+        case "x": return "X"
+        case "threads": return "Threads"
+        case "linkedin": return "LinkedIn"
+        default: return kind
+        }
+    }
+
+    public var formattedRecipientsTarget: String {
+        "[\(kindDisplayLabelKo)] \(recipientsOrTarget.joined(separator: ", "))"
+    }
+
+    public var formattedAttachmentsKo: String {
+        if attachmentSha256s.isEmpty {
+            return "\(attachmentCount)건"
+        }
+        let prefixes = attachmentSha256s.map { String($0.prefix(8)) }.joined(separator: ", ")
+        return "\(attachmentCount)건 (\(prefixes))"
+    }
+}
+
 public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let cardId: String?
@@ -102,6 +167,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let narrowerOptionLabel: String?
     /// Nil for a Desk inbox request and for cards the server recorded no summary for.
     public let summary: ApprovalSummary?
+    /// Structured external send details authored by the server when confirming an outbound message.
+    public let sendPreview: OutboundSendPreview?
 
     public init(
         id: String,
@@ -123,7 +190,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         createdAt: Date,
         expiresAt: Date,
         narrowerOptionLabel: String? = nil,
-        summary: ApprovalSummary? = nil
+        summary: ApprovalSummary? = nil,
+        sendPreview: OutboundSendPreview? = nil
     ) {
         self.id = id
         self.cardId = cardId
@@ -145,6 +213,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.expiresAt = expiresAt
         self.narrowerOptionLabel = narrowerOptionLabel
         self.summary = summary
+        self.sendPreview = sendPreview
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.

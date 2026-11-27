@@ -201,6 +201,10 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     }
 
     public func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] {
+        try await fetchBotDetail(botId: botId).deliverables
+    }
+
+    public func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot {
         let (profile, token) = try await activeContext()
         let encodedBot = try encodedSegment(botId, field: "botId")
         let dto: BotDetailResponseDTO = try await apiClient.get(
@@ -208,7 +212,148 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             path: "/api/bots/\(encodedBot)",
             bearerToken: token
         )
-        return DtoMapper.mapDeliverables(dto)
+        return DtoMapper.mapBotDetail(dto)
+    }
+
+    public func fetchBrowserScreenshot(botId: String, artifactId: String) async throws -> Data {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedArtifact = try encodedSegment(artifactId, field: "artifactId")
+        let (data, _) = try await apiClient.getData(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/browser/screenshots/\(encodedArtifact)",
+            bearerToken: token,
+            accept: "image/png,image/*"
+        )
+        return data
+    }
+
+    public func resolveBrowserWall(botId: String, action: String, runId: String?) async throws {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 브라우저 작업을 제어할 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let _: BrowserWallResolveResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/browser/wall/resolve",
+            body: BrowserWallResolveRequestDTO(action: action, runId: runId),
+            bearerToken: token
+        )
+    }
+
+    public func toggleBotState(botId: String, active: Bool) async throws -> BotSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 봇 상태를 바꿀 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let response: PatchBotResponseDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)",
+            body: PatchBotRequestDTO(state: active ? "active" : "paused"),
+            bearerToken: token
+        )
+        return DtoMapper.mapBot(response.bot)
+    }
+
+    public func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 바꿀 수 없습니다.")
+        }
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let encodedRoutine = try encodedSegment(routineId, field: "routineId")
+        let response: PatchRoutineResponseDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/routines/\(encodedRoutine)",
+            body: PatchRoutineRequestDTO(paused: paused),
+            bearerToken: token
+        )
+        return BotRoutineSummary(
+            routineId: response.routineId,
+            state: response.state,
+            watchDisabled: response.paused
+        )
+    }
+
+    public func fetchWorkflowRuns(botId: String?) async throws -> [WorkflowRunSummary] {
+        let (profile, token) = try await activeContext()
+        var queryItems: [URLQueryItem] = []
+        if let botId, !botId.isEmpty {
+            queryItems.append(URLQueryItem(name: "botId", value: botId))
+        }
+        let response: WorkflowRunsResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/workflows",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return response.workflows.map(DtoMapper.mapWorkflowRun)
+    }
+
+    public func fetchWorkflowHandoffs(runId: String) async throws -> [WorkflowHandoffSummary] {
+        let (profile, token) = try await activeContext()
+        let encodedRun = try encodedSegment(runId, field: "runId")
+        let response: WorkflowRunStepsResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/workflows/\(encodedRun)/steps",
+            bearerToken: token
+        )
+        return (response.handoffs ?? []).map(DtoMapper.mapWorkflowHandoff)
+    }
+
+    public func completeWorkflowHandoff(
+        runId: String,
+        handoffId: String,
+        decision: ApprovalResolution,
+        reason: String?
+    ) async throws -> WorkflowRunSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 승인하거나 거절할 수 없습니다.")
+        }
+        let encodedRun = try encodedSegment(runId, field: "runId")
+        let encodedHandoff = try encodedSegment(handoffId, field: "handoffId")
+        var output: [String: JsonValue] = [
+            "decision": .string(decision == .deny ? "deny" : "approve"),
+            "approved": .bool(decision != .deny)
+        ]
+        if let cleaned = Self.cleanedReason(reason) {
+            output["reason"] = .string(cleaned)
+        }
+        let response: CompleteHandoffResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/workflows/\(encodedRun)/handoffs/\(encodedHandoff)/complete",
+            body: CompleteHandoffRequestDTO(output: output),
+            bearerToken: token
+        )
+        return DtoMapper.mapWorkflowRun(response.workflowRun)
+    }
+
+    public func fetchBotTemplates(botId: String?) async throws -> BotTemplatesCatalog {
+        let (profile, token) = try await activeContext()
+        var queryItems: [URLQueryItem] = []
+        if let botId, !botId.isEmpty {
+            queryItems.append(URLQueryItem(name: "botId", value: botId))
+        }
+        let response: BotTemplatesResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/templates",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return DtoMapper.mapTemplatesCatalog(response)
+    }
+
+    public func fetchConnectors() async throws -> [ConnectorHealthSummary] {
+        let (profile, token) = try await activeContext()
+        let response: ConnectorsListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/connectors",
+            bearerToken: token
+        )
+        return response.connectors.map(DtoMapper.mapConnector)
     }
 
     public func fetchRunDiff(runId: String) async throws -> [DiffFile] {

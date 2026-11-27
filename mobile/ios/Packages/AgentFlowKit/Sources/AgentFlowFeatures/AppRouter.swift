@@ -9,6 +9,7 @@ public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
     case botThread(botId: String, botName: String, runId: String?)
+    case botCatalog
     case qaList
     case qaDetail(afRun: String, requestId: String, platform: QaPlatform?, attempt: Int?)
     case hostModeResume

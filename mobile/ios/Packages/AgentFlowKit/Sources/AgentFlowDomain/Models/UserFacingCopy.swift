@@ -119,11 +119,27 @@ public enum UserFacingCopy {
             return "격리 또는 복원 진행 중인 호스트는 모바일에서 재개할 수 없습니다."
         case "remote_unreachable":
             return "원격 호스트와 연결이 끊어져 접수 여부를 확인하지 못했습니다."
+        case "E_ESTOP", "estop_active":
+            return "전체 봇 멈춤이 켜져 있어 실행할 수 없습니다."
+        case "local_confirmation_required":
+            return "연결 추가·수정은 데스크톱에서만 할 수 있습니다."
         default:
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "서버가 요청을 거절했습니다." : trimmed
         }
     }
+
+    public static let globalHaltLabel = "전체 봇 멈춤"
+    public static let pauseThisBotLabel = "이 봇 멈추기"
+    public static let resumeBotLabel = "다시 켜기"
+    public static let approveLabel = "승인"
+    public static let denyLabel = "거절"
+    public static let builtInBrowserTitle = "내장 브라우저"
+    public static let botCatalogTitle = "봇 카탈로그"
+    public static let botCatalogDesktopOnlyNotice = "데스크톱에서 설치할 수 있습니다"
+    public static let scheduleDesktopOnlyNotice = "스케줄 추가·수정은 데스크톱에서만"
+    public static let connectorHealthTitle = "연결 상태"
+    public static let connectorDesktopOnlyNotice = "연결 추가·수정은 데스크톱에서만"
 
     public static func deliverableActionLabelKo(_ receipt: DeliverableReceipt) -> String {
         let normalizedType = receipt.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -180,6 +196,25 @@ public enum UserFacingCopy {
         labels.append(contentsOf: [
             "approval", "pr_review", "run_failed", "cleanup_failed", "question", "conflict", "spec_approval", "info"
         ].compactMap(boardKindLabelKo))
+        labels.append(contentsOf: [
+            homeTitle,
+            globalHaltLabel,
+            pauseThisBotLabel,
+            resumeBotLabel,
+            approveLabel,
+            denyLabel,
+            builtInBrowserTitle,
+            botCatalogTitle,
+            botCatalogDesktopOnlyNotice,
+            scheduleDesktopOnlyNotice,
+            connectorHealthTitle,
+            connectorDesktopOnlyNotice,
+            BotBrowserWallAlert.canonicalTitleKo
+        ])
+        labels.append(contentsOf: BotBrowserStepKind.allCases.map(\.labelKo))
+        labels.append(contentsOf: BotBrowserStepStatus.allCases.map(\.labelKo))
+        labels.append(contentsOf: BotBrowserWallKind.allCases.map(\.labelKo))
+        labels.append(contentsOf: WorkflowRunStatus.allCases.map(\.labelKo))
         return labels
     }
 }

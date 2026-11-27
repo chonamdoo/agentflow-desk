@@ -241,3 +241,743 @@ public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Has
         return "미점검"
     }
 }
+
+// MARK: - BB-6: Bot Built-in Browser
+
+public enum BotBrowserStepKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case open
+    case snapshot
+    case screenshot
+    case extract
+    case click
+    case type
+    case close
+
+    public var labelKo: String {
+        switch self {
+        case .open: return "열기"
+        case .snapshot: return "화면 읽기"
+        case .screenshot: return "화면 캡처"
+        case .extract: return "내용 추출"
+        case .click: return "클릭"
+        case .type: return "입력"
+        case .close: return "닫기"
+        }
+    }
+
+    public var isMutating: Bool {
+        self == .click || self == .type
+    }
+}
+
+public enum BotBrowserStepStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case running
+    case succeeded
+    case failed
+    case waitingApproval = "waiting_approval"
+    case blockedWall = "blocked_wall"
+
+    public var labelKo: String {
+        switch self {
+        case .running: return "진행 중"
+        case .succeeded: return "완료"
+        case .failed: return "실패"
+        case .waitingApproval: return "확인 대기"
+        case .blockedWall: return "확인 필요"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .running: return .running
+        case .succeeded: return .done
+        case .failed: return .failed
+        case .waitingApproval, .blockedWall: return .needs
+        }
+    }
+}
+
+public enum BotBrowserWallKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case interstitial
+    case captcha
+    case signIn = "sign_in"
+    case twoFactor = "two_factor"
+
+    public var labelKo: String {
+        switch self {
+        case .interstitial: return "접속 확인"
+        case .captcha: return "보안 문자"
+        case .signIn: return "로그인"
+        case .twoFactor: return "2단계 인증"
+        }
+    }
+}
+
+public struct BotBrowserStep: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let stepId: String
+    public let botId: String
+    public let runId: String?
+    public let kind: BotBrowserStepKind
+    public let url: String
+    public let origin: String
+    public let title: String?
+    public let status: BotBrowserStepStatus
+    public let summary: String?
+    public let artifactId: String?
+    public let wallKind: BotBrowserWallKind?
+    public let at: String
+
+    public var id: String { stepId }
+
+    public init(
+        stepId: String,
+        botId: String,
+        runId: String? = nil,
+        kind: BotBrowserStepKind,
+        url: String,
+        origin: String,
+        title: String? = nil,
+        status: BotBrowserStepStatus,
+        summary: String? = nil,
+        artifactId: String? = nil,
+        wallKind: BotBrowserWallKind? = nil,
+        at: String = ""
+    ) {
+        self.stepId = stepId
+        self.botId = botId
+        self.runId = runId
+        self.kind = kind
+        self.url = url
+        self.origin = origin
+        self.title = title
+        self.status = status
+        self.summary = summary
+        self.artifactId = artifactId
+        self.wallKind = wallKind
+        self.at = at
+    }
+}
+
+public struct BotBrowserScreenshot: Codable, Sendable, Equatable, Hashable {
+    public let botId: String
+    public let runId: String?
+    public let artifactId: String
+    public let url: String
+    public let origin: String
+    public let width: Int
+    public let height: Int
+    public let redacted: Bool
+    public let capturedAt: String
+
+    public init(
+        botId: String,
+        runId: String? = nil,
+        artifactId: String,
+        url: String,
+        origin: String,
+        width: Int,
+        height: Int,
+        redacted: Bool = false,
+        capturedAt: String = ""
+    ) {
+        self.botId = botId
+        self.runId = runId
+        self.artifactId = artifactId
+        self.url = url
+        self.origin = origin
+        self.width = width
+        self.height = height
+        self.redacted = redacted
+        self.capturedAt = capturedAt
+    }
+}
+
+public struct BotBrowserWallAlert: Codable, Sendable, Equatable, Hashable {
+    public static let canonicalTitleKo = "보안 확인이 필요해 브라우저 작업을 멈췄습니다"
+
+    public let botId: String
+    public let runId: String?
+    public let wallKind: BotBrowserWallKind
+    public let url: String
+    public let origin: String
+    public let siteEtld1: String
+    public let signal: String
+    public let artifactId: String?
+    public let message: String
+    public let at: String
+
+    public init(
+        botId: String,
+        runId: String? = nil,
+        wallKind: BotBrowserWallKind,
+        url: String,
+        origin: String,
+        siteEtld1: String,
+        signal: String,
+        artifactId: String? = nil,
+        message: String,
+        at: String = ""
+    ) {
+        self.botId = botId
+        self.runId = runId
+        self.wallKind = wallKind
+        self.url = url
+        self.origin = origin
+        self.siteEtld1 = siteEtld1
+        self.signal = signal
+        self.artifactId = artifactId
+        self.message = message
+        self.at = at
+    }
+}
+
+public struct BotBrowserWebExtract: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let origin: String
+    public let url: String
+    public let text: String
+    public let at: String
+
+    public init(id: String, origin: String, url: String, text: String, at: String = "") {
+        self.id = id
+        self.origin = origin
+        self.url = url
+        self.text = text
+        self.at = at
+    }
+}
+
+public struct BotBrowserCapabilities: Codable, Sendable, Equatable, Hashable {
+    public let readEnabled: Bool
+    public let interactEnabled: Bool
+
+    public init(readEnabled: Bool = false, interactEnabled: Bool = false) {
+        self.readEnabled = readEnabled
+        self.interactEnabled = interactEnabled
+    }
+
+    public var statusLabelKo: String {
+        if readEnabled && interactEnabled {
+            return "내장 브라우저 · 조작 확인 필요"
+        }
+        if readEnabled {
+            return "내장 브라우저 · 읽기 전용"
+        }
+        return "내장 브라우저 꺼짐"
+    }
+}
+
+public struct BotBrowserActivityState: Sendable, Equatable, Hashable {
+    public var capabilities: BotBrowserCapabilities
+    public var steps: [BotBrowserStep]
+    public var latestScreenshot: BotBrowserScreenshot?
+    public var wallAlert: BotBrowserWallAlert?
+    public var webExtracts: [BotBrowserWebExtract]
+
+    public init(
+        capabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
+        steps: [BotBrowserStep] = [],
+        latestScreenshot: BotBrowserScreenshot? = nil,
+        wallAlert: BotBrowserWallAlert? = nil,
+        webExtracts: [BotBrowserWebExtract] = []
+    ) {
+        self.capabilities = capabilities
+        self.steps = steps
+        self.latestScreenshot = latestScreenshot
+        self.wallAlert = wallAlert
+        self.webExtracts = webExtracts
+    }
+
+    public var currentOrigin: String? {
+        wallAlert?.origin ?? latestScreenshot?.origin ?? steps.last?.origin
+    }
+
+    public var currentUrl: String? {
+        wallAlert?.url ?? latestScreenshot?.url ?? steps.last?.url
+    }
+
+    public var activeScreenshotArtifactId: String? {
+        wallAlert?.artifactId ?? latestScreenshot?.artifactId ?? steps.last(where: { $0.artifactId != nil })?.artifactId
+    }
+
+    public var hasActivity: Bool {
+        !steps.isEmpty || latestScreenshot != nil || wallAlert != nil || !webExtracts.isEmpty
+    }
+
+    public var isRunning: Bool {
+        steps.last?.status == .running && wallAlert == nil
+    }
+}
+
+// MARK: - WF-5: Routines & Workflows
+
+public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let routineId: String
+    public let title: String?
+    public let triggerKind: String
+    public let state: String
+    public let watchDisabled: Bool
+    public let cron: String?
+    public let timezone: String?
+    public let scheduleMode: String?
+    public let nextRunAtMs: Int64?
+    public let consecutiveErrors: Int
+    public let needsYouCardId: String?
+
+    public var id: String { routineId }
+
+    public init(
+        routineId: String,
+        title: String? = nil,
+        triggerKind: String = "schedule",
+        state: String = "paused",
+        watchDisabled: Bool = true,
+        cron: String? = nil,
+        timezone: String? = nil,
+        scheduleMode: String? = nil,
+        nextRunAtMs: Int64? = nil,
+        consecutiveErrors: Int = 0,
+        needsYouCardId: String? = nil
+    ) {
+        self.routineId = routineId
+        self.title = title
+        self.triggerKind = triggerKind
+        self.state = state
+        self.watchDisabled = watchDisabled
+        self.cron = cron
+        self.timezone = timezone
+        self.scheduleMode = scheduleMode
+        self.nextRunAtMs = nextRunAtMs
+        self.consecutiveErrors = consecutiveErrors
+        self.needsYouCardId = needsYouCardId
+    }
+
+    public var isPaused: Bool {
+        watchDisabled || state.lowercased() == "paused"
+    }
+
+    public var displayTitleKo: String {
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return title
+        }
+        return routineId
+    }
+
+    public var nextRunDate: Date? {
+        guard let nextRunAtMs else { return nil }
+        return Date(timeIntervalSince1970: Double(nextRunAtMs) / 1000.0)
+    }
+
+    public var statusLabelKo: String {
+        if state.lowercased() == "needs_you" || needsYouCardId != nil {
+            return UserFacingCopy.needsConfirmationLabel
+        }
+        return isPaused ? "멈춤" : "켜짐"
+    }
+
+    public var statusTone: StatusTone {
+        if state.lowercased() == "needs_you" || needsYouCardId != nil {
+            return .needs
+        }
+        return isPaused ? .idle : .done
+    }
+
+    public func withPaused(_ paused: Bool, state nextState: String? = nil) -> BotRoutineSummary {
+        BotRoutineSummary(
+            routineId: routineId,
+            title: title,
+            triggerKind: triggerKind,
+            state: nextState ?? (paused ? "paused" : "enabled"),
+            watchDisabled: paused,
+            cron: cron,
+            timezone: timezone,
+            scheduleMode: scheduleMode,
+            nextRunAtMs: nextRunAtMs,
+            consecutiveErrors: consecutiveErrors,
+            needsYouCardId: needsYouCardId
+        )
+    }
+}
+
+public enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case pending = "PENDING"
+    case running = "RUNNING"
+    case waitingHandoff = "WAITING_HANDOFF"
+    case succeeded = "SUCCEEDED"
+    case failed = "FAILED"
+    case cancelled = "CANCELLED"
+    case needsYou = "NEEDS_YOU"
+
+    public var labelKo: String {
+        switch self {
+        case .pending: return "대기 중"
+        case .running: return "실행 중"
+        case .waitingHandoff, .needsYou: return UserFacingCopy.needsConfirmationLabel
+        case .succeeded: return "완료"
+        case .failed: return "실패"
+        case .cancelled: return "취소됨"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .pending: return .idle
+        case .running: return .running
+        case .waitingHandoff, .needsYou: return .needs
+        case .succeeded: return .done
+        case .failed: return .failed
+        case .cancelled: return .refusal
+        }
+    }
+
+    public var requiresHandoffAttention: Bool {
+        self == .waitingHandoff || self == .needsYou
+    }
+}
+
+public struct WorkflowHandoffSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let handoffId: String
+    public let workflowRunId: String
+    public let stepIndex: Int
+    public let generation: Int
+    public let kind: String
+    public let goalText: String?
+    public let state: String
+    public let escalationCardId: String?
+
+    public var id: String { handoffId }
+
+    public init(
+        handoffId: String,
+        workflowRunId: String,
+        stepIndex: Int,
+        generation: Int = 1,
+        kind: String,
+        goalText: String? = nil,
+        state: String,
+        escalationCardId: String? = nil
+    ) {
+        self.handoffId = handoffId
+        self.workflowRunId = workflowRunId
+        self.stepIndex = stepIndex
+        self.generation = generation
+        self.kind = kind
+        self.goalText = goalText
+        self.state = state
+        self.escalationCardId = escalationCardId
+    }
+
+    public var isActionable: Bool {
+        state == "queued" || state == "dispatched"
+    }
+}
+
+public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let workflowRunId: String
+    public let workflowId: String
+    public let botId: String
+    public let status: WorkflowRunStatus
+    public let stepCount: Int
+    public let completedSteps: Int
+    public let currentStepIndex: Int
+    public let taint: Int
+    public let authorityCeiling: Int
+    public let policyEpoch: Int
+    public let createdAt: Int64
+    public let updatedAt: Int64
+
+    public var id: String { workflowRunId }
+
+    public init(
+        workflowRunId: String,
+        workflowId: String,
+        botId: String,
+        status: WorkflowRunStatus,
+        stepCount: Int,
+        completedSteps: Int,
+        currentStepIndex: Int,
+        taint: Int = 0,
+        authorityCeiling: Int = 3,
+        policyEpoch: Int = 1,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.workflowRunId = workflowRunId
+        self.workflowId = workflowId
+        self.botId = botId
+        self.status = status
+        self.stepCount = max(1, stepCount)
+        self.completedSteps = max(0, completedSteps)
+        self.currentStepIndex = max(0, currentStepIndex)
+        self.taint = taint
+        self.authorityCeiling = authorityCeiling
+        self.policyEpoch = policyEpoch
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var displayStepNumber: Int {
+        if status == .succeeded {
+            return stepCount
+        }
+        return min(stepCount, max(completedSteps, currentStepIndex) + 1)
+    }
+
+    public var stepProgressLabel: String {
+        "\(displayStepNumber) / \(stepCount)단계"
+    }
+}
+
+// MARK: - CH-6: Connector Health
+
+public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let kind: String
+    public let label: String
+    public let transportMode: String
+    public let state: String
+    public let hasCredentials: Bool
+    public let accountLabel: String?
+    public let boundBotCount: Int
+    public let lastInboundAt: String?
+    public let lastOutboundAt: String?
+    public let lastError: String?
+
+    public init(
+        id: String,
+        kind: String,
+        label: String,
+        transportMode: String,
+        state: String,
+        hasCredentials: Bool = false,
+        accountLabel: String? = nil,
+        boundBotCount: Int = 0,
+        lastInboundAt: String? = nil,
+        lastOutboundAt: String? = nil,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.label = label
+        self.transportMode = transportMode
+        self.state = state
+        self.hasCredentials = hasCredentials
+        self.accountLabel = accountLabel
+        self.boundBotCount = boundBotCount
+        self.lastInboundAt = lastInboundAt
+        self.lastOutboundAt = lastOutboundAt
+        self.lastError = lastError
+    }
+
+    public var kindDisplayKo: String {
+        switch kind.lowercased() {
+        case "slack": return "Slack"
+        case "telegram": return "Telegram"
+        case "discord": return "Discord"
+        case "whatsapp": return "WhatsApp"
+        case "gmail": return "Gmail"
+        case "imap_smtp": return "IMAP / SMTP"
+        case "x": return "X"
+        case "threads": return "Threads"
+        case "linkedin": return "LinkedIn"
+        default: return kind
+        }
+    }
+
+    public var transportLabelKo: String {
+        switch transportMode.lowercased() {
+        case "socket": return "소켓 연결"
+        case "polling": return "롱폴링"
+        case "webhook": return "웹훅"
+        case "oauth_polling": return "OAuth 동기화"
+        case "imap_smtp": return "IMAP/SMTP"
+        case "oauth_rest": return "OAuth API"
+        default: return transportMode
+        }
+    }
+
+    public var stateLabelKo: String {
+        switch state.lowercased() {
+        case "connected": return "연결됨"
+        case "reconnecting": return "다시 연결 중"
+        case "paused": return "멈춤"
+        case "disconnected": return "미연결"
+        case "error": return "오류"
+        default: return state
+        }
+    }
+
+    public var stateTone: StatusTone {
+        switch state.lowercased() {
+        case "connected": return .done
+        case "reconnecting": return .needs
+        case "paused", "disconnected": return .idle
+        case "error": return .failed
+        default: return .idle
+        }
+    }
+}
+
+// MARK: - BP-5: Bot Templates Catalog
+
+public struct BotTemplateCategoryInfo: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let labelKo: String
+
+    public init(id: String, labelKo: String) {
+        self.id = id
+        self.labelKo = labelKo
+    }
+}
+
+public struct BotTemplateIntegrationSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let slot: String
+    public let displayName: String
+    public let requirement: String
+    public let state: String?
+
+    public var id: String { slot }
+
+    public init(slot: String, displayName: String, requirement: String, state: String? = nil) {
+        self.slot = slot
+        self.displayName = displayName
+        self.requirement = requirement
+        self.state = state
+    }
+
+    public var isConnected: Bool {
+        state == "connected"
+    }
+}
+
+public struct BotTemplateSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let templateId: String
+    public let packId: String
+    public let packVersion: Int
+    public let galleryCategory: String
+    public let titleKo: String
+    public let summaryKo: String
+    public let source: String
+    public let firstStepsKo: [String]
+    public let bundledSkillNamesKo: [String]
+    public let defaultTriggerWhenKo: String?
+    public let integrations: [BotTemplateIntegrationSummary]
+    public let needsSetup: Bool
+
+    public var id: String { templateId }
+
+    public init(
+        templateId: String,
+        packId: String,
+        packVersion: Int = 1,
+        galleryCategory: String,
+        titleKo: String,
+        summaryKo: String,
+        source: String = "builtin",
+        firstStepsKo: [String] = [],
+        bundledSkillNamesKo: [String] = [],
+        defaultTriggerWhenKo: String? = nil,
+        integrations: [BotTemplateIntegrationSummary] = [],
+        needsSetup: Bool = false
+    ) {
+        self.templateId = templateId
+        self.packId = packId
+        self.packVersion = packVersion
+        self.galleryCategory = galleryCategory
+        self.titleKo = titleKo
+        self.summaryKo = summaryKo
+        self.source = source
+        self.firstStepsKo = firstStepsKo
+        self.bundledSkillNamesKo = bundledSkillNamesKo
+        self.defaultTriggerWhenKo = defaultTriggerWhenKo
+        self.integrations = integrations
+        self.needsSetup = needsSetup
+    }
+
+    public var categoryLabelKo: String {
+        switch galleryCategory {
+        case "coding": return "개발·코드"
+        case "releases_ci": return "릴리스·CI"
+        case "support_triage": return "지원·분류"
+        case "planning_docs": return "기획·문서"
+        case "ops": return "운영·장애"
+        case "personal_assistant": return "개인 비서·채널"
+        default: return galleryCategory
+        }
+    }
+}
+
+public struct BotTemplatesCatalog: Sendable, Equatable, Hashable {
+    public let categories: [BotTemplateCategoryInfo]
+    public let templates: [BotTemplateSummary]
+
+    public init(categories: [BotTemplateCategoryInfo] = [], templates: [BotTemplateSummary] = []) {
+        self.categories = categories
+        self.templates = templates
+    }
+}
+
+public struct BotDetailSnapshot: Sendable, Equatable, Hashable {
+    public let bot: BotSummary?
+    public let deliverables: [DeliverableReceipt]
+    public let routines: [BotRoutineSummary]
+    public let browserCapabilities: BotBrowserCapabilities
+
+    public init(
+        bot: BotSummary? = nil,
+        deliverables: [DeliverableReceipt] = [],
+        routines: [BotRoutineSummary] = [],
+        browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities()
+    ) {
+        self.bot = bot
+        self.deliverables = deliverables
+        self.routines = routines
+        self.browserCapabilities = browserCapabilities
+    }
+}
+
+// MARK: - Mobile Action Gating
+
+public enum MobileBotActionGate {
+    public static func isHostBlocked(_ hostMode: HostMode?) -> Bool {
+        guard let hostMode else { return false }
+        return hostMode == .bootHold || hostMode == .quarantine || hostMode == .adopting
+    }
+
+    public static func canToggleBotState(scope: MobileScope?, estopActive: Bool) -> Bool {
+        scope == .standard && !estopActive
+    }
+
+    public static func canToggleBotRoutine(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?,
+        currentlyPaused: Bool
+    ) -> Bool {
+        guard scope == .standard, !estopActive else { return false }
+        if currentlyPaused && isHostBlocked(hostMode) {
+            return false
+        }
+        return true
+    }
+
+    public static func canResolveBrowserWall(scope: MobileScope?, estopActive: Bool) -> Bool {
+        scope == .standard && !estopActive
+    }
+
+    public static func canResolveWorkflowHandoff(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?
+    ) -> Bool {
+        scope == .standard && !estopActive && !isHostBlocked(hostMode)
+    }
+
+    public static func canApproveOutboundSend(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?
+    ) -> Bool {
+        scope == .standard && !estopActive && !isHostBlocked(hostMode)
+    }
+}

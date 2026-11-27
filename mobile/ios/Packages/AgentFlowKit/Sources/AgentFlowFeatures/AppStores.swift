@@ -41,6 +41,7 @@ public final class AppStores {
 
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
+    private let botRepo: any BotRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
@@ -68,6 +69,7 @@ public final class AppStores {
         let signer = container.biometricSigner()
         self.biometrics = biometrics
         self.signer = signer
+        self.botRepo = botRepo
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
@@ -235,6 +237,13 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
+                case .fetchBotDetail(let botId):
+                    do {
+                        dispatch(.botDetailLoaded(botId: botId, detail: try await botRepo.fetchBotDetail(botId: botId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
                 case .fetchRunDiff(let runId):
                     do {
                         dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
@@ -270,6 +279,71 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.mcpFailed(error.localizedDescription))
+                    }
+                case .patchBotState(let botId, let active):
+                    do {
+                        dispatch(.botStateUpdated(try await botRepo.toggleBotState(botId: botId, active: active)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.botToggleFailed(error.localizedDescription))
+                    }
+                case .patchBotRoutine(let botId, let routineId, let paused):
+                    do {
+                        dispatch(.routineToggled(botId: botId, routine: try await botRepo.toggleBotRoutine(botId: botId, routineId: routineId, paused: paused)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.routineFailed(error.localizedDescription))
+                    }
+                case .fetchWorkflowRuns(let botId):
+                    do {
+                        dispatch(.workflowsLoaded(try await botRepo.fetchWorkflowRuns(botId: botId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.workflowFailed("워크플로우 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .fetchWorkflowHandoffs(let runId):
+                    do {
+                        dispatch(.handoffsLoaded(runId: runId, handoffs: try await botRepo.fetchWorkflowHandoffs(runId: runId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.workflowFailed("확인 단계 정보를 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .submitWorkflowHandoff(let runId, let handoffId, let decision, let reason):
+                    do {
+                        let updated = try await botRepo.completeWorkflowHandoff(
+                            runId: runId,
+                            handoffId: handoffId,
+                            decision: decision,
+                            reason: reason
+                        )
+                        dispatch(.workflowHandoffCompleted(updated))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.workflowFailed(error.localizedDescription))
+                    }
+                case .fetchTemplates(let botId):
+                    do {
+                        dispatch(.templatesLoaded(try await botRepo.fetchBotTemplates(botId: botId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.templatesFailed(error.localizedDescription))
+                    }
+                case .fetchConnectors:
+                    do {
+                        dispatch(.connectorsLoaded(try await botRepo.fetchConnectors()))
+                    } catch DomainError.serverRefused(let code, let message) {
+                        dispatch(.connectorsFailed(UserFacingCopy.refusalMessageKo(code: code, fallback: message)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .postBrowserWallResolve(let botId, let action, let runId):
+                    do {
+                        try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
+                        dispatch(.browserWallResolved(botId: botId))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(error.localizedDescription)"))
                     }
                 }
             }
@@ -572,6 +646,11 @@ public final class AppStores {
         artifact: QaArtifact
     ) async throws -> Data {
         try await qaRepo.fetchQaArtifactData(requestId: requestId, platform: platform, attempt: attempt, artifact: artifact)
+    }
+
+    /// Authenticated PNG bytes for a bot browser screenshot artifact (`BB-6`).
+    public func loadBrowserScreenshot(botId: String, artifactId: String) async throws -> Data {
+        try await botRepo.fetchBrowserScreenshot(botId: botId, artifactId: artifactId)
     }
 
     private func pushTokenArrived(_ result: Result<String, DomainError>) {

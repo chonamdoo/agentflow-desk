@@ -7,12 +7,24 @@ public struct ApprovalDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let approvalId: String
     private let inbox: InboxStore
+    private let sessionScope: MobileScope?
+    private let estopActive: Bool
+    private let hostMode: HostMode?
     @State private var reasonOpen = false
     @State private var reason = ""
 
-    public init(approvalId: String, inbox: InboxStore) {
+    public init(
+        approvalId: String,
+        inbox: InboxStore,
+        sessionScope: MobileScope? = .standard,
+        estopActive: Bool = false,
+        hostMode: HostMode? = nil
+    ) {
         self.approvalId = approvalId
         self.inbox = inbox
+        self.sessionScope = sessionScope
+        self.estopActive = estopActive
+        self.hostMode = hostMode
     }
 
     public var body: some View {
@@ -109,6 +121,10 @@ public struct ApprovalDetailView: View {
                     )
             )
 
+            if let sendPreview = approval.sendPreview {
+                OutboundSendPreviewCard(preview: sendPreview)
+            }
+
             if approval.tainted {
                 InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "외부 입력이 섞인 요청입니다", detail: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다.")
             }
@@ -122,6 +138,16 @@ public struct ApprovalDetailView: View {
                     title: "Face ID가 필요합니다",
                     detail: "결제와 영구 삭제는 Face ID로 확인한 뒤에만 보냅니다. 음성으로는 승인할 수 없습니다."
                 )
+            }
+
+            if approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
+                InlineNotice(
+                    tone: estopActive ? .failed : .needs,
+                    icon: "lock.fill",
+                    title: sendGateNoticeTitle(),
+                    detail: sendGateNoticeDetail()
+                )
+                .accessibilityIdentifier("outbound-send-gate-notice")
             }
 
             let phase = phase(for: approval, state: state)
@@ -148,6 +174,8 @@ public struct ApprovalDetailView: View {
     @ViewBuilder
     private func button(_ resolution: ApprovalResolution, approval: ApprovalRequest, phase: ResultButtonPhase, palette: AgentFlowPalette) -> some View {
         let send = { inbox.send(.decide(approvalId: approval.id, decision: resolution)) }
+        let sendGateBlocked = approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode)
+        let readonlyBlocked = sessionScope == .readonly || estopActive
         switch resolution {
         case .approve:
             ResultButton(
@@ -156,19 +184,32 @@ public struct ApprovalDetailView: View {
                 phase: phase,
                 action: send
             )
+            .disabled(sendGateBlocked || readonlyBlocked)
         case .deny:
-            denyWithReason(approval, phase: phase, palette: palette)
+            denyWithReason(approval, phase: phase, disabled: readonlyBlocked, palette: palette)
         case .narrowScope:
             Button(action: send) {
                 Text(approval.narrowerOptionLabel ?? "범위를 좁혀 승인").frame(maxWidth: .infinity)
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
-            .disabled(isWorking(phase))
+            .disabled(isWorking(phase) || sendGateBlocked || readonlyBlocked)
         }
     }
 
+    private func sendGateNoticeTitle() -> String {
+        if estopActive { return "\(UserFacingCopy.globalHaltLabel) 적용 중" }
+        if MobileBotActionGate.isHostBlocked(hostMode) { return "호스트 재개 대기 중" }
+        return "보기 전용 기기"
+    }
+
+    private func sendGateNoticeDetail() -> String {
+        if estopActive { return "전체 봇 멈춤이 켜져 있어 외부 전송을 승인할 수 없습니다." }
+        if MobileBotActionGate.isHostBlocked(hostMode) { return "호스트가 재개 대기 상태라 외부 전송을 승인할 수 없습니다." }
+        return "승인·검토 권한이 있는 기기에서만 외부 전송을 승인할 수 있습니다."
+    }
+
     @ViewBuilder
-    private func denyWithReason(_ approval: ApprovalRequest, phase: ResultButtonPhase, palette: AgentFlowPalette) -> some View {
+    private func denyWithReason(_ approval: ApprovalRequest, phase: ResultButtonPhase, disabled: Bool, palette: AgentFlowPalette) -> some View {
         if reasonOpen {
             TextField("거절 이유", text: $reason, axis: .vertical)
                 .lineLimit(2...5)
@@ -184,7 +225,7 @@ public struct ApprovalDetailView: View {
                 Text("거절 보내기").frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase))
+            .disabled(isWorking(phase) || disabled)
             .accessibilityIdentifier("deny-send")
         } else {
             Button {
@@ -200,7 +241,7 @@ public struct ApprovalDetailView: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase))
+            .disabled(isWorking(phase) || disabled)
             .accessibilityIdentifier("deny-open")
         }
         Text("거절 이유는 재작업 지시로 전달됩니다.")

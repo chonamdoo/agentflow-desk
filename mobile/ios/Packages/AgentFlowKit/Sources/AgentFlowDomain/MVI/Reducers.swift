@@ -150,6 +150,21 @@ public struct BotsState: Sendable, Equatable {
     public var mcpInstalls: [McpInstallSummary]
     public var mcpBusyInstallIds: Set<String>
     public var mcpError: String?
+    public var routinesByBotId: [String: [BotRoutineSummary]]
+    public var routineBusyIds: Set<String>
+    public var routineError: String?
+    public var botToggleBusyIds: Set<String>
+    public var botToggleError: String?
+    public var browserCapabilitiesByBotId: [String: BotBrowserCapabilities]
+    public var workflowRuns: [WorkflowRunSummary]
+    public var handoffsByRunId: [String: [WorkflowHandoffSummary]]
+    public var workflowBusyRunIds: Set<String>
+    public var workflowError: String?
+    public var templatesCatalog: BotTemplatesCatalog?
+    public var templatesLoading: Bool
+    public var templatesError: String?
+    public var connectors: [ConnectorHealthSummary]
+    public var connectorsError: String?
     public var isLoading: Bool
     public var errorMessage: String?
 
@@ -168,6 +183,21 @@ public struct BotsState: Sendable, Equatable {
         mcpInstalls: [McpInstallSummary] = [],
         mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
+        routinesByBotId: [String: [BotRoutineSummary]] = [:],
+        routineBusyIds: Set<String> = [],
+        routineError: String? = nil,
+        botToggleBusyIds: Set<String> = [],
+        botToggleError: String? = nil,
+        browserCapabilitiesByBotId: [String: BotBrowserCapabilities] = [:],
+        workflowRuns: [WorkflowRunSummary] = [],
+        handoffsByRunId: [String: [WorkflowHandoffSummary]] = [:],
+        workflowBusyRunIds: Set<String> = [],
+        workflowError: String? = nil,
+        templatesCatalog: BotTemplatesCatalog? = nil,
+        templatesLoading: Bool = false,
+        templatesError: String? = nil,
+        connectors: [ConnectorHealthSummary] = [],
+        connectorsError: String? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
@@ -185,6 +215,21 @@ public struct BotsState: Sendable, Equatable {
         self.mcpInstalls = mcpInstalls
         self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
+        self.routinesByBotId = routinesByBotId
+        self.routineBusyIds = routineBusyIds
+        self.routineError = routineError
+        self.botToggleBusyIds = botToggleBusyIds
+        self.botToggleError = botToggleError
+        self.browserCapabilitiesByBotId = browserCapabilitiesByBotId
+        self.workflowRuns = workflowRuns
+        self.handoffsByRunId = handoffsByRunId
+        self.workflowBusyRunIds = workflowBusyRunIds
+        self.workflowError = workflowError
+        self.templatesCatalog = templatesCatalog
+        self.templatesLoading = templatesLoading
+        self.templatesError = templatesError
+        self.connectors = connectors
+        self.connectorsError = connectorsError
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
@@ -195,6 +240,7 @@ public enum BotsIntent: Sendable, Equatable {
     case loaded([BotSummary])
     case loadFailed(String)
     case selectBot(String)
+    case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
     case sendPrompt(botId: String, prompt: String)
@@ -210,17 +256,46 @@ public enum BotsIntent: Sendable, Equatable {
     case toggleMcpForBot(installId: String, botId: String, enabled: Bool)
     case mcpToggled(McpInstallSummary)
     case mcpFailed(String)
+    case toggleBotState(botId: String, active: Bool)
+    case botStateUpdated(BotSummary)
+    case botToggleFailed(String)
+    case toggleRoutine(botId: String, routineId: String, paused: Bool)
+    case routineToggled(botId: String, routine: BotRoutineSummary)
+    case routineFailed(String)
+    case loadWorkflows(botId: String?)
+    case workflowsLoaded([WorkflowRunSummary])
+    case handoffsLoaded(runId: String, handoffs: [WorkflowHandoffSummary])
+    case completeWorkflowHandoff(runId: String, handoffId: String, decision: ApprovalResolution, reason: String?)
+    case workflowHandoffCompleted(WorkflowRunSummary)
+    case workflowFailed(String)
+    case loadTemplates(botId: String?)
+    case templatesLoaded(BotTemplatesCatalog)
+    case templatesFailed(String)
+    case loadConnectors
+    case connectorsLoaded([ConnectorHealthSummary])
+    case connectorsFailed(String)
+    case resolveBrowserWall(botId: String, action: String, runId: String?)
+    case browserWallResolved(botId: String)
 }
 
 public enum BotsEffect: Sendable, Equatable {
     case fetchBots
     case fetchRooms
+    case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
     case dispatchPrompt(botId: String, prompt: String)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case fetchMcpInstalls
     case patchMcpInstall(installId: String, botId: String, enabled: Bool)
+    case patchBotState(botId: String, active: Bool)
+    case patchBotRoutine(botId: String, routineId: String, paused: Bool)
+    case fetchWorkflowRuns(botId: String?)
+    case fetchWorkflowHandoffs(runId: String)
+    case submitWorkflowHandoff(runId: String, handoffId: String, decision: ApprovalResolution, reason: String?)
+    case fetchTemplates(botId: String?)
+    case fetchConnectors
+    case postBrowserWallResolve(botId: String, action: String, runId: String?)
 }
 
 public struct BotsReducer: MviReducer {
@@ -233,7 +308,10 @@ public struct BotsReducer: MviReducer {
             next.isLoading = true
             next.errorMessage = nil
             next.detailError = nil
-            return ReduceResult(state: next, effects: [.fetchBots, .fetchRooms, .fetchMcpInstalls])
+            return ReduceResult(
+                state: next,
+                effects: [.fetchBots, .fetchRooms, .fetchMcpInstalls, .fetchWorkflowRuns(botId: nil), .fetchConnectors]
+            )
 
         case .loaded(let bots):
             next.isLoading = false
@@ -247,11 +325,27 @@ public struct BotsReducer: MviReducer {
 
         case .selectBot(let botId):
             next.selectedBotId = botId
-            var effects: [BotsEffect] = [.fetchDeliverables(botId: botId)]
+            next.routineError = nil
+            next.botToggleError = nil
+            next.workflowError = nil
+            var effects: [BotsEffect] = [
+                .fetchBotDetail(botId: botId),
+                .fetchWorkflowRuns(botId: botId)
+            ]
             if let runId = next.bots.first(where: { $0.id == botId })?.activeRunId {
                 effects.append(.fetchRunDiff(runId: runId))
             }
             return ReduceResult(state: next, effects: effects)
+
+        case .botDetailLoaded(let botId, let detail):
+            next.deliverables = detail.deliverables
+            next.routinesByBotId[botId] = detail.routines
+            next.browserCapabilitiesByBotId[botId] = detail.browserCapabilities
+            if let updatedBot = detail.bot,
+               let idx = next.bots.firstIndex(where: { $0.id == updatedBot.id }) {
+                next.bots[idx] = updatedBot
+            }
+            return ReduceResult(state: next)
 
         case .deliverablesLoaded(let receipts):
             next.deliverables = receipts
@@ -328,6 +422,137 @@ public struct BotsReducer: MviReducer {
             next.mcpBusyInstallIds.removeAll()
             next.mcpError = message
             return ReduceResult(state: next)
+
+        case .toggleBotState(let botId, let active):
+            next.botToggleBusyIds.insert(botId)
+            next.botToggleError = nil
+            return ReduceResult(state: next, effects: [.patchBotState(botId: botId, active: active)])
+
+        case .botStateUpdated(let updatedBot):
+            next.botToggleBusyIds.remove(updatedBot.id)
+            next.botToggleError = nil
+            if let idx = next.bots.firstIndex(where: { $0.id == updatedBot.id }) {
+                next.bots[idx] = updatedBot
+            } else {
+                next.bots.append(updatedBot)
+            }
+            return ReduceResult(state: next)
+
+        case .botToggleFailed(let message):
+            next.botToggleBusyIds.removeAll()
+            next.botToggleError = message
+            return ReduceResult(state: next)
+
+        case .toggleRoutine(let botId, let routineId, let paused):
+            next.routineBusyIds.insert(routineId)
+            next.routineError = nil
+            return ReduceResult(state: next, effects: [.patchBotRoutine(botId: botId, routineId: routineId, paused: paused)])
+
+        case .routineToggled(let botId, let updated):
+            next.routineBusyIds.remove(updated.routineId)
+            next.routineError = nil
+            var list = next.routinesByBotId[botId] ?? []
+            if let idx = list.firstIndex(where: { $0.routineId == updated.routineId }) {
+                let existing = list[idx]
+                list[idx] = existing.withPaused(updated.isPaused, state: updated.state)
+            } else {
+                list.append(updated)
+            }
+            next.routinesByBotId[botId] = list
+            return ReduceResult(state: next)
+
+        case .routineFailed(let message):
+            next.routineBusyIds.removeAll()
+            next.routineError = message
+            return ReduceResult(state: next)
+
+        case .loadWorkflows(let botId):
+            next.workflowError = nil
+            return ReduceResult(state: next, effects: [.fetchWorkflowRuns(botId: botId)])
+
+        case .workflowsLoaded(let runs):
+            if runs.isEmpty && next.selectedBotId == nil {
+                next.workflowRuns = []
+            } else {
+                for run in runs {
+                    if let idx = next.workflowRuns.firstIndex(where: { $0.workflowRunId == run.workflowRunId }) {
+                        next.workflowRuns[idx] = run
+                    } else {
+                        next.workflowRuns.append(run)
+                    }
+                }
+                if next.selectedBotId == nil {
+                    let incomingIds = Set(runs.map(\.workflowRunId))
+                    next.workflowRuns.removeAll { !incomingIds.contains($0.workflowRunId) }
+                }
+            }
+            let handoffEffects: [BotsEffect] = runs
+                .filter { $0.status.requiresHandoffAttention }
+                .map { .fetchWorkflowHandoffs(runId: $0.workflowRunId) }
+            return ReduceResult(state: next, effects: handoffEffects)
+
+        case .handoffsLoaded(let runId, let handoffs):
+            next.handoffsByRunId[runId] = handoffs
+            return ReduceResult(state: next)
+
+        case .completeWorkflowHandoff(let runId, let handoffId, let decision, let reason):
+            next.workflowBusyRunIds.insert(runId)
+            next.workflowError = nil
+            return ReduceResult(
+                state: next,
+                effects: [.submitWorkflowHandoff(runId: runId, handoffId: handoffId, decision: decision, reason: reason)]
+            )
+
+        case .workflowHandoffCompleted(let updatedRun):
+            next.workflowBusyRunIds.remove(updatedRun.workflowRunId)
+            next.workflowError = nil
+            if let idx = next.workflowRuns.firstIndex(where: { $0.workflowRunId == updatedRun.workflowRunId }) {
+                next.workflowRuns[idx] = updatedRun
+            } else {
+                next.workflowRuns.insert(updatedRun, at: 0)
+            }
+            next.handoffsByRunId[updatedRun.workflowRunId] = nil
+            return ReduceResult(state: next, effects: [.fetchWorkflowRuns(botId: updatedRun.botId)])
+
+        case .workflowFailed(let message):
+            next.workflowBusyRunIds.removeAll()
+            next.workflowError = message
+            return ReduceResult(state: next)
+
+        case .loadTemplates(let botId):
+            next.templatesLoading = true
+            next.templatesError = nil
+            return ReduceResult(state: next, effects: [.fetchTemplates(botId: botId)])
+
+        case .templatesLoaded(let catalog):
+            next.templatesLoading = false
+            next.templatesCatalog = catalog
+            next.templatesError = nil
+            return ReduceResult(state: next)
+
+        case .templatesFailed(let message):
+            next.templatesLoading = false
+            next.templatesError = message
+            return ReduceResult(state: next)
+
+        case .loadConnectors:
+            next.connectorsError = nil
+            return ReduceResult(state: next, effects: [.fetchConnectors])
+
+        case .connectorsLoaded(let items):
+            next.connectors = items
+            next.connectorsError = nil
+            return ReduceResult(state: next)
+
+        case .connectorsFailed(let message):
+            next.connectorsError = message
+            return ReduceResult(state: next)
+
+        case .resolveBrowserWall(let botId, let action, let runId):
+            return ReduceResult(state: next, effects: [.postBrowserWallResolve(botId: botId, action: action, runId: runId)])
+
+        case .browserWallResolved(let botId):
+            return ReduceResult(state: next, effects: [.fetchBotDetail(botId: botId)])
         }
     }
 }
