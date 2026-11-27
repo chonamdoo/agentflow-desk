@@ -68,47 +68,59 @@ pub fn compare_ws_transcripts_with_options(
             continue;
         }
 
-        let legacy_json = serde_json::from_str::<Value>(&lf.text);
-        let candidate_json = serde_json::from_str::<Value>(&cf.text);
-        match (legacy_json, candidate_json) {
-            (Ok(lv), Ok(cv)) => {
-                diff_json_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
-            }
-            (Ok(lv), Err(_)) => {
-                ctx.mismatches.push(make_mismatch(
-                    case_id,
-                    "ws_frame_text",
-                    &frame_path,
-                    format_json_preview(&frame_path, &lv),
-                    redact_sensitive_text(&cf.text),
-                    "json",
-                    "text",
-                ));
-            }
-            (Err(_), Ok(cv)) => {
-                ctx.mismatches.push(make_mismatch(
-                    case_id,
-                    "ws_frame_text",
-                    &frame_path,
-                    redact_sensitive_text(&lf.text),
-                    format_json_preview(&frame_path, &cv),
-                    "text",
-                    "json",
-                ));
-            }
-            (Err(_), Err(_)) => {
-                if lf.text != cf.text {
+        if lf.kind == "text" {
+            let legacy_json = serde_json::from_str::<Value>(&lf.text);
+            let candidate_json = serde_json::from_str::<Value>(&cf.text);
+            match (legacy_json, candidate_json) {
+                (Ok(lv), Ok(cv)) => {
+                    diff_json_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
+                }
+                (Ok(lv), Err(_)) => {
+                    ctx.mismatches.push(make_mismatch(
+                        case_id,
+                        "ws_frame_text",
+                        &frame_path,
+                        format_json_preview(&frame_path, &lv),
+                        redact_sensitive_text(&cf.text),
+                        "json",
+                        "text",
+                    ));
+                }
+                (Err(_), Ok(cv)) => {
                     ctx.mismatches.push(make_mismatch(
                         case_id,
                         "ws_frame_text",
                         &frame_path,
                         redact_sensitive_text(&lf.text),
-                        redact_sensitive_text(&cf.text),
+                        format_json_preview(&frame_path, &cv),
                         "text",
-                        "text",
+                        "json",
                     ));
                 }
+                (Err(_), Err(_)) => {
+                    if lf.text != cf.text {
+                        ctx.mismatches.push(make_mismatch(
+                            case_id,
+                            "ws_frame_text",
+                            &frame_path,
+                            redact_sensitive_text(&lf.text),
+                            redact_sensitive_text(&cf.text),
+                            "text",
+                            "text",
+                        ));
+                    }
+                }
             }
+        } else if lf.text != cf.text {
+            ctx.mismatches.push(make_mismatch(
+                case_id,
+                "ws_frame_text",
+                &frame_path,
+                redact_sensitive_text(&lf.text),
+                redact_sensitive_text(&cf.text),
+                &lf.kind,
+                &cf.kind,
+            ));
         }
     }
 
@@ -236,5 +248,22 @@ mod tests {
         assert!(paths.contains(&"$content-security-policy"));
         assert!(paths.contains(&"$sec-websocket-protocol"));
         assert!(paths.contains(&"$sec-websocket-extensions"));
+    }
+
+    #[test]
+    fn binary_frames_compare_raw_hex_without_json_number_parsing() {
+        let legacy = vec![WsFrameSnapshot {
+            kind: "binary".to_string(),
+            text: "1e03".to_string(),
+        }];
+        let different = vec![WsFrameSnapshot {
+            kind: "binary".to_string(),
+            text: "1000".to_string(),
+        }];
+        let mismatches = compare_ws_transcripts("ws-bin-diff", &legacy, &different, &BTreeMap::new());
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].kind, "ws_frame_text");
+
+        assert!(compare_ws_transcripts("ws-bin-same", &legacy, &legacy, &BTreeMap::new()).is_empty());
     }
 }
