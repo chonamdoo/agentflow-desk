@@ -572,9 +572,16 @@ fn scan_json_like_quoted_or_eof(text: &str, start: usize) -> (usize, bool, Strin
     (bytes.len(), false, out)
 }
 
-fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        pos += 1;
+fn is_json_like_ws(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{feff}'
+}
+
+fn skip_json_ws(text: &str, mut pos: usize) -> usize {
+    while let Some(ch) = text.get(pos..).and_then(|s| s.chars().next()) {
+        if !is_json_like_ws(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
     }
     pos
 }
@@ -638,13 +645,10 @@ fn consume_json_like_value(text: &str, val_start: usize) -> usize {
         return bytes.len();
     }
     let mut i = val_start;
-    while i < bytes.len() {
-        if matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+    while let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
+        if matches!(ch, ',' | '}' | ']') || is_json_like_ws(ch) {
             break;
         }
-        let Some(ch) = text[i..].chars().next() else {
-            break;
-        };
         i += ch.len_utf8();
     }
     i
@@ -689,11 +693,11 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
                 out.push_str(&text[i..]);
                 break;
             }
-            let colon_pos = skip_json_ws(bytes, str_end);
+            let colon_pos = skip_json_ws(text, str_end);
             if bytes.get(colon_pos) == Some(&b':') {
                 let rewritten_key = maybe_redact_decoded_string(&decoded, depth);
                 if is_sensitive_json_key(decoded.trim()) {
-                    let val_start = skip_json_ws(bytes, colon_pos + 1);
+                    let val_start = skip_json_ws(text, colon_pos + 1);
                     let val_end = consume_json_like_value(text, val_start);
                     if val_end > val_start {
                         if let Some(inner) = rewritten_key {
@@ -731,7 +735,7 @@ fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
             let rewritten_inner = maybe_redact_decoded_string(&decoded, depth);
             let q = str_end - 1;
             let (next_end, next_closed, _) = scan_json_like_quoted_or_eof(text, q);
-            if next_closed && bytes.get(skip_json_ws(bytes, next_end)) == Some(&b':') {
+            if next_closed && bytes.get(skip_json_ws(text, next_end)) == Some(&b':') {
                 if let Some(inner) = rewritten_inner {
                     out.push('"');
                     push_json_escaped_inner(&inner, &mut out);
@@ -1593,6 +1597,24 @@ mod tests {
         assert!(!id_out.contains("grant_secret_1"));
         assert!(id_out.contains("inst-42"));
         assert!(id_out.contains("[REDACTED sha256:"));
+
+        for ws_input in [
+            "{\"id\"\x0c:\"grant_ff_secret\"}",
+            "{\"id\"\x0b:\"grant_vt_secret\"}",
+            "{\"id\"\u{00a0}:\"grant_nbsp_secret\"}",
+            "{\"id\"\u{feff}:\"grant_bom_secret\"}",
+            "{\"id\":\x0c123456\u{00a0},\"ok\":true}",
+            "{\"id\":\u{feff}987654\u{00a0}}",
+        ] {
+            let out = format_bytes_preview(ws_input.as_bytes());
+            assert!(!out.contains("grant_"), "leaked in {out}");
+            assert!(!out.contains("123456"), "leaked in {out}");
+            assert!(!out.contains("987654"), "leaked in {out}");
+            assert!(
+                out.contains("[REDACTED sha256:"),
+                "missing redaction in {out}"
+            );
+        }
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));

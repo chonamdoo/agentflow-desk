@@ -883,5 +883,33 @@ mod tests {
         assert_eq!(url_ts_m.len(), 1);
         assert!(!url_ts_m[0].path.contains("SECRET"));
         assert!(url_ts_m[0].path.ends_with("].ts"));
+
+        for (ws_payload, secret) in [
+            ("{\"id\"\x0c:\"grant_ff_secret\"}", "grant_ff_secret"),
+            ("{\"id\"\x0b:\"grant_vt_secret\"}", "grant_vt_secret"),
+            (
+                "{\"id\"\u{00a0}:\"grant_nbsp_secret\"}",
+                "grant_nbsp_secret",
+            ),
+            ("{\"id\"\u{feff}:\"grant_bom_secret\"}", "grant_bom_secret"),
+            ("{\"id\":\x0c123456\u{00a0},\"ok\":true}", "123456"),
+        ] {
+            let leg = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: ws_payload.to_string(),
+            }];
+            let cand = vec![WsFrameSnapshot {
+                kind: "text".to_string(),
+                text: "ok".to_string(),
+            }];
+            let m = compare_ws_transcripts("ws-unicode-ws", &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert!(
+                !m[0].legacy.contains(secret),
+                "leaked {secret} in {}",
+                m[0].legacy
+            );
+            assert!(m[0].legacy.contains("[REDACTED sha256:"));
+        }
     }
 }
