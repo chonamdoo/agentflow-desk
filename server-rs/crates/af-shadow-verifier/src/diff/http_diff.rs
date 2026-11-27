@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
-use crate::diff::redact::{format_bytes_preview, format_json_doc_preview, redact_header_preview};
+use crate::diff::redact::{
+    format_bytes_preview, format_json_doc_preview, redact_header_preview,
+    redact_json_key_for_display,
+};
 use crate::diff::{
     DiffContext, HeaderCompareOptions, HttpResponseSnapshot, Mismatch, check_volatile_invariants,
     diff_json_doc_recursive, make_mismatch, parse_json_doc,
@@ -324,10 +327,11 @@ pub fn compare_http_responses_with_options(
         if is_head {
             for vol_path in volatile.keys() {
                 if is_forbidden_volatile_path(vol_path) {
+                    let display_vol_path = redact_json_key_for_display(vol_path);
                     ctx.mismatches.push(make_mismatch(
                         case_id,
                         "forbidden_volatile_rule",
-                        vol_path,
+                        &display_vol_path,
                         "<forbidden>".to_string(),
                         "<forbidden>".to_string(),
                         "forbidden",
@@ -345,7 +349,7 @@ pub fn compare_http_responses_with_options(
     let candidate_json = parse_json_doc(&candidate.body);
     match (legacy_json, candidate_json) {
         (Some(lv), Some(cv)) => {
-            diff_json_doc_recursive(&mut ctx, "$", None, &lv, &cv);
+            diff_json_doc_recursive(&mut ctx, "$", "$", None, &lv, &cv);
             check_volatile_invariants(&mut ctx);
         }
         (Some(lv), None) => {
@@ -1041,5 +1045,47 @@ mod tests {
             valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
             2
         );
+
+        let key_path_a = json_snapshot(200, r#"{"{\"code\":\"KEY_S3CRET\"}":1}"#);
+        let key_path_b = json_snapshot(200, r#"{"{\"code\":\"KEY_S3CRET\"}":2}"#);
+        let key_path_mismatches = compare_http_responses(
+            "http-key-path-diff",
+            &key_path_a,
+            &key_path_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(key_path_mismatches.len(), 1);
+        assert!(!key_path_mismatches[0].path.contains("KEY_S3CRET"));
+        assert!(!key_path_mismatches[0].legacy.contains("KEY_S3CRET"));
+        assert!(!key_path_mismatches[0].candidate.contains("KEY_S3CRET"));
+        assert!(key_path_mismatches[0].path.contains("[REDACTED sha256:"));
+
+        let query_key_a = json_snapshot(200, r#"{"https://x?token=KEY_S3CRET":1}"#);
+        let query_key_empty = json_snapshot(200, r#"{}"#);
+        for (id, leg, cand) in [
+            ("http-missing-query-key", &query_key_a, &query_key_empty),
+            ("http-extra-query-key", &query_key_empty, &query_key_a),
+        ] {
+            let qm = compare_http_responses(id, leg, cand, &BTreeMap::new());
+            assert_eq!(qm.len(), 1);
+            assert!(!qm[0].path.contains("KEY_S3CRET"));
+            assert!(!qm[0].legacy.contains("KEY_S3CRET"));
+            assert!(!qm[0].candidate.contains("KEY_S3CRET"));
+            assert!(qm[0].path.contains("[REDACTED sha256:"));
+        }
+
+        let trimmed_a = json_snapshot(200, r#"{"code ":"dc_secret"}"#);
+        let trimmed_b = json_snapshot(200, r#"{"code ":"dc_other"}"#);
+        let trimmed_mismatches = compare_http_responses(
+            "http-trimmed-code",
+            &trimmed_a,
+            &trimmed_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(trimmed_mismatches.len(), 1);
+        assert!(!trimmed_mismatches[0].legacy.contains("dc_secret"));
+        assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
+        assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
     }
 }

@@ -71,7 +71,7 @@ pub fn compare_ws_transcripts_with_options(
             let candidate_json = parse_json_doc(cf.text.as_bytes());
             match (legacy_json, candidate_json) {
                 (Some(lv), Some(cv)) => {
-                    diff_json_doc_recursive(&mut ctx, &frame_path, Some("$"), &lv, &cv);
+                    diff_json_doc_recursive(&mut ctx, &frame_path, &frame_path, Some("$"), &lv, &cv);
                 }
                 (Some(lv), None) => {
                     ctx.mismatches.push(make_mismatch(
@@ -637,5 +637,65 @@ mod tests {
             valid_key_mismatches[0].legacy.matches("[REDACTED sha256:").count(),
             2
         );
+
+        let key_path_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"{\"code\":\"KEY_S3CRET\"}":1}"#.to_string(),
+        }];
+        let key_path_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"{\"code\":\"KEY_S3CRET\"}":2}"#.to_string(),
+        }];
+        let key_path_mismatches = compare_ws_transcripts(
+            "ws-key-path-diff",
+            &key_path_a,
+            &key_path_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(key_path_mismatches.len(), 1);
+        assert!(!key_path_mismatches[0].path.contains("KEY_S3CRET"));
+        assert!(!key_path_mismatches[0].legacy.contains("KEY_S3CRET"));
+        assert!(!key_path_mismatches[0].candidate.contains("KEY_S3CRET"));
+        assert!(key_path_mismatches[0].path.contains("[REDACTED sha256:"));
+
+        let query_key_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"https://x?token=KEY_S3CRET":1}"#.to_string(),
+        }];
+        let query_key_empty = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{}"#.to_string(),
+        }];
+        for (id, leg, cand) in [
+            ("ws-missing-query-key", &query_key_a, &query_key_empty),
+            ("ws-extra-query-key", &query_key_empty, &query_key_a),
+        ] {
+            let qm = compare_ws_transcripts(id, leg, cand, &BTreeMap::new());
+            assert_eq!(qm.len(), 1);
+            assert!(!qm[0].path.contains("KEY_S3CRET"));
+            assert!(!qm[0].legacy.contains("KEY_S3CRET"));
+            assert!(!qm[0].candidate.contains("KEY_S3CRET"));
+            assert!(qm[0].path.contains("[REDACTED sha256:"));
+        }
+
+        let trimmed_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"code ":"dc_secret"}"#.to_string(),
+        }];
+        let trimmed_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"code ":"dc_other"}"#.to_string(),
+        }];
+        let trimmed_mismatches = compare_ws_transcripts(
+            "ws-trimmed-code",
+            &trimmed_a,
+            &trimmed_b,
+            &BTreeMap::new(),
+        );
+        assert_eq!(trimmed_mismatches.len(), 1);
+        assert!(!trimmed_mismatches[0].legacy.contains("dc_secret"));
+        assert!(!trimmed_mismatches[0].candidate.contains("dc_other"));
+        assert!(trimmed_mismatches[0].legacy.starts_with("[REDACTED sha256:"));
+        assert!(trimmed_mismatches[0].candidate.starts_with("[REDACTED sha256:"));
     }
 }

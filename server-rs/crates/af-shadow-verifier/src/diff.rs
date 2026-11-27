@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
-use crate::diff::redact::{format_json_doc_preview, format_raw_number_preview_str};
+use crate::diff::redact::{
+    format_json_doc_preview, format_raw_number_preview_str, redact_json_key_for_display,
+};
 use crate::diff::timestamp::is_iso_timestamp_str;
 
 pub use crate::diff::http_diff::{compare_http_responses, compare_http_responses_with_options};
@@ -171,6 +173,10 @@ fn format_child_path(parent: &str, key: &str) -> String {
         let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
         format!("{parent}[\"{escaped}\"]")
     }
+}
+
+fn format_display_child_path(parent_display: &str, key: &str) -> String {
+    format_child_path(parent_display, &redact_json_key_for_display(key))
 }
 
 fn satisfies_volatile_rule_doc(doc: &JsonDoc, rule: VolatileFieldRule) -> bool {
@@ -610,18 +616,19 @@ fn lookup_volatile_rule(
 
 pub(crate) fn diff_json_doc_recursive(
     ctx: &mut DiffContext<'_>,
-    path: &str,
+    raw_path: &str,
+    display_path: &str,
     ws_rel_path: Option<&str>,
     legacy: &JsonDoc,
     candidate: &JsonDoc,
 ) {
-    if let Some((matched_key, rule)) = lookup_volatile_rule(ctx.volatile, path, ws_rel_path) {
+    if let Some((matched_key, rule)) = lookup_volatile_rule(ctx.volatile, raw_path, ws_rel_path) {
         ctx.visited_volatile.insert(matched_key.clone());
-        if is_forbidden_volatile_path(path) || is_forbidden_volatile_path(&matched_key) {
+        if is_forbidden_volatile_path(raw_path) || is_forbidden_volatile_path(&matched_key) {
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "forbidden_volatile_rule",
-                path,
+                display_path,
                 "<forbidden>".to_string(),
                 "<forbidden>".to_string(),
                 "forbidden",
@@ -645,9 +652,9 @@ pub(crate) fn diff_json_doc_recursive(
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "volatile_rule",
-                path,
-                format_doc_mismatch_preview(path, legacy),
-                format_doc_mismatch_preview(path, candidate),
+                display_path,
+                format_doc_mismatch_preview(raw_path, legacy),
+                format_doc_mismatch_preview(raw_path, candidate),
                 &legacy_shape,
                 &candidate_shape,
             ));
@@ -662,9 +669,9 @@ pub(crate) fn diff_json_doc_recursive(
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
-                    path,
-                    format_doc_mismatch_preview(path, legacy),
-                    format_doc_mismatch_preview(path, candidate),
+                    display_path,
+                    format_doc_mismatch_preview(raw_path, legacy),
+                    format_doc_mismatch_preview(raw_path, candidate),
                     "boolean",
                     "boolean",
                 ));
@@ -676,9 +683,9 @@ pub(crate) fn diff_json_doc_recursive(
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
-                    path,
-                    format_raw_number_preview_str(path, a),
-                    format_raw_number_preview_str(path, b),
+                    display_path,
+                    format_raw_number_preview_str(raw_path, a),
+                    format_raw_number_preview_str(raw_path, b),
                     "number",
                     "number",
                 ));
@@ -689,9 +696,9 @@ pub(crate) fn diff_json_doc_recursive(
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "json_diff",
-                    path,
-                    format_json_doc_preview(path, legacy),
-                    format_json_doc_preview(path, candidate),
+                    display_path,
+                    format_json_doc_preview(raw_path, legacy),
+                    format_json_doc_preview(raw_path, candidate),
                     "string",
                     "string",
                 ));
@@ -700,11 +707,13 @@ pub(crate) fn diff_json_doc_recursive(
         (JsonDoc::Array(a), JsonDoc::Array(b)) => {
             let shared = a.len().min(b.len());
             for idx in 0..shared {
-                let child_path = format!("{path}[{idx}]");
+                let child_raw = format!("{raw_path}[{idx}]");
+                let child_display = format!("{display_path}[{idx}]");
                 let child_rel = ws_rel_path.map(|r| format!("{r}[{idx}]"));
                 diff_json_doc_recursive(
                     ctx,
-                    &child_path,
+                    &child_raw,
+                    &child_display,
                     child_rel.as_deref(),
                     &a[idx],
                     &b[idx],
@@ -714,7 +723,7 @@ pub(crate) fn diff_json_doc_recursive(
                 ctx.mismatches.push(make_mismatch(
                     ctx.case_id,
                     "array_length",
-                    path,
+                    display_path,
                     a.len().to_string(),
                     b.len().to_string(),
                     "array",
@@ -731,38 +740,44 @@ pub(crate) fn diff_json_doc_recursive(
                 keys.insert(key.as_str());
             }
             for key in keys {
-                let child_path = format_child_path(path, key);
+                let child_raw = format_child_path(raw_path, key);
+                let child_display = format_display_child_path(display_path, key);
                 let child_rel = ws_rel_path.map(|r| format_child_path(r, key));
                 match (a.get(key), b.get(key)) {
-                    (Some(va), Some(vb)) => {
-                        diff_json_doc_recursive(ctx, &child_path, child_rel.as_deref(), va, vb)
-                    }
+                    (Some(va), Some(vb)) => diff_json_doc_recursive(
+                        ctx,
+                        &child_raw,
+                        &child_display,
+                        child_rel.as_deref(),
+                        va,
+                        vb,
+                    ),
                     (Some(va), None) => {
-                        ctx.reported_paths.insert(child_path.clone());
+                        ctx.reported_paths.insert(child_raw.clone());
                         if let Some(rel) = &child_rel {
                             ctx.reported_paths.insert(rel.clone());
                         }
                         ctx.mismatches.push(make_mismatch(
                             ctx.case_id,
                             "missing_field",
-                            &child_path,
-                            format_json_doc_preview(&child_path, va),
+                            &child_display,
+                            format_json_doc_preview(&child_raw, va),
                             "<missing>".to_string(),
                             json_doc_shape(va),
                             "missing",
                         ));
                     }
                     (None, Some(vb)) => {
-                        ctx.reported_paths.insert(child_path.clone());
+                        ctx.reported_paths.insert(child_raw.clone());
                         if let Some(rel) = &child_rel {
                             ctx.reported_paths.insert(rel.clone());
                         }
                         ctx.mismatches.push(make_mismatch(
                             ctx.case_id,
                             "extra_field",
-                            &child_path,
+                            &child_display,
                             "<missing>".to_string(),
-                            format_json_doc_preview(&child_path, vb),
+                            format_json_doc_preview(&child_raw, vb),
                             "missing",
                             json_doc_shape(vb),
                         ));
@@ -775,9 +790,9 @@ pub(crate) fn diff_json_doc_recursive(
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "type_mismatch",
-                path,
-                format_json_doc_preview(path, a),
-                format_json_doc_preview(path, b),
+                display_path,
+                format_json_doc_preview(raw_path, a),
+                format_json_doc_preview(raw_path, b),
                 json_doc_shape(a),
                 json_doc_shape(b),
             ));
@@ -787,11 +802,12 @@ pub(crate) fn diff_json_doc_recursive(
 
 pub(crate) fn check_volatile_invariants(ctx: &mut DiffContext<'_>) {
     for vol_path in ctx.volatile.keys() {
+        let display_vol_path = redact_json_key_for_display(vol_path);
         if is_forbidden_volatile_path(vol_path) {
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "forbidden_volatile_rule",
-                vol_path,
+                &display_vol_path,
                 "<forbidden>".to_string(),
                 "<forbidden>".to_string(),
                 "forbidden",
@@ -803,7 +819,7 @@ pub(crate) fn check_volatile_invariants(ctx: &mut DiffContext<'_>) {
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "volatile_missing",
-                vol_path,
+                &display_vol_path,
                 "<missing>".to_string(),
                 "<missing>".to_string(),
                 "missing",

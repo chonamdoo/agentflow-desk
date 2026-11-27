@@ -72,7 +72,7 @@ fn is_sensitive_query_param(decoded_key: &str) -> bool {
 
 fn path_has_sensitive_segment(path: &str) -> bool {
     path.split(['.', '[', ']'])
-        .map(|seg| seg.trim_matches('"'))
+        .map(|seg| seg.trim_matches('"').trim())
         .any(|seg| !seg.is_empty() && seg != "$" && is_sensitive_json_key(seg))
 }
 
@@ -694,13 +694,25 @@ pub(crate) fn serialize_json_doc(doc: &JsonDoc) -> String {
     out
 }
 
+pub(crate) fn redact_json_key_for_display(key: &str) -> String {
+    redact_text_secrets_untruncated(key, is_json_string_query_boundary)
+}
+
 pub(crate) fn redact_json_doc(doc: &JsonDoc) -> JsonDoc {
     match doc {
         JsonDoc::Object(map) => {
             let mut out = std::collections::BTreeMap::new();
             for (k, v) in map {
-                let safe_key = redact_text_secrets_untruncated(k, is_json_string_query_boundary);
-                if is_sensitive_json_key(k) {
+                let mut safe_key = redact_json_key_for_display(k);
+                if out.contains_key(&safe_key) {
+                    let base = safe_key;
+                    let mut suffix = 2usize;
+                    while out.contains_key(&format!("{base}#{suffix}")) {
+                        suffix += 1;
+                    }
+                    safe_key = format!("{base}#{suffix}");
+                }
+                if is_sensitive_json_key(k.trim()) {
                     let serialized = serialize_json_doc(v);
                     out.insert(safe_key, JsonDoc::String(redacted_marker(&serialized)));
                 } else {
@@ -1137,6 +1149,39 @@ mod tests {
         assert!(!valid_key_preview.contains("TOK_KEY"));
         assert!(!valid_key_preview.contains("INNER_S3CRET"));
         assert_eq!(valid_key_preview.matches("[REDACTED sha256:").count(), 3);
+
+        let trimmed_doc = crate::diff::parse_json_doc(br#"{"code ":"dc_secret"}"#).unwrap();
+        let trimmed_preview = format_json_doc_preview("$", &trimmed_doc);
+        assert!(!trimmed_preview.contains("dc_secret"));
+        assert!(trimmed_preview.contains("[REDACTED sha256:"));
+
+        let colliding_doc =
+            crate::diff::parse_json_doc(br#"{"x?token=A":"first","x?token=%41":"second"}"#)
+                .unwrap();
+        let JsonDoc::Object(colliding_map) = redact_json_doc(&colliding_doc) else {
+            panic!("expected redacted object");
+        };
+        assert_eq!(colliding_map.len(), 2);
+        let vals: Vec<_> = colliding_map.values().collect();
+        assert_ne!(vals[0], vals[1]);
+        assert!(
+            colliding_map
+                .keys()
+                .all(|k| !k.contains("token=A") && !k.contains("%41"))
+        );
+        assert!(colliding_map.keys().any(|k| k.ends_with("#2")));
+
+        let colliding_nonsens_doc =
+            crate::diff::parse_json_doc(br#"{"x?key=A":"first","x?key=%41":"second"}"#)
+                .unwrap();
+        let JsonDoc::Object(colliding_nonsens_map) = redact_json_doc(&colliding_nonsens_doc) else {
+            panic!("expected redacted object");
+        };
+        assert_eq!(colliding_nonsens_map.len(), 2);
+        let nonsens_vals: Vec<_> = colliding_nonsens_map.values().collect();
+        assert!(nonsens_vals.contains(&&JsonDoc::String("first".to_string())));
+        assert!(nonsens_vals.contains(&&JsonDoc::String("second".to_string())));
+        assert!(colliding_nonsens_map.keys().any(|k| k.ends_with("#2")));
         let exit_out = redact_sensitive_text(r#"{"code":"dc_secret_xyz","exitCode":42}"#);
         assert!(exit_out.contains("\"exitCode\":42"));
         assert!(!exit_out.contains("dc_secret_xyz"));
