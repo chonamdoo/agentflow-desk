@@ -137,6 +137,10 @@ fn redact_subsegment(
     seg.to_string()
 }
 
+fn segment_has_assignment(seg: &str) -> bool {
+    seg.contains('=') || seg.contains("%3d") || seg.contains("%3D")
+}
+
 fn redact_delimited_subpairs(
     raw_part: &str,
     is_boundary: fn(char) -> bool,
@@ -146,9 +150,13 @@ fn redact_delimited_subpairs(
     let mut start = 0usize;
     for (idx, ch) in raw_part.char_indices() {
         if matches!(ch, ';' | ',') {
-            out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
-            out.push(ch);
-            start = idx + ch.len_utf8();
+            let after = &raw_part[idx + ch.len_utf8()..];
+            let next_end = after.find([';', ',']).unwrap_or(after.len());
+            if segment_has_assignment(&after[..next_end]) {
+                out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
+                out.push(ch);
+                start = idx + ch.len_utf8();
+            }
         }
     }
     out.push_str(&redact_subsegment(&raw_part[start..], is_boundary, depth));
@@ -161,7 +169,7 @@ fn redact_non_sensitive_value(
     depth: usize,
 ) -> String {
     if depth >= MAX_QUERY_REDACT_DEPTH {
-        return raw_v.to_string();
+        return redacted_marker(raw_v);
     }
     if let Some((before_q, after_q)) = raw_v.split_once('?') {
         let redacted_before = redact_delimited_subpairs(before_q, is_boundary, depth);
@@ -177,7 +185,7 @@ fn redact_query_string_with_depth(
     depth: usize,
 ) -> String {
     if depth >= MAX_QUERY_REDACT_DEPTH {
-        return query.to_string();
+        return redacted_marker(query);
     }
     query
         .split('&')
@@ -219,8 +227,11 @@ fn redact_embedded_queries_with_depth(
     is_boundary: fn(char) -> bool,
     depth: usize,
 ) -> String {
-    if !input.contains('=') || depth >= MAX_QUERY_REDACT_DEPTH {
+    if !input.contains('=') {
         return input.to_string();
+    }
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return redacted_marker(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -505,6 +516,57 @@ mod tests {
             ("`key=sec_bt`", &["sec_bt"][..]),
             ("<key=sec_lt", &["sec_lt"][..]),
             ("err:key=sec_colon", &["sec_colon"][..]),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+
+            let json_out = format_json_preview("$", &json!({ "v": input }));
+            for leak in forbidden {
+                assert!(
+                    !json_out.contains(leak),
+                    "json leaked {leak} in {json_out} from {input}"
+                );
+            }
+            assert!(
+                json_out.contains("[REDACTED sha256:"),
+                "json missing redaction marker in {json_out} from {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_nested_comma_semicolon_values_and_deep_nesting_fail_closed() {
+        let cases = [
+            (
+                "https://host/cb?a=1,token=part_c,tail_c",
+                &["part_c", "tail_c"][..],
+            ),
+            (
+                "https://host/cb?a=1;token=part_s;tail_s",
+                &["part_s", "tail_s"][..],
+            ),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=part_r,tail_r",
+                &["part_r", "tail_r"][..],
+            ),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=SECRET_RN,next=1",
+                &["SECRET_RN"][..],
+            ),
+            (
+                "https://h/cb?a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=SECRET_DEEP",
+                &["SECRET_DEEP"][..],
+            ),
         ];
         for (input, forbidden) in cases {
             let plain_out = redact_sensitive_text(input);
