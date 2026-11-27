@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,8 @@ const VERIFIER_BIN = join(
   TARGET_DEBUG,
   process.platform === "win32" ? "af-shadow-verifier.exe" : "af-shadow-verifier",
 );
-const CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-cassette.jsonl");
+const WAVE0_CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-cassette.jsonl");
+const BOOTHOLD_CASSETTE_PATH = join(TEST_DIR, "fixtures/rust-api-wave0-boothold-cassette.jsonl");
 const STARTUP_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 3_000;
 
@@ -103,29 +104,40 @@ function tryParseReadyLine(line: string): ReadyLine | undefined {
 async function spawnRustCandidate(opts: {
   version: string;
   legacyUpstream: string;
+  tokenFile: string;
+  hostModeFile?: string;
+  headlessHost?: boolean;
+  resumeCmd?: string;
   handles: RustServerHandle[];
 }): Promise<RustServerHandle> {
-  const child = spawn(
-    DESK_SERVER_BIN,
-    [
-      "--port",
-      "0",
-      "--host",
-      "127.0.0.1",
-      "--token",
-      TOKEN,
-      "--version",
-      opts.version,
-      "--host-mode",
-      "normal",
-      "--legacy-upstream",
-      opts.legacyUpstream,
-    ],
-    {
-      cwd: REPO_ROOT,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
+  const args = [
+    "--port",
+    "0",
+    "--host",
+    "127.0.0.1",
+    "--token-file",
+    opts.tokenFile,
+    "--version",
+    opts.version,
+    "--legacy-upstream",
+    opts.legacyUpstream,
+  ];
+  if (opts.hostModeFile) {
+    args.push("--host-mode-file", opts.hostModeFile);
+  } else {
+    args.push("--host-mode", "normal");
+  }
+  if (opts.headlessHost) {
+    args.push("--headless-host");
+  }
+  if (opts.resumeCmd) {
+    args.push("--resume-cmd", opts.resumeCmd);
+  }
+
+  const child = spawn(DESK_SERVER_BIN, args, {
+    cwd: REPO_ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 
   const stop = () => stopChild(child);
 
@@ -202,6 +214,8 @@ async function spawnRustCandidate(opts: {
 async function runShadowVerifier(opts: {
   legacyUrl: string;
   candidateUrl: string;
+  cassettePath: string;
+  tokenFile: string;
 }): Promise<{ exitCode: number; report: ShadowDiffReport; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(
@@ -213,9 +227,9 @@ async function runShadowVerifier(opts: {
         "--candidate",
         opts.candidateUrl,
         "--cassette",
-        CASSETTE_PATH,
-        "--token",
-        TOKEN,
+        opts.cassettePath,
+        "--token-file",
+        opts.tokenFile,
       ],
       {
         cwd: REPO_ROOT,
@@ -259,6 +273,7 @@ async function runShadowVerifier(opts: {
 describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   const rustHandles: RustServerHandle[] = [];
   let dataDir: string | undefined;
+  let tokenFile: string | undefined;
   let tsServer: RunningServer | undefined;
 
   beforeAll(async () => {
@@ -268,6 +283,9 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       maxBuffer: 16 * 1024 * 1024,
     });
     dataDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-w0-"));
+    tokenFile = join(dataDir, "shadow.token");
+    writeFileSync(tokenFile, TOKEN, { mode: 0o600 });
+    chmodSync(tokenFile, 0o600);
     tsServer = await startServer({
       port: 0,
       dataDir,
@@ -298,50 +316,127 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     if (dataDir) {
       rmSync(dataDir, { recursive: true, force: true });
       dataDir = undefined;
+      tokenFile = undefined;
     }
   });
 
-  it("achieves 100% differential parity across Wave 0 native and proxied routes", async () => {
-    if (!tsServer) {
-      throw new Error("TS legacy server was not started");
+  it("achieves 100% differential parity across Wave 0 HTTP, headers, WS, and proxy routes", async () => {
+    if (!tsServer || !tokenFile) {
+      throw new Error("TS legacy server or token file was not initialized");
     }
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
+      tokenFile,
       handles: rustHandles,
     });
     const { exitCode, report } = await runShadowVerifier({
       legacyUrl: tsServer.url,
       candidateUrl: rust.url,
+      cassettePath: WAVE0_CASSETTE_PATH,
+      tokenFile,
     });
 
     expect(exitCode).toBe(0);
     expect(report.ok).toBe(true);
-    expect(report.total).toBe(5);
-    expect(report.matched).toBe(5);
+    expect(report.total).toBe(11);
+    expect(report.matched).toBe(11);
     expect(report.mismatched).toBe(0);
     expect(report.mismatches).toEqual([]);
   });
 
-  it("detects a version mutant with non-zero exit, $.version mismatch, and SHA-256 fingerprint", async () => {
-    if (!tsServer) {
-      throw new Error("TS legacy server was not started");
+  it("detects a version mutant with non-zero exit, exact mismatched=1, and SHA-256 fingerprint", async () => {
+    if (!tsServer || !tokenFile) {
+      throw new Error("TS legacy server or token file was not initialized");
     }
     const mutant = await spawnRustCandidate({
       version: "0.0.0-mutant",
       legacyUpstream: tsServer.url,
+      tokenFile,
       handles: rustHandles,
     });
     const { exitCode, report } = await runShadowVerifier({
       legacyUrl: tsServer.url,
       candidateUrl: mutant.url,
+      cassettePath: WAVE0_CASSETTE_PATH,
+      tokenFile,
     });
 
     expect(exitCode).toBe(1);
     expect(report.ok).toBe(false);
-    expect(report.mismatched).toBeGreaterThanOrEqual(1);
+    expect(report.mismatched).toBe(1);
     const versionMismatch = report.mismatches.find((m) => m.path === "$.version");
     expect(versionMismatch).toBeDefined();
     expect(versionMismatch?.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("achieves 100% differential parity across all 14 boot-hold patterns and host resume", async () => {
+    if (!tokenFile) {
+      throw new Error("Token file was not initialized");
+    }
+    const bootHoldDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-bh-"));
+    const modeFile = join(bootHoldDir, "host-mode");
+    writeFileSync(modeFile, "boot-hold\n", "utf8");
+
+    let bootHoldTs: RunningServer | undefined;
+    try {
+      bootHoldTs = await startServer({
+        port: 0,
+        dataDir: bootHoldDir,
+        token: TOKEN,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        afdeskFlags: { headlessHost: true },
+        host: { modeFile, resumeHelper: async () => {} },
+      });
+      const rust = await spawnRustCandidate({
+        version: CODEDEN_VERSION,
+        legacyUpstream: bootHoldTs.url,
+        tokenFile,
+        hostModeFile: modeFile,
+        headlessHost: true,
+        resumeCmd: "true",
+        handles: rustHandles,
+      });
+
+      const { exitCode, report } = await runShadowVerifier({
+        legacyUrl: bootHoldTs.url,
+        candidateUrl: rust.url,
+        cassettePath: BOOTHOLD_CASSETTE_PATH,
+        tokenFile,
+      });
+
+      expect(exitCode).toBe(0);
+      expect(report.ok).toBe(true);
+      expect(report.total).toBe(28);
+      expect(report.matched).toBe(28);
+      expect(report.mismatched).toBe(0);
+      expect(report.mismatches).toEqual([]);
+
+      const afterResumeStatus = await fetch(`${rust.url}/api/host/status`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(afterResumeStatus.status).toBe(200);
+      const statusJson = (await afterResumeStatus.json()) as {
+        mode: string;
+        canResume: boolean;
+      };
+      expect(statusJson.mode).toBe("normal");
+      expect(statusJson.canResume).toBe(false);
+
+      const secondResume = await fetch(`${rust.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(secondResume.status).toBe(409);
+      const secondResumeJson = (await secondResume.json()) as { error: { code: string } };
+      expect(secondResumeJson.error.code).toBe("host_resume_forbidden");
+    } finally {
+      if (bootHoldTs) {
+        await bootHoldTs.close({ stopRunner: false });
+      }
+      rmSync(bootHoldDir, { recursive: true, force: true });
+    }
   });
 });

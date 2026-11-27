@@ -1,5 +1,11 @@
-{"id":"health-public","method":"GET","path":"/api/health","auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
-{"id":"host-status-auth","method":"GET","path":"/api/host/status","auth":"bearer","body":null,"volatile":{"$.instanceId":"non_empty_string"}}
-{"id":"host-status-unauth","method":"GET","path":"/api/host/status","auth":"none","body":null,"volatile":{}}
-{"id":"host-resume-normal","method":"POST","path":"/api/host/resume","auth":"bearer","body":null,"volatile":{}}
-{"id":"bots-status-proxy","method":"GET","path":"/api/bots/status","auth":"bearer","body":null,"volatile":{}}
+{"id":"health-public","method":"GET","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
+{"id":"health-head","method":"HEAD","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{}}
+{"id":"host-status-auth","method":"GET","path":"/api/host/status","headers":{},"auth":"bearer","body":null,"volatile":{"$.instanceId":"non_empty_string"}}
+{"id":"host-status-unauth","method":"GET","path":"/api/host/status","headers":{},"auth":"none","body":null,"volatile":{}}
+{"id":"root-unauth-html","method":"GET","path":"/","headers":{"accept":"text/html"},"auth":"none","body":null,"volatile":{}}
+{"id":"query-token-redirect","method":"GET","path":"/?token=rust-api-wave0-shadow-token","headers":{},"auth":"none","body":null,"volatile":{}}
+{"id":"host-status-evil-origin","method":"GET","path":"/api/host/status","headers":{"origin":"http://evil.example"},"auth":"bearer","body":null,"volatile":{}}
+{"id":"host-status-evil-host","method":"GET","path":"/api/host/status","headers":{"host":"evil.example"},"auth":"bearer","body":null,"volatile":{}}
+{"id":"host-resume-normal","method":"POST","path":"/api/host/resume","headers":{},"auth":"bearer","body":null,"volatile":{}}
+{"id":"bots-status-proxy","method":"GET","path":"/api/bots/status","headers":{},"auth":"bearer","body":null,"volatile":{}}
+{"id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{}}
