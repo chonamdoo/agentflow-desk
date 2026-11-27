@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODEDEN_VERSION } from "@codeden/contracts";
@@ -51,18 +51,14 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     });
   }, 120_000);
 
-  afterEach(async () => {
-    while (processHandles.length > 0) {
-      const handle = processHandles.pop();
-      if (handle) await handle.stop();
-    }
-  });
+  const stopHandles = async () => {
+    while (processHandles.length > 0) await processHandles.pop()?.stop();
+  };
+
+  afterEach(stopHandles);
 
   afterAll(async () => {
-    while (processHandles.length > 0) {
-      const handle = processHandles.pop();
-      if (handle) await handle.stop();
-    }
+    await stopHandles();
     if (tsServer) {
       await tsServer.close({ stopRunner: false });
       tsServer = undefined;
@@ -75,9 +71,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   });
 
   it("achieves 100% differential parity across Wave 0 HTTP, headers, WS, and proxy routes", async () => {
-    if (!tsServer || !tokenFile) {
-      throw new Error("TS legacy server or token file was not initialized");
-    }
+    if (!tsServer || !tokenFile) throw new Error("Server or token file not initialized");
     expect(countCassetteCases(WAVE0_CASSETTE_PATH)).toBe(15);
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
@@ -101,9 +95,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 15_000);
 
   it("streams AG-UI SSE events incrementally with differential parity", async () => {
-    if (!tsServer || !tokenFile) {
-      throw new Error("TS legacy server or token file was not initialized");
-    }
+    if (!tsServer || !tokenFile) throw new Error("Server or token file not initialized");
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
@@ -114,9 +106,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 15_000);
 
   it("detects a version mutant with non-zero exit, exact mismatched=1, and SHA-256 fingerprint", async () => {
-    if (!tsServer || !tokenFile) {
-      throw new Error("TS legacy server or token file was not initialized");
-    }
+    if (!tsServer || !tokenFile) throw new Error("Server or token file not initialized");
     const mutant = await spawnRustCandidate({
       version: "0.0.0-mutant",
       legacyUpstream: tsServer.url,
@@ -139,9 +129,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 15_000);
 
   it("matches body limits (413 vs POST /api/sessions) and rejects non-ASCII Origin", async () => {
-    if (!tsServer || !tokenFile || !dataDir) {
-      throw new Error("TS legacy server or temp workspace was not initialized");
-    }
+    if (!tsServer || !tokenFile || !dataDir) throw new Error("Server or temp dir not initialized");
     const rust = await spawnRustCandidate({
       version: CODEDEN_VERSION,
       legacyUpstream: tsServer.url,
@@ -198,9 +186,7 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 15_000);
 
   it("enforces boot-hold 409 guard and cds_ ProxyOnly isolation against normal upstream", async () => {
-    if (!tsServer || !tokenFile) {
-      throw new Error("TS legacy server or token file was not initialized");
-    }
+    if (!tsServer || !tokenFile) throw new Error("Server or token file not initialized");
     const guardDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-indep-"));
     const modeFile = join(guardDir, "host-mode");
     const shadowLog = join(guardDir, "shadow.jsonl");
@@ -261,17 +247,17 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   }, 15_000);
 
   it("achieves 100% parity across boot-hold 14 patterns, resume 200 OS exit-0, 502 error parity, and standalone 500", async () => {
-    if (!tokenFile) {
-      throw new Error("Token file was not initialized");
-    }
+    if (!tokenFile) throw new Error("Token file was not initialized");
     expect(countCassetteCases(BOOTHOLD_CASSETTE_PATH)).toBe(30);
     const bootHoldDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-bh-"));
     const modeFile = join(bootHoldDir, "host-mode");
     writeFileSync(modeFile, "boot-hold\n", "utf8");
 
     let failingTs: RunningServer | undefined;
+    let filteredCassette: string | undefined;
     try {
-      if (process.platform !== "win32") {
+      const isWin32 = process.platform === "win32";
+      if (!isWin32) {
         const resume502Cassette = writeCassetteLines(join(bootHoldDir, "resume-502.jsonl"), [
           {
             kind: "http",
@@ -350,35 +336,51 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         },
       });
       await standaloneRust.stop();
-      if (process.platform !== "win32") {
-        const tsBootHoldChild = await spawnTsBootHoldChild({
-          dataDir: join(bootHoldDir, "ts-ok"),
-          tokenFile,
-          modeFile,
-          handles: processHandles,
-        });
-        const rust = await spawnRustCandidate({
-          version: CODEDEN_VERSION,
-          tokenFile,
-          hostModeFile: modeFile,
-          headlessHost: true,
-          resumeCmd: "true",
-          handles: processHandles,
-        });
-        const { exitCode, report } = await runShadowVerifier({
-          legacyUrl: tsBootHoldChild.url,
-          candidateUrl: rust.url,
-          cassettePath: BOOTHOLD_CASSETTE_PATH,
-          tokenFile,
-        });
-        expect(exitCode).toBe(0);
-        expect(report.ok).toBe(true);
-        expect(report.total).toBe(30);
-        expect(report.matched).toBe(30);
-        expect(report.mismatched).toBe(0);
-        expect(report.mismatches).toEqual([]);
+      if (isWin32) {
+        const nonShellLines = readFileSync(BOOTHOLD_CASSETTE_PATH, "utf8")
+          .split(/\r?\n/)
+          .filter(
+            (line) =>
+              line.length > 0 &&
+              (JSON.parse(line) as { id?: string }).id !== "boot-hold-host-resume-200",
+          );
+        expect(nonShellLines.length).toBe(29);
+        filteredCassette = join(bootHoldDir, "boothold-win32.jsonl");
+        writeFileSync(filteredCassette, `${nonShellLines.join("\n")}\n`, "utf8");
+      }
+      const expectedCount = isWin32 ? 29 : 30;
+      const tsBootHoldChild = await spawnTsBootHoldChild({
+        dataDir: join(bootHoldDir, "ts-ok"),
+        tokenFile,
+        modeFile,
+        handles: processHandles,
+      });
+      const rust = await spawnRustCandidate({
+        version: CODEDEN_VERSION,
+        tokenFile,
+        hostModeFile: modeFile,
+        headlessHost: true,
+        resumeCmd: isWin32 ? undefined : "true",
+        handles: processHandles,
+      });
+      const { exitCode, report } = await runShadowVerifier({
+        legacyUrl: tsBootHoldChild.url,
+        candidateUrl: rust.url,
+        cassettePath: filteredCassette ?? BOOTHOLD_CASSETTE_PATH,
+        tokenFile,
+      });
+      expect(exitCode).toBe(0);
+      expect(report.ok).toBe(true);
+      expect(report.total).toBe(expectedCount);
+      expect(report.matched).toBe(expectedCount);
+      expect(report.mismatched).toBe(0);
+      expect(report.mismatches).toEqual([]);
+      if (!isWin32) {
         await expect(tsBootHoldChild.waitForExit()).resolves.toEqual({ code: 0, signal: null });
         await expect(rust.waitForExit()).resolves.toEqual({ code: 0, signal: null });
+      } else {
+        await rust.stop();
+        await tsBootHoldChild.stop();
       }
       await assertStranglerHostResumeParity({
         bootHoldDir,
@@ -388,9 +390,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
         handles: processHandles,
       });
     } finally {
-      if (failingTs) {
-        await failingTs.close({ stopRunner: false });
-      }
+      if (failingTs) await failingTs.close({ stopRunner: false });
+      if (filteredCassette) rmSync(filteredCassette, { force: true });
       rmSync(bootHoldDir, { recursive: true, force: true });
     }
   }, 30_000);
