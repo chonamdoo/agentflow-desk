@@ -135,7 +135,7 @@ fn contains_assignment_hint(s: &str) -> bool {
     s.contains('=') || s.contains("%3d") || s.contains("%3D") || s.contains("%25")
 }
 
-fn has_encoded_assignment(raw: &str) -> bool {
+fn has_decoded_assignment(raw: &str, on_depth_exhausted: bool) -> bool {
     if raw.contains('=') {
         return true;
     }
@@ -153,7 +153,15 @@ fn has_encoded_assignment(raw: &str) -> bool {
         }
         cur = next;
     }
-    true
+    on_depth_exhausted
+}
+
+fn segment_has_explicit_assignment(raw: &str) -> bool {
+    has_decoded_assignment(raw, false)
+}
+
+fn has_encoded_assignment_fail_closed(raw: &str) -> bool {
+    has_decoded_assignment(raw, true)
 }
 
 fn redact_subsegment(
@@ -191,7 +199,7 @@ fn redact_delimited_subpairs(
         if matches!(ch, ';' | ',') {
             let after = &raw_part[idx + ch.len_utf8()..];
             let next_end = after.find([';', ',']).unwrap_or(after.len());
-            if has_encoded_assignment(&after[..next_end]) {
+            if segment_has_explicit_assignment(&after[..next_end]) {
                 out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
                 out.push(ch);
                 start = idx + ch.len_utf8();
@@ -230,13 +238,15 @@ fn redact_query_string_with_depth(
         .split('&')
         .map(|pair| {
             if let Some((raw_k, raw_v)) = pair.split_once('=') {
+                let encoded_k_assignment =
+                    raw_k.contains('%') && has_encoded_assignment_fail_closed(raw_k);
                 let decoded_k = percent_decode_component(raw_k);
-                let redacted_k = if raw_k.contains('%') && has_encoded_assignment(raw_k) {
+                let redacted_k = if encoded_k_assignment {
                     redact_subsegment(raw_k, is_boundary, depth)
                 } else {
                     raw_k.to_string()
                 };
-                if is_sensitive_key_match(&decoded_k) {
+                if encoded_k_assignment || is_sensitive_key_match(&decoded_k) {
                     let decoded_v = percent_decode_component(raw_v);
                     format!("{redacted_k}={}", redacted_marker(&decoded_v))
                 } else {
@@ -717,6 +727,18 @@ mod tests {
             (
                 "https://example.test/?token%3DSEC1=SEC2",
                 &["SEC1", "SEC2"][..],
+            ),
+            (
+                "https://example.test/?%2563ode%253DSEC1=SEC2",
+                &["SEC1", "SEC2"][..],
+            ),
+            (
+                "https://example.test/?a=1,token=part,%252525252525252525tail",
+                &["part", "tail", "%25"][..],
+            ),
+            (
+                "https://example.test/?a=1,%252525252525252525tail",
+                &["tail", "%25"][..],
             ),
         ];
         for (input, forbidden) in cases {
