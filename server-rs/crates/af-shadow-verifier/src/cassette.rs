@@ -39,6 +39,8 @@ pub struct RecordedWsCase {
     #[serde(default)]
     pub send_frames: Vec<String>,
     #[serde(default)]
+    pub expected_frames: Option<usize>,
+    #[serde(default)]
     pub volatile: BTreeMap<String, VolatileFieldRule>,
 }
 
@@ -61,12 +63,26 @@ pub enum CassetteError {
     Parse { line: usize, message: String },
     #[error("invalid auth mode {auth:?} in case {case_id}")]
     InvalidAuth { case_id: String, auth: String },
+    #[error("cassette contains zero cases")]
+    Empty,
+    #[error("forbidden volatile rule on {path} in case {case_id}")]
+    ForbiddenVolatilePath { case_id: String, path: String },
 }
 
 pub fn is_sensitive_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
         || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+pub fn is_forbidden_volatile_path(path: &str) -> bool {
+    path == "$.error"
+        || path == "$.error.code"
+        || path == "$.error.message"
+        || path.starts_with("$.error.")
+        || path.starts_with("$.error[")
 }
 
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -106,6 +122,21 @@ fn validate_auth(case_id: &str, auth: Option<&str>) -> Result<(), CassetteError>
     }
 }
 
+fn validate_volatile_rules(
+    case_id: &str,
+    volatile: &BTreeMap<String, VolatileFieldRule>,
+) -> Result<(), CassetteError> {
+    for path in volatile.keys() {
+        if is_forbidden_volatile_path(path) {
+            return Err(CassetteError::ForbiddenVolatilePath {
+                case_id: case_id.to_string(),
+                path: path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_cassette_jsonl(input: &str) -> Result<Vec<CassetteCase>, CassetteError> {
     let mut cases = Vec::new();
     for (idx, raw_line) in input.lines().enumerate() {
@@ -128,12 +159,17 @@ pub fn parse_cassette_jsonl(input: &str) -> Result<Vec<CassetteCase>, CassetteEr
                     });
                 }
                 validate_auth(&http_case.id, http_case.auth.as_deref())?;
+                validate_volatile_rules(&http_case.id, &http_case.volatile)?;
             }
             CassetteCase::Ws(ws_case) => {
                 validate_auth(&ws_case.id, ws_case.auth.as_deref())?;
+                validate_volatile_rules(&ws_case.id, &ws_case.volatile)?;
             }
         }
         cases.push(case);
+    }
+    if cases.is_empty() {
+        return Err(CassetteError::Empty);
     }
     Ok(cases)
 }
@@ -155,7 +191,12 @@ mod tests {
         let mut headers = BTreeMap::new();
         headers.insert("Authorization".to_string(), "Bearer top-secret".to_string());
         headers.insert("COOKIE".to_string(), "session=xyz".to_string());
+        headers.insert("Set-Cookie".to_string(), "codeden_token_1=abc".to_string());
         headers.insert("X-Api-Key".to_string(), "ak_live_123".to_string());
+        headers.insert(
+            "Proxy-Authorization".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        );
         headers.insert("Content-Type".to_string(), "application/json".to_string());
 
         let redacted = redact_headers(&headers);
@@ -168,7 +209,15 @@ mod tests {
             Some(REDACTED_VALUE)
         );
         assert_eq!(
+            redacted.get("Set-Cookie").map(String::as_str),
+            Some(REDACTED_VALUE)
+        );
+        assert_eq!(
             redacted.get("X-Api-Key").map(String::as_str),
+            Some(REDACTED_VALUE)
+        );
+        assert_eq!(
+            redacted.get("Proxy-Authorization").map(String::as_str),
             Some(REDACTED_VALUE)
         );
         assert_eq!(
@@ -215,5 +264,22 @@ mod tests {
         let jsonl = r#"{"id":"bad","method":"GET","path":"/api/health","auth":"basic"}"#;
         let err = parse_cassette_jsonl(jsonl).unwrap_err();
         assert!(matches!(err, CassetteError::InvalidAuth { .. }));
+    }
+
+    #[test]
+    fn rejects_empty_cassette() {
+        let err = parse_cassette_jsonl("\n   \n").unwrap_err();
+        assert!(matches!(err, CassetteError::Empty));
+    }
+
+    #[test]
+    fn rejects_volatile_rules_on_error_fields() {
+        for path in ["$.error", "$.error.code", "$.error.message"] {
+            let jsonl = format!(
+                r#"{{"id":"err-case","method":"GET","path":"/api/host/status","volatile":{{"{path}":"non_empty_string"}}}}"#
+            );
+            let err = parse_cassette_jsonl(&jsonl).unwrap_err();
+            assert!(matches!(err, CassetteError::ForbiddenVolatilePath { .. }));
+        }
     }
 }

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use af_shadow_verifier::cassette::load_cassette;
@@ -12,6 +13,7 @@ struct CliArgs {
     candidate: String,
     cassette: PathBuf,
     token: Option<String>,
+    token_file: Option<PathBuf>,
 }
 
 fn parse_args<I>(args: I) -> Result<CliArgs, String>
@@ -31,6 +33,7 @@ where
     let mut candidate: Option<String> = None;
     let mut cassette: Option<PathBuf> = None;
     let mut token: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
 
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -58,8 +61,18 @@ where
                         .ok_or_else(|| "missing value for --token".to_string())?,
                 );
             }
+            "--token-file" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --token-file".to_string())?;
+                token_file = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
+    }
+
+    if token.is_some() && token_file.is_some() {
+        return Err("pass either --token or --token-file, not both".to_string());
     }
 
     let legacy = legacy.ok_or_else(|| "missing required flag --legacy".to_string())?;
@@ -71,10 +84,48 @@ where
         candidate,
         cassette,
         token,
+        token_file,
     })
 }
 
+fn read_token_file(path: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read --token-file {}: {err}", path.display()))?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if trimmed.is_empty() {
+        return Err(format!("token file {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_token(cli: &CliArgs) -> Result<Option<String>, String> {
+    if let Some(tok) = &cli.token {
+        if tok.is_empty() {
+            return Err("--token must not be empty".to_string());
+        }
+        return Ok(Some(tok.clone()));
+    }
+    if let Some(path) = &cli.token_file {
+        return Ok(Some(read_token_file(path)?));
+    }
+    if let Ok(env_tok) = env::var("AFDESK_TOKEN") {
+        let trimmed = env_tok.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed));
+        }
+    }
+    Ok(None)
+}
+
 async fn run(cli: CliArgs) -> ExitCode {
+    let token = match resolve_token(&cli) {
+        Ok(token) => token,
+        Err(msg) => {
+            eprintln!("af-shadow-verifier: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
     let cases = match load_cassette(&cli.cassette) {
         Ok(cases) => cases,
         Err(err) => {
@@ -83,7 +134,7 @@ async fn run(cli: CliArgs) -> ExitCode {
         }
     };
 
-    let report = match replay_cases(&cli.legacy, &cli.candidate, &cases, cli.token.as_deref()).await {
+    let report = match replay_cases(&cli.legacy, &cli.candidate, &cases, token.as_deref()).await {
         Ok(report) => report,
         Err(err) => {
             eprintln!("af-shadow-verifier: {err}");
@@ -112,7 +163,7 @@ async fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(msg) => {
             eprintln!(
-                "af-shadow-verifier: {msg}\nusage: af-shadow-verifier replay --legacy <url> --candidate <url> --cassette <jsonl_path> [--token <str>]"
+                "af-shadow-verifier: {msg}\nusage: af-shadow-verifier replay --legacy <url> --candidate <url> --cassette <jsonl_path> [--token <str> | --token-file <path>]"
             );
             return ExitCode::from(2);
         }
@@ -125,7 +176,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_replay_cli_args() {
+    fn parses_valid_replay_cli_args_with_token_or_token_file() {
         let args = vec![
             "af-shadow-verifier",
             "replay",
@@ -135,8 +186,8 @@ mod tests {
             "http://127.0.0.1:3002",
             "--cassette",
             "/tmp/c.jsonl",
-            "--token",
-            "secret-tok",
+            "--token-file",
+            "/tmp/token",
         ]
         .into_iter()
         .map(str::to_string);
@@ -145,13 +196,34 @@ mod tests {
         assert_eq!(parsed.legacy, "http://127.0.0.1:3001");
         assert_eq!(parsed.candidate, "http://127.0.0.1:3002");
         assert_eq!(parsed.cassette, PathBuf::from("/tmp/c.jsonl"));
-        assert_eq!(parsed.token.as_deref(), Some("secret-tok"));
+        assert_eq!(parsed.token_file, Some(PathBuf::from("/tmp/token")));
+        assert_eq!(parsed.token, None);
     }
 
     #[test]
-    fn rejects_invalid_cli_args() {
+    fn rejects_conflicting_or_invalid_cli_args() {
         let missing_sub = parse_args(["af-shadow-verifier".to_string()]);
         assert!(missing_sub.is_err());
+
+        let both_tokens = parse_args(
+            [
+                "af-shadow-verifier",
+                "replay",
+                "--legacy",
+                "http://127.0.0.1:1",
+                "--candidate",
+                "http://127.0.0.1:2",
+                "--cassette",
+                "x.jsonl",
+                "--token",
+                "a",
+                "--token-file",
+                "/tmp/t",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        assert!(both_tokens.is_err());
 
         let unknown_flag = parse_args(
             [
@@ -169,5 +241,22 @@ mod tests {
             .map(str::to_string),
         );
         assert!(unknown_flag.is_err());
+    }
+
+    #[test]
+    fn resolves_token_from_file() {
+        let dir = env::temp_dir();
+        let path = dir.join(format!("af-sv-token-test-{}.txt", std::process::id()));
+        fs::write(&path, "file-secret-tok\n").expect("write");
+        let cli = CliArgs {
+            legacy: "http://127.0.0.1:1".to_string(),
+            candidate: "http://127.0.0.1:2".to_string(),
+            cassette: PathBuf::from("c.jsonl"),
+            token: None,
+            token_file: Some(path.clone()),
+        };
+        let resolved = resolve_token(&cli).expect("resolve");
+        let _ = fs::remove_file(&path);
+        assert_eq!(resolved.as_deref(), Some("file-secret-tok"));
     }
 }
