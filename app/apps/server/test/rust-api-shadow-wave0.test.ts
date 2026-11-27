@@ -1,5 +1,14 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +20,7 @@ import type { RunningServer } from "../src/server-types";
 
 const execFileAsync = promisify(execFile);
 
-const TOKEN = "rust-api-wave0-shadow-token";
+const TOKEN = "rust-api-wave0-shadow-token-0123456789abcdef";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "../../../..");
 const CARGO_MANIFEST = join(REPO_ROOT, "server-rs/Cargo.toml");
@@ -59,6 +68,12 @@ interface RustServerHandle {
   stop: () => Promise<void>;
 }
 
+interface RawHttpResponse {
+  statusLine: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return;
@@ -103,11 +118,12 @@ function tryParseReadyLine(line: string): ReadyLine | undefined {
 
 async function spawnRustCandidate(opts: {
   version: string;
-  legacyUpstream: string;
+  legacyUpstream?: string;
   tokenFile: string;
   hostModeFile?: string;
   headlessHost?: boolean;
   resumeCmd?: string;
+  shadowLog?: string;
   handles: RustServerHandle[];
 }): Promise<RustServerHandle> {
   const args = [
@@ -119,9 +135,10 @@ async function spawnRustCandidate(opts: {
     opts.tokenFile,
     "--version",
     opts.version,
-    "--legacy-upstream",
-    opts.legacyUpstream,
   ];
+  if (opts.legacyUpstream) {
+    args.push("--legacy-upstream", opts.legacyUpstream);
+  }
   if (opts.hostModeFile) {
     args.push("--host-mode-file", opts.hostModeFile);
   } else {
@@ -132,6 +149,9 @@ async function spawnRustCandidate(opts: {
   }
   if (opts.resumeCmd) {
     args.push("--resume-cmd", opts.resumeCmd);
+  }
+  if (opts.shadowLog) {
+    args.push("--shadow-log", opts.shadowLog);
   }
 
   const child = spawn(DESK_SERVER_BIN, args, {
@@ -270,6 +290,49 @@ async function runShadowVerifier(opts: {
   });
 }
 
+async function sendRawRequest(port: number, payload: Buffer): Promise<RawHttpResponse> {
+  return new Promise((resolveRaw, rejectRaw) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(payload);
+    });
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    socket.on("error", rejectRaw);
+    socket.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const sepIdx = raw.indexOf("\r\n\r\n");
+      const head = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+      const body = sepIdx >= 0 ? raw.slice(sepIdx + 4) : "";
+      const lines = head.split("\r\n");
+      const statusLine = lines[0] ?? "";
+      const headers: Record<string, string> = {};
+      for (const line of lines.slice(1)) {
+        const colon = line.indexOf(":");
+        if (colon > 0) {
+          headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+        }
+      }
+      resolveRaw({ statusLine, headers, body });
+    });
+  });
+}
+
+function loadBootHoldBlockedCases(): Array<{ id: string; path: string }> {
+  const raw = readFileSync(BOOTHOLD_CASSETTE_PATH, "utf8");
+  const out: Array<{ id: string; path: string }> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parsed = JSON.parse(trimmed) as { id: string; method?: string; path: string };
+    if (parsed.method === "POST" && parsed.path !== "/api/host/resume") {
+      out.push({ id: parsed.id, path: parsed.path });
+    }
+  }
+  return out;
+}
+
 describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
   const rustHandles: RustServerHandle[] = [];
   let dataDir: string | undefined;
@@ -339,8 +402,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
     expect(exitCode).toBe(0);
     expect(report.ok).toBe(true);
-    expect(report.total).toBe(11);
-    expect(report.matched).toBe(11);
+    expect(report.total).toBe(15);
+    expect(report.matched).toBe(15);
     expect(report.mismatched).toBe(0);
     expect(report.mismatches).toEqual([]);
   });
@@ -370,7 +433,137 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     expect(versionMismatch?.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it("achieves 100% differential parity across all 14 boot-hold patterns and host resume", async () => {
+  it("matches body limits (413 vs POST /api/sessions) and rejects non-ASCII Origin", async () => {
+    if (!tsServer || !tokenFile || !dataDir) {
+      throw new Error("TS legacy server or temp workspace was not initialized");
+    }
+    const rust = await spawnRustCandidate({
+      version: CODEDEN_VERSION,
+      legacyUpstream: tsServer.url,
+      tokenFile,
+      handles: rustHandles,
+    });
+
+    const overOneMib = "x".repeat(1024 * 1024 + 1);
+    const bodyLimitCassette = join(dataDir, "body-limit-cassette.jsonl");
+    const cases = [
+      JSON.stringify({
+        kind: "http",
+        id: "body-limit-normal-413",
+        method: "POST",
+        path: "/api/host/resume",
+        headers: {},
+        auth: "bearer",
+        body: JSON.stringify({ pad: overOneMib }),
+        volatile: {},
+      }),
+      JSON.stringify({
+        kind: "http",
+        id: "body-limit-sessions-over-1mib",
+        method: "POST",
+        path: "/api/sessions",
+        headers: {},
+        auth: "bearer",
+        body: JSON.stringify({ projectId: "missing", prompt: overOneMib }),
+        volatile: {},
+      }),
+    ];
+    writeFileSync(bodyLimitCassette, `${cases.join("\n")}\n`, "utf8");
+
+    const { exitCode, report } = await runShadowVerifier({
+      legacyUrl: tsServer.url,
+      candidateUrl: rust.url,
+      cassettePath: bodyLimitCassette,
+      tokenFile,
+    });
+    expect(exitCode).toBe(0);
+    expect(report.ok).toBe(true);
+    expect(report.total).toBe(2);
+    expect(report.matched).toBe(2);
+    expect(report.mismatched).toBe(0);
+
+    const buildNonAsciiOriginReq = (port: number) =>
+      Buffer.concat([
+        Buffer.from(
+          `GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: http://`,
+        ),
+        Buffer.from([0x80]),
+        Buffer.from("evil.example\r\nConnection: close\r\n\r\n"),
+      ]);
+
+    const legacyRaw = await sendRawRequest(tsServer.port, buildNonAsciiOriginReq(tsServer.port));
+    const candidateRaw = await sendRawRequest(rust.port, buildNonAsciiOriginReq(rust.port));
+    expect(legacyRaw.statusLine).toMatch(/^HTTP\/1\.1 403 /);
+    expect(candidateRaw.statusLine).toMatch(/^HTTP\/1\.1 403 /);
+    expect(candidateRaw.headers["content-type"]).toBe(legacyRaw.headers["content-type"]);
+    expect(candidateRaw.headers["content-security-policy"]).toBeDefined();
+    expect(candidateRaw.body).toBe(legacyRaw.body);
+  });
+
+  it("enforces boot-hold 409 guard and cds_ ProxyOnly isolation against normal upstream", async () => {
+    if (!tsServer || !tokenFile) {
+      throw new Error("TS legacy server or token file was not initialized");
+    }
+    const guardDir = mkdtempSync(join(tmpdir(), "afdesk-rust-shadow-indep-"));
+    const modeFile = join(guardDir, "host-mode");
+    const shadowLog = join(guardDir, "shadow.jsonl");
+    const resumeMarker = join(guardDir, "resume-ran");
+    writeFileSync(modeFile, "boot-hold\n", "utf8");
+
+    try {
+      const rust = await spawnRustCandidate({
+        version: CODEDEN_VERSION,
+        legacyUpstream: tsServer.url,
+        tokenFile,
+        hostModeFile: modeFile,
+        headlessHost: true,
+        resumeCmd: `touch ${JSON.stringify(resumeMarker)}`,
+        shadowLog,
+        handles: rustHandles,
+      });
+
+      const blockedCases = loadBootHoldBlockedCases();
+      expect(blockedCases.length).toBeGreaterThanOrEqual(27);
+      for (const blocked of blockedCases) {
+        const res = await fetch(`${rust.url}${blocked.path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        });
+        expect(res.status, `expected 409 for ${blocked.id} (${blocked.path})`).toBe(409);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("host_boot_hold");
+      }
+
+      const cdsRes = await fetch(`${rust.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: "Bearer cds_unverified" },
+      });
+      expect(cdsRes.status).toBe(401);
+      const cdsBody = (await cdsRes.json()) as { error: { code: string } };
+      expect(cdsBody.error.code).toBe("unauthorized");
+      expect(existsSync(resumeMarker)).toBe(false);
+
+      expect(existsSync(shadowLog)).toBe(true);
+      if (process.platform !== "win32") {
+        expect(statSync(shadowLog).mode & 0o777).toBe(0o600);
+      }
+      const shadowText = readFileSync(shadowLog, "utf8");
+      expect(shadowText).not.toContain(TOKEN);
+      expect(shadowText).not.toContain("cds_unverified");
+      for (const line of shadowText.trim().split(/\r?\n/)) {
+        const entry = JSON.parse(line) as Record<string, unknown>;
+        expect(entry).not.toHaveProperty("body");
+      }
+    } finally {
+      rmSync(guardDir, { recursive: true, force: true });
+    }
+  });
+
+  it("achieves 100% parity across boot-hold 14 patterns, resume 200/502, and standalone 500", async () => {
     if (!tokenFile) {
       throw new Error("Token file was not initialized");
     }
@@ -378,11 +571,70 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
     const modeFile = join(bootHoldDir, "host-mode");
     writeFileSync(modeFile, "boot-hold\n", "utf8");
 
+    let failingTs: RunningServer | undefined;
     let bootHoldTs: RunningServer | undefined;
     try {
+      failingTs = await startServer({
+        port: 0,
+        dataDir: join(bootHoldDir, "ts-fail"),
+        token: TOKEN,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        afdeskFlags: { headlessHost: true },
+        host: {
+          modeFile,
+          resumeHelper: async () => {
+            throw new Error("boom");
+          },
+        },
+      });
+      const failingRust = await spawnRustCandidate({
+        version: CODEDEN_VERSION,
+        legacyUpstream: failingTs.url,
+        tokenFile,
+        hostModeFile: modeFile,
+        headlessHost: true,
+        resumeCmd: "false",
+        handles: rustHandles,
+      });
+      const ts502 = await fetch(`${failingTs.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const rust502 = await fetch(`${failingRust.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(ts502.status).toBe(502);
+      expect(rust502.status).toBe(502);
+      const ts502Body = (await ts502.json()) as { error: { code: string } };
+      const rust502Body = (await rust502.json()) as { error: { code: string } };
+      expect(ts502Body.error.code).toBe("host_resume_failed");
+      expect(rust502Body.error.code).toBe("host_resume_failed");
+      await failingRust.stop();
+      await failingTs.close({ stopRunner: false });
+      failingTs = undefined;
+
+      const standaloneRust = await spawnRustCandidate({
+        version: CODEDEN_VERSION,
+        tokenFile,
+        hostModeFile: modeFile,
+        headlessHost: true,
+        handles: rustHandles,
+      });
+      const rust500 = await fetch(`${standaloneRust.url}/api/host/resume`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(rust500.status).toBe(500);
+      const rust500Body = (await rust500.json()) as { error: { code: string } };
+      expect(rust500Body.error.code).toBe("host_resume_unavailable");
+      await standaloneRust.stop();
+
       bootHoldTs = await startServer({
         port: 0,
-        dataDir: bootHoldDir,
+        dataDir: join(bootHoldDir, "ts-ok"),
         token: TOKEN,
         runner: false,
         secrets: "memory",
@@ -409,8 +661,8 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
 
       expect(exitCode).toBe(0);
       expect(report.ok).toBe(true);
-      expect(report.total).toBe(28);
-      expect(report.matched).toBe(28);
+      expect(report.total).toBe(30);
+      expect(report.matched).toBe(30);
       expect(report.mismatched).toBe(0);
       expect(report.mismatches).toEqual([]);
 
@@ -433,6 +685,9 @@ describe("Wave 0 Rust Strangler Fig shadow differential parity", () => {
       const secondResumeJson = (await secondResume.json()) as { error: { code: string } };
       expect(secondResumeJson.error.code).toBe("host_resume_forbidden");
     } finally {
+      if (failingTs) {
+        await failingTs.close({ stopRunner: false });
+      }
       if (bootHoldTs) {
         await bootHoldTs.close({ stopRunner: false });
       }

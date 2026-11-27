@@ -1,11 +1,15 @@
-{"id":"health-public","method":"GET","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
-{"id":"health-head","method":"HEAD","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{}}
-{"id":"host-status-auth","method":"GET","path":"/api/host/status","headers":{},"auth":"bearer","body":null,"volatile":{"$.instanceId":"non_empty_string"}}
-{"id":"host-status-unauth","method":"GET","path":"/api/host/status","headers":{},"auth":"none","body":null,"volatile":{}}
-{"id":"root-unauth-html","method":"GET","path":"/","headers":{"accept":"text/html"},"auth":"none","body":null,"volatile":{}}
-{"id":"query-token-redirect","method":"GET","path":"/?token=rust-api-wave0-shadow-token","headers":{},"auth":"none","body":null,"volatile":{}}
-{"id":"host-status-evil-origin","method":"GET","path":"/api/host/status","headers":{"origin":"http://evil.example"},"auth":"bearer","body":null,"volatile":{}}
-{"id":"host-status-evil-host","method":"GET","path":"/api/host/status","headers":{"host":"evil.example"},"auth":"bearer","body":null,"volatile":{}}
-{"id":"host-resume-normal","method":"POST","path":"/api/host/resume","headers":{},"auth":"bearer","body":null,"volatile":{}}
-{"id":"bots-status-proxy","method":"GET","path":"/api/bots/status","headers":{},"auth":"bearer","body":null,"volatile":{}}
-{"id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{"$[3].afInboxVersion.revision":"number_non_negative"}}
+{"kind":"http","id":"health-public","method":"GET","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
+{"kind":"http","id":"health-head","method":"HEAD","path":"/api/health","headers":{},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"host-status-auth","method":"GET","path":"/api/host/status","headers":{},"auth":"bearer","body":null,"volatile":{"$.instanceId":"non_empty_string"}}
+{"kind":"http","id":"host-status-unauth","method":"GET","path":"/api/host/status","headers":{},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"root-unauth-html","method":"GET","path":"/","headers":{"accept":"text/html"},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"query-token-redirect","method":"GET","path":"/?token=rust-api-wave0-shadow-token-0123456789abcdef","headers":{},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"query-token-invalid","method":"GET","path":"/?token=bad","headers":{},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"host-status-evil-origin","method":"GET","path":"/api/host/status","headers":{"origin":"http://evil.example"},"auth":"bearer","body":null,"volatile":{}}
+{"kind":"http","id":"host-status-evil-host","method":"GET","path":"/api/host/status","headers":{"host":"evil.example"},"auth":"bearer","body":null,"volatile":{}}
+{"kind":"http","id":"host-status-forwarded-for","method":"GET","path":"/api/host/status","headers":{"x-forwarded-for":"203.0.113.10"},"auth":"bearer","body":null,"volatile":{}}
+{"kind":"http","id":"host-resume-normal","method":"POST","path":"/api/host/resume","headers":{},"auth":"bearer","body":null,"volatile":{}}
+{"kind":"http","id":"host-resume-cds-unverified","method":"POST","path":"/api/host/resume","headers":{"authorization":"Bearer cds_unverified"},"auth":"none","body":null,"volatile":{}}
+{"kind":"http","id":"bots-status-proxy","method":"GET","path":"/api/bots/status","headers":{},"auth":"bearer","body":null,"volatile":{}}
+{"kind":"ws","id":"ws-ticket-bad","path":"/ws?ticket=bad","auth":"none","send_frames":[],"volatile":{}}
+{"kind":"ws","id":"ws-events-ping","path":"/ws","auth":"bearer","send_frames":["{\"type\":\"ping\",\"id\":\"wave0-ws\"}"],"expected_frames":5,"volatile":{"$[3].afInboxVersion.revision":"number_non_negative"}}
