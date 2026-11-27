@@ -1,0 +1,78 @@
+#![forbid(unsafe_code)]
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use af_desk_server::config::Config;
+use af_desk_server::server::{ServerState, bind_listener, serve_until_ctrl_c};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct ReadyLine {
+    ready: bool,
+    url: String,
+    port: u16,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let config = match Config::from_args(std::env::args()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("af-desk-server: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let listener = match bind_listener(&config.host, config.port).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("af-desk-server: failed to bind listener: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let local_addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("af-desk-server: failed to inspect bound address: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let bound_port = local_addr.port();
+    let display_host = if local_addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else if local_addr.ip().is_ipv6() {
+        format!("[{}]", local_addr.ip())
+    } else {
+        local_addr.ip().to_string()
+    };
+
+    let state = match ServerState::from_config(config, bound_port, None).await {
+        Ok(state) => Arc::new(state),
+        Err(err) => {
+            eprintln!("af-desk-server: failed to initialize server: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let ready = ReadyLine {
+        ready: true,
+        url: format!("http://{display_host}:{bound_port}"),
+        port: bound_port,
+    };
+    if let Ok(line) = serde_json::to_string(&ready) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+
+    if let Err(err) = serve_until_ctrl_c(listener, state).await {
+        eprintln!("af-desk-server: server error: {err}");
+        return ExitCode::from(1);
+    }
+
+    ExitCode::SUCCESS
+}
