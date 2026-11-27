@@ -44,7 +44,10 @@ pub mod transcript_repair;
 pub mod types;
 pub mod workflows;
 
-pub use af_ops::{AbortTarget, AfAbortOutcome, AfOperationResult, parse_af_abort_outcome};
+pub use af_ops::{
+    AbortTarget, AfAbortOutcome, AfKitSummary, AfOperationResult, AfProjectRef,
+    AfProjectRegistration, CloneProjectResponse, parse_af_abort_outcome,
+};
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,
     contains_model_instruction_leakage,

@@ -1,16 +1,20 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::BotApprovalCard;
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Styled, UniformListScrollHandle, Window, div,
-    prelude::*, px, rgb, rgba, uniform_list,
+    InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, UniformListScrollHandle,
+    Window, div, prelude::*, px, rgb, rgba, uniform_list,
 };
 
+use crate::bots_pane::format_bot_approval_prompt;
+use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, badge_for_inbox_kind,
-    danger_pill_colors, motion, primary_action_style, radius, status_badge, top_highlight_hairline,
+    danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
+    top_highlight_hairline,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,20 +114,24 @@ pub fn count_actionable_inbox_items(items: &[InboxItemView]) -> usize {
 pub type ApproveHandler = Arc<dyn Fn(InboxItemView, bool) + Send + Sync>;
 pub type DismissHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type JumpSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type BotApprovalDecideHandler = Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>;
 
 pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
+    pub bot_approvals: Vec<BotApprovalCard>,
     pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
     pub busy_item_id: Option<String>,
     pub gate_blocked: bool,
     scroll_handle: UniformListScrollHandle,
+    bot_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
+    on_decide_bot_approval: BotApprovalDecideHandler,
 }
 
 impl InboxPane {
@@ -132,20 +140,24 @@ impl InboxPane {
         on_decide: ApproveHandler,
         on_dismiss: DismissHandler,
         on_jump_session: JumpSessionHandler,
+        on_decide_bot_approval: BotApprovalDecideHandler,
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
+            bot_approvals: Vec::new(),
             active_filter: InboxFilter::All,
             selected_item_id: None,
             error_message: None,
             busy_item_id: None,
             gate_blocked: false,
             scroll_handle: UniformListScrollHandle::new(),
+            bot_scroll_handle: ScrollHandle::new(),
             on_decide,
             on_dismiss,
             on_jump_session,
+            on_decide_bot_approval,
         }
     }
 
@@ -155,6 +167,13 @@ impl InboxPane {
             .filter(|item| self.active_filter.matches(item))
             .cloned()
             .collect()
+    }
+
+    pub fn visible_bot_approvals(&self) -> &[BotApprovalCard] {
+        match self.active_filter {
+            InboxFilter::All | InboxFilter::Approval => &self.bot_approvals,
+            InboxFilter::Review | InboxFilter::Blocked => &[],
+        }
     }
 
     pub fn set_items(&mut self, items: Vec<InboxItemView>) {
@@ -167,8 +186,12 @@ impl InboxPane {
         self.busy_item_id = None;
     }
 
+    pub fn set_bot_approvals(&mut self, cards: Vec<BotApprovalCard>) {
+        self.bot_approvals = cards;
+    }
+
     pub fn actionable_count(&self) -> usize {
-        count_actionable_inbox_items(&self.open_items)
+        count_actionable_inbox_items(&self.open_items) + self.bot_approvals.len()
     }
 }
 
@@ -268,9 +291,13 @@ impl Render for InboxPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let total_count = self.open_items.len();
+        let bot_total_count = self.bot_approvals.len();
+        let combined_total = total_count + bot_total_count;
         let actionable = self.actionable_count();
         let filtered = self.filtered_items();
         let filtered_count = filtered.len();
+        let visible_bot_cards: Vec<BotApprovalCard> = self.visible_bot_approvals().to_vec();
+        let visible_bot_count = visible_bot_cards.len();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
@@ -280,14 +307,25 @@ impl Render for InboxPane {
             "확인이 필요한 항목이 없습니다".to_string()
         };
 
-        let mut filter_row = div().flex().items_center().flex_wrap().gap(px(8.0));
+        let mut filter_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0));
         for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
             let is_active = self.active_filter == filter;
+            let bot_matches = match filter {
+                InboxFilter::All | InboxFilter::Approval => bot_total_count,
+                InboxFilter::Review | InboxFilter::Blocked => 0,
+            };
             let count_for_filter = self
                 .open_items
                 .iter()
                 .filter(|item| filter.matches(item))
-                .count();
+                .count()
+                + bot_matches;
             if filter != InboxFilter::All && count_for_filter == 0 && !is_active {
                 continue;
             }
@@ -364,7 +402,7 @@ impl Render for InboxPane {
                             .child("승인 · 질문 · 충돌 · 병합 결정"),
                     ),
             )
-            .when(total_count > 0, |d| d.child(filter_row));
+            .when(combined_total > 0, |d| d.child(filter_row));
 
         let mut root = div()
             .id("inbox-pane")
@@ -396,7 +434,7 @@ impl Render for InboxPane {
             );
         }
 
-        if total_count == 0 {
+        if combined_total == 0 {
             return root.child(header).child(render_empty_inbox(palette));
         }
 
@@ -405,15 +443,17 @@ impl Render for InboxPane {
             .as_deref()
             .and_then(|sel| self.open_items.iter().find(|it| it.id == sel).cloned());
 
-        let list_col = div()
+        let mut list_col = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(header)
-            .child(if filtered_count == 0 {
+            .child(header);
+
+        if filtered_count == 0 && visible_bot_count == 0 {
+            list_col = list_col.child(
                 div()
                     .flex_1()
                     .flex()
@@ -421,27 +461,57 @@ impl Render for InboxPane {
                     .justify_center()
                     .text_size(px(12.5))
                     .text_color(rgb(palette.fg3))
-                    .child("선택한 필터에 맞는 항목이 없습니다.")
-            } else {
-                div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(16.0)).child(
-                    uniform_list(
-                        "inbox-items-list",
-                        filtered_count,
-                        cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
-                            let mut rows = Vec::with_capacity(range.len());
-                            for ix in range {
-                                let Some(item) = filtered.get(ix).cloned() else {
-                                    continue;
-                                };
-                                rows.push(render_inbox_row(ix, item, this, palette, cx));
-                            }
-                            rows
-                        }),
-                    )
-                    .track_scroll(self.scroll_handle.clone())
-                    .size_full(),
-                )
-            });
+                    .child("선택한 필터에 맞는 항목이 없습니다."),
+            );
+        } else {
+            if !visible_bot_cards.is_empty() {
+                let mut bot_cards_col = div()
+                    .id("inbox-bot-approvals-list")
+                    .track_scroll(&self.bot_scroll_handle)
+                    .w_full()
+                    .px(px(24.0))
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .overflow_y_scroll();
+                if filtered_count > 0 {
+                    bot_cards_col = bot_cards_col.flex_shrink_0().max_h(px(340.0));
+                } else {
+                    bot_cards_col = bot_cards_col.flex_1().min_h_0();
+                }
+                for (ix, card) in visible_bot_cards.into_iter().enumerate() {
+                    bot_cards_col =
+                        bot_cards_col.child(render_bot_approval_inbox_card(ix, card, self, palette));
+                }
+                bot_cards_col = bot_cards_col.child(div().h(px(16.0)).w_full().flex_shrink_0());
+                list_col = list_col.child(bot_cards_col);
+            }
+            if filtered_count > 0 {
+                list_col = list_col.child(
+                    div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(16.0)).child(
+                        uniform_list(
+                            "inbox-items-list",
+                            filtered_count,
+                            cx.processor(
+                                move |this: &mut Self, range: Range<usize>, _window, cx| {
+                                    let mut rows = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(item) = filtered.get(ix).cloned() else {
+                                            continue;
+                                        };
+                                        rows.push(render_inbox_row(ix, item, this, palette, cx));
+                                    }
+                                    rows
+                                },
+                            ),
+                        )
+                        .track_scroll(self.scroll_handle.clone())
+                        .size_full(),
+                    ),
+                );
+            }
+        }
 
         let mut split = div()
             .flex_1()
@@ -1097,6 +1167,155 @@ fn render_inbox_row(
         )
 }
 
+fn render_bot_approval_inbox_card(
+    ix: usize,
+    card: BotApprovalCard,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let gate_blocked = pane.gate_blocked;
+    let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let bot_label = if card.bot_name.trim().is_empty() {
+        "봇".to_string()
+    } else {
+        card.bot_name.clone()
+    };
+    let mut detail = format_bot_approval_prompt(&card, &[]);
+    if let Some(preview) = card.send_preview.as_ref() {
+        let kind = connector_kind_label(preview.kind);
+        let targets = preview.recipients_or_target.join(", ");
+        let subj = preview.subject.as_deref().unwrap_or("");
+        detail = format!("[{kind}] {targets} · {subj} · {}", preview.body_preview);
+    }
+    let approve_card = card.clone();
+    let deny_card = card.clone();
+    let on_decide_approve = pane.on_decide_bot_approval.clone();
+    let on_decide_deny = pane.on_decide_bot_approval.clone();
+    let badge_text = if card.send_preview.is_some() {
+        "외부 전송 승인"
+    } else {
+        "봇 확인 필요"
+    };
+
+    amber_rimmed_card(palette)
+        .id(("inbox-bot-approval", ix))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(16.0))
+        .pt(px(14.0))
+        .pb(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(rgb(palette.needs))
+                                .child("◉"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .truncate()
+                                .child(bot_label),
+                        ),
+                )
+                .child(status_pill(
+                    palette,
+                    "◉",
+                    gpui::SharedString::from(badge_text),
+                    StatusTone::Needs,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .text_color(rgb(palette.fg2))
+                .child(detail),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(("inbox-bot-approve", ix))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                        .shadow(palette.lift_1())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            if !gate_blocked {
+                                (on_decide_approve)(approve_card.clone(), true);
+                            }
+                        })
+                        .child("승인"),
+                )
+                .child(
+                    div()
+                        .id(("inbox-bot-deny", ix))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .rounded(px(radius::MD))
+                        .bg(danger_bg)
+                        .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                        .border_1()
+                        .border_color(danger_border)
+                        .shadow(palette.lift_1())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            if !gate_blocked {
+                                (on_decide_deny)(deny_card.clone(), false);
+                            }
+                        })
+                        .child("거절"),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,5 +1372,28 @@ mod tests {
             sample_item("i-5", "approval", "resolved"),
         ];
         assert_eq!(count_actionable_inbox_items(&items), 2);
+    }
+
+    #[test]
+    fn bot_approval_cards_count_as_actionable_and_filter_under_all_and_approval() {
+        let mut cards = vec![
+            serde_json::from_value::<BotApprovalCard>(serde_json::json!({
+                "cardId": "needs_you:run_c99b",
+                "approvalId": "needs_you:run_c99b",
+                "kind": "question",
+                "botId": "bot-1",
+                "botName": "코딩 조정 봇",
+                "runId": "run_c99b",
+                "payloadSha256": "a".repeat(64),
+                "policyEpoch": 1,
+                "source": "needs_you_run"
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(cards.len(), 1);
+        assert!(InboxFilter::All.matches(&sample_item("x", "approval", "open")));
+        assert!(InboxFilter::Approval.matches(&sample_item("x", "approval", "open")));
+        cards.clear();
+        assert_eq!(cards.len(), 0);
     }
 }

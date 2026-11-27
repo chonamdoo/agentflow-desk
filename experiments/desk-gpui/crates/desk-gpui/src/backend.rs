@@ -65,6 +65,12 @@ impl ConnectionMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddProjectSource {
+    LocalFolder(String),
+    GitClone(String),
+}
+
 pub enum BackendMsg {
     ServerReady {
         auto_discovered: bool,
@@ -133,6 +139,9 @@ pub enum BackendMsg {
     },
     InboxActionResult(Result<(), String>),
     OpenNewSessionModal,
+    OpenAddProjectModal,
+    CloseAddProjectModal,
+    AddProjectResult(Result<Option<String>, String>),
     OpenAddBotModal,
     CloseAddBotModal,
     BotCreated(Result<Box<BotSummary>, String>),
@@ -919,6 +928,39 @@ impl BackendController {
         });
     }
 
+    pub fn add_project(&self, source: AddProjectSource) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let path = match source {
+                AddProjectSource::LocalFolder(path) => path,
+                AddProjectSource::GitClone(url) => match client.clone_project(&url).await {
+                    Ok(cloned_path) => cloned_path,
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::AddProjectResult(Err(err.to_string())))
+                            .await;
+                        return;
+                    }
+                },
+            };
+            let result = match client.add_project_by_path(&path).await {
+                Ok(project_id) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(project_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+        });
+    }
+
     pub fn start_session(&self, submit: NewSessionSubmit) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
@@ -1317,27 +1359,7 @@ impl BackendController {
             let result = match client.submit_bot_genui(&bot_id, &block_id, values).await {
                 Ok(_) => {
                     let scope_res = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
-                    if let Ok(snap) = client.get_snapshot().await {
-                        let base_state = rt_slot
-                            .lock()
-                            .expect("realtime slot")
-                            .as_ref()
-                            .map(|h| h.state().borrow().clone());
-                        let mut next_state = base_state.unwrap_or_else(|| DeskState {
-                            snapshot: None,
-                            inbox: Vec::new(),
-                            last_seq: 0,
-                            connection: ConnectionState::Open,
-                            resync_count: 0,
-                            last_error: None,
-                        });
-                        next_state.last_seq = next_state.last_seq.max(snap.seq);
-                        next_state.inbox = snap.inbox.clone();
-                        next_state.snapshot = Some(snap);
-                        let _ = tx
-                            .send(BackendMsg::StateUpdated(Box::new(next_state)))
-                            .await;
-                    }
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     scope_res
                 }
                 Err(err) => Err(err.to_string()),
@@ -1433,6 +1455,29 @@ impl BackendController {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let patch = BotPatchRequest {
                 state: Some(next_state),
+                ..Default::default()
+            };
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn update_bot_avatar_seed(&self, bot_id: String, avatar_seed: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let patch = BotPatchRequest {
+                avatar_seed: Some(avatar_seed),
                 ..Default::default()
             };
             let result = match client.patch_bot(&bot_id, &patch).await {
@@ -1724,57 +1769,92 @@ impl BackendController {
     }
 
     pub fn execute_outbound_send_approval(&self, card: BotApprovalCard) {
+        self.decide_bot_approval_card(card, true);
+    }
+
+    pub fn decide_bot_approval_card(&self, card: BotApprovalCard, approve: bool) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = if let Some(preview) = card.send_preview.as_ref() {
-                let action_class = match card.descriptor.action_class.as_str() {
-                    "send" | "write_external" => Some(card.descriptor.action_class.clone()),
-                    _ => None,
-                };
-                let req = SendExecuteRequest {
-                    approval_id: card.approval_id.clone(),
-                    bot_id: card.bot_id.clone(),
-                    run_id: card.run_id.clone(),
-                    action_id: None,
-                    action_class,
-                    policy_epoch: card.policy_epoch,
-                    preview: OutboundSendPreviewInput::from(preview),
-                };
-                match client
+            let is_needs_you =
+                card.source == "needs_you_run" || card.approval_id.starts_with("needs_you:");
+            let result = if is_needs_you {
+                client
+                    .answer_needs_you_card(&card, if approve { "continue" } else { "cancel" })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else if approve {
+                if let Some(preview) = card.send_preview.as_ref() {
+                    let action_class = match card.descriptor.action_class.as_str() {
+                        "send" | "write_external" => Some(card.descriptor.action_class.clone()),
+                        _ => None,
+                    };
+                    let req = SendExecuteRequest {
+                        approval_id: card.approval_id.clone(),
+                        bot_id: card.bot_id.clone(),
+                        run_id: card.run_id.clone(),
+                        action_id: None,
+                        action_class,
+                        policy_epoch: card.policy_epoch,
+                        preview: OutboundSendPreviewInput::from(preview),
+                    };
+                    match client
+                        .decide_bot_approval(
+                            &card.approval_id,
+                            &card.payload_sha256,
+                            card.policy_epoch,
+                            "approve",
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => client
+                            .execute_connector_send(&preview.connector_id, &req)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    }
+                } else {
+                    client
+                        .execute_bot_approval(
+                            &card.bot_id,
+                            &card.approval_id,
+                            Some(&card.payload_sha256),
+                            Some(card.policy_epoch),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else {
+                client
                     .decide_bot_approval(
                         &card.approval_id,
                         &card.payload_sha256,
                         card.policy_epoch,
-                        "approve",
-                        None,
-                    )
-                    .await
-                {
-                    Ok(_) => client
-                        .execute_connector_send(&preview.connector_id, &req)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
-                    Err(err) => Err(err.to_string()),
-                }
-            } else {
-                client
-                    .execute_bot_approval(
-                        &card.bot_id,
-                        &card.approval_id,
-                        Some(&card.payload_sha256),
-                        Some(card.policy_epoch),
+                        "deny",
+                        Some("rejected_from_gpui"),
                     )
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             };
             let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+            if let Ok(cards) = client.list_bot_approvals().await {
+                let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
+            }
+            if !card.bot_id.is_empty() {
+                let _ = fetch_and_emit_bot_scope(&client, &card.bot_id, &tx).await;
+            }
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
     }
@@ -2043,27 +2123,7 @@ impl BackendController {
     }
 
     pub fn deny_bot_approval_card(&self, card: BotApprovalCard) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        let active_bot_slot = self.active_bot_slot.clone();
-        self.runtime.spawn(async move {
-            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = client
-                .decide_bot_approval(
-                    &card.approval_id,
-                    &card.payload_sha256,
-                    card.policy_epoch,
-                    "deny",
-                    None,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
-        });
+        self.decide_bot_approval_card(card, false);
     }
 
     pub fn fetch_host_status(&self) {
@@ -2647,6 +2707,35 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     let span = exp_ms.saturating_sub(half);
     let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
     Duration::from_millis(jittered.min(max_ms))
+}
+
+async fn refresh_snapshot_and_emit(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+) {
+    let Ok(snap) = client.get_snapshot().await else {
+        return;
+    };
+    let base_state = rt_slot
+        .lock()
+        .expect("realtime slot")
+        .as_ref()
+        .map(|h| h.state().borrow().clone());
+    let mut next_state = base_state.unwrap_or_else(|| DeskState {
+        snapshot: None,
+        inbox: Vec::new(),
+        last_seq: 0,
+        connection: ConnectionState::Open,
+        resync_count: 0,
+        last_error: None,
+    });
+    next_state.last_seq = next_state.last_seq.max(snap.seq);
+    next_state.inbox = snap.inbox.clone();
+    next_state.snapshot = Some(snap);
+    let _ = tx
+        .send(BackendMsg::StateUpdated(Box::new(next_state)))
+        .await;
 }
 
 async fn start_realtime_on(
@@ -3467,8 +3556,9 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let total_turns = snap.turns.len();
     for (ix, turn) in snap.turns.iter().enumerate() {
         let mut turn_views = Vec::new();
+        let turn_ended = !matches!(turn.status, TurnStatus::Running);
         if let Some(records) = items_by_turn.remove(turn.id.as_str()) {
-            collect_item_views(&records, &mut turn_views);
+            collect_item_views(&records, turn_ended, &mut turn_views);
         }
         if turn_views.is_empty() {
             continue;
@@ -3500,11 +3590,15 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut remaining: Vec<&desk_protocol::ItemRecord> =
         items_by_turn.into_values().flatten().collect();
     remaining.sort_by_key(|r| r.position);
-    collect_item_views(&remaining, &mut out);
+    collect_item_views(&remaining, false, &mut out);
     out
 }
 
-fn collect_item_views(records: &[&desk_protocol::ItemRecord], out: &mut Vec<ThreadItemView>) {
+fn collect_item_views(
+    records: &[&desk_protocol::ItemRecord],
+    turn_ended: bool,
+    out: &mut Vec<ThreadItemView>,
+) {
     let mut pending_hooks = PendingHookBatch::default();
 
     for rec in records {
@@ -3529,7 +3623,7 @@ fn collect_item_views(records: &[&desk_protocol::ItemRecord], out: &mut Vec<Thre
             }
         }
 
-        if let Some(view) = item_to_view(rec) {
+        if let Some(view) = item_to_view(rec, turn_ended) {
             pending_hooks.flush(out);
             out.push(view);
         }
@@ -3581,7 +3675,7 @@ fn format_failed_hook_item(
     }
 }
 
-fn item_to_view(rec: &desk_protocol::ItemRecord) -> Option<ThreadItemView> {
+fn item_to_view(rec: &desk_protocol::ItemRecord, turn_ended: bool) -> Option<ThreadItemView> {
     let id = rec.item.id().unwrap_or("item").to_string();
 
     match &rec.item {
@@ -3674,7 +3768,7 @@ fn item_to_view(rec: &desk_protocol::ItemRecord) -> Option<ThreadItemView> {
                 meta: None,
             })
         }
-        Item::Other(v) => format_other_item(id, rec.item.kind_name(), v),
+        Item::Other(v) => format_other_item(id, rec.item.kind_name(), v, turn_ended),
     }
 }
 
@@ -3721,7 +3815,12 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
     }
 }
 
-fn format_other_item(id: String, kind: &str, v: &serde_json::Value) -> Option<ThreadItemView> {
+fn format_other_item(
+    id: String,
+    kind: &str,
+    v: &serde_json::Value,
+    turn_ended: bool,
+) -> Option<ThreadItemView> {
     if kind.eq_ignore_ascii_case("tool_result") {
         let name = v
             .get("toolName")
@@ -3783,7 +3882,7 @@ fn format_other_item(id: String, kind: &str, v: &serde_json::Value) -> Option<Th
     })?;
 
     let badge = match kind.to_ascii_lowercase().as_str() {
-        "approval_request" => "승인 요청",
+        "approval_request" => classify_approval_request_badge(v, turn_ended),
         "user_question" => "질문",
         "todo_list" => "할 일",
         "subagent" => "하위 에이전트",
@@ -3797,6 +3896,29 @@ fn format_other_item(id: String, kind: &str, v: &serde_json::Value) -> Option<Th
         body: truncate_inline(&readable, MAX_INLINE_SUMMARY_CHARS),
         meta: None,
     })
+}
+
+fn classify_approval_request_badge(v: &serde_json::Value, turn_ended: bool) -> &'static str {
+    let status = v
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let decision = v
+        .get("decision")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match decision.as_deref() {
+        Some("allow_once" | "allow_session" | "allow_always" | "approve") => "승인됨",
+        Some("deny" | "reject" | "abort") => "거절됨",
+        _ => match status.as_deref() {
+            Some("completed") => "승인됨",
+            Some("declined") => "거절됨",
+            Some("cancelled") => "취소됨",
+            Some("failed") => "승인 종료",
+            _ if turn_ended => "승인 종료",
+            _ => "승인 요청",
+        },
+    }
 }
 
 fn clean_non_json_inline(raw: &str) -> Option<String> {
@@ -4405,5 +4527,42 @@ Idle: 2
         assert_eq!(calls_sup.load(Ordering::SeqCst), 0);
         assert!(rx3.try_recv().is_err());
         task_sup.abort();
+    }
+
+    #[test]
+    fn approval_request_badges_reflect_completion_decision_and_ended_turn() {
+        let pending_val = serde_json::json!({
+            "id": "apr-1",
+            "kind": "approval_request",
+            "status": "in_progress",
+            "title": "Run `ls -la ~/.claude/skills`",
+            "requestId": "req-1",
+            "action": "exec"
+        });
+        assert_eq!(classify_approval_request_badge(&pending_val, false), "승인 요청");
+        assert_eq!(classify_approval_request_badge(&pending_val, true), "승인 종료");
+
+        let approved_val = serde_json::json!({
+            "kind": "approval_request",
+            "status": "completed",
+            "decision": "allow_once",
+            "title": "Run `ls -la ~/.claude/skills`"
+        });
+        assert_eq!(classify_approval_request_badge(&approved_val, true), "승인됨");
+
+        let denied_val = serde_json::json!({
+            "kind": "approval_request",
+            "status": "declined",
+            "decision": "deny",
+            "title": "Run `ls -la ~/.claude/skills`"
+        });
+        assert_eq!(classify_approval_request_badge(&denied_val, false), "거절됨");
+
+        let cancelled_val = serde_json::json!({
+            "kind": "approval_request",
+            "status": "cancelled",
+            "title": "Run `ls -la ~/.claude/skills`"
+        });
+        assert_eq!(classify_approval_request_badge(&cancelled_val, true), "취소됨");
     }
 }

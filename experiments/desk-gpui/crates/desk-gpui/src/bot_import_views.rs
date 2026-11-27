@@ -406,6 +406,7 @@ pub fn render_gallery_tab(
             );
         }
     }
+    grid = grid.child(div().h(px(16.0)).w_full().flex_shrink_0());
 
     let mut body = div()
         .flex()

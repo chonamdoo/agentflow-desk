@@ -1,0 +1,312 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use gpui::{Div, ImageFormat, ParentElement, Styled, div, prelude::*, px, rgb, rgba};
+
+use crate::icons::bot_character_avatar;
+use crate::theme::ThemePalette;
+
+const MAX_CUSTOM_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+const IMG_SEED_PREFIX: &str = "img:";
+const PRESET_SEED_PREFIX: &str = "preset:";
+
+#[derive(Clone)]
+pub enum ResolvedBotAvatar {
+    Preset(usize),
+    Custom(Arc<gpui::Image>),
+}
+
+fn avatar_image_cache() -> &'static Mutex<HashMap<String, Option<Arc<gpui::Image>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<gpui::Image>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn bot_avatars_dir() -> PathBuf {
+    let base = std::env::var_os("AGENTFLOW_DESK_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".agentflow-desk")
+        });
+    base.join("desktop").join("bot-avatars")
+}
+
+fn image_format_for_ext(ext: &str) -> Option<(ImageFormat, &'static str)> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some((ImageFormat::Png, "png")),
+        "jpg" | "jpeg" => Some((ImageFormat::Jpeg, "jpg")),
+        "webp" => Some((ImageFormat::Webp, "webp")),
+        "gif" => Some((ImageFormat::Gif, "gif")),
+        _ => None,
+    }
+}
+
+fn is_safe_avatar_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 56
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(image_format_for_ext)
+            .is_some()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fallback_preset_index(fallback_key: &str, palette_len: usize) -> usize {
+    if palette_len == 0 {
+        return 0;
+    }
+    (fnv1a_64(fallback_key.as_bytes()) as usize) % palette_len
+}
+
+pub fn import_custom_avatar_file(src: &Path) -> Result<(String, Arc<gpui::Image>), String> {
+    import_custom_avatar_file_into(src, &bot_avatars_dir())
+}
+
+fn import_custom_avatar_file_into(
+    src: &Path,
+    target_dir: &Path,
+) -> Result<(String, Arc<gpui::Image>), String> {
+    let ext_raw = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let Some((fmt, canonical_ext)) = image_format_for_ext(ext_raw) else {
+        return Err("PNG, JPG, WebP, GIF 이미지만 선택할 수 있습니다.".to_string());
+    };
+    let bytes = std::fs::read(src)
+        .map_err(|err| format!("이미지 파일을 읽지 못했습니다: {err}"))?;
+    if bytes.is_empty() {
+        return Err("비어 있는 이미지 파일은 사용할 수 없습니다.".to_string());
+    }
+    if bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
+        return Err("5MB 이하의 이미지 파일만 업로드할 수 있습니다.".to_string());
+    }
+
+    let hash_hex = format!("{:016x}", fnv1a_64(&bytes));
+    let short_hex = &hash_hex[..12];
+    let filename = format!("{short_hex}.{canonical_ext}");
+    let seed = format!("{IMG_SEED_PREFIX}{filename}");
+
+    std::fs::create_dir_all(target_dir)
+        .map_err(|err| format!("캐릭터 이미지 폴더를 만들지 못했습니다: {err}"))?;
+    let dest = target_dir.join(&filename);
+    std::fs::write(&dest, &bytes)
+        .map_err(|err| format!("캐릭터 이미지를 저장하지 못했습니다: {err}"))?;
+
+    let image = Arc::new(gpui::Image::from_bytes(fmt, bytes));
+    if let Ok(mut guard) = avatar_image_cache().lock() {
+        guard.insert(seed.clone(), Some(image.clone()));
+    }
+    Ok((seed, image))
+}
+
+fn load_cached_custom_image(seed: &str, dir: &Path) -> Option<Arc<gpui::Image>> {
+    let filename = seed.strip_prefix(IMG_SEED_PREFIX)?;
+    if !is_safe_avatar_filename(filename) {
+        return None;
+    }
+    if let Ok(guard) = avatar_image_cache().lock()
+        && let Some(cached) = guard.get(seed)
+    {
+        return cached.clone();
+    }
+
+    let path = dir.join(filename);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let loaded = image_format_for_ext(ext).and_then(|(fmt, _)| {
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.is_empty() || bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
+            return None;
+        }
+        Some(Arc::new(gpui::Image::from_bytes(fmt, bytes)))
+    });
+    if let Ok(mut guard) = avatar_image_cache().lock() {
+        guard.insert(seed.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+pub fn resolve_bot_avatar(
+    avatar_seed: Option<&str>,
+    fallback_key: &str,
+    palette_len: usize,
+) -> ResolvedBotAvatar {
+    resolve_bot_avatar_in_dir(avatar_seed, fallback_key, palette_len, &bot_avatars_dir())
+}
+
+fn resolve_bot_avatar_in_dir(
+    avatar_seed: Option<&str>,
+    fallback_key: &str,
+    palette_len: usize,
+    dir: &Path,
+) -> ResolvedBotAvatar {
+    let len = palette_len.max(1);
+    if let Some(seed) = avatar_seed.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(img) = load_cached_custom_image(seed, dir) {
+            return ResolvedBotAvatar::Custom(img);
+        }
+        if let Some(raw_idx) = seed.strip_prefix(PRESET_SEED_PREFIX)
+            && let Ok(idx) = raw_idx.trim().parse::<usize>()
+        {
+            return ResolvedBotAvatar::Preset(idx % len);
+        }
+    }
+    ResolvedBotAvatar::Preset(fallback_preset_index(fallback_key, len))
+}
+
+pub fn render_resolved_bot_avatar(
+    avatar: &ResolvedBotAvatar,
+    palette: &ThemePalette,
+    status_pip_hex: Option<u32>,
+    size_px: f32,
+    ground_hex: u32,
+) -> Div {
+    match avatar {
+        ResolvedBotAvatar::Preset(idx) => {
+            bot_character_avatar(*idx, palette.agent_color(*idx), status_pip_hex, size_px, ground_hex)
+        }
+        ResolvedBotAvatar::Custom(img_arc) => render_custom_avatar_image(
+            img_arc,
+            palette,
+            status_pip_hex,
+            size_px,
+            ground_hex,
+        ),
+    }
+}
+
+pub fn render_custom_avatar_image(
+    img_arc: &Arc<gpui::Image>,
+    palette: &ThemePalette,
+    status_pip_hex: Option<u32>,
+    size_px: f32,
+    ground_hex: u32,
+) -> Div {
+    let mut wrap = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(size_px))
+                .rounded_full()
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui::img(img_arc.clone())
+                        .size(px(size_px))
+                        .rounded_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                ),
+        );
+
+    if let Some(pip_hex) = status_pip_hex {
+        let pip_size = (size_px * 0.34).clamp(6.5, 12.0);
+        let notch_size = pip_size + (size_px * 0.12).clamp(2.5, 4.0);
+        let offset = (notch_size - pip_size) * 0.5;
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .right(px(-1.0))
+                .bottom(px(-1.0))
+                .size(px(notch_size))
+                .rounded_full()
+                .bg(rgb(ground_hex))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(offset))
+                .child(div().size(px(pip_size)).rounded_full().bg(rgb(pip_hex))),
+        );
+    }
+
+    wrap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn resolve_preset_and_fallback_hash_behave_deterministically() {
+        let dir = Path::new("/tmp/nonexistent-bot-avatars-test");
+        match resolve_bot_avatar_in_dir(Some("preset:4"), "bot-1role", 7, dir) {
+            ResolvedBotAvatar::Preset(idx) => assert_eq!(idx, 4),
+            ResolvedBotAvatar::Custom(_) => panic!("expected preset"),
+        }
+        match resolve_bot_avatar_in_dir(Some("preset:9"), "bot-1role", 7, dir) {
+            ResolvedBotAvatar::Preset(idx) => assert_eq!(idx, 2),
+            ResolvedBotAvatar::Custom(_) => panic!("expected preset wrap"),
+        }
+        let f1 = match resolve_bot_avatar_in_dir(None, "bot-alpha", 7, dir) {
+            ResolvedBotAvatar::Preset(idx) => idx,
+            ResolvedBotAvatar::Custom(_) => panic!("expected preset"),
+        };
+        let f2 = match resolve_bot_avatar_in_dir(Some("img:../etc/passwd.png"), "bot-alpha", 7, dir) {
+            ResolvedBotAvatar::Preset(idx) => idx,
+            ResolvedBotAvatar::Custom(_) => panic!("unsafe path must fallback"),
+        };
+        assert_eq!(f1, f2);
+        assert!(!is_safe_avatar_filename("../etc/passwd.png"));
+        assert!(!is_safe_avatar_filename("a/b.png"));
+        assert!(is_safe_avatar_filename("0123456789ab.png"));
+    }
+
+    #[test]
+    fn import_custom_avatar_copies_valid_png_and_resolves() {
+        let base = std::env::temp_dir().join(format!("af-avatar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let src = base.join("source.png");
+        let store = base.join("store");
+        std::fs::write(&src, TINY_PNG).unwrap();
+
+        let (seed, _img) = import_custom_avatar_file_into(&src, &store).expect("import png");
+        assert!(seed.starts_with("img:"));
+        assert!(seed.ends_with(".png"));
+        assert!(seed.len() <= 64);
+
+        match resolve_bot_avatar_in_dir(Some(&seed), "fallback", 7, &store) {
+            ResolvedBotAvatar::Custom(_) => {}
+            ResolvedBotAvatar::Preset(_) => panic!("expected custom image after import"),
+        }
+
+        let bad_ext = base.join("notes.txt");
+        std::fs::write(&bad_ext, b"hello").unwrap();
+        assert!(import_custom_avatar_file_into(&bad_ext, &store).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

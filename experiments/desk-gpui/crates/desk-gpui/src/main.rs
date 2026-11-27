@@ -2,9 +2,11 @@
 
 mod add_account_modal;
 mod add_bot_modal;
+mod add_project_modal;
 mod backend;
 mod banners;
 mod bench;
+mod bot_avatars;
 mod bot_import_views;
 mod bots_pane;
 mod cli;
@@ -54,6 +56,7 @@ use gpui::{
 
 use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
+use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
@@ -214,6 +217,9 @@ struct DeskApp {
     add_bot_modal: Entity<AddBotModal>,
     show_add_bot_modal: bool,
     pending_add_bot_focus: bool,
+    add_project_modal: Entity<AddProjectModal>,
+    show_add_project_modal: bool,
+    pending_add_project_focus: bool,
     routine_modal: Entity<RoutineModal>,
     show_routine_modal: bool,
     pending_routine_focus: bool,
@@ -300,10 +306,12 @@ impl DeskApp {
         let task_ui_tx = backend.ui_tx.clone();
         let task_new_tx = backend.ui_tx.clone();
         let task_project_tx = backend.ui_tx.clone();
+        let task_add_project_tx = backend.ui_tx.clone();
         let task_bot_tx = backend.ui_tx.clone();
         let task_add_bot_tx = backend.ui_tx.clone();
         let task_home_tx = backend.ui_tx.clone();
         let task_confirm_tx = backend.ui_tx.clone();
+        let task_connections_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -321,6 +329,9 @@ impl DeskApp {
                     on_select_project: Arc::new(move |pid| {
                         let _ = task_project_tx.try_send(BackendMsg::SelectProject(pid));
                     }),
+                    on_add_project: Arc::new(move || {
+                        let _ = task_add_project_tx.try_send(BackendMsg::OpenAddProjectModal);
+                    }),
                     on_select_bot: Arc::new(move |bot_id| {
                         let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
                     }),
@@ -332,6 +343,9 @@ impl DeskApp {
                     }),
                     on_select_confirm: Arc::new(move || {
                         let _ = task_confirm_tx.try_send(BackendMsg::NavigateConfirm);
+                    }),
+                    on_select_connections: Arc::new(move || {
+                        let _ = task_connections_tx.try_send(BackendMsg::NavigateConnections);
                     }),
                     on_select_settings: Arc::new(move || {
                         let _ = task_settings_tx.try_send(BackendMsg::NavigateSettings);
@@ -396,6 +410,7 @@ impl DeskApp {
 
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
+        let backend_for_bot_decide = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
             InboxPane::new(
@@ -408,6 +423,9 @@ impl DeskApp {
                 }),
                 Arc::new(move |sid| {
                     let _ = jump_ui_tx.try_send(BackendMsg::SelectSession(sid));
+                }),
+                Arc::new(move |card, approve| {
+                    backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
         });
@@ -434,7 +452,9 @@ impl DeskApp {
         let backend_for_upsert_bind = backend.clone();
         let backend_for_delete_bind = backend.clone();
         let backend_for_approve_send = backend.clone();
-        let backend_for_deny_approval = backend.clone();
+        let backend_for_decide_bot_approval = backend.clone();
+        let backend_for_bot_deny_approval = backend.clone();
+        let backend_for_bot_avatar = backend.clone();
         let bot_open_connections_tx = backend.ui_tx.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
@@ -564,8 +584,14 @@ impl DeskApp {
                     on_approve_send_preview: Arc::new(move |card| {
                         backend_for_approve_send.execute_outbound_send_approval(card);
                     }),
+                    on_decide_bot_approval: Arc::new(move |card, approve| {
+                        backend_for_decide_bot_approval.decide_bot_approval_card(card, approve);
+                    }),
                     on_deny_bot_approval: Arc::new(move |card| {
-                        backend_for_deny_approval.deny_bot_approval_card(card);
+                        backend_for_bot_deny_approval.deny_bot_approval_card(card);
+                    }),
+                    on_update_bot_avatar: Arc::new(move |bot_id, avatar_seed| {
+                        backend_for_bot_avatar.update_bot_avatar_seed(bot_id, avatar_seed);
                     }),
                     on_open_connections: Arc::new(move || {
                         let _ = bot_open_connections_tx.try_send(BackendMsg::NavigateConnections);
@@ -714,6 +740,19 @@ impl DeskApp {
                 })),
             });
             modal
+        });
+        let backend_for_add_project = backend.clone();
+        let add_project_close_tx = backend.ui_tx.clone();
+        let add_project_modal = cx.new(|cx| {
+            AddProjectModal::new(
+                cx,
+                Arc::new(move |source| {
+                    backend_for_add_project.add_project(source);
+                }),
+                Arc::new(move || {
+                    let _ = add_project_close_tx.try_send(BackendMsg::CloseAddProjectModal);
+                }),
+            )
         });
         let mcp_refresh_backend = backend.clone();
         let mcp_open_tx = backend.ui_tx.clone();
@@ -896,6 +935,9 @@ impl DeskApp {
             add_bot_modal,
             show_add_bot_modal: false,
             pending_add_bot_focus: false,
+            add_project_modal,
+            show_add_project_modal: false,
+            pending_add_project_focus: false,
             routine_modal,
             show_routine_modal: false,
             pending_routine_focus: false,
@@ -1837,7 +1879,11 @@ impl DeskApp {
             }
             BackendMsg::BotApprovalCardsLoaded(cards) => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_bot_approval_cards(cards, cx);
+                    pane.set_bot_approval_cards(cards.clone(), cx);
+                });
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.set_bot_approvals(cards);
+                    cx.notify();
                 });
             }
             BackendMsg::OpenWebUi(path_suffix) => {
@@ -2279,6 +2325,7 @@ impl DeskApp {
                             .short_label()
                             .to_string()
                         }),
+                        avatar_seed: bot.avatar_seed.clone(),
                     })
                     .collect();
                 self.task_pane.update(cx, |pane, cx| {
@@ -2728,6 +2775,45 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::OpenAddProjectModal => {
+                self.show_add_project_modal = true;
+                self.pending_add_project_focus = true;
+                let mode = self.theme_mode;
+                self.add_project_modal.update(cx, |m, cx| {
+                    m.theme_mode = mode;
+                    m.reset(cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseAddProjectModal => {
+                self.show_add_project_modal = false;
+                self.add_project_modal.update(cx, |m, cx| {
+                    m.set_busy(false, cx);
+                    m.set_error(None, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::AddProjectResult(res) => match res {
+                Ok(maybe_pid) => {
+                    self.show_add_project_modal = false;
+                    self.add_project_modal.update(cx, |m, cx| {
+                        m.set_busy(false, cx);
+                        m.reset(cx);
+                    });
+                    if let Some(pid) = maybe_pid {
+                        let _ = self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
+                    } else {
+                        self.sync_sidebar_selection(cx);
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    self.add_project_modal.update(cx, |m, cx| {
+                        m.set_busy(false, cx);
+                        m.set_error(Some(err), cx);
+                    });
+                }
+            },
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
                 self.center_mode = CenterMode::Settings;
@@ -3202,6 +3288,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         name,
         role: bot.role,
         origin_template_id: bot.origin_template_id,
+        avatar_seed: bot.avatar_seed,
         state: bot.state,
         autonomy_level: bot.autonomy_level,
         approval_mode: bot.approval_mode,
@@ -3293,7 +3380,8 @@ impl DeskApp {
                 .clone()
                 .map(SidebarSelection::Bot)
                 .unwrap_or(SidebarSelection::Home),
-            CenterMode::Connections | CenterMode::Settings => SidebarSelection::Settings,
+            CenterMode::Connections => SidebarSelection::Connections,
+            CenterMode::Settings => SidebarSelection::Settings,
         };
         self.task_pane.update(cx, |pane, cx| {
             if pane.active_selection != selection {
@@ -3461,6 +3549,10 @@ impl DeskApp {
             cx.notify();
         });
         self.add_bot_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.add_project_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -4175,6 +4267,7 @@ impl DeskApp {
         if !self.projects.is_empty() || confirm_count > 0 {
             let mut pills = div()
                 .w_full()
+                .flex_shrink_0()
                 .max_w(px(THREAD_READING_MAX_WIDTH_PX))
                 .flex()
                 .items_center()
@@ -4700,6 +4793,8 @@ impl DeskApp {
                                 .w_full()
                                 .px(px(16.0))
                                 .py(px(12.0))
+                                .when(ix == 0, |d| d.rounded_t(px(radius::XL - 1.0)))
+                                .when(ix + 1 == task_len, |d| d.rounded_b(px(radius::XL - 1.0)))
                                 .bg(if is_selected {
                                     rgb(palette.s2)
                                 } else {
@@ -4773,7 +4868,8 @@ impl DeskApp {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(grouped);
+                        .child(grouped)
+                        .child(div().h(px(18.0)).w_full().flex_shrink_0());
 
                     div()
                         .flex_1()
@@ -4835,11 +4931,6 @@ impl DeskApp {
             ("일반", "앱 기본 환경과 작업 경로", "/settings"),
             ("프로바이더", "AI 모델과 API 키 설정", "/settings/providers"),
             (
-                "연결 · 채널",
-                "메신저 및 외부 알림 연동",
-                "/settings/connections",
-            ),
-            (
                 "개발 환경",
                 "프로바이더별 도구와 권한 설정",
                 "/settings/developer",
@@ -4850,9 +4941,9 @@ impl DeskApp {
         let web_len = web_sections.len();
         let mut web_links_box = div()
             .relative()
-            .overflow_hidden()
             .w_full()
             .max_w(px(760.0))
+            .flex_shrink_0()
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -4863,7 +4954,6 @@ impl DeskApp {
             .child(top_highlight_hairline(palette, false));
         for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
             let suffix_owned = (*suffix).to_string();
-            let is_native_connections = *suffix == "/settings/connections";
             let has_divider = ix + 1 < web_len;
             web_links_box = web_links_box.child(
                 div()
@@ -4871,6 +4961,8 @@ impl DeskApp {
                     .w_full()
                     .px(px(16.0))
                     .py(px(13.0))
+                    .when(ix == 0, |d| d.rounded_t(px(radius::XL - 1.0)))
+                    .when(ix + 1 == web_len, |d| d.rounded_b(px(radius::XL - 1.0)))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .active(|s| s.bg(rgb(palette.s3)))
                     .when(has_divider, |d| {
@@ -4881,12 +4973,8 @@ impl DeskApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if is_native_connections {
-                            this.switch_session_submode(CenterMode::Connections, window, cx);
-                        } else {
-                            this.open_web_ui(Some(&suffix_owned), cx);
-                        }
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.open_web_ui(Some(&suffix_owned), cx);
                     }))
                     .child(
                         div()
@@ -4972,6 +5060,106 @@ impl DeskApp {
             })
         };
 
+        let connections_card = {
+            let mut channel_chips = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0));
+            for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
+                channel_chips = channel_chips.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(name),
+                );
+            }
+            let (conn_bg, conn_fg) = primary_action_style(palette, true);
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(top_highlight_hairline(palette, false))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(icon_svg(
+                                            IconName::Link,
+                                            14.0,
+                                            Hsla::from(rgb(palette.fg2)),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child("외부 채널 · 소셜 연결"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child("Slack · Discord · Telegram · Gmail · X · Threads · LinkedIn 연동 및 연결 상태 관리"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-open-connections")
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .py(px(6.5))
+                                .rounded(px(radius::MD))
+                                .bg(conn_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(conn_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Connections, window, cx);
+                                }))
+                                .child("연결 관리 →"),
+                        ),
+                )
+                .child(channel_chips)
+        };
+
         let mut scroll = div()
             .id("settings-body-scroll")
             .flex_1()
@@ -4984,6 +5172,7 @@ impl DeskApp {
             .flex_col()
             .gap(px(14.0))
             .child(provider_accounts_section)
+            .child(connections_card)
             .child(
                 div()
                     .relative()
@@ -5224,6 +5413,7 @@ impl DeskApp {
 
         scroll = scroll.child(self.mcp_marketplace_pane.clone());
         scroll = scroll.child(diag_card);
+        scroll = scroll.child(div().h(px(24.0)).w_full().flex_shrink_0());
 
         div()
             .flex_1()
@@ -5578,6 +5768,10 @@ impl Render for DeskApp {
             self.pending_add_bot_focus = false;
             self.add_bot_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_add_project_focus {
+            self.pending_add_project_focus = false;
+            self.add_project_modal.read(cx).focus(window);
+        }
         if self.pending_mcp_install_focus {
             self.pending_mcp_install_focus = false;
             self.mcp_install_modal.read(cx).focus_handle.focus(window);
@@ -5843,6 +6037,18 @@ impl Render for DeskApp {
                     .child(self.add_bot_modal.clone()),
             );
         }
+        if self.show_add_project_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.add_project_modal.clone()),
+            );
+        }
         if self.show_mcp_install_modal {
             root = root.child(
                 div()
@@ -5982,6 +6188,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
         KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
         KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
+        KeyBinding::new(&primary_key("v"), AddProjectPaste, Some("AddProjectModal")),
         KeyBinding::new(
             &primary_key("v"),
             McpMarketplaceSearchPaste,

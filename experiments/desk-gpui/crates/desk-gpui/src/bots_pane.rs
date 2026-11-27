@@ -21,12 +21,15 @@ use gpui::{
     rgba, size,
 };
 
+use crate::bot_avatars::{
+    ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::connections_pane::connector_kind_label;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
-use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::icons::{IconName, icon_svg};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
     context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
@@ -206,6 +209,7 @@ pub struct BotListItemView {
     pub name: String,
     pub role: String,
     pub origin_template_id: Option<String>,
+    pub avatar_seed: Option<String>,
     pub state: String,
     pub autonomy_level: u8,
     pub approval_mode: Option<String>,
@@ -277,7 +281,9 @@ pub struct BotsPaneCallbacks {
     pub on_upsert_binding: Arc<dyn Fn(String, String, BotChannelBindingMode, bool) + Send + Sync>,
     pub on_delete_binding: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -669,12 +675,18 @@ fn bot_avatar_palette_index(bot: &BotListItemView, palette_len: usize) -> usize 
     if palette_len == 0 {
         return 0;
     }
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in bot.bot_id.as_bytes().iter().chain(bot.role.as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+    let fallback_key = format!("{}{}", bot.bot_id, bot.role);
+    match resolve_bot_avatar(bot.avatar_seed.as_deref(), &fallback_key, palette_len) {
+        ResolvedBotAvatar::Preset(idx) => idx,
+        ResolvedBotAvatar::Custom(_) => {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for byte in fallback_key.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            (hash as usize) % palette_len
+        }
     }
-    (hash as usize) % palette_len
 }
 
 fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
@@ -722,7 +734,11 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
     }
 }
 
-fn roster_status_badge(bot: &BotListItemView, runs: &[BotRunItemView]) -> StatusBadgeSpec {
+fn roster_status_badge(
+    bot: &BotListItemView,
+    runs: &[BotRunItemView],
+    pending_approvals: &[BotApprovalCard],
+) -> StatusBadgeSpec {
     let base = badge_for_bot_state(&bot.state);
     if !bot.state.trim().eq_ignore_ascii_case("active") {
         return base;
@@ -737,11 +753,7 @@ fn roster_status_badge(bot: &BotListItemView, runs: &[BotRunItemView]) -> Status
             tone: StatusTone::Running,
         };
     }
-    if runs
-        .iter()
-        .any(|run| badge_for_run_state(&run.state).tone == StatusTone::Needs)
-        || bot.autonomy_level == 0
-    {
+    if !pending_approvals.is_empty() {
         return StatusBadgeSpec {
             glyph: "◉",
             label: "확인 필요",
@@ -749,6 +761,47 @@ fn roster_status_badge(bot: &BotListItemView, runs: &[BotRunItemView]) -> Status
         };
     }
     base
+}
+
+fn filter_inline_confirm_cards(
+    cards: &[BotApprovalCard],
+    dismissed_card_ids: &[String],
+) -> Vec<BotApprovalCard> {
+    cards
+        .iter()
+        .filter(|card| {
+            card.send_preview.is_none() && !dismissed_card_ids.iter().any(|id| id == &card.card_id)
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView]) -> String {
+    let matching_run = runs.iter().find(|run| run.run_id == card.run_id);
+    let raw_detail = matching_run
+        .and_then(|run| run.summary.as_deref())
+        .map(humanize_bot_summary)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            matching_run
+                .map(|run| humanize_bot_summary(&run.prompt))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            card.bot_explanation
+                .as_deref()
+                .map(humanize_bot_summary)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let target = humanize_bot_summary(&card.descriptor.target);
+            (!target.is_empty()).then_some(target)
+        });
+    match raw_detail {
+        Some(detail) if detail.starts_with("실행 전 확인이 필요합니다") => detail,
+        Some(detail) => format!("실행 전 확인이 필요합니다 · {detail}"),
+        None => "실행 전 확인이 필요합니다".to_string(),
+    }
 }
 
 fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
@@ -1057,7 +1110,7 @@ pub struct BotsPane {
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
-    dismissed_confirm_run_ids: Vec<String>,
+    dismissed_confirm_card_ids: Vec<String>,
     inspector_open: bool,
     inspector_tab: BotsInspectorTab,
     diagnostics_open: bool,
@@ -1120,7 +1173,7 @@ impl BotsPane {
             approval_cards_by_bot: HashMap::new(),
             selected_run_id: None,
             selected_node_id: None,
-            dismissed_confirm_run_ids: Vec::new(),
+            dismissed_confirm_card_ids: Vec::new(),
             inspector_open: false,
             inspector_tab: BotsInspectorTab::Overview,
             diagnostics_open: false,
@@ -1408,6 +1461,7 @@ impl BotsPane {
                     bot_id: bot.bot_id.clone(),
                     name: display_bot_title(bot).to_string(),
                     role: bot_role_subtitle(bot).to_string(),
+                    avatar_seed: bot.avatar_seed.clone(),
                     origin_template_id: bot.origin_template_id.clone(),
                     state: bot.state.clone(),
                     autonomy_level: bot.autonomy_level,
@@ -1604,7 +1658,20 @@ impl BotsPane {
                 .or_default()
                 .push(card);
         }
+        self.dismissed_confirm_card_ids.retain(|id| {
+            self.approval_cards_by_bot
+                .values()
+                .flatten()
+                .any(|card| &card.card_id == id)
+        });
         cx.notify();
+    }
+
+    fn approval_cards_for_bot(&self, bot_id: &str) -> &[BotApprovalCard] {
+        self.approval_cards_by_bot
+            .get(bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
     pub fn set_estop(&mut self, active: bool, cx: &mut Context<Self>) {
         self.estop_active = active;
@@ -1620,6 +1687,43 @@ impl BotsPane {
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
+    }
+
+    fn open_bot_avatar_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("캐릭터 이미지 선택".into()),
+        });
+        let on_update = self.callbacks.on_update_bot_avatar.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let imported = cx
+                .background_executor()
+                .spawn(async move { crate::bot_avatars::import_custom_avatar_file(&path) })
+                .await;
+            match imported {
+                Ok((seed, _img)) => {
+                    on_update(bot_id, seed);
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -1688,8 +1792,9 @@ impl BotsPane {
                 .get(&bot.bot_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let active =
-                !self.estop_active && roster_status_badge(bot, runs).tone == StatusTone::Running;
+            let approvals = self.approval_cards_for_bot(&bot.bot_id);
+            let active = !self.estop_active
+                && roster_status_badge(bot, runs, approvals).tone == StatusTone::Running;
             if active {
                 let watcher = self.quiet_watchers.entry(bot.bot_id.clone()).or_default();
                 if !watcher.is_active() {
@@ -3349,12 +3454,14 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let display_title = display_bot_title(bot).to_string();
+        let pending_approvals = self.approval_cards_for_bot(&bot.bot_id);
+        let badge_spec = roster_status_badge(bot, runs, pending_approvals);
         let status_text = match liveness {
             SessionLiveness::QuietProbing
             | SessionLiveness::Stalled
             | SessionLiveness::NeedsYou => liveness.label_ko(),
             SessionLiveness::Active | SessionLiveness::Idle | SessionLiveness::Stopped => {
-                roster_status_badge(bot, runs).label
+                badge_spec.label
             }
         };
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
@@ -3369,7 +3476,37 @@ impl BotsPane {
         let on_toggle_state = self.callbacks.on_toggle_state.clone();
         let busy = self.busy;
         let inspector_open = self.inspector_open;
-        let state_tone = roster_status_badge(bot, runs).tone;
+        let state_tone = badge_spec.tone;
+
+        let bot_id_for_avatar = bot_id.clone();
+        let avatar_picker_trigger = div()
+            .id("bots-edit-avatar-btn")
+            .relative()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_bot_avatar_picker(bot_id_for_avatar.clone(), cx);
+            }))
+            .child(render_bot_avatar(bot, state_tone, 36.0, palette.s1, palette))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-3.0))
+                    .bottom(px(-3.0))
+                    .size(px(15.0))
+                    .rounded_full()
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg(
+                        IconName::Pencil,
+                        8.5,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            );
 
         let identity = div()
             .flex()
@@ -3377,10 +3514,7 @@ impl BotsPane {
             .gap(px(12.0))
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
-            .child(render_bot_avatar(
-                bot, state_tone, 34.0, palette.s1, palette,
-            ))
+            .child(avatar_picker_trigger)
             .child(
                 div()
                     .flex()
@@ -3527,6 +3661,7 @@ impl BotsPane {
             );
 
         div()
+            .w_full()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
@@ -3701,19 +3836,12 @@ impl BotsPane {
             }
         }
 
-        let pending_confirm_runs: Vec<&BotRunItemView> = runs
-            .iter()
-            .filter(|run| {
-                badge_for_run_state(&run.state).tone == StatusTone::Needs
-                    && !self
-                        .dismissed_confirm_run_ids
-                        .iter()
-                        .any(|id| id == &run.run_id)
-            })
-            .collect();
+        let bot_approval_cards = self.approval_cards_for_bot(&bot.bot_id);
+        let inline_confirm_cards =
+            filter_inline_confirm_cards(bot_approval_cards, &self.dismissed_confirm_card_ids);
 
         if total_entries == 0 && visible_genui.is_empty() {
-            let state_tone = roster_status_badge(bot, runs).tone;
+            let state_tone = roster_status_badge(bot, runs, bot_approval_cards).tone;
             feed_inner = feed_inner.child(
                 div()
                     .relative()
@@ -3801,23 +3929,18 @@ impl BotsPane {
             }
         }
 
-        for (ix, pending_run) in pending_confirm_runs.iter().take(2).enumerate() {
+        let gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        for (ix, card) in inline_confirm_cards.iter().take(3).enumerate() {
+            let on_decide_approve = self.callbacks.on_decide_bot_approval.clone();
+            let on_decide_deny = self.callbacks.on_decide_bot_approval.clone();
             let on_open_confirm = self.callbacks.on_open_confirm.clone();
-            let dismiss_run_id = pending_run.run_id.clone();
-            let (action_bg, action_fg) = primary_action_style(palette, true);
-            let question = pending_run
-                .summary
-                .as_deref()
-                .map(humanize_bot_summary)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    let clean_prompt = humanize_bot_summary(&pending_run.prompt);
-                    if clean_prompt.is_empty() {
-                        pending_run.prompt.clone()
-                    } else {
-                        clean_prompt
-                    }
-                });
+            let approve_card = card.clone();
+            let deny_card = card.clone();
+            let dismiss_card_id = card.card_id.clone();
+            let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let question = format_bot_approval_prompt(card, runs);
             feed_inner = feed_inner.child(
                 amber_rimmed_card(palette)
                     .id(("bots-inline-confirm", ix))
@@ -3866,18 +3989,19 @@ impl BotsPane {
                             .w_full()
                             .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .id(("bots-inline-confirm-open", ix))
+                                    .id(("bots-inline-confirm-approve", ix))
                                     .h(px(32.0))
                                     .flex_shrink_0()
                                     .px(px(12.0))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                                    .active(|s| if gate_blocked { s } else { s.shadow(palette.lift_1()) })
                                     .shadow(palette.lift_1())
                                     .flex()
                                     .items_center()
@@ -3887,8 +4011,63 @@ impl BotsPane {
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
                                     .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !gate_blocked {
+                                            on_decide_approve(approve_card.clone(), true);
+                                        }
+                                    })
+                                    .child("승인"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-deny", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(danger_bg)
+                                    .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !gate_blocked {
+                                            on_decide_deny(deny_card.clone(), false);
+                                        }
+                                    })
+                                    .child("거절"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-open", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
                                     .on_click(move |_, _, _| on_open_confirm())
-                                    .child("내용 보고 승인하기"),
+                                    .child("확인에서 보기"),
                             )
                             .child(
                                 div()
@@ -3913,12 +4092,12 @@ impl BotsPane {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this
-                                            .dismissed_confirm_run_ids
+                                            .dismissed_confirm_card_ids
                                             .iter()
-                                            .any(|id| id == &dismiss_run_id)
+                                            .any(|id| id == &dismiss_card_id)
                                         {
-                                            this.dismissed_confirm_run_ids
-                                                .push(dismiss_run_id.clone());
+                                            this.dismissed_confirm_card_ids
+                                                .push(dismiss_card_id.clone());
                                         }
                                         cx.notify();
                                     }))
@@ -4108,7 +4287,8 @@ impl BotsPane {
             .flex()
             .flex_col()
             .items_center()
-            .child(feed_inner);
+            .child(feed_inner)
+            .child(div().h(px(18.0)).w_full().flex_shrink_0());
 
         let mut section = div()
             .flex_1()
@@ -4694,7 +4874,12 @@ impl BotsPane {
 
         scroll_body = match self.inspector_tab {
             BotsInspectorTab::Overview => scroll_body
-                .child(render_inspector_summary_card(bot, runs, palette))
+                .child(render_inspector_summary_card(
+                    bot,
+                    runs,
+                    self.approval_cards_for_bot(&bot.bot_id),
+                    palette,
+                ))
                 .child(mcp_link_card)
                 .child(self.render_channel_bindings_card(bot, palette))
                 .child(self.render_schedules_card(bot, palette))
@@ -4710,6 +4895,7 @@ impl BotsPane {
                 scroll_body.child(render_inspector_history_card(runs, palette))
             }
         };
+        scroll_body = scroll_body.child(div().h(px(18.0)).w_full().flex_shrink_0());
 
         div()
             .h_full()
@@ -6271,7 +6457,13 @@ impl BotsPane {
                 );
 
             if !stage_nodes.is_empty() {
-                let mut node_list = div().flex().flex_wrap().gap(px(4.0)).pt(px(2.0));
+                let mut node_list = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .pt(px(2.0));
                 for (node_ix, node) in stage_nodes.iter().enumerate() {
                     let is_selected =
                         self.selected_node_id.as_deref() == Some(node.node_id.as_str());
@@ -6536,10 +6728,10 @@ fn render_bot_avatar(
     ground_hex: u32,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let idx = bot_avatar_palette_index(bot, palette.agents.len());
-    let hue = palette.agent_color(idx);
+    let fallback_key = format!("{}{}", bot.bot_id, bot.role);
+    let resolved = resolve_bot_avatar(bot.avatar_seed.as_deref(), &fallback_key, palette.agents.len());
     let pip_hex = palette.tone_hex(state_tone);
-    bot_character_avatar(idx, hue, Some(pip_hex), size_px, ground_hex)
+    render_resolved_bot_avatar(&resolved, palette, Some(pip_hex), size_px, ground_hex)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6595,6 +6787,7 @@ fn render_selectable_markdown_blocks(
                         div()
                             .px(px(10.0))
                             .py(px(4.0))
+                            .rounded_t(px(radius::MD - 1.0))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
@@ -6649,8 +6842,6 @@ fn render_chat_message_bubble(
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
-    let bot_idx = bot_avatar_palette_index(bot, palette.agents.len());
-    let bot_hue = palette.agent_color(bot_idx);
     let pane_entity = cx.entity().clone();
 
     if is_user {
@@ -6775,8 +6966,16 @@ fn render_chat_message_bubble(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(bot_character_avatar(
-                            bot_idx, bot_hue, None, 20.0, palette.s1,
+                        .child(render_resolved_bot_avatar(
+                            &resolve_bot_avatar(
+                                bot.avatar_seed.as_deref(),
+                                &format!("{}{}", bot.bot_id, bot.role),
+                                palette.agents.len(),
+                            ),
+                            palette,
+                            None,
+                            20.0,
+                            palette.s1,
                         ))
                         .child(
                             div()
@@ -6930,8 +7129,6 @@ fn render_run_card(
     } else {
         rgba(palette.line)
     };
-    let bot_idx = bot_avatar_palette_index(bot, palette.agents.len());
-    let bot_hue = palette.agent_color(bot_idx);
     let pane_entity = cx.entity().clone();
     let ctx_id = run.run_id.clone();
     let ctx_text = full_copy_text.clone();
@@ -7053,7 +7250,17 @@ fn render_run_card(
                 .flex()
                 .items_start()
                 .gap(px(9.0))
-                .child(bot_character_avatar(bot_idx, bot_hue, None, 20.0, card_bg))
+                .child(render_resolved_bot_avatar(
+                    &resolve_bot_avatar(
+                        bot.avatar_seed.as_deref(),
+                        &format!("{}{}", bot.bot_id, bot.role),
+                        palette.agents.len(),
+                    ),
+                    palette,
+                    None,
+                    20.0,
+                    card_bg,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -7123,9 +7330,10 @@ fn render_run_card(
 fn render_inspector_summary_card(
     bot: &BotListItemView,
     runs: &[BotRunItemView],
+    pending_approvals: &[BotApprovalCard],
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let state_spec = roster_status_badge(bot, runs);
+    let state_spec = roster_status_badge(bot, runs, pending_approvals);
     let approval_mode = BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
 
     div()
@@ -7489,6 +7697,8 @@ fn render_walkthrough_node_detail(
         .border_color(rgba(palette.line2))
         .child(
             div()
+                .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -7562,7 +7772,12 @@ fn render_browser_activity_card(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or("열린 페이지");
 
-    let mut step_trail = div().w_full().flex().flex_wrap().gap(px(5.0));
+    let mut step_trail = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(5.0));
     for (idx, step) in state.steps.iter().enumerate() {
         step_trail = step_trail.child(
             div()
@@ -7705,6 +7920,7 @@ mod tests {
             name: name.to_string(),
             role: role.to_string(),
             origin_template_id: origin_template_id.map(str::to_string),
+            avatar_seed: None,
             state: state.to_string(),
             autonomy_level: 1,
             approval_mode: None,
@@ -8165,14 +8381,50 @@ mod tests {
     }
 
     #[test]
-    fn roster_status_badge_reflects_runs_autonomy_and_paused_states() {
+    fn roster_status_badge_reflects_runs_approvals_and_paused_states() {
         let mut bot = sample_bot("b1", "Bot", "coding", Some("coding_coordinator"), "active");
-        assert_eq!(roster_status_badge(&bot, &[]).label, "대기");
-        assert_eq!(roster_status_badge(&bot, &[]).tone, StatusTone::Done);
+        assert_eq!(roster_status_badge(&bot, &[], &[]).label, "대기");
+        assert_eq!(roster_status_badge(&bot, &[], &[]).tone, StatusTone::Done);
 
+        // autonomy_level == 0 or historical NEEDS_YOU/WAITING_APPROVAL run without active
+        // BotApprovalCard must NOT display false "확인 필요" or phantom inline confirm cards.
         bot.autonomy_level = 0;
-        assert_eq!(roster_status_badge(&bot, &[]).label, "확인 필요");
-        assert_eq!(roster_status_badge(&bot, &[]).tone, StatusTone::Needs);
+        let stale_waiting = vec![BotRunItemView {
+            run_id: "run-stale".into(),
+            state: "NEEDS_YOU".into(),
+            prompt: "저장소 점검".into(),
+            summary: None,
+            created_at: 1_700_000_000,
+        }];
+        assert_eq!(roster_status_badge(&bot, &stale_waiting, &[]).label, "대기");
+        assert_eq!(roster_status_badge(&bot, &stale_waiting, &[]).tone, StatusTone::Done);
+        assert!(filter_inline_confirm_cards(&[], &[]).is_empty());
+
+        let active_approval = vec![serde_json::from_value::<BotApprovalCard>(serde_json::json!({
+            "cardId": "needs_you:run-2",
+            "approvalId": "needs_you:run-2",
+            "kind": "question",
+            "botId": "b1",
+            "botName": "Bot",
+            "runId": "run-2",
+            "payloadSha256": "a".repeat(64),
+            "policyEpoch": 1,
+            "source": "needs_you_run"
+        }))
+        .unwrap()];
+        assert_eq!(
+            roster_status_badge(&bot, &stale_waiting, &active_approval).label,
+            "확인 필요"
+        );
+        assert_eq!(
+            roster_status_badge(&bot, &stale_waiting, &active_approval).tone,
+            StatusTone::Needs
+        );
+        assert_eq!(filter_inline_confirm_cards(&active_approval, &[]).len(), 1);
+        assert!(
+            filter_inline_confirm_cards(&active_approval, &["needs_you:run-2".to_string()])
+                .is_empty()
+        );
 
         bot.autonomy_level = 1;
         let running = vec![BotRunItemView {
@@ -8182,26 +8434,16 @@ mod tests {
             summary: None,
             created_at: 1_700_000_000,
         }];
-        assert_eq!(roster_status_badge(&bot, &running).label, "실행 중");
+        assert_eq!(roster_status_badge(&bot, &running, &[]).label, "실행 중");
         assert_eq!(
-            roster_status_badge(&bot, &running).tone,
+            roster_status_badge(&bot, &running, &[]).tone,
             StatusTone::Running
         );
 
-        let waiting = vec![BotRunItemView {
-            run_id: "run-2".into(),
-            state: "WAITING_APPROVAL".into(),
-            prompt: "approve".into(),
-            summary: None,
-            created_at: 1_700_000_000,
-        }];
-        assert_eq!(roster_status_badge(&bot, &waiting).label, "확인 필요");
-        assert_eq!(roster_status_badge(&bot, &waiting).tone, StatusTone::Needs);
-
         bot.state = "paused".into();
-        assert_eq!(roster_status_badge(&bot, &running).label, "멈춤");
+        assert_eq!(roster_status_badge(&bot, &running, &[]).label, "멈춤");
         assert_eq!(
-            roster_status_badge(&bot, &running).tone,
+            roster_status_badge(&bot, &running, &[]).tone,
             StatusTone::Refusal
         );
     }

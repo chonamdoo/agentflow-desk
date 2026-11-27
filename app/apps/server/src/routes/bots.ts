@@ -351,6 +351,7 @@ const PatchBotBodySchema = z
     autonomyLevel: AutonomyLevelSchema.optional(),
     execTier: ExecTierSchema.optional(),
     bindingId: z.string().trim().min(1).max(128).nullable().optional(),
+    avatarSeed: z.string().trim().min(1).max(64).optional(),
     state: z.enum(["active", "paused"]).optional(),
     capabilities: z.array(CapabilityInputSchema).optional(),
     guards: z.array(GuardInputSchema).optional(),
@@ -5431,6 +5432,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           if (patch.state !== undefined) {
             metadataSets.push("state = ?");
             metadataVals.push(patch.state);
+          }
+          if (patch.avatarSeed !== undefined) {
+            metadataSets.push("avatar_seed = ?");
+            metadataVals.push(patch.avatarSeed);
           }
 
           if (metadataSets.length > 0) {

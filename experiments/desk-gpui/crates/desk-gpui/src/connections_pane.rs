@@ -704,7 +704,9 @@ impl Render for ConnectionsPane {
                 );
             }
         }
-        scroll = scroll.child(mcp_box);
+        scroll = scroll
+            .child(mcp_box)
+            .child(div().h(px(20.0)).w_full().flex_shrink_0());
 
         div()
             .id("connections-pane-root")

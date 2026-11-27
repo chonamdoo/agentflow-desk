@@ -9,8 +9,9 @@ use gpui::{
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
+use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::icons::{IconName, icon_svg};
 use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
@@ -23,6 +24,7 @@ actions!(desk_tasks, [TaskFilterPaste]);
 pub enum SidebarSelection {
     Home,
     Confirm,
+    Connections,
     Project(String),
     Bot(String),
     Settings,
@@ -49,6 +51,7 @@ pub struct BotSidebarItem {
     pub estopped: bool,
     pub is_primary: bool,
     pub permission_hint: Option<String>,
+    pub avatar_seed: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,10 +162,12 @@ pub struct SidebarCallbacks {
     pub on_select_session: SessionSelectHandler,
     pub on_new_session: NewSessionHandler,
     pub on_select_project: ProjectSelectHandler,
+    pub on_add_project: NavClickHandler,
     pub on_select_bot: BotSelectHandler,
     pub on_add_bot: NavClickHandler,
     pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
+    pub on_select_connections: NavClickHandler,
     pub on_select_settings: NavClickHandler,
     pub on_open_web: NavClickHandler,
     pub on_toggle_theme: NavClickHandler,
@@ -1104,10 +1109,12 @@ impl Render for TaskListPane {
 
         let home_active = self.active_selection == SidebarSelection::Home;
         let confirm_active = self.active_selection == SidebarSelection::Confirm;
+        let connections_active = self.active_selection == SidebarSelection::Connections;
         let confirm_count = self.confirm_count;
         let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
-        let on_new = self.callbacks.on_new_session.clone();
+        let on_connections = self.callbacks.on_select_connections.clone();
+        let on_add_project = self.callbacks.on_add_project.clone();
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
         let mut flat_nav = div()
@@ -1143,6 +1150,15 @@ impl Render for TaskListPane {
                 palette,
                 move || on_confirm(),
             ))
+            .child(render_primary_sidebar_row(
+                "sidebar-nav-connections",
+                IconName::Link,
+                "연결 · 채널",
+                connections_active,
+                None,
+                palette,
+                move || on_connections(),
+            ))
             .child(
                 div()
                     .flex_shrink_0()
@@ -1161,7 +1177,7 @@ impl Render for TaskListPane {
                     )
                     .child(
                         div()
-                            .id("tasks-new-session-btn")
+                            .id("sidebar-add-project-btn")
                             .size(px(22.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(rgb(palette.s2)))
@@ -1170,7 +1186,7 @@ impl Render for TaskListPane {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
-                                on_new();
+                                on_add_project();
                             })
                             .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
                     ),
@@ -1264,8 +1280,8 @@ impl Render for TaskListPane {
                 );
                 flat_nav = flat_nav.child(render_sidebar_bot_row(
                     ("sidebar-bot", ix),
-                    ix,
-                    palette.agent_color(ix),
+                    &bot.bot_id,
+                    bot.avatar_seed.as_deref(),
                     pip_hex,
                     bot.title.clone(),
                     is_active,
@@ -1275,6 +1291,8 @@ impl Render for TaskListPane {
                 ));
             }
         }
+
+        flat_nav = flat_nav.child(div().h(px(12.0)).w_full().flex_shrink_0());
 
         root.child(flat_nav).child(footer)
     }
@@ -1409,8 +1427,8 @@ fn render_sidebar_footer_icon_btn(
 #[allow(clippy::too_many_arguments)]
 fn render_sidebar_bot_row(
     id: (&'static str, usize),
-    shape_index: usize,
-    hue: gpui::Rgba,
+    bot_id: &str,
+    avatar_seed: Option<&str>,
     pip_hex: Option<u32>,
     label: String,
     active: bool,
@@ -1426,6 +1444,7 @@ fn render_sidebar_bot_row(
     } else {
         palette.sunk
     };
+    let resolved_avatar = resolve_bot_avatar(avatar_seed, bot_id, palette.agents.len());
     let mut row = div()
         .id(id)
         .relative()
@@ -1466,9 +1485,9 @@ fn render_sidebar_bot_row(
                 .items_center()
                 .gap(px(9.0))
                 .overflow_hidden()
-                .child(bot_character_avatar(
-                    shape_index,
-                    hue,
+                .child(render_resolved_bot_avatar(
+                    &resolved_avatar,
+                    palette,
                     pip_hex,
                     18.0,
                     ground_hex,
@@ -2035,6 +2054,7 @@ mod tests {
             estopped: false,
             is_primary: true,
             permission_hint: None,
+            avatar_seed: None,
         };
         assert_eq!(
             bot_live_status_badge(&bot).map(|b| b.label),

@@ -388,6 +388,8 @@ impl McpMarketplacePane {
             )
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -431,7 +433,6 @@ impl McpMarketplacePane {
 
         div()
             .relative()
-            .overflow_hidden()
             .flex_1()
             .min_w(px(280.0))
             .p(px(14.0))
@@ -492,6 +493,8 @@ impl McpMarketplacePane {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .flex_shrink_0()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -933,7 +936,14 @@ impl Render for McpMarketplacePane {
         let filtered =
             filter_catalog_entries(all_entries, self.selected_category, self.search_composer.text());
 
-        let mut category_row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+        let mut category_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
             div()
                 .id("mcp-cat-all")
                 .px(px(10.0))
@@ -1004,7 +1014,6 @@ impl Render for McpMarketplacePane {
         let mut card = div()
             .id("mcp-marketplace-pane")
             .relative()
-            .overflow_hidden()
             .key_context("McpMarketplacePane")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
@@ -1170,9 +1179,13 @@ impl Render for McpMarketplacePane {
                     }),
             );
         } else if cols >= 2 {
-            let mut grid = div().flex().flex_col().gap(px(10.0));
+            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
             for pair in filtered.chunks(2) {
-                let mut row = div().flex().items_start().gap(px(10.0));
+                let mut row = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(10.0));
                 for entry in pair {
                     let installed = self.installs.iter().find(|i| i.catalog_id == entry.id);
                     row = row.child(self.render_catalog_card(entry, installed, palette));
@@ -1184,7 +1197,7 @@ impl Render for McpMarketplacePane {
             }
             card = card.child(grid);
         } else {
-            let mut list = div().flex().flex_col().gap(px(10.0));
+            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
             for entry in filtered {
                 let installed = self.installs.iter().find(|i| i.catalog_id == entry.id);
                 list = list.child(self.render_catalog_card(entry, installed, palette));

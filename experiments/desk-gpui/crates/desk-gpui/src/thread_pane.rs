@@ -2341,6 +2341,7 @@ fn render_assistant_message(
                         div()
                             .px_3p5()
                             .py_1p5()
+                            .rounded_t(px(radius::LG - 1.0))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
@@ -2715,6 +2716,29 @@ fn render_other_row(
     let ctx_id = item.id.clone();
     let pane_for_ctx = pane.clone();
     let is_approval = item.badge == "승인 요청";
+    let resolved_approval_spec = match item.badge.as_str() {
+        "승인됨" => Some(StatusBadgeSpec {
+            glyph: "✓",
+            label: "승인됨",
+            tone: StatusTone::Done,
+        }),
+        "거절됨" => Some(StatusBadgeSpec {
+            glyph: "✕",
+            label: "거절됨",
+            tone: StatusTone::Refusal,
+        }),
+        "취소됨" => Some(StatusBadgeSpec {
+            glyph: "○",
+            label: "취소됨",
+            tone: StatusTone::Idle,
+        }),
+        "승인 종료" => Some(StatusBadgeSpec {
+            glyph: "○",
+            label: "종료됨",
+            tone: StatusTone::Idle,
+        }),
+        _ => None,
+    };
 
     let base_card = if is_approval {
         amber_rimmed_card(palette)
@@ -2756,6 +2780,17 @@ fn render_other_row(
                     tone: StatusTone::Needs,
                 },
             ))
+    } else if let Some(spec) = resolved_approval_spec {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon_svg(
+                IconName::Shield,
+                13.0,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(status_badge(palette, spec))
     } else {
         div()
             .font_weight(FontWeight::MEDIUM)

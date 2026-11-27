@@ -1,0 +1,1186 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::backend::AddProjectSource;
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    top_highlight_hairline,
+};
+
+actions!(desk_add_project, [AddProjectPaste]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddProjectTab {
+    #[default]
+    LocalFolder,
+    GitClone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddProjectField {
+    #[default]
+    LocalPath,
+    GitUrl,
+}
+
+/// Validates a local folder path before sending `project-add`.
+pub fn validate_local_folder_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("폴더 경로에 사용할 수 없는 문자가 포함되어 있습니다.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("로컬 폴더를 선택하거나 경로를 입력해 주세요.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("폴더 경로는 '-'로 시작할 수 없습니다.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a Git URL or `owner/repo` shorthand before cloning.
+pub fn validate_git_clone_url(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("저장소 URL에 사용할 수 없는 문자가 포함되어 있습니다.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("클론할 Git 저장소 URL을 입력해 주세요.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("저장소 URL은 '-'로 시작할 수 없습니다.".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("저장소 URL에는 공백을 포함할 수 없습니다.".to_string());
+    }
+    if is_valid_clone_target(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    Err("https://github.com/owner/repo, git@github.com:owner/repo.git 또는 owner/repo 형식을 입력해 주세요.".to_string())
+}
+
+fn is_valid_clone_target(value: &str) -> bool {
+    if is_owner_repo_shorthand(value) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("ssh://"))
+        .or_else(|| lower.strip_prefix("file://"))
+    {
+        return has_non_empty_repo_tail(rest);
+    }
+    if let Some(after_at) = value.strip_prefix("git@")
+        && let Some((host, path)) = after_at.split_once(':')
+    {
+        return !host.is_empty()
+            && !host.contains('/')
+            && has_non_empty_repo_tail(path);
+    }
+    false
+}
+
+fn is_owner_repo_shorthand(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    is_slug_segment(owner) && is_slug_segment(repo)
+}
+
+fn is_slug_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn has_non_empty_repo_tail(rest: &str) -> bool {
+    let trimmed = rest.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or("");
+    let repo_name = last.strip_suffix(".git").unwrap_or(last);
+    !repo_name.is_empty() && repo_name != "." && repo_name != ".."
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddProjectModalState {
+    pub source_tab: AddProjectTab,
+    pub path_composer: ComposerBuffer,
+    pub url_composer: ComposerBuffer,
+    pub active_field: AddProjectField,
+    pub submitting: bool,
+    pub picking_folder: bool,
+    pub error_message: Option<String>,
+}
+
+impl AddProjectModalState {
+    pub fn switch_tab(&mut self, tab: AddProjectTab) {
+        if self.source_tab == tab {
+            return;
+        }
+        self.active_composer_mut().unmark_text();
+        self.source_tab = tab;
+        self.active_field = match tab {
+            AddProjectTab::LocalFolder => AddProjectField::LocalPath,
+            AddProjectTab::GitClone => AddProjectField::GitUrl,
+        };
+        self.error_message = None;
+    }
+
+    pub fn set_local_folder_path(&mut self, path: &str) {
+        self.source_tab = AddProjectTab::LocalFolder;
+        self.active_field = AddProjectField::LocalPath;
+        self.path_composer.clear();
+        self.path_composer.replace_text_in_range(None, path);
+        self.error_message = None;
+    }
+
+    pub fn active_composer(&self) -> &ComposerBuffer {
+        match self.active_field {
+            AddProjectField::LocalPath => &self.path_composer,
+            AddProjectField::GitUrl => &self.url_composer,
+        }
+    }
+
+    pub fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
+        match self.active_field {
+            AddProjectField::LocalPath => &mut self.path_composer,
+            AddProjectField::GitUrl => &mut self.url_composer,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self.source_tab {
+            AddProjectTab::LocalFolder => {
+                validate_local_folder_path(self.path_composer.text()).is_ok()
+            }
+            AddProjectTab::GitClone => validate_git_clone_url(self.url_composer.text()).is_ok(),
+        }
+    }
+
+    pub fn build_source(&mut self) -> Result<AddProjectSource, String> {
+        self.path_composer.unmark_text();
+        self.url_composer.unmark_text();
+        match self.source_tab {
+            AddProjectTab::LocalFolder => {
+                let path = validate_local_folder_path(self.path_composer.text())?;
+                Ok(AddProjectSource::LocalFolder(path))
+            }
+            AddProjectTab::GitClone => {
+                let url = validate_git_clone_url(self.url_composer.text())?;
+                Ok(AddProjectSource::GitClone(url))
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.source_tab = AddProjectTab::LocalFolder;
+        self.path_composer.clear();
+        self.url_composer.clear();
+        self.active_field = AddProjectField::LocalPath;
+        self.submitting = false;
+        self.picking_folder = false;
+        self.error_message = None;
+    }
+}
+
+pub type SubmitProjectHandler = Arc<dyn Fn(AddProjectSource) + Send + Sync>;
+pub type CloseAddProjectHandler = Arc<dyn Fn() + Send + Sync>;
+
+pub struct AddProjectModal {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub state: AddProjectModalState,
+    cursor_blink: CursorBlink,
+    path_bounds: Option<Bounds<Pixels>>,
+    path_caret_x: Option<Pixels>,
+    url_bounds: Option<Bounds<Pixels>>,
+    url_caret_x: Option<Pixels>,
+    on_submit: SubmitProjectHandler,
+    on_close: CloseAddProjectHandler,
+}
+
+impl AddProjectModal {
+    pub fn new(
+        cx: &mut Context<Self>,
+        on_submit: SubmitProjectHandler,
+        on_close: CloseAddProjectHandler,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            state: AddProjectModalState::default(),
+            cursor_blink: CursorBlink::default(),
+            path_bounds: None,
+            path_caret_x: None,
+            url_bounds: None,
+            url_caret_x: None,
+            on_submit,
+            on_close,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.state.reset();
+        cx.notify();
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.state.submitting = busy;
+        if busy {
+            self.state.error_message = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.state.submitting = false;
+        self.state.error_message = error;
+        cx.notify();
+    }
+
+    fn switch_tab(&mut self, tab: AddProjectTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.switch_tab(tab);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.submitting || self.state.picking_folder {
+            return;
+        }
+        self.state.picking_folder = true;
+        self.state.error_message = None;
+        cx.notify();
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("프로젝트 폴더 선택".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.state.picking_folder = false;
+                if let Ok(Ok(Some(paths))) = picked
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let text = path.to_string_lossy().into_owned();
+                    modal.state.set_local_folder_path(&text);
+                    CursorBlink::touch(modal, |v| &mut v.cursor_blink, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        self.focus_handle.focus(window);
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        match self.state.build_source() {
+            Ok(source) => {
+                self.state.submitting = true;
+                self.state.error_message = None;
+                (self.on_submit)(source);
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.error_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().unmark_text();
+                (self.on_close)();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "tab" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                let next = match self.state.source_tab {
+                    AddProjectTab::LocalFolder => AddProjectTab::GitClone,
+                    AddProjectTab::GitClone => AddProjectTab::LocalFolder,
+                };
+                self.switch_tab(next, window, cx);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.submit(cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "backspace" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if self.state.active_composer_mut().backspace() {
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if self.state.active_composer_mut().delete() {
+                    self.state.error_message = None;
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "left" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_left();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "right" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_right();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "home" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_home();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "end" => {
+                if !self.state.active_composer().is_composing() {
+                    self.state.active_composer_mut().move_end();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, _: &AddProjectPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let single = text.replace(['\r', '\n'], "");
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, &single);
+            self.state.error_message = None;
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+impl Focusable for AddProjectModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for AddProjectModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.state
+            .active_composer_mut()
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.state.active_composer().selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.state.active_composer().marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_composer_mut().unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_text_in_range(range_utf16, text);
+        self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (bounds, caret_x) = match self.state.active_field {
+            AddProjectField::LocalPath => (self.path_bounds, self.path_caret_x),
+            AddProjectField::GitUrl => (self.url_bounds, self.url_caret_x),
+        };
+        let base = bounds.unwrap_or(element_bounds);
+        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(10.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct ProjectFieldInputHook {
+    modal: Entity<AddProjectModal>,
+    field: AddProjectField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    modal_focused: bool,
+}
+
+impl IntoElement for ProjectFieldInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for ProjectFieldInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(40.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let shown = self.text.replace('\n', " ");
+        let display: SharedString = if shown.is_empty() {
+            self.placeholder.into()
+        } else {
+            shown.clone().into()
+        };
+        let color = if self.text.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(crate::theme::MONO_FONT_FAMILY);
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let field = self.field;
+        self.modal.update(cx, |m, _| match field {
+            AddProjectField::LocalPath => {
+                m.path_bounds = Some(bounds);
+                m.path_caret_x = Some(caret_x);
+            }
+            AddProjectField::GitUrl => {
+                m.url_bounds = Some(bounds);
+                m.url_caret_x = Some(caret_x);
+            }
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
+            let _ = line.paint(origin, px(20.0), window, cx);
+            if self.is_active && self.modal_focused {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(line.len())
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+fn render_source_card(
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    desc: &'static str,
+    selected: bool,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p_3p5()
+        .rounded(px(radius::LG))
+        .bg(if selected {
+            rgb(palette.s2)
+        } else {
+            rgb(palette.sunk)
+        })
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .border_1()
+        .border_color(if selected {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(icon_svg(
+            icon,
+            18.0,
+            Hsla::from(rgb(if selected {
+                palette.ember
+            } else {
+                palette.fg3
+            })),
+        ))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if selected {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child(desc),
+        )
+}
+
+impl Render for AddProjectModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
+        let submitting = self.state.submitting;
+        let picking_folder = self.state.picking_folder;
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !submitting && window.is_window_active(),
+            cx,
+        );
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let can_submit = !submitting && self.state.is_valid();
+        let (action_bg, action_fg) = primary_action_style(palette, can_submit);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let on_close_header = self.on_close.clone();
+        let on_close_footer = self.on_close.clone();
+        let active_tab = self.state.source_tab;
+
+        let submit_label = if submitting {
+            match active_tab {
+                AddProjectTab::LocalFolder => "추가 중…",
+                AddProjectTab::GitClone => "클론 중…",
+            }
+        } else {
+            "프로젝트 추가"
+        };
+
+        let mut card = div()
+            .id("add-project-modal")
+            .relative()
+            .overflow_hidden()
+            .key_context("AddProjectModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(580.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(top_highlight_hairline(palette, true))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("프로젝트 추가"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg3))
+                                    .child("로컬 폴더를 등록하거나 Git 저장소를 클론해 새 프로젝트를 추가합니다."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("add-project-close")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_header())
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        render_source_card(
+                            "add-project-tab-local",
+                            IconName::Folder,
+                            "로컬 폴더",
+                            "이 컴퓨터에 있는 저장소를 선택합니다.",
+                            active_tab == AddProjectTab::LocalFolder,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_tab(AddProjectTab::LocalFolder, window, cx);
+                        })),
+                    )
+                    .child(
+                        render_source_card(
+                            "add-project-tab-clone",
+                            IconName::Link,
+                            "Git 저장소 클론",
+                            "저장소 URL을 붙여넣으면 클론 후 등록합니다.",
+                            active_tab == AddProjectTab::GitClone,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_tab(AddProjectTab::GitClone, window, cx);
+                        })),
+                    ),
+            );
+
+        match active_tab {
+            AddProjectTab::LocalFolder => {
+                let path_active = self.state.active_field == AddProjectField::LocalPath;
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg2))
+                                        .child("폴더 경로"),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-project-browse-folder")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_folder_picker(window, cx);
+                                        }))
+                                        .child(icon_svg(
+                                            IconName::Folder,
+                                            13.0,
+                                            Hsla::from(rgb(palette.fg2)),
+                                        ))
+                                        .child(if picking_folder {
+                                            "폴더 선택 중…"
+                                        } else {
+                                            "폴더 찾기…"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("add-project-path-field")
+                                .overflow_hidden()
+                                .rounded_xl()
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(if path_active && is_focused {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                })
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.switch_tab(AddProjectTab::LocalFolder, window, cx);
+                                    }),
+                                )
+                                .child(ProjectFieldInputHook {
+                                    modal: cx.entity().clone(),
+                                    field: AddProjectField::LocalPath,
+                                    palette,
+                                    placeholder: "/Users/name/Developer/my-repo",
+                                    text: self.state.path_composer.text().to_string(),
+                                    selected: self.state.path_composer.selected_range(),
+                                    marked: self.state.path_composer.marked_range(),
+                                    is_active: path_active,
+                                    modal_focused: caret_visible,
+                                }),
+                        ),
+                );
+            }
+            AddProjectTab::GitClone => {
+                let url_active = self.state.active_field == AddProjectField::GitUrl;
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("Git 저장소 URL"),
+                        )
+                        .child(
+                            div()
+                                .id("add-project-url-field")
+                                .overflow_hidden()
+                                .rounded_xl()
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(if url_active && is_focused {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                })
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.switch_tab(AddProjectTab::GitClone, window, cx);
+                                    }),
+                                )
+                                .child(ProjectFieldInputHook {
+                                    modal: cx.entity().clone(),
+                                    field: AddProjectField::GitUrl,
+                                    palette,
+                                    placeholder: "https://github.com/owner/repo · git@github.com:owner/repo.git · owner/repo",
+                                    text: self.state.url_composer.text().to_string(),
+                                    selected: self.state.url_composer.selected_range(),
+                                    marked: self.state.url_composer.marked_range(),
+                                    is_active: url_active,
+                                    modal_focused: caret_visible,
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg4))
+                                .child("https://, git@, ssh:// 또는 owner/repo 형식을 입력할 수 있습니다."),
+                        ),
+                );
+            }
+        }
+
+        card = card.child(
+            div()
+                .px_3()
+                .py_2p5()
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg3))
+                .child("프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 안전하게 초기화·등록되며, 첫 메시지를 보낼 때 작업이 시작됩니다."),
+        );
+
+        if let Some(err) = &self.state.error_message {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .pt_1()
+                .text_xs()
+                .child(
+                    div()
+                        .id("add-project-cancel")
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_close_footer())
+                        .child("취소"),
+                )
+                .child(
+                    div()
+                        .id("add-project-submit")
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(action_bg)
+                        .text_color(action_fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(can_submit, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.submit(cx);
+                            }))
+                        })
+                        .child(submit_label),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_local_folder_paths() {
+        assert!(validate_local_folder_path("").is_err());
+        assert!(validate_local_folder_path("   ").is_err());
+        assert!(validate_local_folder_path("--rebind").is_err());
+        assert!(validate_local_folder_path("/tmp/bad\0path").is_err());
+        assert_eq!(
+            validate_local_folder_path("  /Users/dev/repo  ").unwrap(),
+            "/Users/dev/repo"
+        );
+    }
+
+    #[test]
+    fn validates_git_clone_urls() {
+        assert!(validate_git_clone_url("").is_err());
+        assert!(validate_git_clone_url("   ").is_err());
+        assert!(validate_git_clone_url("--upload-pack=evil").is_err());
+        assert!(validate_git_clone_url("https://github.com/owner/repo with space").is_err());
+        assert!(validate_git_clone_url("ftp://example.com/repo.git").is_err());
+        assert!(validate_git_clone_url("just-a-word").is_err());
+
+        assert_eq!(
+            validate_git_clone_url("  https://github.com/owner/repo  ").unwrap(),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(
+            validate_git_clone_url("git@github.com:owner/repo.git").unwrap(),
+            "git@github.com:owner/repo.git"
+        );
+        assert_eq!(
+            validate_git_clone_url("owner/repo").unwrap(),
+            "owner/repo"
+        );
+        assert_eq!(
+            validate_git_clone_url("ssh://git@gitlab.example.com/team/app.git").unwrap(),
+            "ssh://git@gitlab.example.com/team/app.git"
+        );
+    }
+
+    #[test]
+    fn switches_sources_builds_payload_and_resets() {
+        let mut state = AddProjectModalState::default();
+        assert_eq!(state.source_tab, AddProjectTab::LocalFolder);
+        assert_eq!(state.active_field, AddProjectField::LocalPath);
+        assert!(!state.is_valid());
+        assert!(state.build_source().is_err());
+
+        state.set_local_folder_path("/Users/dev/agentflow-desk");
+        assert!(state.is_valid());
+        assert_eq!(
+            state.build_source().unwrap(),
+            AddProjectSource::LocalFolder("/Users/dev/agentflow-desk".to_string())
+        );
+
+        state.switch_tab(AddProjectTab::GitClone);
+        assert_eq!(state.source_tab, AddProjectTab::GitClone);
+        assert_eq!(state.active_field, AddProjectField::GitUrl);
+        assert!(!state.is_valid());
+        state
+            .url_composer
+            .replace_text_in_range(None, "https://github.com/agentflow/desk");
+        assert!(state.is_valid());
+        assert_eq!(
+            state.build_source().unwrap(),
+            AddProjectSource::GitClone("https://github.com/agentflow/desk".to_string())
+        );
+
+        state.error_message = Some("clone failed".to_string());
+        state.submitting = true;
+        state.reset();
+        assert_eq!(state.source_tab, AddProjectTab::LocalFolder);
+        assert_eq!(state.active_field, AddProjectField::LocalPath);
+        assert_eq!(state.path_composer.text(), "");
+        assert_eq!(state.url_composer.text(), "");
+        assert!(!state.submitting);
+        assert!(state.error_message.is_none());
+    }
+}

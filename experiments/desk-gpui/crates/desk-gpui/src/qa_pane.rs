@@ -302,7 +302,13 @@ impl QaPane {
             );
 
         if attempts.len() > 1 {
-            let mut picker = div().flex().items_center().gap(px(6.0)).flex_wrap();
+            let mut picker = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_wrap();
             let req_id_owned = req.request_id.clone();
             for att in &attempts {
                 let num = att.attempt;
@@ -749,6 +755,8 @@ impl Render for QaPane {
                     div()
                         .relative()
                         .overflow_hidden()
+                        .w_full()
+                        .flex_shrink_0()
                         .mt(px(4.0))
                         .p(px(12.0))
                         .rounded(px(radius::LG))
@@ -804,6 +812,7 @@ impl Render for QaPane {
 
             let mut platform_row = div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -894,7 +903,9 @@ impl Render for QaPane {
             );
         }
 
-        content = content.child(manual_card);
+        content = content
+            .child(manual_card)
+            .child(div().h(px(18.0)).w_full().flex_shrink_0());
 
         div()
             .flex_1()

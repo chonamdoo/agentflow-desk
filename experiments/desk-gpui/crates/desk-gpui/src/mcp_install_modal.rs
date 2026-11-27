@@ -997,7 +997,12 @@ impl Render for McpInstallModal {
                     body = body.child(sec_col);
                 }
 
-                let mut providers_row = div().flex().flex_wrap().gap(px(6.0));
+                let mut providers_row = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0));
                 for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
                     let active = self.state.target_providers.contains(target);
                     let chosen = *target;
@@ -1056,7 +1061,12 @@ impl Render for McpInstallModal {
                 );
 
                 if !self.state.bot_options.is_empty() {
-                    let mut bots_row = div().flex().flex_wrap().gap(px(6.0));
+                    let mut bots_row = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0));
                     for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
                         let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
                         let id_clone = bot_id.clone();
@@ -1203,6 +1213,8 @@ impl Render for McpInstallModal {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(8.0))

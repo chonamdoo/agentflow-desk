@@ -571,6 +571,32 @@ impl DeskClient {
         )
         .await
     }
+
+    pub async fn answer_needs_you_card(
+        &self,
+        card: &crate::bots::BotApprovalCard,
+        selected_option: &str,
+    ) -> Result<Value, DeskError> {
+        let body = build_answer_needs_you_body(card, selected_option);
+        self.connector_send_json(Method::POST, "api/bots/tickets/dispatch", Some(&body))
+            .await
+    }
+}
+
+pub fn build_answer_needs_you_body(
+    card: &crate::bots::BotApprovalCard,
+    selected_option: &str,
+) -> Value {
+    serde_json::json!({
+        "kind": "answer",
+        "cardId": card.card_id,
+        "approvalId": card.approval_id,
+        "botId": card.bot_id,
+        "runId": card.run_id,
+        "selectedOption": selected_option,
+        "payloadSha256": card.payload_sha256,
+        "policyEpoch": card.policy_epoch,
+    })
 }
 
 fn urlencoding(raw: &str) -> String {
@@ -650,5 +676,34 @@ mod tests {
         assert_eq!(preview.subject.as_deref(), Some("Quarterly Summary"));
         assert_eq!(preview.attachment_count, 1);
         assert_eq!(preview.payload_sha256, "b".repeat(64));
+    }
+
+    #[test]
+    fn answer_needs_you_body_binds_run_and_digest_for_continue_and_cancel() {
+        let card: crate::bots::BotApprovalCard = serde_json::from_value(json!({
+            "cardId": "needs_you:run_c99b",
+            "approvalId": "needs_you:run_c99b",
+            "kind": "question",
+            "botId": "bot_coord",
+            "botName": "코딩 조정 봇",
+            "runId": "run_c99b",
+            "payloadSha256": "c".repeat(64),
+            "policyEpoch": 4,
+            "source": "needs_you_run"
+        }))
+        .unwrap();
+
+        let cont = build_answer_needs_you_body(&card, "continue");
+        assert_eq!(cont["kind"], "answer");
+        assert_eq!(cont["cardId"], "needs_you:run_c99b");
+        assert_eq!(cont["approvalId"], "needs_you:run_c99b");
+        assert_eq!(cont["botId"], "bot_coord");
+        assert_eq!(cont["runId"], "run_c99b");
+        assert_eq!(cont["selectedOption"], "continue");
+        assert_eq!(cont["payloadSha256"], "c".repeat(64));
+        assert_eq!(cont["policyEpoch"], 4);
+
+        let cancel = build_answer_needs_you_body(&card, "cancel");
+        assert_eq!(cancel["selectedOption"], "cancel");
     }
 }

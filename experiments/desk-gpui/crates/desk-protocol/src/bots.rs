@@ -711,6 +711,8 @@ pub struct BotPatchRequest {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<BotCapabilityInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_seed: Option<String>,
 }
 
 impl BotPatchRequest {
@@ -725,6 +727,7 @@ impl BotPatchRequest {
             && self.binding_id.is_none()
             && self.state.is_none()
             && self.capabilities.is_none()
+            && self.avatar_seed.is_none()
     }
 }
 
@@ -911,6 +914,8 @@ pub struct CreateBotRequest {
     pub agent_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<BotCapabilityInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_seed: Option<String>,
 }
 
 impl DeskClient {
@@ -1878,6 +1883,7 @@ mod tests {
             exec_host_id: None,
             agent_harness: None,
             capabilities: None,
+            avatar_seed: None,
         };
         let value = serde_json::to_value(&req).expect("serialize");
         assert_eq!(value["slug"], "research-brief-12ab");
