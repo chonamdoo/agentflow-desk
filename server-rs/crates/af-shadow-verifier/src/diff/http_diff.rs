@@ -1538,5 +1538,62 @@ mod tests {
                     .is_empty()
             );
         }
+
+        for (raw, leak) in [
+            ("/api/remote-image/grant-loc-123", "grant-loc-123"),
+            (
+                "http://127.0.0.1:4317/api/remote-image/grant-loc-124",
+                "grant-loc-124",
+            ),
+            ("/api/re\tmote-image/grant-loc-125", "grant-loc-125"),
+            ("/api/remote-image%2Fgrant-loc-126", "grant-loc-126"),
+        ] {
+            let leg = HttpResponseSnapshot {
+                status: 302,
+                headers: BTreeMap::from([("location".to_string(), raw.to_string())]),
+                body: Vec::new(),
+            };
+            let cand = HttpResponseSnapshot {
+                status: 302,
+                headers: BTreeMap::from([(
+                    "location".to_string(),
+                    "/api/other-target".to_string(),
+                )]),
+                body: Vec::new(),
+            };
+            let m = compare_http_responses("http-remote-image-hdr", &leg, &cand, &BTreeMap::new());
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].path, "$location");
+            assert!(
+                !m[0].legacy.contains(leak),
+                "leaked {leak} in {}",
+                m[0].legacy
+            );
+            assert!(
+                m[0].legacy.contains("[REDACTED sha256:"),
+                "missing marker in {}",
+                m[0].legacy
+            );
+
+            let mut ref_m = Vec::new();
+            compare_header_value(
+                "http-remote-image-ref",
+                "referer",
+                Some(raw.to_string()),
+                Some("/api/other-target".to_string()),
+                &mut ref_m,
+            );
+            assert_eq!(ref_m.len(), 1);
+            assert!(
+                !ref_m[0].legacy.contains(leak),
+                "leaked {leak} in {}",
+                ref_m[0].legacy
+            );
+            assert!(
+                ref_m[0].legacy.contains("[REDACTED sha256:"),
+                "missing marker in {}",
+                ref_m[0].legacy
+            );
+        }
     }
 }

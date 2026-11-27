@@ -586,7 +586,7 @@ fn skip_json_ws(text: &str, mut pos: usize) -> usize {
     pos
 }
 
-fn consume_quoted_to_end(text: &str, start: usize) -> usize {
+fn consume_quoted_to_end_checked(text: &str, start: usize) -> (usize, bool) {
     let bytes = text.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
@@ -599,41 +599,67 @@ fn consume_quoted_to_end(text: &str, start: usize) -> usize {
             continue;
         }
         if b == b'"' {
-            return i + 1;
+            return (i + 1, true);
         }
         let Some(ch) = text[i..].chars().next() else {
             break;
         };
         i += ch.len_utf8();
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn consume_json_like_value(text: &str, val_start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = val_start;
     let mut trimmed_end = val_start;
-    let mut depth = 0usize;
+    let mut stack: Vec<u8> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                i = consume_quoted_to_end(text, i);
-                trimmed_end = i;
+                let (q_end, closed) = consume_quoted_to_end_checked(text, i);
+                if closed {
+                    i = q_end;
+                    trimmed_end = i;
+                } else {
+                    let mut j = i;
+                    while let Some(ch) = text[j..q_end].chars().next() {
+                        j += ch.len_utf8();
+                        if !is_json_like_ws(ch) {
+                            trimmed_end = j;
+                        }
+                    }
+                    i = q_end;
+                }
             }
-            b'{' | b'[' => {
-                depth += 1;
+            b'{' => {
+                stack.push(b'}');
                 i += 1;
                 trimmed_end = i;
             }
-            b'}' | b']' => {
-                if depth == 0 {
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+                trimmed_end = i;
+            }
+            b'}' => {
+                if stack.is_empty() {
                     break;
                 }
-                depth -= 1;
+                if stack.last() == Some(&b'}') {
+                    stack.pop();
+                }
                 i += 1;
                 trimmed_end = i;
             }
-            b',' if depth == 0 => break,
+            b']' => {
+                if stack.last() == Some(&b']') {
+                    stack.pop();
+                }
+                i += 1;
+                trimmed_end = i;
+            }
+            b',' if stack.is_empty() => break,
             _ => {
                 let Some(ch) = text[i..].chars().next() else {
                     break;
@@ -662,7 +688,8 @@ fn maybe_redact_decoded_string(decoded: &str, depth: usize) -> Option<String> {
     };
     let step2 =
         redact_embedded_queries_with_depth(&step1, is_json_string_query_boundary, depth + 1);
-    (step2 != decoded).then_some(step2)
+    let step3 = redact_remote_image_paths(&step2);
+    (step3 != decoded).then_some(step3)
 }
 
 fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
@@ -761,12 +788,341 @@ fn redact_json_like_secrets(text: &str) -> String {
     redact_json_like_secrets_with_depth(text, 0)
 }
 
+fn contains_ascii_case_insensitive_ignoring_whatwg_ws(text: &str, needle: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if matches!(bytes[start], b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        let mut ni = 0;
+        let mut bi = start;
+        while bi < bytes.len() && ni < needle.len() {
+            let b = bytes[bi];
+            if matches!(b, b'\t' | b'\r' | b'\n') {
+                bi += 1;
+                continue;
+            }
+            if !b.eq_ignore_ascii_case(&needle[ni]) {
+                break;
+            }
+            bi += 1;
+            ni += 1;
+        }
+        if ni == needle.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_whatwg_ascii_ws(s: &str) -> String {
+    if !s.contains(['\t', '\r', '\n']) {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|ch| !matches!(ch, '\t' | '\r' | '\n'))
+        .collect()
+}
+
+fn percent_decode_url_preserving_plus(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_url_dot_segment(seg: &str) -> bool {
+    seg == "."
+        || seg == ".."
+        || seg.eq_ignore_ascii_case("%2e")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+}
+
+fn redact_path_segments_pass(
+    norm_path: &str,
+    preserve_leading: bool,
+    preserve_trailing: bool,
+) -> (String, bool) {
+    let mut out_segments: Vec<String> = Vec::new();
+    let mut changed = false;
+    let mut prev_remote_image = false;
+    for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+        if prev_remote_image {
+            if is_exact_redacted_marker(seg) || is_url_dot_segment(seg) {
+                out_segments.push(seg.to_string());
+            } else {
+                out_segments.push(redacted_marker(seg));
+                changed = true;
+            }
+            prev_remote_image = false;
+        } else {
+            prev_remote_image = seg.eq_ignore_ascii_case("remote-image");
+            out_segments.push(seg.to_string());
+        }
+    }
+    if !changed {
+        return (norm_path.to_string(), false);
+    }
+    let mut out = if preserve_leading {
+        format!("/{}", out_segments.join("/"))
+    } else {
+        out_segments.join("/")
+    };
+    if preserve_trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    (out, true)
+}
+
+fn resolve_url_dot_segments(norm_path: &str, preserve_leading: bool) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut ended_with_dot_or_slash = norm_path.ends_with('/');
+    for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg.eq_ignore_ascii_case("%2e") {
+            ended_with_dot_or_slash = true;
+            continue;
+        }
+        if seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+        {
+            stack.pop();
+            ended_with_dot_or_slash = true;
+            continue;
+        }
+        stack.push(seg);
+        ended_with_dot_or_slash = false;
+    }
+    let mut out = if preserve_leading {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    };
+    if (norm_path.ends_with('/') || ended_with_dot_or_slash)
+        && !out.ends_with('/')
+        && !out.is_empty()
+    {
+        out.push('/');
+    }
+    out
+}
+
+fn redact_path_only(path: &str) -> (String, bool) {
+    let norm = path.replace('\\', "/");
+    let preserve_leading = path.starts_with(['/', '\\']);
+    let preserve_trailing = path.ends_with(['/', '\\']);
+    let (step1_path, step1_changed) =
+        redact_path_segments_pass(&norm, preserve_leading, preserve_trailing);
+    let resolved = resolve_url_dot_segments(&step1_path, preserve_leading);
+    let (step2_path, step2_changed) =
+        redact_path_segments_pass(&resolved, preserve_leading, resolved.ends_with('/'));
+    if step2_changed {
+        (step2_path, true)
+    } else if step1_changed {
+        if resolved.contains("[REDACTED sha256:") {
+            (resolved, true)
+        } else {
+            (step1_path, true)
+        }
+    } else {
+        (path.to_string(), false)
+    }
+}
+
+fn split_url_authority_and_path(base: &str) -> (&str, &str) {
+    if base.starts_with("//")
+        || base.starts_with("\\\\")
+        || base.starts_with("/\\")
+        || base.starts_with("\\/")
+    {
+        let after = &base[2..];
+        if let Some(slash_idx) = after.find(['/', '\\']) {
+            return (&base[..2 + slash_idx], &after[slash_idx..]);
+        }
+        return (base, "");
+    }
+    if !base.starts_with(['/', '\\'])
+        && let Some(colon_idx) = base.find(':')
+        && !base[..colon_idx].contains(['/', '\\', '?', '#'])
+    {
+        let after_colon = &base[colon_idx + 1..];
+        if after_colon.starts_with("//")
+            || after_colon.starts_with("\\\\")
+            || after_colon.starts_with("/\\")
+            || after_colon.starts_with("\\/")
+        {
+            let after_slashes = &after_colon[2..];
+            if let Some(slash_idx) = after_slashes.find(['/', '\\']) {
+                return (
+                    &base[..colon_idx + 3 + slash_idx],
+                    &after_slashes[slash_idx..],
+                );
+            }
+            return (base, "");
+        }
+    }
+    ("", base)
+}
+
+fn redact_url_candidate_once(candidate: &str, depth: usize) -> (String, bool) {
+    let (base, suffix) = match candidate.find(['?', '#']) {
+        Some(idx) => (&candidate[..idx], Some(&candidate[idx..])),
+        None => (candidate, None),
+    };
+    let (prefix, path_part) = split_url_authority_and_path(base);
+    let (redacted_path, path_changed) = if path_part.is_empty() {
+        (String::new(), false)
+    } else {
+        redact_path_only(path_part)
+    };
+    let (redacted_suffix, suffix_changed) = match suffix {
+        Some(rest) if depth < MAX_QUERY_REDACT_DEPTH => {
+            let next = redact_remote_image_paths_with_depth(rest, depth + 1);
+            let changed = next != rest;
+            (Some(next), changed)
+        }
+        Some(rest) => (Some(rest.to_string()), false),
+        None => (None, false),
+    };
+    if !path_changed && !suffix_changed {
+        return (candidate.to_string(), false);
+    }
+    let mut out = String::with_capacity(candidate.len());
+    out.push_str(prefix);
+    out.push_str(&redacted_path);
+    if let Some(s) = redacted_suffix {
+        out.push_str(&s);
+    }
+    (out, true)
+}
+
+fn redact_remote_image_token(raw: &str, depth: usize) -> String {
+    if !raw.contains('%')
+        && !contains_ascii_case_insensitive_ignoring_whatwg_ws(raw, b"remote-image")
+    {
+        return raw.to_string();
+    }
+    let cleaned = strip_whatwg_ascii_ws(raw);
+    let (mut cur, mut any_changed) = redact_url_candidate_once(&cleaned, depth);
+    let mut probe = cur.clone();
+    for _ in 0..MAX_QUERY_REDACT_DEPTH {
+        if !probe.contains('%') {
+            break;
+        }
+        let decoded_raw = percent_decode_url_preserving_plus(&probe);
+        let decoded = strip_whatwg_ascii_ws(&decoded_raw);
+        if decoded == probe {
+            break;
+        }
+        let (next, changed_here) = redact_url_candidate_once(&decoded, depth);
+        if changed_here {
+            any_changed = true;
+            cur = next.clone();
+            probe = next;
+        } else {
+            probe = decoded;
+        }
+    }
+    if any_changed { cur } else { raw.to_string() }
+}
+
+fn is_remote_image_token_boundary(ch: char) -> bool {
+    ch == ' '
+        || matches!(
+            ch,
+            '"' | '\''
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | ','
+                | ';'
+                | '?'
+                | '#'
+                | '&'
+                | '='
+        )
+}
+
+fn redact_remote_image_paths_with_depth(text: &str, depth: usize) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return text.to_string();
+    }
+    if !text.contains('%')
+        && !contains_ascii_case_insensitive_ignoring_whatwg_ws(text, b"remote-image")
+    {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(candidate) = text.get(i..i + 30)
+            && is_exact_redacted_marker(candidate)
+        {
+            out.push_str(candidate);
+            i += 30;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if is_remote_image_token_boundary(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if let Some(candidate) = text.get(i..i + 30)
+                && is_exact_redacted_marker(candidate)
+            {
+                i += 30;
+                continue;
+            }
+            let Some(cur_ch) = text[i..].chars().next() else {
+                break;
+            };
+            if is_remote_image_token_boundary(cur_ch) {
+                break;
+            }
+            i += cur_ch.len_utf8();
+        }
+        out.push_str(&redact_remote_image_token(&text[start..i], depth));
+    }
+    out
+}
+
+pub(crate) fn redact_remote_image_paths(text: &str) -> String {
+    redact_remote_image_paths_with_depth(text, 0)
+}
+
 fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) -> String {
     if contains_bearer_scheme(text) || text.to_ascii_lowercase().contains("codeden_token_") {
         return redacted_marker(text);
     }
     let json_redacted = redact_json_like_secrets(text);
-    redact_embedded_queries_with_depth(&json_redacted, is_boundary, 0)
+    let query_redacted = redact_embedded_queries_with_depth(&json_redacted, is_boundary, 0);
+    redact_remote_image_paths(&query_redacted)
 }
 
 pub fn redact_location_preview(raw: &str) -> String {
@@ -988,10 +1344,10 @@ pub fn format_raw_number_preview_str(path: &str, raw: &str) -> String {
 
 pub fn redact_header_preview(name: &str, value: &str) -> String {
     let cleaned = value.replace('\0', "");
-    if name == "set-cookie" {
+    if name.eq_ignore_ascii_case("set-cookie") {
         return redacted_marker(&cleaned);
     }
-    if name == "location" {
+    if name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("referer") {
         return redact_location_preview(&cleaned);
     }
     redact_sensitive_text(&cleaned)
@@ -1667,5 +2023,75 @@ mod tests {
             start.elapsed() < std::time::Duration::from_millis(500),
             "non-linear slowdown on escaped JSON string"
         );
+
+        let mixed_close = redact_sensitive_text(r#"{"token":[1}first,fixture-tail]}"#);
+        assert!(!mixed_close.contains("first"), "leaked in {mixed_close}");
+        assert!(
+            !mixed_close.contains("fixture-tail"),
+            "leaked in {mixed_close}"
+        );
+        assert!(mixed_close.ends_with('}'));
+
+        for raw in [r#"{"token":"S3"]CRET"}"#, r#"{"token":S3]CRET}"#] {
+            let out = format_bytes_preview(raw.as_bytes());
+            assert!(!out.contains("CRET"), "leaked in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
+        }
+
+        let unclosed_ws = redact_sensitive_text("{\"token\":\"S3\"CRET\"}   ");
+        assert!(!unclosed_ws.contains("CRET"), "leaked in {unclosed_ws}");
+        assert!(
+            unclosed_ws.ends_with("   "),
+            "missing trailing ws in {unclosed_ws:?}"
+        );
+
+        for (raw, leak) in [
+            ("/api/remote-image/grant-loc-123", "grant-loc-123"),
+            (
+                "http://127.0.0.1:4317/api/remote-image/grant-loc-124",
+                "grant-loc-124",
+            ),
+            ("/api/re\tmote-image/grant-loc-125", "grant-loc-125"),
+            ("/api/remote-image%2Fgrant-loc-126", "grant-loc-126"),
+            (
+                "http://127.0.0.1:4317\\api\\re\tmote-image\\grant-tab-3",
+                "grant-tab-3",
+            ),
+            ("/api/re%09mote-image/grant-tab-4", "grant-tab-4"),
+            ("/api/remote-image/./grant-dot-1", "grant-dot-1"),
+            (
+                "/api/remote-image/../remote-image/grant-dot-2",
+                "grant-dot-2",
+            ),
+            ("/api/remote-image/foo/../grant-dot-3", "grant-dot-3"),
+            ("/api/remote-image%252Fgrant-double-1", "grant-double-1"),
+        ] {
+            let loc_out = redact_location_preview(raw);
+            assert!(!loc_out.contains(leak), "leaked {leak} in {loc_out}");
+            assert!(loc_out.contains("[REDACTED sha256:"));
+
+            let hdr_loc = redact_header_preview("location", raw);
+            assert!(!hdr_loc.contains(leak), "leaked {leak} in {hdr_loc}");
+            assert!(hdr_loc.contains("[REDACTED sha256:"));
+
+            let hdr_ref = redact_header_preview("referer", raw);
+            assert!(!hdr_ref.contains(leak), "leaked {leak} in {hdr_ref}");
+            assert!(hdr_ref.contains("[REDACTED sha256:"));
+
+            let plain_out = redact_sensitive_text(&format!("Location: {raw}"));
+            assert!(!plain_out.contains(leak), "leaked {leak} in {plain_out}");
+            assert!(plain_out.contains("[REDACTED sha256:"));
+
+            let bytes_out = format_bytes_preview(raw.as_bytes());
+            assert!(!bytes_out.contains(leak), "leaked {leak} in {bytes_out}");
+            assert!(bytes_out.contains("[REDACTED sha256:"));
+        }
+
+        let idempotent = "/api/remote-image/[REDACTED sha256:0123456789ab]";
+        assert_eq!(redact_remote_image_paths(idempotent), idempotent);
+        assert_eq!(redact_location_preview(idempotent), idempotent);
+
+        let untouched = "/api/sessions/abc%2Fdef?ok=1";
+        assert_eq!(redact_remote_image_paths(untouched), untouched);
     }
 }
