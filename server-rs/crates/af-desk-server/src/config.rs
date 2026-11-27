@@ -1,6 +1,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -241,12 +243,194 @@ pub fn resolve_lock_home(
     )
 }
 
+pub fn parse_passwd_home_for_uid(passwd: &str, uid: u32) -> Option<PathBuf> {
+    for line in passwd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let _user = fields.next()?;
+        let _pass = fields.next()?;
+        let uid_str = fields.next()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        if uid_str.parse::<u32>().ok() == Some(uid) && !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
+pub fn parse_dscl_nfs_home(stdout: &str) -> Option<PathBuf> {
+    let mut lines = stdout.lines();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("NFSHomeDirectory:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+            if let Some(next_line) = lines.next() {
+                let next_trimmed = next_line.trim();
+                if !next_trimmed.is_empty() {
+                    return Some(PathBuf::from(next_trimmed));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn run_id_command(arg: &str) -> Option<String> {
+    for bin in ["/usr/bin/id", "id"] {
+        match Command::new(bin)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+    }
+    run_id_command("-u")?.parse::<u32>().ok()
+}
+
+pub fn resolve_os_home_without_env() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(uid) = current_unix_uid()
+            && let Ok(passwd) = fs::read_to_string("/etc/passwd")
+            && let Some(home) = parse_passwd_home_for_uid(&passwd, uid)
+        {
+            return Some(home);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(user) = run_id_command("-un")
+                && let Ok(out) = Command::new("/usr/bin/dscl")
+                    .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output()
+                && out.status.success()
+                && let Some(home) = parse_dscl_nfs_home(&String::from_utf8_lossy(&out.stdout))
+            {
+                return Some(home);
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub fn resolve_user_home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
-    let raw = std::env::var_os("HOME");
+    {
+        std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(resolve_os_home_without_env)
+    }
     #[cfg(not(unix))]
-    let raw = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    raw.filter(|s| !s.is_empty()).map(PathBuf::from)
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|s| !s.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|s| !s.is_empty()),
+        ) {
+            let mut combined = PathBuf::from(drive);
+            combined.push(path);
+            return Some(combined);
+        }
+        std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(resolve_os_home_without_env)
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(comp);
+            }
+        }
+    }
+    if stack.is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+pub fn suffixes_equal_with_case_fold(
+    a: &[std::ffi::OsString],
+    b: &[std::ffi::OsString],
+    case_insensitive: bool,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if !case_insensitive {
+        return a == b;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase())
 }
 
 fn split_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
@@ -304,18 +488,8 @@ fn split_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
     (existing, suffix)
 }
 
-fn canonicalize_split(anc: PathBuf, suffix: Vec<std::ffi::OsString>) -> PathBuf {
-    let mut base = fs::canonicalize(&anc).unwrap_or(anc);
-    for part in suffix {
-        base.push(part);
-    }
-    base
-}
-
-pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
-    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
-        return false;
-    }
+fn same_dir_resolved(a: &Path, b: &Path) -> bool {
+    let case_insensitive = cfg!(any(target_os = "macos", windows));
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -325,13 +499,15 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
         }
         let (anc_a, suf_a) = split_existing_ancestor(a);
         let (anc_b, suf_b) = split_existing_ancestor(b);
-        if suf_a != suf_b {
+        if !suffixes_equal_with_case_fold(&suf_a, &suf_b, case_insensitive) {
             return false;
         }
         if let (Ok(ma), Ok(mb)) = (fs::metadata(&anc_a), fs::metadata(&anc_b)) {
             return ma.dev() == mb.dev() && ma.ino() == mb.ino();
         }
-        canonicalize_split(anc_a, suf_a) == canonicalize_split(anc_b, suf_b)
+        let base_a = fs::canonicalize(&anc_a).unwrap_or(anc_a);
+        let base_b = fs::canonicalize(&anc_b).unwrap_or(anc_b);
+        base_a == base_b
     }
     #[cfg(not(unix))]
     {
@@ -340,8 +516,25 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
         }
         let (anc_a, suf_a) = split_existing_ancestor(a);
         let (anc_b, suf_b) = split_existing_ancestor(b);
-        canonicalize_split(anc_a, suf_a) == canonicalize_split(anc_b, suf_b)
+        if !suffixes_equal_with_case_fold(&suf_a, &suf_b, case_insensitive) {
+            return false;
+        }
+        let base_a = fs::canonicalize(&anc_a).unwrap_or(anc_a);
+        let base_b = fs::canonicalize(&anc_b).unwrap_or(anc_b);
+        base_a == base_b
     }
+}
+
+pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    let lex_a = normalize_lexical(a);
+    let lex_b = normalize_lexical(b);
+    same_dir_resolved(a, b)
+        || same_dir_resolved(&lex_a, &lex_b)
+        || same_dir_resolved(a, &lex_b)
+        || same_dir_resolved(&lex_a, b)
 }
 
 pub fn resolve_lock_home_for_mode(

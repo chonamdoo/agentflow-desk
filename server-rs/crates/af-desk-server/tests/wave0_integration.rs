@@ -32,8 +32,9 @@ use af_desk_server::auth::{
 };
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
-    Config, ConfigError, HostMode, paths_refer_to_same_dir, resolve_lock_home,
-    resolve_lock_home_for_mode, resolve_lock_home_with_ts_homes,
+    Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_passwd_home_for_uid,
+    paths_refer_to_same_dir, resolve_lock_home, resolve_lock_home_for_mode,
+    resolve_lock_home_with_ts_homes, resolve_os_home_without_env, suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -4641,8 +4642,73 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &sym_sub.join("../sib/missing-leaf"),
         &real_sib.join("missing-leaf")
     ));
+    let real_top_home = base.join("home");
+    std::fs::create_dir_all(&real_top_home).expect("create real_top_home");
+    let sym_top_sub = base.join("sym-top-sub");
+    std::os::unix::fs::symlink(&real_sub, &sym_top_sub).expect("create top sub symlink");
+    assert!(paths_refer_to_same_dir(
+        &sym_top_sub.join("../home"),
+        &real_top_home
+    ));
+    assert!(paths_refer_to_same_dir(
+        &sym_top_sub.join("../home"),
+        &real_sub.join("../home")
+    ));
+    assert!(resolve_os_home_without_env().is_some_and(|p| p.is_absolute()));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn config_home_resolution_case_fold_and_os_home_parsers() {
+    use std::ffi::OsString;
+
+    assert!(suffixes_equal_with_case_fold(
+        &[OsString::from(".AgentFlow-Desk")],
+        &[OsString::from(".agentflow-desk")],
+        true
+    ));
+    assert!(!suffixes_equal_with_case_fold(
+        &[OsString::from(".AgentFlow-Desk")],
+        &[OsString::from(".agentflow-desk")],
+        false
+    ));
+    assert!(!suffixes_equal_with_case_fold(
+        &[OsString::from("a"), OsString::from("b")],
+        &[OsString::from("a")],
+        true
+    ));
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let base = temp_path("case-fold-home", "dir");
+        std::fs::create_dir_all(&base).expect("create case fold base");
+        assert!(paths_refer_to_same_dir(
+            &base.join(".AgentFlow-Desk"),
+            &base.join(".agentflow-desk")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    let passwd_sample = "# comment\nroot:x:0:0:root:/var/root:/bin/sh\nalice:x:501:20:Alice:/Users/alice:/bin/zsh\nempty:x:502:20:::/bin/false\n";
+    assert_eq!(
+        parse_passwd_home_for_uid(passwd_sample, 501),
+        Some(PathBuf::from("/Users/alice"))
+    );
+    assert_eq!(parse_passwd_home_for_uid(passwd_sample, 502), None);
+    assert_eq!(parse_passwd_home_for_uid(passwd_sample, 999), None);
+
+    assert_eq!(
+        parse_dscl_nfs_home("NFSHomeDirectory: /Users/alice\n"),
+        Some(PathBuf::from("/Users/alice"))
+    );
+    assert_eq!(
+        parse_dscl_nfs_home("NFSHomeDirectory:\n /Users/Alice Smith\n"),
+        Some(PathBuf::from("/Users/Alice Smith"))
+    );
+    assert_eq!(parse_dscl_nfs_home("OtherKey: /tmp\n"), None);
+
+    let _ = resolve_os_home_without_env();
 }
 
 #[tokio::test]
