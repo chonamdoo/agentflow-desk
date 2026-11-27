@@ -132,8 +132,16 @@ pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> 
     response
 }
 
+pub fn has_non_empty_upgrade_bytes(val: &[u8]) -> bool {
+    val.iter().any(|b| !b.is_ascii_whitespace())
+}
+
 pub fn has_upgrade_header(parts: &Parts) -> bool {
-    parts.headers.contains_key(UPGRADE)
+    parts
+        .headers
+        .get_all(UPGRADE)
+        .iter()
+        .any(|v| has_non_empty_upgrade_bytes(v.as_bytes()))
 }
 
 pub fn authorize_request(

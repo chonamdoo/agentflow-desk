@@ -2337,6 +2337,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
     struct ReqSnap {
         path: String,
         upgrade: Option<String>,
+        connection: Option<String>,
         auth: Option<String>,
         cookie: Option<String>,
     }
@@ -2389,6 +2390,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
                         let snap = ReqSnap {
                             path: path.clone(),
                             upgrade: find_hdr("upgrade"),
+                            connection: find_hdr("connection"),
                             auth: find_hdr("authorization"),
                             cookie: find_hdr("cookie"),
                         };
@@ -2398,7 +2400,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
                                 "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nSet-Cookie: codeden_session_{upstream_port}=; Max-Age=0; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                             )
                         } else if path == "/api/sessions" && snap.upgrade.is_some() {
-                            let body = "{\"error\":{\"code\":\"mobile_scope\"}}";
+                            let body = "{\"error\":{\"code\":\"mobile_scope_denied\",\"message\":\"Only the primary event WebSocket is reachable for mobile sessions.\"}}";
                             format!(
                                 "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
@@ -2420,11 +2422,29 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
     let server = spawn_server(cfg, None).await.expect("spawn server");
     let port = server.port();
 
+    let empty_upgrade_health = send_http(
+        port,
+        Method::GET,
+        "/api/health",
+        &[("upgrade", "")],
+        None,
+    )
+    .await;
+    assert_eq!(empty_upgrade_health.status, 200);
+    assert_eq!(
+        empty_upgrade_health
+            .headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(ui_content_security_policy(Some(&format!("127.0.0.1:{port}"))).as_str())
+    );
+
     let no_csp_res = send_http(
         port,
         Method::GET,
         "/api/no-csp",
         &[
+            ("connection", "Upgrade"),
             ("upgrade", "h2c"),
             (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
         ],
@@ -2482,11 +2502,23 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
     )
     .await;
     assert_eq!(cds_upgrade_res.status, 403);
+    let cds_json: Value =
+        serde_json::from_slice(&cds_upgrade_res.body).expect("parse mobile scope 403 json");
+    assert_eq!(
+        cds_json,
+        json!({
+            "error": {
+                "code": "mobile_scope_denied",
+                "message": "Only the primary event WebSocket is reachable for mobile sessions."
+            }
+        })
+    );
 
     let snaps = seen_reqs.lock().await;
     assert_eq!(snaps.len(), 3);
     assert_eq!(snaps[0].path, "/api/no-csp");
     assert_eq!(snaps[0].upgrade.as_deref(), Some("h2c"));
+    assert!(snaps[0].connection.is_none());
     assert_eq!(snaps[1].path, "/api/remote-image");
     assert_eq!(snaps[1].upgrade.as_deref(), Some("h2c"));
     assert_eq!(
