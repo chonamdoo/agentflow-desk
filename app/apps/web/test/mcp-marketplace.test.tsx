@@ -1,6 +1,7 @@
 import type { McpCatalogEntry, McpMarketplaceInstallView } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as channelsApi from "@/components/channels/channels-api";
 import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
@@ -141,6 +142,10 @@ function setupMockClient(initialInstalls: McpMarketplaceInstallView[] = []) {
 }
 
 describe("McpMarketplaceView & McpInstallDrawer", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("filters catalog entries by category and search query", async () => {
     const { client } = setupMockClient();
     renderWithClient(<McpMarketplaceView />, client);
@@ -210,5 +215,145 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
         }),
       );
     });
+  });
+
+  it("shows social built-in connectors under social tab and hides MCP and messenger cards", async () => {
+    const { client } = setupMockClient();
+    renderWithClient(<McpMarketplaceView />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-card-github")).toBeTruthy();
+      expect(screen.getByTestId("mcp-connector-card-x")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-cat-social"));
+
+    expect(screen.getByTestId("mcp-connector-card-x")).toBeTruthy();
+    expect(screen.getByTestId("mcp-connector-card-threads")).toBeTruthy();
+    expect(screen.getByTestId("mcp-connector-card-linkedin")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-card-github")).toBeNull();
+    expect(screen.queryByTestId("mcp-card-postgres")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-gmail")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-telegram")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-discord")).toBeNull();
+  });
+
+  it("shows Gmail, Telegram, and Discord built-in connectors under collab_messenger tab", async () => {
+    const { client } = setupMockClient();
+    renderWithClient(<McpMarketplaceView />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-connector-card-gmail")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-cat-collab_messenger"));
+
+    expect(screen.getByTestId("mcp-connector-card-gmail")).toBeTruthy();
+    expect(screen.getByTestId("mcp-connector-card-telegram")).toBeTruthy();
+    expect(screen.getByTestId("mcp-connector-card-discord")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-card-github")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-x")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-threads")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-linkedin")).toBeNull();
+  });
+
+  it("filters built-in connectors accurately with Korean search queries", async () => {
+    const { client } = setupMockClient();
+    renderWithClient(<McpMarketplaceView />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-marketplace-search")).toBeTruthy();
+    });
+
+    const searchInput = screen.getByTestId("mcp-marketplace-search");
+
+    fireEvent.change(searchInput, { target: { value: "지메일" } });
+    expect(screen.getByTestId("mcp-connector-card-gmail")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-connector-card-telegram")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-discord")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-threads")).toBeNull();
+    expect(screen.queryByTestId("mcp-card-github")).toBeNull();
+
+    fireEvent.change(searchInput, { target: { value: "텔레그램" } });
+    expect(screen.getByTestId("mcp-connector-card-telegram")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-connector-card-gmail")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-discord")).toBeNull();
+
+    fireEvent.change(searchInput, { target: { value: "디스코드" } });
+    expect(screen.getByTestId("mcp-connector-card-discord")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-connector-card-gmail")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-telegram")).toBeNull();
+
+    fireEvent.change(searchInput, { target: { value: "스레드" } });
+    expect(screen.getByTestId("mcp-connector-card-threads")).toBeTruthy();
+    expect(screen.queryByTestId("mcp-connector-card-x")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-linkedin")).toBeNull();
+    expect(screen.queryByTestId("mcp-connector-card-gmail")).toBeNull();
+  });
+
+  it("opens ConnectWizardModal pre-selected to Gmail and Threads and reflects connected status", async () => {
+    vi.spyOn(channelsApi, "fetchUnifiedConnectors").mockResolvedValue({
+      connectors: [
+        {
+          id: "gmail-primary",
+          kind: "gmail",
+          label: "Gmail",
+          transportMode: "oauth_polling",
+          state: "connected",
+          hasCredentials: true,
+          credentialFingerprint: "fp_1",
+          accountLabel: "owner@gmail.com",
+          scopes: [],
+          allowlist: {
+            allowlistedSenders: [],
+            allowlistedChannels: [],
+            ownerOnlyChat: true,
+          },
+          boundBotCount: 1,
+          lastInboundAt: null,
+          lastOutboundAt: null,
+          lastError: null,
+          updatedAt: "2026-11-27T00:00:00Z",
+        },
+      ],
+      gate: {
+        blocked: false,
+        code: null,
+        hostMode: "local_mac",
+        estop: false,
+      },
+      mcpConnectors: [],
+    });
+
+    const { client } = setupMockClient();
+    renderWithClient(<McpMarketplaceView />, client);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-connector-open-gmail").textContent).toBe("연결됨 · 관리");
+      expect(screen.getByTestId("mcp-connector-open-threads").textContent).toBe("연결하기");
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-connector-open-gmail"));
+    const gmailModal = screen.getByTestId("connect-wizard-modal");
+    expect(within(gmailModal).getByTestId("wizard-gmail-mode-loopback")).toBeTruthy();
+    expect(within(gmailModal).getByTestId("wizard-oauth-client-id")).toBeTruthy();
+    expect(within(gmailModal).queryByTestId("wizard-social-token")).toBeNull();
+    expect(
+      (within(gmailModal).getByTestId("wizard-label-input") as HTMLInputElement).placeholder,
+    ).toBe("Gmail 연결");
+
+    const closeBtn = gmailModal.querySelector("button[type='button']");
+    expect(closeBtn).toBeTruthy();
+    fireEvent.click(closeBtn as HTMLButtonElement);
+    expect(screen.queryByTestId("connect-wizard-modal")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("mcp-connector-open-threads"));
+    const threadsModal = screen.getByTestId("connect-wizard-modal");
+    expect(within(threadsModal).getByTestId("wizard-social-token")).toBeTruthy();
+    expect(within(threadsModal).queryByTestId("wizard-gmail-mode-loopback")).toBeNull();
+    expect(
+      (within(threadsModal).getByTestId("wizard-label-input") as HTMLInputElement).placeholder,
+    ).toBe("Threads 연결");
+    expect(threadsModal.textContent).toContain("Meta Threads 액세스 토큰으로 연결합니다.");
   });
 });

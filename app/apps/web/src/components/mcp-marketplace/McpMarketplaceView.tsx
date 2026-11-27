@@ -6,20 +6,124 @@ import type {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlugZap, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
+import {
+  type ExternalConnectorKind,
+  type ExternalConnectorState,
+  type ExternalConnectorStatus,
+  fetchUnifiedConnectors,
+} from "@/components/channels/channels-api";
+import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 
-const CATEGORY_OPTIONS: readonly { id: McpMarketplaceCategory | "all"; label: string }[] = [
+type MarketplaceFilterCategory = McpMarketplaceCategory | "all" | "social";
+
+interface BuiltinConnectorCatalogEntry {
+  readonly id: string;
+  readonly kind: ExternalConnectorKind;
+  readonly category: "collab_messenger" | "social";
+  readonly titleKo: string;
+  readonly summaryKo: string;
+  readonly publisher: string;
+  readonly transport: string;
+  readonly tags: readonly string[];
+}
+
+const CATEGORY_OPTIONS: readonly { id: MarketplaceFilterCategory; label: string }[] = [
   { id: "all", label: "전체" },
   { id: "dev_code", label: "개발·코드" },
   { id: "docs_knowledge", label: "문서·지식" },
   { id: "collab_messenger", label: "협업·메신저" },
+  { id: "social", label: "소셜" },
   { id: "data_db", label: "데이터·DB" },
   { id: "browser_qa", label: "브라우저·QA" },
   { id: "cloud_infra", label: "클라우드·인프라" },
 ];
+
+const BUILTIN_CONNECTOR_ENTRIES: readonly BuiltinConnectorCatalogEntry[] = [
+  {
+    id: "gmail",
+    kind: "gmail",
+    category: "collab_messenger",
+    titleKo: "Gmail",
+    summaryKo: "Gmail 메일을 읽고 답장 초안을 작성해 소유자 승인 후 발송합니다.",
+    publisher: "Google",
+    transport: "OAuth",
+    tags: ["gmail", "지메일", "email", "mail", "메일", "google"],
+  },
+  {
+    id: "telegram",
+    kind: "telegram",
+    category: "collab_messenger",
+    titleKo: "Telegram",
+    summaryKo: "Telegram 봇 메시지를 안전하게 수신하고 소유자 승인 후 답장합니다.",
+    publisher: "Telegram",
+    transport: "Long-polling",
+    tags: ["telegram", "텔레그램", "messenger", "메신저", "chat", "bot"],
+  },
+  {
+    id: "discord",
+    kind: "discord",
+    category: "collab_messenger",
+    titleKo: "Discord",
+    summaryKo: "Discord 서버·채널 메시지를 읽고 소유자 승인 후 답장합니다.",
+    publisher: "Discord",
+    transport: "Gateway WSS",
+    tags: ["discord", "디스코드", "messenger", "메신저", "chat", "bot"],
+  },
+  {
+    id: "x",
+    kind: "x",
+    category: "social",
+    titleKo: "X (Twitter)",
+    summaryKo: "X 게시물 초안을 작성하고 소유자 미리보기 승인 후 안전하게 발행합니다.",
+    publisher: "X",
+    transport: "OAuth",
+    tags: ["x", "twitter", "트위터", "소셜", "social", "sns", "post"],
+  },
+  {
+    id: "threads",
+    kind: "threads",
+    category: "social",
+    titleKo: "Threads",
+    summaryKo: "Meta Threads 텍스트·캐러셀 초안을 작성하고 소유자 승인 후 게시합니다.",
+    publisher: "Meta",
+    transport: "OAuth",
+    tags: ["threads", "스레드", "meta", "소셜", "social", "sns"],
+  },
+  {
+    id: "linkedin",
+    kind: "linkedin",
+    category: "social",
+    titleKo: "LinkedIn",
+    summaryKo: "LinkedIn 포스트·문서 슬라이드 초안을 작성하고 소유자 승인 후 게시합니다.",
+    publisher: "LinkedIn",
+    transport: "OAuth",
+    tags: ["linkedin", "링크드인", "소셜", "social", "sns", "b2b"],
+  },
+];
+
+function matchesSearchQuery(
+  query: string,
+  fields: readonly string[],
+  tags: readonly string[],
+): boolean {
+  if (!query) return true;
+  return (
+    fields.some((field) => field.toLowerCase().includes(query)) ||
+    tags.some((tag) => tag.toLowerCase().includes(query))
+  );
+}
+
+function connectorStatusLabel(state: ExternalConnectorState | null): string {
+  if (state === "connected") return "연결됨";
+  if (state === "reconnecting") return "다시 연결 중";
+  if (state === "paused") return "일시 멈춤";
+  if (state === "error") return "연결 오류";
+  return "공식 내장";
+}
 
 export interface McpMarketplaceViewProps {
   readonly bots?: readonly BotOptionItem[];
@@ -28,10 +132,11 @@ export interface McpMarketplaceViewProps {
 export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const [category, setCategory] = useState<McpMarketplaceCategory | "all">("all");
+  const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
   const [search, setSearch] = useState("");
   const [selectedEntry, setSelectedEntry] = useState<McpCatalogEntry | null>(null);
   const [selectedExisting, setSelectedExisting] = useState<McpMarketplaceInstallView | null>(null);
+  const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -45,10 +150,16 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
     queryFn: () => client.mcpMarketplace.installs(),
   });
 
+  const connectorsQuery = useQuery({
+    queryKey: ["unified-connectors"],
+    queryFn: () => fetchUnifiedConnectors().catch(() => null),
+  });
+
   const refreshAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "catalog"] }),
       queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] }),
+      queryClient.invalidateQueries({ queryKey: ["unified-connectors"] }),
     ]);
   };
 
@@ -89,6 +200,16 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
 
   const entries = catalogQuery.data?.entries ?? [];
   const installs = installsQuery.data?.installs ?? [];
+  const connectors = connectorsQuery.data?.connectors ?? [];
+  const connectorGateBlocked = Boolean(connectorsQuery.data?.gate?.blocked);
+
+  const connectorByKind = useMemo(() => {
+    const map = new Map<ExternalConnectorKind, ExternalConnectorStatus>();
+    for (const connector of connectors) {
+      map.set(connector.kind, connector);
+    }
+    return map;
+  }, [connectors]);
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -96,31 +217,45 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
       if (category !== "all" && entry.category !== category) {
         return false;
       }
-      if (!q) return true;
-      return (
-        entry.name.toLowerCase().includes(q) ||
-        entry.titleKo.toLowerCase().includes(q) ||
-        entry.summaryKo.toLowerCase().includes(q) ||
-        entry.publisher.toLowerCase().includes(q) ||
-        entry.tags.some((t) => t.toLowerCase().includes(q))
+      return matchesSearchQuery(
+        q,
+        [entry.name, entry.titleKo, entry.summaryKo, entry.publisher],
+        entry.tags,
       );
     });
   }, [entries, category, search]);
+
+  const filteredConnectors = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return BUILTIN_CONNECTOR_ENTRIES.filter((entry) => {
+      if (category !== "all" && entry.category !== category) {
+        return false;
+      }
+      return matchesSearchQuery(
+        q,
+        [entry.id, entry.titleKo, entry.summaryKo, entry.publisher],
+        entry.tags,
+      );
+    });
+  }, [category, search]);
 
   return (
     <div className="flex flex-col gap-5" data-testid="mcp-marketplace-view">
       <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
         <div>
-          <h2 className="text-sm font-bold text-fg">MCP 마켓플레이스</h2>
+          <h2 className="text-sm font-bold text-fg">MCP · 커넥터 마켓플레이스</h2>
           <p className="mt-0.5 text-xs text-fg3">
-            검증된 공식 MCP 도구만 버전 고정과 암호화 키 저장으로 연결합니다.
+            검증된 공식 MCP 도구와 메일·메신저·소셜 채널(Gmail · Telegram · Discord · X · Threads ·
+            LinkedIn)을 안전하게 연결합니다.
           </p>
         </div>
         <Button
           type="button"
           size="sm"
           variant="outline"
-          disabled={catalogQuery.isFetching || installsQuery.isFetching}
+          disabled={
+            catalogQuery.isFetching || installsQuery.isFetching || connectorsQuery.isFetching
+          }
           onClick={() => void refreshAll()}
         >
           <RefreshCw className="mr-1.5 size-3.5" />
@@ -243,12 +378,12 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
             data-testid="mcp-marketplace-search"
             className="pl-8"
             value={search}
-            placeholder="MCP 이름·도구·제공사 검색"
+            placeholder="MCP·커넥터·소셜 이름·제공사 검색"
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
 
-        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="MCP 카테고리">
+        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="MCP·커넥터 카테고리">
           {CATEGORY_OPTIONS.map((opt) => {
             const active = category === opt.id;
             return (
@@ -267,11 +402,11 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
           })}
         </div>
 
-        {filteredEntries.length === 0 ? (
+        {filteredEntries.length === 0 && filteredConnectors.length === 0 ? (
           <div className="well p-4 text-xs text-fg3" data-testid="mcp-marketplace-empty">
-            {entries.length === 0
+            {entries.length === 0 && !search.trim()
               ? "카탈로그가 비어 있습니다. 새로고침을 눌러 주세요."
-              : "검색 조건에 맞는 MCP 서버가 없습니다."}
+              : "검색 조건에 맞는 MCP·커넥터가 없습니다."}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="mcp-catalog-grid">
@@ -340,6 +475,56 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
                 </div>
               );
             })}
+            {filteredConnectors.map((entry) => {
+              const existing = connectorByKind.get(entry.kind) ?? null;
+              const isConnected = existing?.state === "connected";
+              return (
+                <div
+                  key={`connector-${entry.id}`}
+                  data-testid={`mcp-connector-card-${entry.id}`}
+                  className="card flex flex-col justify-between gap-3 p-4"
+                >
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-bold text-fg">{entry.titleKo}</span>
+                        <code className="rounded-full border border-line bg-s2 px-2 py-0.5 font-mono text-3xs text-fg3">
+                          {entry.transport}
+                        </code>
+                      </div>
+                      <span className="badge text-2xs">
+                        <ShieldCheck className="size-3" />
+                        {connectorStatusLabel(existing?.state ?? null)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-fg2">{entry.summaryKo}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="badge text-2xs">외부 변경 포함 · 승인 필요</span>
+                      <span className="badge text-2xs">공용</span>
+                      <span className="badge text-2xs">자격 증명 필요</span>
+                      {existing?.accountLabel ? (
+                        <span className="badge font-mono text-2xs">{existing.accountLabel}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-2xs text-fg3">{entry.publisher}</span>
+                    <button
+                      type="button"
+                      data-testid={`mcp-connector-open-${entry.id}`}
+                      className={
+                        isConnected
+                          ? "rounded-lg border border-line2 bg-s2 px-3 py-1.5 text-xs font-semibold text-fg hover:bg-s3"
+                          : "btn action px-3 py-1.5 text-xs"
+                      }
+                      onClick={() => setWizardKind(entry.kind)}
+                    >
+                      {isConnected ? "연결됨 · 관리" : "연결하기"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -357,6 +542,27 @@ export function McpMarketplaceView({ bots = [] }: McpMarketplaceViewProps) {
           void refreshAll();
         }}
       />
+
+      {wizardKind ? (
+        <ConnectWizardModal
+          key={wizardKind}
+          open
+          initialKind={wizardKind}
+          gateBlocked={connectorGateBlocked}
+          onClose={() => setWizardKind(null)}
+          onConnected={async () => {
+            const connectedEntry = BUILTIN_CONNECTOR_ENTRIES.find(
+              (item) => item.kind === wizardKind,
+            );
+            setStatusMessage(
+              connectedEntry
+                ? `${connectedEntry.titleKo} 커넥터가 연결되었습니다.`
+                : "커넥터가 연결되었습니다.",
+            );
+            await refreshAll();
+          }}
+        />
+      ) : null}
     </div>
   );
 }
