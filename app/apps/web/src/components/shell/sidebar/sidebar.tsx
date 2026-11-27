@@ -276,9 +276,9 @@ export function Sidebar({
 
       <ScrollArea
         data-testid="sidebar-projects"
-        className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
+        className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
       >
-        <div className="flex min-w-0 flex-col gap-3 px-3 pb-3">
+        <div className="flex min-w-0 flex-col gap-3 px-3 pb-10">
           {pinned.length > 0 && (
             <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">

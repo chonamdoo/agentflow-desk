@@ -191,7 +191,7 @@ export function DetailsPanel({ session }: { session: Session }) {
   );
 
   return (
-    <div className="h-full space-y-4 overflow-y-auto p-4 scroll-thin">
+    <div className="h-full min-h-0 space-y-4 overflow-y-auto p-4 pb-12 scroll-pb-12 scroll-thin">
       <AuthoritySummary
         heading="Verified session summary"
         items={[

@@ -212,7 +212,7 @@ export function McpInstallDrawer({
       aria-labelledby={titleId}
       data-testid="mcp-install-drawer"
     >
-      <div className="card flex h-full w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-none border-l border-line2 p-6 sm:rounded-l-2xl">
+      <div className="card flex h-full w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-none border-l border-line2 p-6 pb-10 scroll-pb-10 scroll-thin sm:rounded-l-2xl">
         <div className="flex items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">

@@ -308,7 +308,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
       {session && (
         <ReviewBar session={session} scopeKey={scopeKey} diffShown={ready} onShow={show} />
       )}
-      <div ref={body} className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+      <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
         {anchors.outdated.length > 0 && (
           <div className="p-2 pb-0">
             <OutdatedComments sessionId={sessionId} ids={anchors.outdated} />

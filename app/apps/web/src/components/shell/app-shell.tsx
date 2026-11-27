@@ -99,7 +99,7 @@ export function AppShell() {
         <div className="w-px shrink-0 bg-sidebar-border" />
       )}
 
-      <main className="relative flex min-w-0 flex-1 flex-col">
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <RemoteDisconnectBanner disconnect={remoteDisconnect} />
         <div
           inert={isDisconnected || undefined}

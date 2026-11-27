@@ -87,8 +87,8 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
           </button>
         ))}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-[1120px] px-4 py-5 sm:px-6">
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+        <div className="mx-auto w-full max-w-[1120px] px-4 pt-5 pb-14 sm:px-6">
           {bootHold && (
             <div
               data-testid="automations-boothold-banner"

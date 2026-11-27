@@ -271,7 +271,7 @@ export function BotTemplatesModal({
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden md:grid-cols-[1.05fr_1.2fr]">
-          <div className="flex flex-col gap-2 overflow-y-auto pr-1">
+          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto bg-[var(--s1,var(--card))] pr-1 pb-6 scroll-pb-6 scroll-thin">
             {showMyBots ? (
               <div className="flex flex-col gap-1.5">
                 <p className="px-1 text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
@@ -399,7 +399,7 @@ export function BotTemplatesModal({
             ) : null}
           </div>
 
-          <div className="flex flex-col justify-between gap-3 overflow-y-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 text-xs">
+          <div className="flex min-h-0 min-w-0 flex-col justify-between gap-3 overflow-y-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 pb-6 text-xs scroll-pb-6 scroll-thin">
             {activeSelection?.kind === "bot" ? (
               (() => {
                 const myBot = activeSelection.bot;

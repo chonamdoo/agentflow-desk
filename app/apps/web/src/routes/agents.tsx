@@ -99,12 +99,12 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
             );
           })}
         </div>
-        <div className="flex min-h-0 flex-1 flex-col px-4 pt-4 pb-4 sm:px-6">
+        <div className="flex min-h-0 flex-1 flex-col px-4 pt-4 pb-6 sm:px-6">
           {tab === "memory" && <MemoryEditor projectId={scope} />}
           {tab === "skills" && <SkillsView projectId={scope} />}
           {tab === "subagents" && <SubagentsView projectId={scope} />}
           {tab === "mcp" && (
-            <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+            <div className="min-h-0 flex-1 overflow-y-auto pb-12 scroll-pb-12 scroll-thin">
               <div className="mx-auto flex max-w-4xl flex-col gap-4">
                 <div className="flex items-center gap-2 border-b border-line pb-2">
                   <button
@@ -143,7 +143,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
             </div>
           )}
           {tab === "hooks" && (
-            <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+            <div className="min-h-0 flex-1 overflow-y-auto pb-12 scroll-pb-12 scroll-thin">
               <div className="mx-auto max-w-4xl">
                 <HooksList projectId={scope} />
               </div>

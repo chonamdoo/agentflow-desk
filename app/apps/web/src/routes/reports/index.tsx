@@ -119,9 +119,9 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
           </>
         }
       />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
         <div
-          className="mx-auto w-full max-w-[1120px] space-y-6 px-6 py-6"
+          className="mx-auto w-full max-w-[1120px] space-y-6 px-6 pt-6 pb-14"
           data-testid="reports-page"
         >
           <div className="flex flex-wrap items-center gap-2">

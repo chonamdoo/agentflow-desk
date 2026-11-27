@@ -445,7 +445,7 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[22px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[22px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-7 scroll-pb-7 scroll-thin"
         style={{ boxShadow: "inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
@@ -536,15 +536,25 @@ export function ConnectWizardModal({
               />
 
               {isProviderPreconfigured ? (
-                <Button
-                  type="button"
-                  data-testid="wizard-oauth-connect-btn"
-                  disabled={busy || gateBlocked}
-                  onClick={() => void handleStartOAuth()}
-                  className="w-full border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-                >
-                  {busy ? "브라우저 여는 중…" : OAUTH_CONNECT_LABELS[kind]}
-                </Button>
+                <div className="flex flex-col gap-2">
+                  <Button
+                    type="button"
+                    data-testid="wizard-oauth-connect-btn"
+                    disabled={busy || gateBlocked}
+                    onClick={() => void handleStartOAuth()}
+                    className={
+                      kind === "gmail"
+                        ? "w-full border-0 bg-[var(--ember)] font-semibold text-[var(--ember-ink)] shadow-[var(--lift-1)] hover:opacity-92"
+                        : "w-full border-0 bg-[var(--s3,var(--action))] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2),var(--lift-1)] hover:bg-[var(--action)] hover:text-[var(--action-ink)]"
+                    }
+                  >
+                    {busy ? "브라우저 여는 중…" : OAUTH_CONNECT_LABELS[kind]}
+                  </Button>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    버튼을 누르면 시스템 브라우저가 열립니다. 비밀번호를 이 화면에 입력하지 않으며,
+                    로그인 후 돌아오면 자동으로 연결됩니다.
+                  </p>
+                </div>
               ) : (
                 <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -563,7 +573,11 @@ export function ConnectWizardModal({
                       data-testid="wizard-oauth-connect-btn"
                       disabled={busy || gateBlocked}
                       onClick={() => void handleStartOAuth()}
-                      className="flex-1 border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                      className={
+                        kind === "gmail"
+                          ? "flex-1 border-0 bg-[var(--ember)] font-semibold text-[var(--ember-ink)] shadow-[var(--lift-1)] hover:opacity-92"
+                          : "flex-1 border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                      }
                     >
                       {busy
                         ? "브라우저 여는 중…"
@@ -572,6 +586,10 @@ export function ConnectWizardModal({
                           : "브라우저로 인증하기"}
                     </Button>
                   </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    버튼을 누르면 시스템 브라우저가 열립니다. 비밀번호를 이 화면에 입력하지 않으며,
+                    로그인 후 돌아오면 자동으로 연결됩니다.
+                  </p>
                   {loadedCredentialsName ? (
                     <div
                       data-testid="wizard-credentials-loaded-badge"

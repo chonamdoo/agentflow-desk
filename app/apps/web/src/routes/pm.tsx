@@ -25,7 +25,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       projectId={projectId}
       hideHeader={embedded}
       empty={(draftKey) => (
-        <div className="relative flex flex-1 flex-col items-center justify-center px-6 py-10">
+        <div className="relative flex min-h-full flex-1 flex-col items-center justify-center px-6 pt-10 pb-12">
           <div className="mb-5 flex size-[72px] items-center justify-center rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]">
             <BotCharacter
               silhouette="shield"

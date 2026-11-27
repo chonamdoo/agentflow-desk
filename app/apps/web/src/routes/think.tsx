@@ -69,7 +69,7 @@ export function ThinkPage() {
         </span>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-8">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-8 pb-14 scroll-pb-14 scroll-thin">
         <div className="mx-auto flex w-full max-w-[736px] flex-col gap-5">
           <div className="seg w-fit" role="tablist" aria-label={t("think.modeAria")}>
             {EVERYDAY_MODE_OPTIONS.map((option) => (

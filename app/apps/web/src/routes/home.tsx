@@ -84,7 +84,7 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   const { t } = useI18n();
   const suggestions = suggestionKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
   return (
-    <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden px-6 py-10">
+    <div className="relative flex min-h-full flex-1 flex-col items-center justify-center px-6 pt-10 pb-12">
       <div
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-80 opacity-70"

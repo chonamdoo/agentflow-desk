@@ -1086,8 +1086,12 @@ export function BotsPage({
   };
 
   return (
-    <div ref={pageScrollRef} className="h-full overflow-y-auto" data-testid="bots-page">
-      <div className="flex flex-col gap-4 p-4">
+    <div
+      ref={pageScrollRef}
+      className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin"
+      data-testid="bots-page"
+    >
+      <div className="flex flex-col gap-4 p-4 pb-14">
         <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-[14px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-4 py-2.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] backdrop-blur">
           <MobileNavButton />
           <div className="mr-auto flex items-center gap-2">

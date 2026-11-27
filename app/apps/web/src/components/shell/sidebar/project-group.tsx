@@ -1,7 +1,7 @@
 import { isSideChatSession, type Project, type Session } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
-import { Link } from "@tanstack/react-router";
-import { GripVertical } from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { GripVertical, Plus } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -52,6 +52,7 @@ export function ProjectGroup({
   position: GroupPosition;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
   const active = useIsActive(`/projects/${project.id}`, false);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
@@ -164,14 +165,26 @@ export function ProjectGroup({
         </span>
         {renderStatusPill()}
       </Link>
-      {drag && (
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
+      >
+        <button
+          type="button"
+          data-testid={`sidebar-project-new-task-${project.id}`}
+          title={t("project.newSession")}
+          aria-label={`${project.name} ${t("project.newSession")}`}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void navigate({ to: "/projects/$projectId/new", params: { projectId: project.id } });
+          }}
+          className="flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
         >
-          <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
-        </div>
-      )}
+          <Plus className="size-3.5" />
+        </button>
+        {drag && <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />}
+      </div>
     </div>
   );
 

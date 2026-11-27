@@ -72,7 +72,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-6 sm:px-6">
+      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-8 scroll-pb-8 scroll-thin sm:px-6">
         <div className="mx-auto flex w-full max-w-[860px] flex-col items-center py-8 text-center">
           <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
@@ -128,7 +128,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         </div>
       </div>
       {start.conflict && (
-        <div className="mx-auto w-full max-w-[860px] px-3 pb-3 sm:px-6">
+        <div className="mx-auto w-full max-w-[860px] px-3 pb-4 sm:px-6">
           <ConflictCard
             conflict={start.conflict}
             decideWith={start.decide}

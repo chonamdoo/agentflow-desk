@@ -168,8 +168,8 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
           </span>
         }
       />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto grid w-full max-w-6xl gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+        <div className="mx-auto grid w-full max-w-6xl gap-6 px-6 pt-6 pb-14 lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="min-w-0 space-y-5">
             {(item.reason || item.note) && item.trust !== "untrusted" && (
               <div className="rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))] px-3.5 py-2.5 text-2xs text-fg2">

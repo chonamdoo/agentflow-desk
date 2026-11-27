@@ -294,7 +294,7 @@ export function BotCreateModal({
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex max-h-[90vh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
+        className="flex max-h-[90dvh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-7 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)] scroll-pb-7 scroll-thin"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">

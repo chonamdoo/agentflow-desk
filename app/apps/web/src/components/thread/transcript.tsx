@@ -62,6 +62,8 @@ export function Transcript({
   const focusedItem = useRef<string | null>(null);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const focusItemIdRef = useRef(focusItemId);
+  focusItemIdRef.current = focusItemId;
   // Once a transcript has had earlier turns, the slot above the rows stays (its label changes),
   // so the rows don't move when the last page arrives.
   const threadKey = `${sessionId}:${threadId}`;
@@ -88,12 +90,17 @@ export function Transcript({
   };
 
   // Jump to the end on first render of a thread, unless it opens at a search hit.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: run once per thread.
   useLayoutEffect(() => {
-    if (focusItemId && rowIndexOfItem(rows, focusItemId) !== -1) return;
+    void threadId;
+    const targetId = focusItemIdRef.current;
+    if (targetId && rowIndexOfItem(rowsRef.current, targetId) !== -1) return;
     stick.current = true;
-    requestAnimationFrame(() => scrollToEnd());
-    const t = setTimeout(() => scrollToEnd(), 120);
+    const snap = () => {
+      const el = scrollRef.current;
+      if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+    };
+    requestAnimationFrame(snap);
+    const t = setTimeout(snap, 120);
     return () => clearTimeout(t);
   }, [threadId]);
 
@@ -134,9 +141,11 @@ export function Transcript({
 
   // Follow new content while pinned.
   const total = virtualizer.getTotalSize();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: follow size changes only.
   useEffect(() => {
-    if (stick.current && total > 0) scrollToEnd();
+    if (stick.current && total > 0) {
+      const el = scrollRef.current;
+      if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
+    }
   }, [total]);
 
   return (
@@ -157,7 +166,7 @@ export function Transcript({
         {/* Safety net: long words wrap, and nothing that still overflows can scroll sideways. */}
         <div
           className={cn(
-            "mx-auto w-full max-w-[46rem] overflow-x-clip px-6 pt-6 pb-4 wrap-break-word",
+            "mx-auto w-full max-w-[46rem] overflow-x-clip px-6 pt-6 pb-10 wrap-break-word",
             contentClassName,
           )}
         >

@@ -63,6 +63,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
   const [unifiedConnectors, setUnifiedConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [mcpConnectors, setMcpConnectors] = useState<McpConnectorSummary[]>([]);
+  const [oauthConfiguredProviders, setOauthConfiguredProviders] = useState<string[]>([]);
   const [gateState, setGateState] = useState<ConnectorGateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardInitialKind, setWizardInitialKind] = useState<ExternalConnectorKind>("slack");
@@ -88,6 +89,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
       if (unifiedData) {
         setUnifiedConnectors(Array.isArray(unifiedData.connectors) ? unifiedData.connectors : []);
         setMcpConnectors(Array.isArray(unifiedData.mcpConnectors) ? unifiedData.mcpConnectors : []);
+        setOauthConfiguredProviders(
+          Array.isArray(unifiedData.oauthConfiguredProviders)
+            ? [...unifiedData.oauthConfiguredProviders]
+            : [],
+        );
         setGateState(unifiedData.gate ?? null);
       }
       setPairings(Array.isArray(pairingData.pairings) ? pairingData.pairings : []);
@@ -175,7 +181,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         })}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6 scroll-thin">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-4 pb-14 scroll-pb-14 scroll-thin sm:px-6 sm:pt-6 sm:pb-14">
         {loadError ? (
           <div
             className="mb-4 rounded-lg border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2.5 text-xs text-[var(--failed)]"
@@ -272,6 +278,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         open={wizardOpen}
         initialKind={wizardInitialKind}
         gateBlocked={Boolean(gateState?.blocked)}
+        oauthConfiguredProviders={oauthConfiguredProviders}
         onClose={() => setWizardOpen(false)}
         onConnected={async () => {
           await reloadAll();

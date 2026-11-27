@@ -109,7 +109,7 @@ export function IncidentsPage() {
       )}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto lg:grid-cols-[320px_minmax(0,1fr)]">
-        <aside className="flex flex-col gap-4 border-b border-line p-4 lg:overflow-y-auto lg:border-r lg:border-b-0 scroll-thin">
+        <aside className="flex min-h-0 flex-col gap-4 border-b border-line p-4 pb-12 scroll-pb-12 scroll-thin lg:overflow-y-auto lg:border-r lg:border-b-0">
           <section className="space-y-2">
             <h2 className="caps px-1 text-3xs font-bold text-fg4">
               공유 가능 초안 ({overview?.drafts.length ?? 0})
@@ -249,7 +249,7 @@ export function IncidentsPage() {
           </section>
         </aside>
 
-        <main className="flex min-w-0 flex-col gap-4 overflow-y-auto p-5 sm:p-6 scroll-thin">
+        <main className="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto p-5 pb-14 scroll-pb-14 scroll-thin sm:p-6 sm:pb-14">
           {!selectedDraft ? (
             <div className="well border-dashed p-8 text-center text-sm text-fg3">
               {loading ? "장애 초안을 불러오는 중…" : "왼쪽 목록에서 초안을 선택하세요."}

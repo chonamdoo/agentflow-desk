@@ -96,7 +96,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         </RailItem>
       </div>
       <div className="my-3 h-px w-6 bg-sidebar-border" />
-      <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto scroll-thin">
+      <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto pb-8 scroll-pb-8 scroll-thin">
         {data?.projects.map((p, i) => {
           const waiting = data.sessions.some((s) => s.projectId === p.id && s.status === "waiting");
           const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;

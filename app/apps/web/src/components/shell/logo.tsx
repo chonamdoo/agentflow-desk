@@ -16,7 +16,7 @@ export function Logo({
     <svg
       viewBox="0 0 1024 1024"
       className={cn(tile ? "size-[68%]" : "shrink-0", !tile && className)}
-      style={{ color: "var(--ember, var(--primary))" }}
+      style={{ color: tile ? "var(--tile-fg, #F5A93C)" : "var(--ember, var(--primary))" }}
       aria-hidden="true"
     >
       {small ? (

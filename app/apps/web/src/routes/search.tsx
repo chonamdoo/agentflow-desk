@@ -309,8 +309,8 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
   return (
     <>
       <PageHeader icon={<TextSearch />} title={t("search.title")} meta={t("search.meta")} />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-3xl px-4 py-5 sm:px-6 sm:py-6">
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+        <div className="mx-auto w-full max-w-3xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
           <div className="relative mb-3.5">
             <TextSearch className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input

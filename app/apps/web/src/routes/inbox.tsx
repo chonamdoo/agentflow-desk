@@ -359,8 +359,8 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
         }
         actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
       />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-6">
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+        <div className="mx-auto w-full max-w-6xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
           <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start">
             <div className="min-w-0">
               <div

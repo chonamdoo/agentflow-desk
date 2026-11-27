@@ -164,7 +164,7 @@ export function RoleChat({
           <ReadOnlyBadge className="ml-auto" />
         </header>
       )}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
         {empty(roleDraftKey(role, projectId))}
       </div>
       <StartComposer kind={role} projectId={projectId} />

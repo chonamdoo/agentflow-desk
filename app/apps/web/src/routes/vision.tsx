@@ -234,7 +234,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
             </div>
           </div>
         </div>
-        <aside className="overflow-y-auto border-t border-[var(--line)] bg-[var(--s1)]/60 p-5 scroll-thin lg:border-t-0 lg:border-l">
+        <aside className="min-h-0 overflow-y-auto border-t border-[var(--line)] bg-[var(--s1)]/60 p-5 pb-14 scroll-pb-14 scroll-thin lg:border-t-0 lg:border-l">
           <p className="mb-4 text-2xs leading-relaxed text-fg3">
             The PM scores every candidate against this file and the reviewer checks changes against
             it. Keep it short and concrete.

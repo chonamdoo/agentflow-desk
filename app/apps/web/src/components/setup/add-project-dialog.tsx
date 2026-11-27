@@ -154,7 +154,7 @@ export function ProjectSourcePicker({
           <p className="t-2xs ink3 leading-relaxed">{t("addProject.info")}</p>
         </div>
       )}
-      <div className="flex items-center justify-end gap-3">
+      <div className="flex items-center justify-end gap-3 pb-1">
         {pendingProjectId ? (
           <p role="status" className="text-sm text-muted-foreground">
             {t("addProject.waitingRefresh")}

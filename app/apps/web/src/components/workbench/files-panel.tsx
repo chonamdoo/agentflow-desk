@@ -123,7 +123,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           ))
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto scroll-thin">
+      <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
         {!selected ? (
           <EmptyState icon={<Files />} title="Pick a file" className="h-full">
             Browse the session's folder.

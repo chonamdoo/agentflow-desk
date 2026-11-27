@@ -219,10 +219,10 @@ export function ProjectPage({
 
       {isSettingsView ? (
         <div
-          className="min-h-0 flex-1 overflow-y-auto scroll-thin"
+          className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin"
           data-testid="project-settings-view"
         >
-          <div className="mx-auto w-full max-w-3xl space-y-6 px-6 py-6">
+          <div className="mx-auto w-full max-w-3xl space-y-6 px-6 pt-6 pb-14">
             <AfHoldBanner projectId={effectiveAfProjId} />
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" asChild>
@@ -284,8 +284,8 @@ export function ProjectPage({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="project-work-view">
-          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 py-6">
+          <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 pt-6 pb-14">
               <AfHoldBanner projectId={effectiveAfProjId} />
               <NowNext work={work} projectId={projectId} titleOf={titleOf} />
               <section className="space-y-3" aria-label={t("project.tab.work")}>
@@ -361,7 +361,7 @@ export function ProjectPage({
             <section
               aria-label="작업 상세 서랍"
               data-testid="project-work-drawer"
-              className="ds-drawer-enter flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 shadow-[var(--lift-2)] scroll-thin max-lg:w-full max-lg:max-w-sm"
+              className="ds-drawer-enter flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin max-lg:w-full max-lg:max-w-sm"
             >
               {selectedRun ? (
                 <AfRunPanel
