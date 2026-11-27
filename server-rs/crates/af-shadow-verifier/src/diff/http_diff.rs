@@ -57,10 +57,23 @@ fn replace_csp_authority_bounded(input: &str, host: &str) -> String {
     out
 }
 
-fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) -> String {
-    if raw.starts_with('\0') {
-        return raw.to_string();
-    }
+fn normalize_delimited_entries<F>(raw: &str, delim: &str, norm_entry: F) -> String
+where
+    F: Fn(&str) -> String,
+{
+    raw.split(delim)
+        .map(|entry| {
+            if entry.starts_with('\0') {
+                entry.to_string()
+            } else {
+                norm_entry(entry)
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(delim)
+}
+
+fn normalize_csp_single(raw: &str, own_host: Option<&str>, normalize: bool) -> String {
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -71,10 +84,16 @@ fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) ->
     replace_csp_authority_bounded(&trimmed, host)
 }
 
-fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
-    if raw.starts_with('\0') {
-        return raw.to_string();
+fn normalize_csp_for_host(raw: &str, own_host: Option<&str>, normalize: bool) -> String {
+    if raw.contains('\0') {
+        return normalize_delimited_entries(raw, ", ", |entry| {
+            normalize_csp_single(entry, own_host, normalize)
+        });
     }
+    normalize_csp_single(raw, own_host, normalize)
+}
+
+fn normalize_set_cookie_single(raw: &str, port: Option<u16>, normalize: bool) -> String {
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -87,10 +106,13 @@ fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) 
         .replace(&format!("codeden_session_{p}="), "codeden_session_<port>=")
 }
 
-fn normalize_origin_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
-    if raw.starts_with('\0') {
-        return raw.to_string();
-    }
+fn normalize_set_cookie_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
+    normalize_delimited_entries(raw, "\n", |entry| {
+        normalize_set_cookie_single(entry, port, normalize)
+    })
+}
+
+fn normalize_origin_single(raw: &str, port: Option<u16>, normalize: bool) -> String {
     let trimmed = raw.trim().to_string();
     if !normalize {
         return trimmed;
@@ -108,6 +130,15 @@ fn normalize_origin_for_port(raw: &str, port: Option<u16>, normalize: bool) -> S
     trimmed
 }
 
+fn normalize_origin_for_port(raw: &str, port: Option<u16>, normalize: bool) -> String {
+    if raw.contains('\0') {
+        return normalize_delimited_entries(raw, ", ", |entry| {
+            normalize_origin_single(entry, port, normalize)
+        });
+    }
+    normalize_origin_single(raw, port, normalize)
+}
+
 pub(crate) fn compare_header_value(
     case_id: &str,
     header_name: &str,
@@ -118,11 +149,17 @@ pub(crate) fn compare_header_value(
     if legacy_val != candidate_val {
         let legacy_str = legacy_val
             .as_deref()
-            .map(|v| redact_header_preview(header_name, v.trim_start_matches('\0')))
+            .map(|v| {
+                let cleaned = v.replace('\0', "");
+                redact_header_preview(header_name, &cleaned)
+            })
             .unwrap_or_else(|| "<none>".to_string());
         let candidate_str = candidate_val
             .as_deref()
-            .map(|v| redact_header_preview(header_name, v.trim_start_matches('\0')))
+            .map(|v| {
+                let cleaned = v.replace('\0', "");
+                redact_header_preview(header_name, &cleaned)
+            })
             .unwrap_or_else(|| "<none>".to_string());
         let legacy_shape = if legacy_val.is_some() {
             "present"
@@ -663,5 +700,101 @@ mod tests {
         let equiv_a = json_snapshot(200, r#"{"a":1.0,"b":1e2,"c":-0.0}"#);
         let equiv_b = json_snapshot(200, r#"{"a":1,"b":100.0,"c":0}"#);
         assert!(compare_http_responses("http-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
+
+        let sens_a = json_snapshot(200, r#"{"token":123456789,"secret":1.0000000000000001}"#);
+        let sens_b = json_snapshot(200, r#"{"token":987654321,"secret":1}"#);
+        let sens_mismatches =
+            compare_http_responses("http-num-redact", &sens_a, &sens_b, &BTreeMap::new());
+        assert_eq!(sens_mismatches.len(), 2);
+        for m in &sens_mismatches {
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("123456789"));
+            assert!(!m.candidate.contains("987654321"));
+        }
+
+        let mut volatile = BTreeMap::new();
+        volatile.insert("$.val".to_string(), VolatileFieldRule::NumberNonNegative);
+        let neg_tiny = json_snapshot(200, r#"{"val":-1e-400}"#);
+        let ok_zero = json_snapshot(200, r#"{"val":-0.0}"#);
+        assert!(
+            compare_http_responses("http-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty()
+        );
+        let vol_mismatches =
+            compare_http_responses("http-neg-tiny", &neg_tiny, &ok_zero, &volatile);
+        assert_eq!(vol_mismatches.len(), 1);
+        assert_eq!(vol_mismatches[0].kind, "volatile_rule");
+        assert_eq!(vol_mismatches[0].legacy, "-1e-400");
+    }
+
+    #[test]
+    fn mixed_multi_value_headers_normalize_ascii_entries_and_strip_nul_in_previews() {
+        let opts = HeaderCompareOptions {
+            legacy_port: Some(3000),
+            candidate_port: Some(4000),
+            legacy_host: Some("127.0.0.1:3000".to_string()),
+            candidate_host: Some("127.0.0.1:4000".to_string()),
+            normalize_host_port: true,
+            ..Default::default()
+        };
+
+        let mut non_utf8_first_a = json_snapshot(200, r#"{"ok":true}"#);
+        non_utf8_first_a.headers.insert(
+            "set-cookie".to_string(),
+            "\x00<non-ascii:len=2,sha256=aaaa>\ncodeden_token_3000=tokA".to_string(),
+        );
+        let mut non_utf8_first_b = json_snapshot(200, r#"{"ok":true}"#);
+        non_utf8_first_b.headers.insert(
+            "set-cookie".to_string(),
+            "\x00<non-ascii:len=2,sha256=aaaa>\ncodeden_token_4000=tokA".to_string(),
+        );
+        assert!(
+            compare_http_responses_with_options(
+                "cookie-mixed-first",
+                &non_utf8_first_a,
+                &non_utf8_first_b,
+                &BTreeMap::new(),
+                &opts,
+            )
+            .is_empty()
+        );
+
+        let mut non_utf8_second_a = json_snapshot(200, r#"{"ok":true}"#);
+        non_utf8_second_a.headers.insert(
+            "set-cookie".to_string(),
+            "codeden_token_3000=tokA\n\x00<non-ascii:len=2,sha256=aaaa>".to_string(),
+        );
+        let mut non_utf8_second_b = json_snapshot(200, r#"{"ok":true}"#);
+        non_utf8_second_b.headers.insert(
+            "set-cookie".to_string(),
+            "codeden_token_4000=tokA\n\x00<non-ascii:len=2,sha256=bbbb>".to_string(),
+        );
+        let cookie_mismatches = compare_http_responses_with_options(
+            "cookie-mixed-second",
+            &non_utf8_second_a,
+            &non_utf8_second_b,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(cookie_mismatches.len(), 1);
+        assert!(!cookie_mismatches[0].legacy.contains('\0'));
+        assert!(!cookie_mismatches[0].candidate.contains('\0'));
+
+        let mut loc_a = json_snapshot(302, "");
+        loc_a.headers.insert(
+            "location".to_string(),
+            "/ok, \x00<non-ascii:len=2,sha256=aaaa>".to_string(),
+        );
+        let mut loc_b = json_snapshot(302, "");
+        loc_b.headers.insert("location".to_string(), "/ok".to_string());
+        let loc_mismatches = compare_http_responses_with_options(
+            "loc-mixed-nul",
+            &loc_a,
+            &loc_b,
+            &BTreeMap::new(),
+            &opts,
+        );
+        assert_eq!(loc_mismatches.len(), 1);
+        assert!(!loc_mismatches[0].legacy.contains('\0'));
     }
 }

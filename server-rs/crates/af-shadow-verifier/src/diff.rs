@@ -3,6 +3,7 @@ pub mod redact;
 pub mod timestamp;
 pub mod ws_diff;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -11,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cassette::{VolatileFieldRule, is_forbidden_volatile_path};
-use crate::diff::redact::format_json_preview;
+use crate::diff::redact::{format_json_preview, format_raw_number_preview};
 use crate::diff::timestamp::is_iso_timestamp;
 
 pub use crate::diff::http_diff::{compare_http_responses, compare_http_responses_with_options};
@@ -165,10 +166,13 @@ fn format_child_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn is_non_negative_number(value: &Value) -> bool {
+fn is_non_negative_number(value: &Value, raw: Option<&str>) -> bool {
     let Some(num) = value.as_number() else {
         return false;
     };
+    if let Some(dec) = raw.and_then(canonical_decimal) {
+        return !dec.neg;
+    }
     if num.as_u64().is_some() {
         return true;
     }
@@ -188,9 +192,9 @@ fn is_non_empty_string(value: &Value) -> bool {
     }
 }
 
-fn satisfies_volatile_rule(value: &Value, rule: VolatileFieldRule) -> bool {
+fn satisfies_volatile_rule(value: &Value, raw: Option<&str>, rule: VolatileFieldRule) -> bool {
     match rule {
-        VolatileFieldRule::NumberNonNegative => is_non_negative_number(value),
+        VolatileFieldRule::NumberNonNegative => is_non_negative_number(value, raw),
         VolatileFieldRule::NonEmptyString => is_non_empty_string(value),
         VolatileFieldRule::IsoTimestamp => is_iso_timestamp(value),
     }
@@ -460,7 +464,95 @@ pub(crate) fn collect_raw_json_numbers(
     Some(out)
 }
 
-fn canonical_decimal(raw: &str) -> Option<(bool, String, i64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalDecimal {
+    neg: bool,
+    sig_digits: String,
+    exp_neg: bool,
+    exp_abs: String,
+}
+
+fn strip_leading_zeros(s: &str) -> &str {
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.is_empty() { "0" } else { trimmed }
+}
+
+fn big_uint_cmp(a: &str, b: &str) -> Ordering {
+    let a = strip_leading_zeros(a);
+    let b = strip_leading_zeros(b);
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn big_uint_add_u128(a: &str, mut carry: u128) -> String {
+    let a = strip_leading_zeros(a);
+    let mut rev_digits = Vec::with_capacity(a.len() + 40);
+    let a_bytes = a.as_bytes();
+    let mut idx = a_bytes.len();
+    while idx > 0 || carry > 0 {
+        let d = if idx > 0 {
+            idx -= 1;
+            u128::from(a_bytes[idx] - b'0')
+        } else {
+            0
+        };
+        let sum = d + carry;
+        rev_digits.push(b'0' + (sum % 10) as u8);
+        carry = sum / 10;
+    }
+    rev_digits.reverse();
+    String::from_utf8(rev_digits).unwrap_or_else(|_| "0".to_string())
+}
+
+fn big_uint_sub(larger: &str, smaller: &str) -> String {
+    let a = strip_leading_zeros(larger).as_bytes();
+    let b = strip_leading_zeros(smaller).as_bytes();
+    let mut rev_digits = Vec::with_capacity(a.len());
+    let mut ia = a.len();
+    let mut ib = b.len();
+    let mut borrow: i16 = 0;
+    while ia > 0 {
+        ia -= 1;
+        let da = i16::from(a[ia] - b'0') - borrow;
+        let db = if ib > 0 {
+            ib -= 1;
+            i16::from(b[ib] - b'0')
+        } else {
+            0
+        };
+        let diff = if da < db {
+            borrow = 1;
+            da + 10 - db
+        } else {
+            borrow = 0;
+            da - db
+        };
+        rev_digits.push(b'0' + diff as u8);
+    }
+    rev_digits.reverse();
+    let raw = String::from_utf8(rev_digits).unwrap_or_else(|_| "0".to_string());
+    strip_leading_zeros(&raw).to_string()
+}
+
+fn signed_big_add_i128(exp_neg: bool, exp_abs: &str, delta: i128) -> (bool, String) {
+    let normalized = strip_leading_zeros(exp_abs);
+    if delta == 0 {
+        return (exp_neg && normalized != "0", normalized.to_string());
+    }
+    let delta_neg = delta < 0;
+    let delta_abs = delta.unsigned_abs();
+    if exp_neg == delta_neg {
+        let sum = big_uint_add_u128(normalized, delta_abs);
+        return (exp_neg && sum != "0", sum);
+    }
+    let delta_str = delta_abs.to_string();
+    match big_uint_cmp(normalized, &delta_str) {
+        Ordering::Equal => (false, "0".to_string()),
+        Ordering::Greater => (exp_neg, big_uint_sub(normalized, &delta_str)),
+        Ordering::Less => (delta_neg, big_uint_sub(&delta_str, normalized)),
+    }
+}
+
+fn canonical_decimal(raw: &str) -> Option<CanonicalDecimal> {
     let (neg, rest) = match raw.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, raw),
@@ -477,18 +569,44 @@ fn canonical_decimal(raw: &str) -> Option<(bool, String, i64)> {
     digits.push_str(int_part);
     digits.push_str(frac_part);
     let bytes = digits.as_bytes();
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let Some(first) = bytes.iter().position(|&b| b != b'0') else {
-        return Some((false, String::new(), 0));
+        return Some(CanonicalDecimal {
+            neg: false,
+            sig_digits: String::new(),
+            exp_neg: false,
+            exp_abs: "0".to_string(),
+        });
     };
     let last = bytes.iter().rposition(|&b| b != b'0')?;
-    let explicit_exp = match exp_str {
-        Some(s) => s.parse::<i64>().ok()?,
-        None => 0,
+    let (raw_exp_neg, raw_exp_digits) = match exp_str {
+        Some(s) => {
+            let (is_neg, abs_s) = if let Some(r) = s.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = s.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, s)
+            };
+            if abs_s.is_empty() || !abs_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (is_neg, strip_leading_zeros(abs_s))
+        }
+        None => (false, "0"),
     };
-    let frac_len = i64::try_from(frac_part.len()).ok()?;
-    let trailing_zeros = i64::try_from(bytes.len() - 1 - last).ok()?;
-    let exp10 = explicit_exp.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
-    Some((neg, digits[first..=last].to_string(), exp10))
+    let frac_len = i128::try_from(frac_part.len()).ok()?;
+    let trailing_zeros = i128::try_from(bytes.len() - 1 - last).ok()?;
+    let (exp_neg, exp_abs) =
+        signed_big_add_i128(raw_exp_neg, raw_exp_digits, trailing_zeros - frac_len);
+    Some(CanonicalDecimal {
+        neg,
+        sig_digits: digits[first..=last].to_string(),
+        exp_neg,
+        exp_abs,
+    })
 }
 
 fn raw_numbers_equal(raw_a: &str, raw_b: &str) -> Option<bool> {
@@ -498,6 +616,20 @@ fn raw_numbers_equal(raw_a: &str, raw_b: &str) -> Option<bool> {
     let ca = canonical_decimal(raw_a)?;
     let cb = canonical_decimal(raw_b)?;
     Some(ca == cb)
+}
+
+fn lookup_raw_pair<'a>(ctx: &'a DiffContext<'_>, path: &str) -> (Option<&'a str>, Option<&'a str>) {
+    let raw_a = ctx
+        .raw_legacy_numbers
+        .as_ref()
+        .and_then(|map| map.get(path))
+        .map(String::as_str);
+    let raw_b = ctx
+        .raw_candidate_numbers
+        .as_ref()
+        .and_then(|map| map.get(path))
+        .map(String::as_str);
+    (raw_a, raw_b)
 }
 
 fn exact_int(n: &serde_json::Number) -> Option<i128> {
@@ -567,8 +699,9 @@ pub(crate) fn diff_json_recursive(
             ));
             return;
         }
-        let legacy_ok = satisfies_volatile_rule(legacy, rule);
-        let candidate_ok = satisfies_volatile_rule(candidate, rule);
+        let (raw_a, raw_b) = lookup_raw_pair(ctx, path);
+        let legacy_ok = satisfies_volatile_rule(legacy, raw_a, rule);
+        let candidate_ok = satisfies_volatile_rule(candidate, raw_b, rule);
         if !legacy_ok || !candidate_ok {
             let legacy_shape = if legacy_ok {
                 json_shape(legacy).to_string()
@@ -580,12 +713,20 @@ pub(crate) fn diff_json_recursive(
             } else {
                 format!("invalid:{}", json_shape(candidate))
             };
+            let legacy_preview = match legacy {
+                Value::Number(n) => format_raw_number_preview(path, raw_a, n),
+                _ => format_json_preview(path, legacy),
+            };
+            let candidate_preview = match candidate {
+                Value::Number(n) => format_raw_number_preview(path, raw_b, n),
+                _ => format_json_preview(path, candidate),
+            };
             ctx.mismatches.push(make_mismatch(
                 ctx.case_id,
                 "volatile_rule",
                 path,
-                format_json_preview(path, legacy),
-                format_json_preview(path, candidate),
+                legacy_preview,
+                candidate_preview,
                 &legacy_shape,
                 &candidate_shape,
             ));
@@ -609,16 +750,7 @@ pub(crate) fn diff_json_recursive(
             }
         }
         (Value::Number(a), Value::Number(b)) => {
-            let raw_a = ctx
-                .raw_legacy_numbers
-                .as_ref()
-                .and_then(|map| map.get(path))
-                .map(String::as_str);
-            let raw_b = ctx
-                .raw_candidate_numbers
-                .as_ref()
-                .and_then(|map| map.get(path))
-                .map(String::as_str);
+            let (raw_a, raw_b) = lookup_raw_pair(ctx, path);
             let equal = match (raw_a, raw_b) {
                 (Some(ra), Some(rb)) => raw_numbers_equal(ra, rb).unwrap_or_else(|| numbers_equal(a, b)),
                 _ => numbers_equal(a, b),
@@ -628,8 +760,8 @@ pub(crate) fn diff_json_recursive(
                     ctx.case_id,
                     "json_diff",
                     path,
-                    raw_a.map(str::to_string).unwrap_or_else(|| a.to_string()),
-                    raw_b.map(str::to_string).unwrap_or_else(|| b.to_string()),
+                    format_raw_number_preview(path, raw_a, a),
+                    format_raw_number_preview(path, raw_b, b),
                     "number",
                     "number",
                 ));
@@ -812,6 +944,23 @@ mod tests {
         assert_eq!(
             collected.get(r#"$.nested["k\"q"]"#).map(String::as_str),
             Some("-0.0")
+        );
+
+        assert_eq!(
+            raw_numbers_equal("1e-9223372036854775809", "2e-9223372036854775809"),
+            Some(false)
+        );
+        assert_eq!(
+            raw_numbers_equal("1e-9223372036854775809", "0"),
+            Some(false)
+        );
+        assert_eq!(
+            raw_numbers_equal("10e-9223372036854775810", "1e-9223372036854775809"),
+            Some(true)
+        );
+        assert_eq!(
+            raw_numbers_equal("0e-9223372036854775809", "0"),
+            Some(true)
         );
     }
 }

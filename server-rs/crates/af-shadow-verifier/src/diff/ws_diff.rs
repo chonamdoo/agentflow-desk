@@ -302,5 +302,42 @@ mod tests {
             text: r#"{"a":1,"b":100.0,"c":0}"#.to_string(),
         }];
         assert!(compare_ws_transcripts("ws-num-eq", &equiv_a, &equiv_b, &BTreeMap::new()).is_empty());
+
+        let sens_a = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":123456789,"secret":1.0000000000000001}"#.to_string(),
+        }];
+        let sens_b = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"token":987654321,"secret":1}"#.to_string(),
+        }];
+        let sens_mismatches =
+            compare_ws_transcripts("ws-num-redact", &sens_a, &sens_b, &BTreeMap::new());
+        assert_eq!(sens_mismatches.len(), 2);
+        for m in &sens_mismatches {
+            assert!(m.legacy.starts_with("[REDACTED sha256:"));
+            assert!(m.candidate.starts_with("[REDACTED sha256:"));
+            assert!(!m.legacy.contains("123456789"));
+            assert!(!m.candidate.contains("987654321"));
+        }
+
+        let mut volatile = BTreeMap::new();
+        volatile.insert("$.val".to_string(), VolatileFieldRule::NumberNonNegative);
+        let neg_tiny = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":-1e-400}"#.to_string(),
+        }];
+        let ok_zero = vec![WsFrameSnapshot {
+            kind: "text".to_string(),
+            text: r#"{"val":-0.0}"#.to_string(),
+        }];
+        assert!(
+            compare_ws_transcripts("ws-neg-zero", &ok_zero, &ok_zero, &volatile).is_empty()
+        );
+        let vol_mismatches =
+            compare_ws_transcripts("ws-neg-tiny", &neg_tiny, &ok_zero, &volatile);
+        assert_eq!(vol_mismatches.len(), 1);
+        assert_eq!(vol_mismatches[0].kind, "volatile_rule");
+        assert_eq!(vol_mismatches[0].legacy, "-1e-400");
     }
 }
