@@ -2,9 +2,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
-    McpMarketplaceHostCompat, McpMarketplaceInstallView, McpMarketplaceRiskTier,
-    McpMarketplaceTrustTier,
+    ExternalConnectorKind, ExternalConnectorState, ExternalConnectorStatus, McpCatalogEntry,
+    McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceHostCompat,
+    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTrustTier,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -21,6 +21,91 @@ use crate::theme::{
 
 actions!(desk_mcp_marketplace, [McpMarketplaceSearchPaste]);
 
+const MARKETPLACE_HEADING_KO: &str = "커넥터 · 마켓플레이스";
+const MARKETPLACE_SUBTITLE_KO: &str = "검증된 공식 MCP 도구와 메일·메신저·소셜 채널(Gmail · Telegram · Discord · X · Threads · LinkedIn)을 안전하게 연결합니다.";
+const MARKETPLACE_SEARCH_PLACEHOLDER_KO: &str = "MCP·커넥터·소셜 이름·제공사 검색";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketplaceFilterCategory {
+    Mcp(McpMarketplaceCategory),
+    Social,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinConnectorCatalogEntry {
+    pub id: &'static str,
+    pub kind: ExternalConnectorKind,
+    pub category: MarketplaceFilterCategory,
+    pub title_ko: &'static str,
+    pub summary_ko: &'static str,
+    pub publisher: &'static str,
+    pub transport_label: &'static str,
+    pub tags: &'static [&'static str],
+}
+
+pub const BUILTIN_CONNECTOR_CATALOG_ENTRIES: [BuiltinConnectorCatalogEntry; 6] = [
+    BuiltinConnectorCatalogEntry {
+        id: "gmail",
+        kind: ExternalConnectorKind::Gmail,
+        category: MarketplaceFilterCategory::Mcp(McpMarketplaceCategory::CollabMessenger),
+        title_ko: "Gmail",
+        summary_ko: "Gmail 메일을 읽고 답장 초안을 작성해 소유자 승인 후 발송합니다.",
+        publisher: "Google",
+        transport_label: "OAuth",
+        tags: &["gmail", "지메일", "email", "mail", "메일", "google"],
+    },
+    BuiltinConnectorCatalogEntry {
+        id: "telegram",
+        kind: ExternalConnectorKind::Telegram,
+        category: MarketplaceFilterCategory::Mcp(McpMarketplaceCategory::CollabMessenger),
+        title_ko: "Telegram",
+        summary_ko: "Telegram 봇 메시지를 안전하게 수신하고 소유자 승인 후 답장합니다.",
+        publisher: "Telegram",
+        transport_label: "Long-polling",
+        tags: &["telegram", "텔레그램", "messenger", "메신저", "chat", "bot"],
+    },
+    BuiltinConnectorCatalogEntry {
+        id: "discord",
+        kind: ExternalConnectorKind::Discord,
+        category: MarketplaceFilterCategory::Mcp(McpMarketplaceCategory::CollabMessenger),
+        title_ko: "Discord",
+        summary_ko: "Discord 서버·채널 메시지를 읽고 소유자 승인 후 답장합니다.",
+        publisher: "Discord",
+        transport_label: "Gateway WSS",
+        tags: &["discord", "디스코드", "messenger", "메신저", "chat", "bot"],
+    },
+    BuiltinConnectorCatalogEntry {
+        id: "x",
+        kind: ExternalConnectorKind::X,
+        category: MarketplaceFilterCategory::Social,
+        title_ko: "X (Twitter)",
+        summary_ko: "X 게시물 초안을 작성하고 소유자 미리보기 승인 후 안전하게 발행합니다.",
+        publisher: "X",
+        transport_label: "OAuth",
+        tags: &["x", "twitter", "트위터", "소셜", "social", "sns", "post"],
+    },
+    BuiltinConnectorCatalogEntry {
+        id: "threads",
+        kind: ExternalConnectorKind::Threads,
+        category: MarketplaceFilterCategory::Social,
+        title_ko: "Threads",
+        summary_ko: "Meta Threads 텍스트·캐러셀 초안을 작성하고 소유자 승인 후 게시합니다.",
+        publisher: "Meta",
+        transport_label: "OAuth",
+        tags: &["threads", "스레드", "meta", "소셜", "social", "sns"],
+    },
+    BuiltinConnectorCatalogEntry {
+        id: "linkedin",
+        kind: ExternalConnectorKind::Linkedin,
+        category: MarketplaceFilterCategory::Social,
+        title_ko: "LinkedIn",
+        summary_ko: "LinkedIn 포스트·문서 슬라이드 초안을 작성하고 소유자 승인 후 게시합니다.",
+        publisher: "LinkedIn",
+        transport_label: "OAuth",
+        tags: &["linkedin", "링크드인", "소셜", "social", "sns", "b2b"],
+    },
+];
+
 #[derive(Clone)]
 pub struct McpMarketplaceCallbacks {
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
@@ -29,10 +114,23 @@ pub struct McpMarketplaceCallbacks {
     pub on_test_install: Arc<dyn Fn(String) + Send + Sync>,
     pub on_toggle_install: Arc<dyn Fn(String, bool) + Send + Sync>,
     pub on_uninstall: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_open_connector_wizard: Arc<dyn Fn(ExternalConnectorKind) + Send + Sync>,
 }
 
 pub fn layout_columns_for_width(width_px: f32) -> usize {
     if width_px >= 720.0 { 2 } else { 1 }
+}
+
+fn matches_marketplace_query<T: AsRef<str>>(needle: &str, fields: &[&str], tags: &[T]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    fields
+        .iter()
+        .any(|field| field.to_lowercase().contains(needle))
+        || tags
+            .iter()
+            .any(|tag| tag.as_ref().to_lowercase().contains(needle))
 }
 
 pub fn filter_catalog_entries<'a>(
@@ -49,19 +147,61 @@ pub fn filter_catalog_entries<'a>(
             {
                 return false;
             }
-            if needle.is_empty() {
-                return true;
-            }
-            entry.name.to_lowercase().contains(&needle)
-                || entry.title_ko.to_lowercase().contains(&needle)
-                || entry.summary_ko.to_lowercase().contains(&needle)
-                || entry.publisher.to_lowercase().contains(&needle)
-                || entry
-                    .tags
-                    .iter()
-                    .any(|tag| tag.to_lowercase().contains(&needle))
+            matches_marketplace_query(
+                &needle,
+                &[
+                    &entry.name,
+                    &entry.title_ko,
+                    &entry.summary_ko,
+                    &entry.publisher,
+                ],
+                &entry.tags,
+            )
         })
         .collect()
+}
+
+pub fn filter_builtin_connector_entries(
+    category: Option<MarketplaceFilterCategory>,
+    query: &str,
+) -> Vec<&'static BuiltinConnectorCatalogEntry> {
+    let needle = query.trim().to_lowercase();
+    BUILTIN_CONNECTOR_CATALOG_ENTRIES
+        .iter()
+        .filter(|entry| {
+            if let Some(cat) = category
+                && entry.category != cat
+            {
+                return false;
+            }
+            matches_marketplace_query(
+                &needle,
+                &[
+                    entry.id,
+                    entry.title_ko,
+                    entry.summary_ko,
+                    entry.publisher,
+                    entry.transport_label,
+                ],
+                entry.tags,
+            )
+        })
+        .collect()
+}
+
+fn select_connector_status(
+    connectors: &[ExternalConnectorStatus],
+    kind: ExternalConnectorKind,
+) -> Option<&ExternalConnectorStatus> {
+    connectors
+        .iter()
+        .find(|c| c.kind == kind && c.state == ExternalConnectorState::Connected)
+        .or_else(|| {
+            connectors
+                .iter()
+                .find(|c| c.kind == kind && c.state != ExternalConnectorState::Disconnected)
+        })
+        .or_else(|| connectors.iter().find(|c| c.kind == kind))
 }
 
 pub fn trust_tier_badge(tier: McpMarketplaceTrustTier) -> (&'static str, StatusTone) {
@@ -79,16 +219,33 @@ pub fn risk_tier_tone(risk: McpMarketplaceRiskTier) -> StatusTone {
     }
 }
 
+struct CatalogCardProps {
+    title_ko: String,
+    transport_label: String,
+    badge_icon: &'static str,
+    badge_label: &'static str,
+    badge_tone: StatusTone,
+    summary_ko: String,
+    risk_tier: McpMarketplaceRiskTier,
+    host_compat: McpMarketplaceHostCompat,
+    secret_badge: &'static str,
+    publisher: String,
+    cta_id: SharedString,
+    cta_label: &'static str,
+    cta_secondary: bool,
+}
+
 pub struct McpMarketplacePane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub catalog: Option<McpMarketplaceCatalogResponse>,
     pub installs: Vec<McpMarketplaceInstallView>,
+    pub connectors: Vec<ExternalConnectorStatus>,
     pub loading: bool,
     pub busy_install_id: Option<String>,
     pub error_message: Option<String>,
     pub status_message: Option<String>,
-    pub selected_category: Option<McpMarketplaceCategory>,
+    pub selected_category: Option<MarketplaceFilterCategory>,
     pub search_composer: ComposerBuffer,
     search_focused: bool,
     container_width_px: f32,
@@ -105,6 +262,7 @@ impl McpMarketplacePane {
             theme_mode: ThemeMode::Dark,
             catalog: None,
             installs: Vec::new(),
+            connectors: Vec::new(),
             loading: false,
             busy_install_id: None,
             error_message: None,
@@ -413,23 +571,14 @@ impl McpMarketplacePane {
         row
     }
 
-    fn render_catalog_card(
+    fn render_catalog_card_shell(
         &self,
-        entry: &McpCatalogEntry,
-        installed: Option<&McpMarketplaceInstallView>,
+        card: CatalogCardProps,
         palette: &'static ThemePalette,
+        on_click: impl Fn() + 'static,
     ) -> gpui::Div {
-        let (trust_label, trust_tone) = trust_tier_badge(entry.trust_tier);
-        let risk_tone = risk_tier_tone(entry.risk_tier);
-        let entry_for_click = entry.clone();
-        let installed_for_click = installed.cloned();
-        let on_open_install = self.callbacks.on_open_install.clone();
+        let risk_tone = risk_tier_tone(card.risk_tier);
         let (cta_bg, cta_fg) = primary_action_style(palette, true);
-        let secret_badge = if entry.required_secrets.is_empty() {
-            "키 불필요"
-        } else {
-            "자격 증명 필요"
-        };
 
         div()
             .relative()
@@ -467,7 +616,7 @@ impl McpMarketplacePane {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
-                                            .child(entry.title_ko.clone()),
+                                            .child(card.title_ko),
                                     )
                                     .child(
                                         div()
@@ -480,16 +629,21 @@ impl McpMarketplacePane {
                                             .font_family(crate::theme::MONO_FONT_FAMILY)
                                             .text_size(px(10.0))
                                             .text_color(rgb(palette.fg3))
-                                            .child(entry.transport.pill_label()),
+                                            .child(card.transport_label),
                                     ),
                             )
-                            .child(status_pill(palette, "✓", trust_label, trust_tone)),
+                            .child(status_pill(
+                                palette,
+                                card.badge_icon,
+                                card.badge_label,
+                                card.badge_tone,
+                            )),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg2))
-                            .child(entry.summary_ko.clone()),
+                            .child(card.summary_ko),
                     )
                     .child(
                         div()
@@ -502,14 +656,14 @@ impl McpMarketplacePane {
                             .child(status_pill(
                                 palette,
                                 "•",
-                                entry.risk_tier.label_ko(),
+                                card.risk_tier.label_ko(),
                                 risk_tone,
                             ))
                             .child(status_pill(
                                 palette,
                                 "•",
-                                entry.host_compat.label_ko(),
-                                match entry.host_compat {
+                                card.host_compat.label_ko(),
+                                match card.host_compat {
                                     McpMarketplaceHostCompat::Both => StatusTone::Idle,
                                     McpMarketplaceHostCompat::LocalMac => StatusTone::Human,
                                     McpMarketplaceHostCompat::CloudVm => StatusTone::Sealed,
@@ -525,7 +679,7 @@ impl McpMarketplacePane {
                                     .border_color(rgba(palette.line))
                                     .text_size(px(10.0))
                                     .text_color(rgb(palette.fg3))
-                                    .child(secret_badge),
+                                    .child(card.secret_badge),
                             ),
                     ),
             )
@@ -539,46 +693,126 @@ impl McpMarketplacePane {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg3))
-                            .child(entry.publisher.clone()),
+                            .child(card.publisher),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("mcp-open-{}", entry.id)))
+                            .id(card.cta_id)
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(radius::MD))
-                            .bg(if installed.is_some() {
+                            .bg(if card.cta_secondary {
                                 rgb(palette.s2)
                             } else {
                                 cta_bg
                             })
                             .border_1()
-                            .border_color(if installed.is_some() {
+                            .border_color(if card.cta_secondary {
                                 rgba(palette.line2)
                             } else {
                                 cta_bg
                             })
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if installed.is_some() {
+                            .text_color(if card.cta_secondary {
                                 rgb(palette.fg)
                             } else {
                                 cta_fg
                             })
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
-                                on_open_install(
-                                    entry_for_click.clone(),
-                                    installed_for_click.clone(),
-                                );
+                                on_click();
                             })
-                            .child(if installed.is_some() {
-                                "설치됨 · 설정"
-                            } else {
-                                "미리보기 · 설치"
-                            }),
+                            .child(card.cta_label),
                     ),
             )
+    }
+
+    fn render_catalog_card(
+        &self,
+        entry: &McpCatalogEntry,
+        installed: Option<&McpMarketplaceInstallView>,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let (trust_label, trust_tone) = trust_tier_badge(entry.trust_tier);
+        let entry_for_click = entry.clone();
+        let installed_for_click = installed.cloned();
+        let on_open_install = self.callbacks.on_open_install.clone();
+        let secret_badge = if entry.required_secrets.is_empty() {
+            "키 불필요"
+        } else {
+            "자격 증명 필요"
+        };
+
+        self.render_catalog_card_shell(
+            CatalogCardProps {
+                title_ko: entry.title_ko.clone(),
+                transport_label: entry.transport.pill_label().to_string(),
+                badge_icon: "✓",
+                badge_label: trust_label,
+                badge_tone: trust_tone,
+                summary_ko: entry.summary_ko.clone(),
+                risk_tier: entry.risk_tier,
+                host_compat: entry.host_compat,
+                secret_badge,
+                publisher: entry.publisher.clone(),
+                cta_id: SharedString::from(format!("mcp-open-{}", entry.id)),
+                cta_label: if installed.is_some() {
+                    "설치됨 · 설정"
+                } else {
+                    "미리보기 · 설치"
+                },
+                cta_secondary: installed.is_some(),
+            },
+            palette,
+            move || {
+                on_open_install(entry_for_click.clone(), installed_for_click.clone());
+            },
+        )
+    }
+
+    fn render_builtin_connector_card(
+        &self,
+        entry: &BuiltinConnectorCatalogEntry,
+        status: Option<&ExternalConnectorStatus>,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let is_connected = status.is_some_and(|s| s.state == ExternalConnectorState::Connected);
+        let (badge_icon, badge_label, badge_tone) = match status {
+            Some(s) if s.state != ExternalConnectorState::Disconnected => {
+                let (label, tone) = crate::connections_pane::connector_state_badge(s.state);
+                ("●", label, tone)
+            }
+            _ => ("✓", "공식 내장", StatusTone::Done),
+        };
+        let kind = entry.kind;
+        let on_open_connector = self.callbacks.on_open_connector_wizard.clone();
+
+        self.render_catalog_card_shell(
+            CatalogCardProps {
+                title_ko: entry.title_ko.to_string(),
+                transport_label: entry.transport_label.to_string(),
+                badge_icon,
+                badge_label,
+                badge_tone,
+                summary_ko: entry.summary_ko.to_string(),
+                risk_tier: McpMarketplaceRiskTier::MutatingRequiresApproval,
+                host_compat: McpMarketplaceHostCompat::Both,
+                secret_badge: "자격 증명 필요",
+                publisher: entry.publisher.to_string(),
+                cta_id: SharedString::from(format!("mcp-connector-open-{}", entry.id)),
+                cta_label: if is_connected {
+                    "연결됨 · 관리"
+                } else {
+                    "연결하기"
+                },
+                cta_secondary: is_connected,
+            },
+            palette,
+            move || {
+                on_open_connector(kind);
+            },
+        )
     }
 }
 
@@ -801,7 +1035,7 @@ impl gpui::Element for MarketplaceSearchHook {
     ) -> Self::PrepaintState {
         let single_line = self.text.replace('\n', " ");
         let display: SharedString = if single_line.is_empty() {
-            "MCP 이름·도구·제공사 검색".into()
+            MARKETPLACE_SEARCH_PLACEHOLDER_KO.into()
         } else {
             single_line.clone().into()
         };
@@ -933,8 +1167,50 @@ impl Render for McpMarketplacePane {
             .as_ref()
             .map(|c| c.entries.as_slice())
             .unwrap_or(&[]);
-        let filtered =
-            filter_catalog_entries(all_entries, self.selected_category, self.search_composer.text());
+        let query = self.search_composer.text();
+        let filtered_mcp = match self.selected_category {
+            Some(MarketplaceFilterCategory::Social) => Vec::new(),
+            Some(MarketplaceFilterCategory::Mcp(cat)) => {
+                filter_catalog_entries(all_entries, Some(cat), query)
+            }
+            None => filter_catalog_entries(all_entries, None, query),
+        };
+        let filtered_builtin = filter_builtin_connector_entries(self.selected_category, query);
+
+        let category_chip = |id: ElementId,
+                             label: &'static str,
+                             target: Option<MarketplaceFilterCategory>,
+                             active: bool| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(radius::PILL))
+                .bg(if active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_category = target;
+                    cx.notify();
+                }))
+                .child(label)
+        };
 
         let mut category_row = div()
             .w_full()
@@ -943,72 +1219,29 @@ impl Render for McpMarketplacePane {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(
-            div()
-                .id("mcp-cat-all")
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(radius::PILL))
-                .bg(if self.selected_category.is_none() {
-                    rgb(palette.s3)
-                } else {
-                    rgb(palette.s2)
-                })
-                .border_1()
-                .border_color(if self.selected_category.is_none() {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if self.selected_category.is_none() {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg3)
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.selected_category = None;
-                    cx.notify();
-                }))
-                .child("전체"),
-        );
+            .child(category_chip(
+                ElementId::from("mcp-cat-all"),
+                "전체",
+                None,
+                self.selected_category.is_none(),
+            ));
 
         for (idx, cat) in McpMarketplaceCategory::ALL.iter().enumerate() {
-            let active = self.selected_category == Some(*cat);
-            let chosen = *cat;
-            category_row = category_row.child(
-                div()
-                    .id(("mcp-cat", idx))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(radius::PILL))
-                    .bg(if active {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_category = Some(chosen);
-                        cx.notify();
-                    }))
-                    .child(cat.label_ko()),
-            );
+            let filter_cat = MarketplaceFilterCategory::Mcp(*cat);
+            category_row = category_row.child(category_chip(
+                ("mcp-cat", idx).into(),
+                cat.label_ko(),
+                Some(filter_cat),
+                self.selected_category == Some(filter_cat),
+            ));
+            if *cat == McpMarketplaceCategory::CollabMessenger {
+                category_row = category_row.child(category_chip(
+                    ElementId::from("mcp-cat-social"),
+                    "소셜",
+                    Some(MarketplaceFilterCategory::Social),
+                    self.selected_category == Some(MarketplaceFilterCategory::Social),
+                ));
+            }
         }
 
         let mut card = div()
@@ -1049,13 +1282,13 @@ impl Render for McpMarketplacePane {
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("MCP 마켓플레이스"),
+                                    .child(MARKETPLACE_HEADING_KO),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(palette.fg3))
-                                    .child("검증된 공식 MCP 도구만 버전 고정과 암호화 키 저장으로 연결합니다."),
+                                    .child(MARKETPLACE_SUBTITLE_KO),
                             ),
                     )
                     .child(
@@ -1162,7 +1395,18 @@ impl Render for McpMarketplacePane {
             )
             .child(category_row);
 
-        if filtered.is_empty() {
+        let mut rendered_cards: Vec<gpui::Div> =
+            Vec::with_capacity(filtered_mcp.len() + filtered_builtin.len());
+        for entry in filtered_mcp {
+            let installed = self.installs.iter().find(|i| i.catalog_id == entry.id);
+            rendered_cards.push(self.render_catalog_card(entry, installed, palette));
+        }
+        for connector in filtered_builtin {
+            let status = select_connector_status(&self.connectors, connector.kind);
+            rendered_cards.push(self.render_builtin_connector_card(connector, status, palette));
+        }
+
+        if rendered_cards.is_empty() {
             card = card.child(
                 div()
                     .p(px(16.0))
@@ -1172,25 +1416,25 @@ impl Render for McpMarketplacePane {
                     .border_color(rgba(palette.line))
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child(if all_entries.is_empty() {
+                    .child(if all_entries.is_empty() && query.trim().is_empty() {
                         "카탈로그를 불러오려면 새로고침을 눌러 주세요."
                     } else {
-                        "검색 조건에 맞는 MCP 서버가 없습니다."
+                        "검색 조건에 맞는 항목이 없습니다."
                     }),
             );
         } else if cols >= 2 {
             let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
-            for pair in filtered.chunks(2) {
+            let mut iter = rendered_cards.into_iter();
+            while let Some(first) = iter.next() {
                 let mut row = div()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
-                    .gap(px(10.0));
-                for entry in pair {
-                    let installed = self.installs.iter().find(|i| i.catalog_id == entry.id);
-                    row = row.child(self.render_catalog_card(entry, installed, palette));
-                }
-                if pair.len() == 1 {
+                    .gap(px(10.0))
+                    .child(first);
+                if let Some(second) = iter.next() {
+                    row = row.child(second);
+                } else {
                     row = row.child(div().flex_1());
                 }
                 grid = grid.child(row);
@@ -1198,9 +1442,8 @@ impl Render for McpMarketplacePane {
             card = card.child(grid);
         } else {
             let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
-            for entry in filtered {
-                let installed = self.installs.iter().find(|i| i.catalog_id == entry.id);
-                list = list.child(self.render_catalog_card(entry, installed, palette));
+            for item in rendered_cards {
+                list = list.child(item);
             }
             card = card.child(list);
         }
@@ -1279,6 +1522,64 @@ mod tests {
     }
 
     #[test]
+    fn filter_builtin_connector_entries_by_category_and_query() {
+        let all = filter_builtin_connector_entries(None, "");
+        assert_eq!(all.len(), 6);
+        assert!(all.iter().all(|e| e.kind != ExternalConnectorKind::Slack));
+
+        let collab = filter_builtin_connector_entries(
+            Some(MarketplaceFilterCategory::Mcp(
+                McpMarketplaceCategory::CollabMessenger,
+            )),
+            "",
+        );
+        let collab_ids: Vec<&str> = collab.iter().map(|e| e.id).collect();
+        assert_eq!(collab_ids, vec!["gmail", "telegram", "discord"]);
+
+        let social = filter_builtin_connector_entries(Some(MarketplaceFilterCategory::Social), "");
+        let social_ids: Vec<&str> = social.iter().map(|e| e.id).collect();
+        assert_eq!(social_ids, vec!["x", "threads", "linkedin"]);
+
+        assert!(
+            filter_builtin_connector_entries(
+                Some(MarketplaceFilterCategory::Mcp(
+                    McpMarketplaceCategory::DevCode
+                )),
+                ""
+            )
+            .is_empty()
+        );
+
+        let cases = [
+            ("지메일", "gmail"),
+            ("텔레그램", "telegram"),
+            ("디스코드", "discord"),
+            ("스레드", "threads"),
+            ("twitter", "x"),
+            ("링크드인", "linkedin"),
+        ];
+        for (query, expected_id) in cases {
+            let found = filter_builtin_connector_entries(None, query);
+            assert_eq!(found.len(), 1, "query `{query}` should match exactly one entry");
+            assert_eq!(found[0].id, expected_id);
+        }
+
+        let x_in_social =
+            filter_builtin_connector_entries(Some(MarketplaceFilterCategory::Social), "twitter");
+        assert_eq!(x_in_social.len(), 1);
+        assert_eq!(x_in_social[0].id, "x");
+
+        let gmail_in_collab = filter_builtin_connector_entries(
+            Some(MarketplaceFilterCategory::Mcp(
+                McpMarketplaceCategory::CollabMessenger,
+            )),
+            "지메일",
+        );
+        assert_eq!(gmail_in_collab.len(), 1);
+        assert_eq!(gmail_in_collab[0].id, "gmail");
+    }
+
+    #[test]
     fn layout_columns_collapses_below_720px() {
         assert_eq!(layout_columns_for_width(960.0), 2);
         assert_eq!(layout_columns_for_width(720.0), 2);
@@ -1288,12 +1589,25 @@ mod tests {
 
     #[test]
     fn marketplace_copy_excludes_forbidden_adr0005_tokens() {
-        let forbidden = ["비상정지", "L0", "L1", "L2", "L3", "Arbiter", "Class B"];
+        let forbidden = [
+            "비상정지",
+            "L0",
+            "L1",
+            "L2",
+            "L3",
+            "Arbiter",
+            "Class B",
+            "CodeDen",
+        ];
         let mut samples = vec![
+            MARKETPLACE_HEADING_KO.to_string(),
+            MARKETPLACE_SUBTITLE_KO.to_string(),
+            MARKETPLACE_SEARCH_PLACEHOLDER_KO.to_string(),
             McpMarketplaceRiskTier::ReadOnly.label_ko().to_string(),
             McpMarketplaceRiskTier::MutatingRequiresApproval
                 .label_ko()
                 .to_string(),
+            McpMarketplaceHostCompat::Both.label_ko().to_string(),
             McpMarketplaceHostCompat::LocalMac.label_ko().to_string(),
             McpMarketplaceHostCompat::CloudVm.label_ko().to_string(),
             trust_tier_badge(McpMarketplaceTrustTier::VerifiedOfficial)
@@ -1302,6 +1616,15 @@ mod tests {
         ];
         for cat in McpMarketplaceCategory::ALL {
             samples.push(cat.label_ko().to_string());
+        }
+        for entry in BUILTIN_CONNECTOR_CATALOG_ENTRIES {
+            samples.push(entry.title_ko.to_string());
+            samples.push(entry.summary_ko.to_string());
+            samples.push(entry.publisher.to_string());
+            samples.push(entry.transport_label.to_string());
+            for tag in entry.tags {
+                samples.push((*tag).to_string());
+            }
         }
         let spec = McpServerSpec::Stdio {
             command: "npx".to_string(),

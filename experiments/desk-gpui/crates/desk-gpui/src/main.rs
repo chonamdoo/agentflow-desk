@@ -759,6 +759,7 @@ impl DeskApp {
         });
         let mcp_refresh_backend = backend.clone();
         let mcp_open_tx = backend.ui_tx.clone();
+        let mcp_connector_open_tx = backend.ui_tx.clone();
         let mcp_test_backend = backend.clone();
         let mcp_toggle_backend = backend.clone();
         let mcp_uninstall_backend = backend.clone();
@@ -768,6 +769,7 @@ impl DeskApp {
                 McpMarketplaceCallbacks {
                     on_refresh: Arc::new(move || {
                         mcp_refresh_backend.refresh_mcp_marketplace();
+                        mcp_refresh_backend.refresh_connectors();
                     }),
                     on_open_install: Arc::new(move |entry, existing| {
                         let _ = mcp_open_tx.try_send(BackendMsg::OpenMcpMarketplaceInstall {
@@ -783,6 +785,10 @@ impl DeskApp {
                     }),
                     on_uninstall: Arc::new(move |install_id| {
                         mcp_uninstall_backend.uninstall_mcp_marketplace(install_id);
+                    }),
+                    on_open_connector_wizard: Arc::new(move |kind| {
+                        let _ = mcp_connector_open_tx
+                            .try_send(BackendMsg::OpenConnectWizard(Some(kind)));
                     }),
                 },
             )
@@ -1013,6 +1019,7 @@ impl DeskApp {
             app.backend.fetch_host_status();
             app.backend.refresh_qa_requests(None, None);
             app.backend.refresh_mcp_marketplace();
+            app.backend.refresh_connectors();
             app.backend.refresh_factory_settings();
         }
 
@@ -1766,6 +1773,7 @@ impl DeskApp {
             BackendMsg::NavigateSettings => {
                 self.center_mode = CenterMode::Settings;
                 self.backend.refresh_mcp_marketplace();
+                self.backend.refresh_connectors();
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
                 self.backend.refresh_factory_settings();
@@ -1806,6 +1814,10 @@ impl DeskApp {
                     self.latest_gate = resp.gate.clone();
                     self.bots_pane.update(cx, |pane, cx| {
                         pane.set_available_connectors(resp.connectors.clone(), cx);
+                    });
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.connectors = resp.connectors.clone();
+                        cx.notify();
                     });
                     self.connections_pane.update(cx, |pane, cx| {
                         pane.apply_response(resp, cx);
