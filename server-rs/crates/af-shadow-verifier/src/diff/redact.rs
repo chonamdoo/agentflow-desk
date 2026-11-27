@@ -104,19 +104,35 @@ fn percent_decode_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn extract_trailing_key(decoded_k: &str) -> &str {
+fn is_key_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn is_sensitive_key_match(decoded_k: &str) -> bool {
     let trimmed = decoded_k.trim();
+    if is_sensitive_query_param(trimmed) {
+        return true;
+    }
     let bytes = trimmed.as_bytes();
-    let mut start = bytes.len();
-    while start > 0 {
-        let b = bytes[start - 1];
-        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
-            start -= 1;
-        } else {
-            break;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_key_token_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_key_token_byte(bytes[i]) {
+            i += 1;
+        }
+        if is_sensitive_query_param(&trimmed[start..i]) {
+            return true;
         }
     }
-    &trimmed[start..]
+    false
+}
+
+fn contains_assignment_hint(s: &str) -> bool {
+    s.contains('=') || s.contains("%3d") || s.contains("%3D") || s.contains("%25")
 }
 
 fn redact_subsegment(
@@ -124,21 +140,23 @@ fn redact_subsegment(
     is_boundary: fn(char) -> bool,
     depth: usize,
 ) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return redacted_marker(seg);
+    }
     if seg.contains('=') {
         return redact_query_string_with_depth(seg, is_boundary, depth + 1);
     }
-    let decoded = percent_decode_component(seg);
-    if decoded.contains('=') {
-        let redacted_decoded = redact_embedded_queries_with_depth(&decoded, is_boundary, depth + 1);
-        if redacted_decoded != decoded {
-            return redacted_marker(&decoded);
+    if contains_assignment_hint(seg) {
+        let decoded = percent_decode_component(seg);
+        if decoded != seg && contains_assignment_hint(&decoded) {
+            let redacted_decoded =
+                redact_embedded_queries_with_depth(&decoded, is_boundary, depth + 1);
+            if redacted_decoded != decoded {
+                return redacted_marker(&decoded);
+            }
         }
     }
     seg.to_string()
-}
-
-fn segment_has_assignment(seg: &str) -> bool {
-    seg.contains('=') || seg.contains("%3d") || seg.contains("%3D")
 }
 
 fn redact_delimited_subpairs(
@@ -152,7 +170,7 @@ fn redact_delimited_subpairs(
         if matches!(ch, ';' | ',') {
             let after = &raw_part[idx + ch.len_utf8()..];
             let next_end = after.find([';', ',']).unwrap_or(after.len());
-            if segment_has_assignment(&after[..next_end]) {
+            if contains_assignment_hint(&after[..next_end]) {
                 out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
                 out.push(ch);
                 start = idx + ch.len_utf8();
@@ -192,8 +210,7 @@ fn redact_query_string_with_depth(
         .map(|pair| {
             if let Some((raw_k, raw_v)) = pair.split_once('=') {
                 let decoded_k = percent_decode_component(raw_k);
-                let normalized_k = extract_trailing_key(&decoded_k);
-                if is_sensitive_query_param(normalized_k) {
+                if is_sensitive_key_match(&decoded_k) {
                     let decoded_v = percent_decode_component(raw_v);
                     format!("{raw_k}={}", redacted_marker(&decoded_v))
                 } else {
@@ -203,7 +220,7 @@ fn redact_query_string_with_depth(
                     )
                 }
             } else {
-                pair.to_string()
+                redact_subsegment(pair, is_boundary, depth)
             }
         })
         .collect::<Vec<String>>()
@@ -227,11 +244,11 @@ fn redact_embedded_queries_with_depth(
     is_boundary: fn(char) -> bool,
     depth: usize,
 ) -> String {
-    if !input.contains('=') {
-        return input.to_string();
-    }
     if depth >= MAX_QUERY_REDACT_DEPTH {
         return redacted_marker(input);
+    }
+    if !contains_assignment_hint(input) {
+        return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -246,7 +263,7 @@ fn redact_embedded_queries_with_depth(
                 .find(|ch| is_boundary(ch) || ch == '#')
                 .unwrap_or(after_marker.len());
             let (query_part, tail) = after_marker.split_at(end);
-            if query_part.contains('=') || percent_decode_component(query_part).contains('=') {
+            if contains_assignment_hint(query_part) {
                 out.push_str(&redact_query_string_with_depth(
                     query_part,
                     is_boundary,
@@ -269,7 +286,7 @@ fn redact_bare_query_tokens(
     is_boundary: fn(char) -> bool,
     depth: usize,
 ) -> String {
-    if !segment.contains('=') && !percent_decode_component(segment).contains('=') {
+    if !contains_assignment_hint(segment) {
         return segment.to_string();
     }
     let mut out = String::with_capacity(segment.len());
@@ -593,5 +610,62 @@ mod tests {
                 "json missing redaction marker in {json_out} from {input}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_bracketed_non_ascii_and_multi_encoded_queries_in_plain_and_json() {
+        let cases = [
+            ("https://example.test/?token[]=SECRET_BRK", &["SECRET_BRK"][..]),
+            ("https://example.test/?user[token]=SECRET_UT", &["SECRET_UT"][..]),
+            ("https://example.test/?user[key]=SECRET_UK", &["SECRET_UK"][..]),
+            ("https://example.test/?key[]=SECRET_KB", &["SECRET_KB"][..]),
+            ("https://example.test/?code[]=SECRET_CB", &["SECRET_CB"][..]),
+            ("https://example.test/?token%5B%5D=SECRET_PCT", &["SECRET_PCT"][..]),
+            ("https://example.test/?tokenü=SECRET_UML", &["SECRET_UML"][..]),
+            ("https://example.test/?token%3DSECRET_EQ", &["SECRET_EQ"][..]),
+            (
+                "https://example.test/?redirect=https%253A%252F%252Fh%252Fcb%253Ftoken%253DSECRET_2X",
+                &["SECRET_2X"][..],
+            ),
+            (
+                "https://example.test/?redirect=https%2525252525252525253A%2525252525252525252F%2525252525252525252Fh%2525252525252525252Fcb%2525252525252525253Ftoken%2525252525252525253DSECRET_10X",
+                &["SECRET_10X"][..],
+            ),
+            (
+                "https://example.test/?token%2525252525252525253DSECRET_10X_DIR",
+                &["SECRET_10X_DIR"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+
+            let json_out = format_json_preview("$", &json!({ "v": input }));
+            for leak in forbidden {
+                assert!(
+                    !json_out.contains(leak),
+                    "json leaked {leak} in {json_out} from {input}"
+                );
+            }
+            assert!(
+                json_out.contains("[REDACTED sha256:"),
+                "json missing redaction marker in {json_out} from {input}"
+            );
+        }
+
+        assert_eq!(
+            redact_sensitive_text("https://example.test/?monkey=VISIBLE&ok=1"),
+            "https://example.test/?monkey=VISIBLE&ok=1"
+        );
+        assert_eq!(redact_sensitive_text("100%25 ok"), "100%25 ok");
     }
 }
