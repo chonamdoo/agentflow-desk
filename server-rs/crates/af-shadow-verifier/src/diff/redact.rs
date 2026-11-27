@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+const MAX_QUERY_REDACT_DEPTH: usize = 8;
+
 fn sha256_short_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(12);
@@ -103,7 +105,8 @@ fn percent_decode_component(raw: &str) -> String {
 }
 
 fn extract_trailing_key(decoded_k: &str) -> &str {
-    let bytes = decoded_k.as_bytes();
+    let trimmed = decoded_k.trim();
+    let bytes = trimmed.as_bytes();
     let mut start = bytes.len();
     while start > 0 {
         let b = bytes[start - 1];
@@ -113,10 +116,69 @@ fn extract_trailing_key(decoded_k: &str) -> &str {
             break;
         }
     }
-    &decoded_k[start..]
+    &trimmed[start..]
 }
 
-pub fn redact_query_string(query: &str) -> String {
+fn redact_subsegment(
+    seg: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    if seg.contains('=') {
+        return redact_query_string_with_depth(seg, is_boundary, depth + 1);
+    }
+    let decoded = percent_decode_component(seg);
+    if decoded.contains('=') {
+        let redacted_decoded = redact_embedded_queries_with_depth(&decoded, is_boundary, depth + 1);
+        if redacted_decoded != decoded {
+            return redacted_marker(&decoded);
+        }
+    }
+    seg.to_string()
+}
+
+fn redact_delimited_subpairs(
+    raw_part: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    let mut out = String::with_capacity(raw_part.len());
+    let mut start = 0usize;
+    for (idx, ch) in raw_part.char_indices() {
+        if matches!(ch, ';' | ',') {
+            out.push_str(&redact_subsegment(&raw_part[start..idx], is_boundary, depth));
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    out.push_str(&redact_subsegment(&raw_part[start..], is_boundary, depth));
+    out
+}
+
+fn redact_non_sensitive_value(
+    raw_v: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return raw_v.to_string();
+    }
+    if let Some((before_q, after_q)) = raw_v.split_once('?') {
+        let redacted_before = redact_delimited_subpairs(before_q, is_boundary, depth);
+        let redacted_after = redact_query_string_with_depth(after_q, is_boundary, depth + 1);
+        return format!("{redacted_before}?{redacted_after}");
+    }
+    redact_delimited_subpairs(raw_v, is_boundary, depth)
+}
+
+fn redact_query_string_with_depth(
+    query: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    if depth >= MAX_QUERY_REDACT_DEPTH {
+        return query.to_string();
+    }
     query
         .split('&')
         .map(|pair| {
@@ -127,7 +189,10 @@ pub fn redact_query_string(query: &str) -> String {
                     let decoded_v = percent_decode_component(raw_v);
                     format!("{raw_k}={}", redacted_marker(&decoded_v))
                 } else {
-                    pair.to_string()
+                    format!(
+                        "{raw_k}={}",
+                        redact_non_sensitive_value(raw_v, is_boundary, depth)
+                    )
                 }
             } else {
                 pair.to_string()
@@ -135,6 +200,10 @@ pub fn redact_query_string(query: &str) -> String {
         })
         .collect::<Vec<String>>()
         .join("&")
+}
+
+pub fn redact_query_string(query: &str) -> String {
+    redact_query_string_with_depth(query, is_plain_query_boundary, 0)
 }
 
 fn is_plain_query_boundary(ch: char) -> bool {
@@ -145,8 +214,12 @@ fn is_json_string_query_boundary(ch: char) -> bool {
     ch.is_whitespace() || ch.is_control()
 }
 
-fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String {
-    if !input.contains('=') {
+fn redact_embedded_queries_with_depth(
+    input: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    if !input.contains('=') || depth >= MAX_QUERY_REDACT_DEPTH {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
@@ -156,32 +229,36 @@ fn redact_embedded_queries(input: &str, is_boundary: fn(char) -> bool) -> String
             let (before, marker_and_after) = rest.split_at(q_idx);
             let marker = &marker_and_after[..1];
             let after_marker = &marker_and_after[1..];
-            out.push_str(&redact_bare_query_tokens(before, is_boundary));
+            out.push_str(&redact_bare_query_tokens(before, is_boundary, depth));
             out.push_str(marker);
             let end = after_marker
                 .find(|ch| is_boundary(ch) || ch == '#')
                 .unwrap_or(after_marker.len());
             let (query_part, tail) = after_marker.split_at(end);
-            if query_part.contains('=') {
-                out.push_str(&redact_query_string(query_part));
+            if query_part.contains('=') || percent_decode_component(query_part).contains('=') {
+                out.push_str(&redact_query_string_with_depth(
+                    query_part,
+                    is_boundary,
+                    depth,
+                ));
             } else {
                 out.push_str(query_part);
             }
             rest = tail;
         } else {
-            out.push_str(&redact_bare_query_tokens(rest, is_boundary));
+            out.push_str(&redact_bare_query_tokens(rest, is_boundary, depth));
             break;
         }
     }
     out
 }
 
-fn is_bare_token_separator(ch: char, is_boundary: fn(char) -> bool) -> bool {
-    is_boundary(ch) || matches!(ch, ';' | ',')
-}
-
-fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> String {
-    if !segment.contains('=') {
+fn redact_bare_query_tokens(
+    segment: &str,
+    is_boundary: fn(char) -> bool,
+    depth: usize,
+) -> String {
+    if !segment.contains('=') && !percent_decode_component(segment).contains('=') {
         return segment.to_string();
     }
     let mut out = String::with_capacity(segment.len());
@@ -189,7 +266,7 @@ fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> Str
     let bytes = segment.as_bytes();
     while i < bytes.len() {
         let ch = segment[i..].chars().next().unwrap_or('\0');
-        if is_bare_token_separator(ch, is_boundary) {
+        if is_boundary(ch) {
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -197,16 +274,16 @@ fn redact_bare_query_tokens(segment: &str, is_boundary: fn(char) -> bool) -> Str
         let token_start = i;
         while i < bytes.len() {
             let c = segment[i..].chars().next().unwrap_or('\0');
-            if is_bare_token_separator(c, is_boundary) {
+            if is_boundary(c) {
                 break;
             }
             i += c.len_utf8();
         }
         let token = &segment[token_start..i];
         if token.contains('=') {
-            out.push_str(&redact_query_string(token));
+            out.push_str(&redact_query_string_with_depth(token, is_boundary, depth));
         } else {
-            out.push_str(token);
+            out.push_str(&redact_subsegment(token, is_boundary, depth));
         }
     }
     out
@@ -217,7 +294,7 @@ fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) ->
     if lower.contains("bearer ") || lower.contains("codeden_token_") {
         return redacted_marker(text);
     }
-    redact_embedded_queries(text, is_boundary)
+    redact_embedded_queries_with_depth(text, is_boundary, 0)
 }
 
 pub fn redact_location_preview(raw: &str) -> String {
@@ -407,15 +484,27 @@ mod tests {
     }
 
     #[test]
-    fn redacts_second_question_mark_values_and_delimiter_prefixed_keys() {
+    fn redacts_nested_queries_encoded_keys_commas_and_delimiters_in_plain_and_json() {
         let cases = [
-            ("https://host/cb?token=part?tail&ok=1", &["part", "tail"][..]),
-            ("https://host/cb?a=1#ticket=mysecret", &["mysecret"][..]),
+            ("https://host/cb?key%20=SECRET_SPACE&ok=1", &["SECRET_SPACE"][..]),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=SECRET_NESTED&ok=1",
+                &["SECRET_NESTED"][..],
+            ),
+            (
+                "https://host/cb?redirect=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET_ENC",
+                &["SECRET_ENC"][..],
+            ),
+            ("api_key=part_secret,tail_secret", &["part_secret", "tail_secret"][..]),
+            ("https://host/cb?a=1;token=sec_semi_url", &["sec_semi_url"][..]),
+            ("https://host/cb?a=1,code=sec_comma_url", &["sec_comma_url"][..]),
+            ("a=1;key=sec_semi_bare", &["sec_semi_bare"][..]),
+            ("a=1,code=sec_comma_bare", &["sec_comma_bare"][..]),
+            ("https://host/cb?token=part_q?tail_q&ok=1", &["part_q", "tail_q"][..]),
+            ("https://host/cb?a=1#ticket=mysecret_frag", &["mysecret_frag"][..]),
             ("`key=sec_bt`", &["sec_bt"][..]),
             ("<key=sec_lt", &["sec_lt"][..]),
             ("err:key=sec_colon", &["sec_colon"][..]),
-            ("a=1;key=sec_semi", &["sec_semi"][..]),
-            ("a=1,code=sec_comma", &["sec_comma"][..]),
         ];
         for (input, forbidden) in cases {
             let plain_out = redact_sensitive_text(input);
