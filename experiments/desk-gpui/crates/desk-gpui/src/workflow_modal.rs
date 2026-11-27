@@ -8,16 +8,13 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::Value;
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
-};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_workflow_modal, [WorkflowModalPaste]);
 
@@ -387,6 +384,7 @@ pub struct WorkflowModal {
     desc_caret_x: Option<Pixels>,
     cron_caret_x: Option<Pixels>,
     note_caret_x: Option<Pixels>,
+    body_scroll: ScrollHandle,
     on_submit: SubmitWorkflowHandler,
     on_close: CloseWorkflowHandler,
 }
@@ -410,6 +408,7 @@ impl WorkflowModal {
             desc_caret_x: None,
             cron_caret_x: None,
             note_caret_x: None,
+            body_scroll: ScrollHandle::new(),
             on_submit,
             on_close,
         }
@@ -1079,16 +1078,16 @@ impl Render for WorkflowModal {
         let cron_active = self.state.active_field == WorkflowField::Cron;
         let note_active = self.state.active_field == WorkflowField::StepNote;
 
-        let mut card = div()
+        let card = div()
             .id("workflow-modal")
             .relative()
-            .overflow_hidden()
             .key_context("WorkflowModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(720.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1098,9 +1097,9 @@ impl Render for WorkflowModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1133,14 +1132,26 @@ impl Render for WorkflowModal {
                     ),
             );
 
+        let mut form_scroll = div()
+            .id("workflow-modal-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .pb(px(24.0))
+            .flex()
+            .flex_col()
+            .gap_3();
+
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {
                 "전체 봇 멈춤이 켜져 있어 정의만 저장되며 자동/즉시 실행은 차단됩니다."
             } else {
                 "재개 대기(boot-hold) 상태입니다. 정의 저장 후 재개 뒤 실행할 수 있습니다."
             };
-            card = card.child(
+            form_scroll = form_scroll.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1153,7 +1164,7 @@ impl Render for WorkflowModal {
             );
         }
 
-        card = card
+        form_scroll = form_scroll
             .child(
                 div()
                     .flex()
@@ -1308,8 +1319,9 @@ impl Render for WorkflowModal {
             .child(add_step_palette);
 
         if let Some(err) = &self.state.error_message {
-            card = card.child(
+            form_scroll = form_scroll.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1322,8 +1334,11 @@ impl Render for WorkflowModal {
             );
         }
 
-        card.child(
+        form_scroll = form_scroll.child(div().h(px(24.0)).w_full().flex_shrink_0());
+
+        card.child(form_scroll).child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()

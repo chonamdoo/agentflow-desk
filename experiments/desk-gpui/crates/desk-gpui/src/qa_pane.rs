@@ -648,7 +648,9 @@ impl Render for QaPane {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .p(px(18.0))
+            .px(px(18.0))
+            .pt(px(18.0))
+            .pb(px(40.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -682,6 +684,7 @@ impl Render for QaPane {
             let mut summary_card = div()
                 .relative()
                 .w_full()
+                .flex_shrink_0()
                 .p(px(16.0))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.s1))
@@ -814,6 +817,7 @@ impl Render for QaPane {
         let mut manual_card = div()
             .relative()
             .w_full()
+            .flex_shrink_0()
             .p(px(16.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -889,7 +893,7 @@ impl Render for QaPane {
 
         content = content
             .child(manual_card)
-            .child(div().h(px(18.0)).w_full().flex_shrink_0());
+            .child(div().h(px(32.0)).w_full().flex_shrink_0());
 
         div()
             .flex_1()

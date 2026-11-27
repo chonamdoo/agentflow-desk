@@ -10,15 +10,14 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::mcp_marketplace_pane::{risk_tier_tone, trust_tier_badge};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill, top_highlight_hairline,
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
 };
 
 actions!(desk_mcp_install, [McpInstallPaste]);
@@ -298,6 +297,7 @@ pub struct McpInstallModal {
     pub state: McpInstallModalState,
     cursor_blink: CursorBlink,
     field_bounds: BTreeMap<String, (Bounds<Pixels>, Pixels)>,
+    body_scroll: ScrollHandle,
     callbacks: McpInstallCallbacks,
 }
 
@@ -309,6 +309,7 @@ impl McpInstallModal {
             state: McpInstallModalState::default(),
             cursor_blink: CursorBlink::default(),
             field_bounds: BTreeMap::new(),
+            body_scroll: ScrollHandle::new(),
             callbacks,
         }
     }
@@ -1170,7 +1171,7 @@ impl Render for McpInstallModal {
                 if let Some(preview) = &self.state.preview {
                     let mut authority_card = div()
                         .relative()
-                        .overflow_hidden()
+                        .flex_shrink_0()
                         .p(px(14.0))
                         .rounded(px(radius::XL))
                         .bg(rgb(palette.s2))
@@ -1179,7 +1180,6 @@ impl Render for McpInstallModal {
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(top_highlight_hairline(palette, true))
                         .child(
                             div()
                                 .flex()
@@ -1488,13 +1488,13 @@ impl Render for McpInstallModal {
         let mut modal = div()
             .id("mcp-install-modal")
             .relative()
-            .overflow_hidden()
             .key_context("McpInstallModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(660.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s3))
             .border_1()
@@ -1504,9 +1504,9 @@ impl Render for McpInstallModal {
             .flex()
             .flex_col()
             .gap_3p5()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1547,15 +1547,29 @@ impl Render for McpInstallModal {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg2))
                     .child(entry.summary_ko),
             )
-            .child(body);
+            .child(
+                div()
+                    .id("mcp-install-body-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .pb(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .child(body.flex_shrink_0())
+                    .child(div().h(px(24.0)).w_full().flex_shrink_0()),
+            );
 
         if let Some(err) = &self.state.error_message {
             modal = modal.child(
                 div()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
@@ -1567,7 +1581,7 @@ impl Render for McpInstallModal {
             );
         }
 
-        modal.child(footer)
+        modal.child(footer.flex_shrink_0())
     }
 }
 

@@ -935,11 +935,13 @@ impl Render for AddProjectModal {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.body_scroll)
+            .pb(px(36.0))
             .flex()
             .flex_col()
             .gap_3p5()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .gap_3()
                     .child(
@@ -1216,10 +1218,12 @@ impl Render for AddProjectModal {
                 err_box = err_box.child(
                     div()
                         .id("add-project-raw-details")
+                        .min_h_0()
                         .max_h(px(120.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.error_scroll)
                         .p_2()
+                        .pb(px(16.0))
                         .rounded_md()
                         .bg(rgb(palette.sunk))
                         .border_1()
@@ -1233,6 +1237,8 @@ impl Render for AddProjectModal {
 
             body = body.child(err_box);
         }
+
+        body = body.child(div().h(px(24.0)).w_full().flex_shrink_0());
 
         card.child(body).child(
             div()

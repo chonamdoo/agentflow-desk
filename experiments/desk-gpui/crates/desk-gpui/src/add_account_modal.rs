@@ -13,10 +13,7 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::provider_accounts_view::display_provider_name;
-use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
-};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_add_account, [AddAccountPaste]);
 
@@ -682,13 +679,13 @@ impl Render for AddAccountModal {
         let mut card = div()
             .id("add-account-modal")
             .relative()
-            .overflow_hidden()
             .key_context("AddAccountModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(560.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -698,7 +695,6 @@ impl Render for AddAccountModal {
             .flex()
             .flex_col()
             .gap_3p5()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()

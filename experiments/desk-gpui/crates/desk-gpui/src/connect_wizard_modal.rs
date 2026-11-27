@@ -8,8 +8,9 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
+    SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -485,6 +486,7 @@ pub struct ConnectWizardModal {
     cursor_blink: CursorBlink,
     field_bounds: [Option<Bounds<Pixels>>; 6],
     field_caret_x: [Option<Pixels>; 6],
+    scroll: ScrollHandle,
     callbacks: ConnectWizardCallbacks,
 }
 
@@ -522,6 +524,7 @@ impl ConnectWizardModal {
             cursor_blink: CursorBlink::default(),
             field_bounds: [None; 6],
             field_caret_x: [None; 6],
+            scroll: ScrollHandle::new(),
             callbacks,
         }
     }
@@ -836,10 +839,18 @@ impl ConnectWizardModal {
             "credentials.json을 불러오거나 고급 설정에서 Client ID를 입력한 뒤 브라우저에서 로그인하세요."
         };
 
-        let mut card = div().flex().flex_col().gap(px(12.0));
+        let mut card = div().flex_shrink_0().flex().flex_col().gap(px(12.0));
+
+        let is_gmail = kind == ExternalConnectorKind::Gmail;
+        let (one_click_bg, one_click_fg) = if is_gmail && can_submit {
+            (rgb(palette.ember), rgb(palette.ember_ink))
+        } else {
+            (action_bg, action_fg)
+        };
 
         let mut hero = div()
             .relative()
+            .flex_shrink_0()
             .p(px(14.0))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s2))
@@ -870,31 +881,40 @@ impl ConnectWizardModal {
             );
 
         if preconfigured {
-            hero = hero.child(
-                div()
-                    .id("wizard-oauth-one-click-btn")
-                    .w_full()
-                    .py(px(10.0))
-                    .px(px(14.0))
-                    .rounded(px(radius::MD))
-                    .bg(action_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(action_fg)
-                    .when(can_submit, |d| {
-                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                            this.start_oauth_flow(cx);
-                        }))
-                    })
-                    .child(if self.state.busy {
-                        "브라우저 여는 중…"
-                    } else {
-                        oauth_connect_button_label(kind)
-                    }),
-            );
+            hero = hero
+                .child(
+                    div()
+                        .id("wizard-oauth-one-click-btn")
+                        .w_full()
+                        .py(px(10.0))
+                        .px(px(14.0))
+                        .rounded(px(radius::MD))
+                        .bg(one_click_bg)
+                        .shadow(palette.lift_1())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(one_click_fg)
+                        .when(can_submit, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.start_oauth_flow(cx);
+                            }))
+                        })
+                        .child(if self.state.busy {
+                            "브라우저 여는 중…"
+                        } else {
+                            oauth_connect_button_label(kind)
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(16.5))
+                        .text_color(rgb(palette.fg3))
+                        .child("버튼을 누르면 앱 안의 가짜 로그인 창이 아니라 시스템 브라우저가 열립니다. 비밀번호를 우리 화면에 치게 하지 않습니다."),
+                );
         } else {
             let mut action_row = div().flex().items_center().gap(px(8.0));
             action_row = action_row
@@ -1694,7 +1714,10 @@ impl Render for ConnectWizardModal {
         let mut content = div()
             .id("wizard-scroll-content")
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pb(px(36.0))
             .flex()
             .flex_col()
             .gap(px(12.0));
@@ -2109,6 +2132,7 @@ impl Render for ConnectWizardModal {
             );
         }
 
+        content = content.child(div().h(px(24.0)).w_full().flex_shrink_0());
         body = body.child(content);
 
         div()

@@ -129,6 +129,7 @@ pub struct InboxPane {
     pub gate_blocked: bool,
     scroll_handle: UniformListScrollHandle,
     bot_scroll_handle: ScrollHandle,
+    detail_scroll_handle: ScrollHandle,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
@@ -157,6 +158,7 @@ impl InboxPane {
             gate_blocked: false,
             scroll_handle: UniformListScrollHandle::new(),
             bot_scroll_handle: ScrollHandle::new(),
+            detail_scroll_handle: ScrollHandle::new(),
             on_decide,
             on_dismiss,
             on_jump_session,
@@ -418,7 +420,9 @@ impl Render for InboxPane {
             )
             .flex()
             .flex_col()
+            .min_h_0()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(palette.bg));
 
         if let Some(err) = self.error_message.as_ref().or(self.bot_action_error.as_ref()) {
@@ -448,6 +452,7 @@ impl Render for InboxPane {
         let mut list_col = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
             .flex()
             .flex_col()
@@ -472,7 +477,7 @@ impl Render for InboxPane {
                     .track_scroll(&self.bot_scroll_handle)
                     .w_full()
                     .px(px(24.0))
-                    .pb(px(12.0))
+                    .pb(px(36.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -486,12 +491,12 @@ impl Render for InboxPane {
                     bot_cards_col =
                         bot_cards_col.child(render_bot_approval_inbox_card(ix, card, self, palette));
                 }
-                bot_cards_col = bot_cards_col.child(div().h(px(16.0)).w_full().flex_shrink_0());
+                bot_cards_col = bot_cards_col.child(div().h(px(36.0)).w_full().flex_shrink_0());
                 list_col = list_col.child(bot_cards_col);
             }
             if filtered_count > 0 {
                 list_col = list_col.child(
-                    div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(16.0)).child(
+                    div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(24.0)).child(
                         uniform_list(
                             "inbox-items-list",
                             filtered_count,
@@ -509,6 +514,7 @@ impl Render for InboxPane {
                             ),
                         )
                         .track_scroll(self.scroll_handle.clone())
+                        .pb(px(36.0))
                         .size_full(),
                     ),
                 );
@@ -669,8 +675,6 @@ fn render_inbox_detail(
 
     let card = amber_rimmed_card(palette)
         .w_full()
-        .flex_1()
-        .min_h_0()
         .p(px(16.0))
         .shadow(palette.lift_2())
         .flex()
@@ -877,15 +881,30 @@ fn render_inbox_detail(
 
     div()
         .h_full()
+        .min_h_0()
         .flex_shrink_0()
-        .p(px(14.0))
         .bg(rgb(palette.bg))
         .border_l_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(card)
+        .child(
+            div()
+                .id("inbox-detail-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&pane.detail_scroll_handle)
+                .px(px(14.0))
+                .pt(px(14.0))
+                .pb(px(36.0))
+                .flex()
+                .flex_col()
+                .child(card)
+                .child(div().h(px(36.0)).w_full().flex_shrink_0()),
+        )
         .with_animation(
             "inbox-detail-slide",
             Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),

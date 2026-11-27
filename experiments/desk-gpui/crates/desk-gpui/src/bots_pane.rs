@@ -3020,7 +3020,9 @@ impl Render for BotsPane {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .flex()
             .flex_col()
+            .min_h_0()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(palette.bg));
 
         if self.remote_destination.is_some() || self.host_mode != HostMode::Normal {
@@ -4280,12 +4282,12 @@ impl BotsPane {
             .overflow_y_scroll()
             .track_scroll(&self.runs_scroll)
             .px(px(24.0))
-            .pb(px(16.0))
+            .pb(px(40.0))
             .flex()
             .flex_col()
             .items_center()
             .child(feed_inner)
-            .child(div().h(px(18.0)).w_full().flex_shrink_0());
+            .child(div().h(px(32.0)).w_full().flex_shrink_0());
 
         let mut section = div()
             .flex_1()
@@ -4699,7 +4701,7 @@ impl BotsPane {
             .w_full()
             .px(px(24.0))
             .pt(px(6.0))
-            .pb(px(16.0))
+            .pb(px(20.0))
             .flex()
             .justify_center()
             .child(wrapper.child(card))
@@ -4865,7 +4867,9 @@ impl BotsPane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .p(px(14.0));
+            .px(px(14.0))
+            .pt(px(14.0))
+            .pb(px(40.0));
 
         scroll_body = match self.inspector_tab {
             BotsInspectorTab::Overview => scroll_body
@@ -4890,10 +4894,11 @@ impl BotsPane {
                 scroll_body.child(render_inspector_history_card(runs, palette))
             }
         };
-        scroll_body = scroll_body.child(div().h(px(18.0)).w_full().flex_shrink_0());
+        scroll_body = scroll_body.child(div().h(px(32.0)).w_full().flex_shrink_0());
 
         div()
             .h_full()
+            .min_h_0()
             .flex_shrink_0()
             .flex()
             .flex_col()

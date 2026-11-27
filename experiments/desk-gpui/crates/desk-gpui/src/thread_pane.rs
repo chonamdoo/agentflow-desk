@@ -1285,7 +1285,9 @@ impl Render for ThreadPane {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .flex()
             .flex_col()
+            .min_h_0()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(palette.bg));
 
         if self.show_header {
@@ -1593,7 +1595,8 @@ impl Render for ThreadPane {
                     )
                 })
                 .size_full()
-                .py_4(),
+                .pt_4()
+                .pb(px(40.0)),
             )
         };
 
@@ -1959,7 +1962,7 @@ impl Render for ThreadPane {
                 .w_full()
                 .flex_shrink_0()
                 .pt_2()
-                .pb_4()
+                .pb(px(20.0))
                 .bg(rgb(palette.bg))
                 .child(centered_reading_row(composer_card)),
         );

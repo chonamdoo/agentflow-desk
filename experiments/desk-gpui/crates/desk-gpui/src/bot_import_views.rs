@@ -11,9 +11,7 @@ use gpui::{
 
 use crate::add_bot_modal::{AddBotField, AddBotModal};
 use crate::composer::ComposerBuffer;
-use crate::theme::{
-    ThemePalette, danger_pill_colors, primary_action_style, radius, top_highlight_hairline,
-};
+use crate::theme::{ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 pub type LoadTemplatesHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PreviewTemplateHandler = Arc<dyn Fn(String, u32) + Send + Sync>;
@@ -280,7 +278,9 @@ pub fn render_gallery_tab(
     let total_count = import_state.templates.len();
     let mut grid = div()
         .id("gallery-template-list")
+        .min_h_0()
         .max_h(px(230.0))
+        .pb(px(24.0))
         .flex()
         .flex_col()
         .gap_1p5()
@@ -360,7 +360,7 @@ pub fn render_gallery_tab(
                 div()
                     .id(gpui::SharedString::from(format!("tpl-card-{}", tpl.template_id)))
                     .relative()
-                    .overflow_hidden()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded(px(radius::MD))
@@ -380,7 +380,6 @@ pub fn render_gallery_tab(
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.trigger_template_preview(tpl_id.clone(), tpl_version, cx);
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -406,7 +405,7 @@ pub fn render_gallery_tab(
             );
         }
     }
-    grid = grid.child(div().h(px(16.0)).w_full().flex_shrink_0());
+    grid = grid.child(div().h(px(24.0)).w_full().flex_shrink_0());
 
     let mut body = div()
         .flex()
@@ -616,7 +615,7 @@ fn render_preview_inspection(
     let mut summary_card = div()
         .id("gpui-import-authority-summary")
         .relative()
-        .overflow_hidden()
+        .flex_shrink_0()
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
         .border_1()
@@ -625,7 +624,6 @@ fn render_preview_inspection(
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()

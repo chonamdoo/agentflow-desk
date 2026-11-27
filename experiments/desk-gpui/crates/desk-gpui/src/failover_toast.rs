@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{StatusTone, ThemePalette, radius, top_highlight_hairline};
+use crate::theme::{StatusTone, ThemePalette, radius};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailoverToastState {
@@ -84,7 +84,6 @@ pub fn render_failover_toast(
     div()
         .id("provider-failover-toast")
         .relative()
-        .overflow_hidden()
         .w(px(360.0))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s3))
@@ -95,7 +94,6 @@ pub fn render_failover_toast(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(top_highlight_hairline(palette, true))
         .child(
             div()
                 .flex()

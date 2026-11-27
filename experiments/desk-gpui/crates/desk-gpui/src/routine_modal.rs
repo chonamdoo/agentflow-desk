@@ -8,15 +8,12 @@ use desk_protocol::{
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
-};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 
 actions!(desk_routine_modal, [RoutineModalPaste]);
 
@@ -525,6 +522,7 @@ pub struct RoutineModal {
     title_caret_x: Option<Pixels>,
     prompt_caret_x: Option<Pixels>,
     arg_caret_x: Option<Pixels>,
+    body_scroll: ScrollHandle,
     on_submit: SubmitRoutineHandler,
     on_close: CloseRoutineHandler,
 }
@@ -546,6 +544,7 @@ impl RoutineModal {
             title_caret_x: None,
             prompt_caret_x: None,
             arg_caret_x: None,
+            body_scroll: ScrollHandle::new(),
             on_submit,
             on_close,
         }
@@ -1075,16 +1074,16 @@ impl Render for RoutineModal {
         let prompt_active = self.state.active_field == RoutineField::Prompt;
         let arg_active = self.state.active_field == RoutineField::ScheduleArg;
 
-        let mut card = div()
+        let card = div()
             .id("routine-modal")
             .relative()
-            .overflow_hidden()
             .key_context("RoutineModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(640.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1094,9 +1093,9 @@ impl Render for RoutineModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1129,14 +1128,26 @@ impl Render for RoutineModal {
                     ),
             );
 
+        let mut form_scroll = div()
+            .id("routine-modal-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .pb(px(24.0))
+            .flex()
+            .flex_col()
+            .gap_3();
+
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {
                 "전체 봇 멈춤 활성 상태입니다. 저장 시 일시정지 상태로 기록됩니다."
             } else {
                 "재개 대기(boot-hold) 상태입니다. 저장 시 일시정지 상태로 기록되며 재개 후 실행됩니다."
             };
-            card = card.child(
+            form_scroll = form_scroll.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1149,7 +1160,7 @@ impl Render for RoutineModal {
             );
         }
 
-        card = card
+        form_scroll = form_scroll
             .child(
                 div()
                     .flex()
@@ -1425,8 +1436,9 @@ impl Render for RoutineModal {
             );
 
         if let Some(err) = &self.state.error_message {
-            card = card.child(
+            form_scroll = form_scroll.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -1439,8 +1451,11 @@ impl Render for RoutineModal {
             );
         }
 
-        card.child(
+        form_scroll = form_scroll.child(div().h(px(24.0)).w_full().flex_shrink_0());
+
+        card.child(form_scroll).child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()

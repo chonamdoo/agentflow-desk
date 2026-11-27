@@ -1044,7 +1044,9 @@ impl Render for TaskListPane {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .flex()
             .flex_col()
+            .min_h_0()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(palette.sunk))
             .border_r_1()
             .border_color(rgba(palette.line))
@@ -1075,7 +1077,7 @@ impl Render for TaskListPane {
             let search_body = if count == 0 {
                 render_empty_sidebar(true, palette, cx)
             } else {
-                div().flex_1().min_h_0().size_full().px_2().py_2().child(
+                div().flex_1().min_h_0().size_full().px_2().pt_2().pb(px(28.0)).child(
                     uniform_list(
                         "task-list-items",
                         count,
@@ -1099,6 +1101,7 @@ impl Render for TaskListPane {
                         }),
                     )
                     .track_scroll(self.scroll_handle.clone())
+                    .pb(px(36.0))
                     .size_full(),
                 )
             };
@@ -1126,7 +1129,8 @@ impl Render for TaskListPane {
             .flex_col()
             .gap(px(2.0))
             .px(px(8.0))
-            .py(px(6.0))
+            .pt(px(6.0))
+            .pb(px(36.0))
             .child(render_primary_sidebar_row(
                 "sidebar-nav-home",
                 IconName::Home,
@@ -1296,7 +1300,7 @@ impl Render for TaskListPane {
             }
         }
 
-        flat_nav = flat_nav.child(div().h(px(12.0)).w_full().flex_shrink_0());
+        flat_nav = flat_nav.child(div().h(px(36.0)).w_full().flex_shrink_0());
 
         root.child(flat_nav).child(footer)
     }
@@ -1959,7 +1963,7 @@ mod tests {
             .collect();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "s-1");
-        assert_eq!(badge_for_card_state(&runs[0].card_state).label, "확인 필요");
+        assert_eq!(badge_for_card_state(&runs[0].card_state).label, "승인");
     }
 
     #[test]

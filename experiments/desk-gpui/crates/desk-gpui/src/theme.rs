@@ -344,16 +344,16 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     text_disabled: 0x848890,
     hl: 0xffffffe6,
     hl2: 0xffffffff,
-    line: 0x16162117,
-    line2: 0x12181e2b,
-    border_subtle: 0x16162117,
-    border_strong: 0x12181e2b,
-    card_border: 0x16162117,
+    line: 0x13161d17,
+    line2: 0x13161d2b,
+    border_subtle: 0x13161d17,
+    border_strong: 0x13161d2b,
+    card_border: 0x13161d17,
     pill_bg: 0xf6f7f9,
-    pill_border: 0x1616211f,
-    shadow_lift1: 0x12162112,
-    shadow_lift2: 0x12162121,
-    shadow_lift3: 0x1216212e,
+    pill_border: 0x13161d1f,
+    shadow_lift1: 0x11162112,
+    shadow_lift2: 0x11162121,
+    shadow_lift3: 0x1116212e,
     scrim: 0x12151b66,
     ember: 0xda7000,
     ember_ink: 0xfffbf3,
@@ -478,7 +478,7 @@ impl ThemePalette {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
             (ThemeMode::Dark, StatusTone::Idle) => self.fg2,
-            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle | StatusTone::Done) => self.fg2,
+            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle) => self.fg2,
             _ => hex,
         };
         (
@@ -743,12 +743,12 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "WORKING" | "RUNNING" => StatusBadgeSpec {
             glyph: "◐",
-            label: "작업 중",
+            label: "작동 중",
             tone: StatusTone::Running,
         },
         "NEEDS_YOU" => StatusBadgeSpec {
             glyph: "◉",
-            label: "확인 필요",
+            label: "승인",
             tone: StatusTone::Needs,
         },
         "BLOCKED" | "FAILED" => StatusBadgeSpec {
@@ -763,7 +763,7 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "READY_TO_MERGE" => StatusBadgeSpec {
             glyph: "✓",
-            label: "머지 준비",
+            label: "병합 준비",
             tone: StatusTone::Done,
         },
         "PR_OPEN" => StatusBadgeSpec {
@@ -773,12 +773,12 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "MERGED" => StatusBadgeSpec {
             glyph: "↳",
-            label: "머지 완료",
+            label: "병합됨",
             tone: StatusTone::Merged,
         },
         "ABORTING" => StatusBadgeSpec {
             glyph: "◌",
-            label: "취소 접수·정리 중",
+            label: "취소 접수 · 정리 중",
             tone: StatusTone::Refusal,
         },
         "CANCELLED" | "ABORTED" => StatusBadgeSpec {
@@ -895,9 +895,28 @@ mod tests {
         assert_eq!(light.action_fg, 0xfafbfc);
         assert_eq!(light.ember, 0xda7000);
         assert_eq!(light.needs, 0xb26200);
+        assert_eq!(light.line, 0x13161d17);
+        assert_eq!(light.line2, 0x13161d2b);
         assert_eq!(light.diff_add, 0x007736);
         assert_eq!(light.agents[1], 0x00829d);
         assert_eq!(light.agents[6], 0x916a00);
+
+        let canonical_labels = [
+            ("QUEUED", "대기열"),
+            ("WORKING", "작동 중"),
+            ("NEEDS_YOU", "승인"),
+            ("BLOCKED", "막힘"),
+            ("PAUSED", "일시정지"),
+            ("READY_TO_MERGE", "병합 준비"),
+            ("PR_OPEN", "PR 열림"),
+            ("MERGED", "병합됨"),
+            ("ABORTING", "취소 접수 · 정리 중"),
+            ("CANCELLED", "취소됨"),
+            ("IDLE", "유휴"),
+        ];
+        for (state, expected) in canonical_labels {
+            assert_eq!(badge_for_card_state(state).label, expected);
+        }
     }
 
     #[test]

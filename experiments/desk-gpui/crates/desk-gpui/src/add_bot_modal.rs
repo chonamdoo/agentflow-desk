@@ -22,7 +22,6 @@ use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    top_highlight_hairline,
 };
 
 actions!(desk_add_bot, [AddBotPaste]);
@@ -1263,6 +1262,7 @@ pub struct AddBotModal {
     list_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
+    import_scroll: ScrollHandle,
     field_bounds: [Option<Bounds<Pixels>>; 8],
     field_caret_x: [Option<Pixels>; 8],
     on_submit: SubmitBotHandler,
@@ -1285,6 +1285,7 @@ impl AddBotModal {
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
+            import_scroll: ScrollHandle::new(),
             field_bounds: [None; 8],
             field_caret_x: [None; 8],
             on_submit,
@@ -2224,7 +2225,7 @@ impl AddBotModal {
             .flex_col()
             .gap_1()
             .px_2p5()
-            .pb_4();
+            .pb(px(36.0));
 
         if matches!(
             self.state.selected_category,
@@ -2529,20 +2530,20 @@ impl AddBotModal {
                 ),
             )
             .child(category_chips)
-            .child(left_items);
+            .child(left_items.child(div().h(px(32.0)).w_full().flex_shrink_0()));
 
         let right_detail = self.render_picker_detail_pane(palette, cx);
 
         let mut root = div()
             .id("add-bot-modal")
             .relative()
-            .overflow_hidden()
             .key_context("AddBotModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(800.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -2550,7 +2551,6 @@ impl AddBotModal {
             .shadow(palette.lift_3())
             .flex()
             .flex_col()
-            .child(top_highlight_hairline(palette, true))
             .child(header);
 
         if self.state.link_import_open {
@@ -2689,7 +2689,9 @@ impl AddBotModal {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.detail_scroll)
-            .p_5()
+            .px_5()
+            .pt_5()
+            .pb(px(36.0))
             .flex()
             .flex_col()
             .gap_3p5();
@@ -2948,7 +2950,7 @@ impl AddBotModal {
                                 .text_color(rgb(palette.fg3))
                                 .child("여기서 바꾸지 않습니다. 고치려면 열기로 들어가야 하고, 이 창은 고르는 자리입니다."),
                         )
-                        .child(div().h(px(14.0)).w_full().flex_shrink_0());
+                        .child(div().h(px(32.0)).w_full().flex_shrink_0());
                     return detail;
                 }
             }
@@ -3162,7 +3164,7 @@ impl AddBotModal {
                                 .text_color(rgb(palette.fg3))
                                 .child("자동화는 꺼진 채로 들어옵니다. 템플릿을 설치했다고 반복 작업이 조용히 돌기 시작하지 않습니다."),
                         )
-                        .child(div().h(px(14.0)).w_full().flex_shrink_0());
+                        .child(div().h(px(32.0)).w_full().flex_shrink_0());
                     return detail;
                 }
             }
@@ -3175,7 +3177,7 @@ impl AddBotModal {
                     .text_color(rgb(palette.fg3))
                     .child("왼쪽에서 봇이나 템플릿을 선택하세요."),
             )
-            .child(div().h(px(14.0)).w_full().flex_shrink_0())
+            .child(div().h(px(32.0)).w_full().flex_shrink_0())
     }
 
     fn render_create_form(
@@ -3550,9 +3552,11 @@ impl AddBotModal {
         let mut form_body = div()
             .id("add-bot-create-scroll")
             .w_full()
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.form_scroll)
+            .pb(px(36.0))
             .flex()
             .flex_col()
             .gap_3()
@@ -3974,19 +3978,18 @@ impl AddBotModal {
             );
         }
 
-        form_body = form_body.child(div().h(px(14.0)).w_full().flex_shrink_0());
+        form_body = form_body.child(div().h(px(32.0)).w_full().flex_shrink_0());
 
         let card = div()
             .id("add-bot-modal")
             .relative()
-            .overflow_hidden()
             .key_context("AddBotModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(680.0))
-            .max_h_full()
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3996,7 +3999,6 @@ impl AddBotModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex_shrink_0()
@@ -4189,13 +4191,13 @@ impl AddBotModal {
         let mut card = div()
             .id("add-bot-import-modal")
             .relative()
-            .overflow_hidden()
             .key_context("AddBotModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(720.0))
+            .max_h(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -4205,9 +4207,9 @@ impl AddBotModal {
             .flex()
             .flex_col()
             .gap_3()
-            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4261,33 +4263,38 @@ impl AddBotModal {
                             ),
                     ),
             )
-            .child(tab_bar);
+            .child(tab_bar.flex_shrink_0());
+
+        let mut import_scroll_body = div()
+            .id("add-bot-import-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.import_scroll)
+            .pb(px(28.0))
+            .flex()
+            .flex_col()
+            .gap_3();
 
         match active_tab {
             AddBotTab::Gallery => {
-                card = card.child(render_gallery_tab(
-                    self,
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                ));
+                import_scroll_body = import_scroll_body.child(
+                    render_gallery_tab(self, palette, is_focused, caret_visible, cx)
+                        .flex_shrink_0(),
+                );
             }
             AddBotTab::Import => {
-                card = card.child(render_import_tab(
-                    self,
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                ));
+                import_scroll_body = import_scroll_body.child(
+                    render_import_tab(self, palette, is_focused, caret_visible, cx).flex_shrink_0(),
+                );
             }
             AddBotTab::Create => {}
         }
 
         if let Some(err) = &self.state.import_state.error_message {
-            card = card.child(
+            import_scroll_body = import_scroll_body.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -4299,6 +4306,9 @@ impl AddBotModal {
                     .child(err.clone()),
             );
         }
+
+        import_scroll_body = import_scroll_body.child(div().h(px(24.0)).w_full().flex_shrink_0());
+        card = card.child(import_scroll_body);
 
         let footer_hint = match active_tab {
             AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",

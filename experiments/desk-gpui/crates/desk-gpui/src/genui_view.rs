@@ -11,9 +11,7 @@ use gpui::{
     Styled, div, px, relative, rgb, rgba,
 };
 
-use crate::theme::{
-    StatusTone, ThemePalette, primary_action_style, radius, status_pill, top_highlight_hairline,
-};
+use crate::theme::{StatusTone, ThemePalette, primary_action_style, radius, status_pill};
 
 const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 GenUI 블록";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
@@ -294,13 +292,17 @@ impl<'a> GenUiFrame<'a> {
             .flex_row()
             .w_full()
             .rounded(px(radius::LG))
-            .overflow_hidden()
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line))
             .shadow(palette.lift_1())
-            .child(top_highlight_hairline(palette, false))
-            .child(div().w(px(3.0)).flex_none().bg(rgb(self.accent_hex)))
+            .child(
+                div()
+                    .w(px(3.0))
+                    .flex_none()
+                    .rounded_l(px(radius::LG))
+                    .bg(rgb(self.accent_hex)),
+            )
             .child(
                 div()
                     .flex_1()

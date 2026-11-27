@@ -438,6 +438,7 @@ impl Render for DiffPane {
         root.child(
             div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .size_full()
@@ -445,6 +446,7 @@ impl Render for DiffPane {
                 .child(
                     div()
                         .h(px(files_panel_height))
+                        .flex_shrink_0()
                         .border_b_1()
                         .border_color(rgba(palette.line2))
                         .bg(rgb(palette.s1))
@@ -479,7 +481,7 @@ impl Render for DiffPane {
                         ),
                 )
                 .child(
-                    div().flex_1().size_full().child(
+                    div().flex_1().min_h_0().size_full().child(
                         uniform_list(
                             "diff-lines-list",
                             row_count,
@@ -500,6 +502,7 @@ impl Render for DiffPane {
                             ),
                         )
                         .track_scroll(self.lines_scroll.clone())
+                        .pb(px(36.0))
                         .size_full(),
                     ),
                 ),

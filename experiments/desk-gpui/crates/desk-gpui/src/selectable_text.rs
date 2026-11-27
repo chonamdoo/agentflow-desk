@@ -419,7 +419,6 @@ pub fn context_menu_container(
     div()
         .id(id)
         .relative()
-        .overflow_hidden()
         .w(px(CONTEXT_MENU_WIDTH_PX))
         .p(px(5.0))
         .rounded(px(radius::LG))
@@ -429,7 +428,6 @@ pub fn context_menu_container(
         .shadow(palette.lift_3())
         .flex()
         .flex_col()
-        .child(crate::theme::top_highlight_hairline(palette, true))
 }
 
 pub fn context_menu_header(

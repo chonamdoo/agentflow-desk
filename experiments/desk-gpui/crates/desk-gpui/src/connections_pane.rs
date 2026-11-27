@@ -384,6 +384,7 @@ impl ConnectionsPane {
         let mut section = div()
             .w_full()
             .max_w(px(860.0))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -502,6 +503,7 @@ impl Render for ConnectionsPane {
         let header = div()
             .w_full()
             .max_w(px(860.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
@@ -564,7 +566,8 @@ impl Render for ConnectionsPane {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(24.0))
-            .py(px(22.0))
+            .pt(px(22.0))
+            .pb(px(40.0))
             .flex()
             .flex_col()
             .items_center()
@@ -631,6 +634,7 @@ impl Render for ConnectionsPane {
         let mut mcp_box = div()
             .w_full()
             .max_w(px(860.0))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -702,13 +706,14 @@ impl Render for ConnectionsPane {
         }
         scroll = scroll
             .child(mcp_box)
-            .child(div().h(px(20.0)).w_full().flex_shrink_0());
+            .child(div().h(px(36.0)).w_full().flex_shrink_0());
 
         div()
             .id("connections-pane-root")
             .track_focus(&self.focus_handle)
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
             .flex()
             .flex_col()

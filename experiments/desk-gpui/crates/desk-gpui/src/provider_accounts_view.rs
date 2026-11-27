@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
-    top_highlight_hairline,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,7 +283,6 @@ pub fn render_provider_accounts_settings(
 
     let mut accounts_card = div()
         .relative()
-        .overflow_hidden()
         .w_full()
         .max_w(px(760.0))
         .flex_shrink_0()
@@ -297,7 +295,6 @@ pub fn render_provider_accounts_settings(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()
@@ -570,7 +567,6 @@ pub fn render_provider_accounts_settings(
 
     let mut failover_card = div()
         .relative()
-        .overflow_hidden()
         .w_full()
         .max_w(px(760.0))
         .flex_shrink_0()
@@ -583,7 +579,6 @@ pub fn render_provider_accounts_settings(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()
@@ -815,6 +810,7 @@ pub fn render_provider_accounts_settings(
 
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(14.0))
