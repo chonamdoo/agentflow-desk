@@ -82,7 +82,7 @@ pub use bots::{
     PatchBotRoutineRequest, RoutineQuietHours, SplitAgentPreview, WalkthroughEdge,
     WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
 };
-pub use client::DeskClient;
+pub use client::{DeskClient, FactorySettings};
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,

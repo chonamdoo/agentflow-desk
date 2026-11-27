@@ -712,13 +712,20 @@ export function createApi(ctx: ApiContext) {
           }
         }
         const before = s.settings.get().providers;
+        const factoryWasEnabled = isAfdeskFeatureEnabled(s.flags, "factory");
         let settings: ReturnType<typeof s.settings.update>;
         try {
           settings = s.settings.update(patch);
         } catch (error) {
           return c.json({ error: { code: "invalid_settings", message: String(error) } }, 400);
         }
+        const factoryIsEnabled = isAfdeskFeatureEnabled(s.flags, "factory");
         s.store.append([{ type: "settings.updated", sessionId: null, payload: { settings } }]);
+        if (!factoryWasEnabled && factoryIsEnabled) {
+          s.factory.start();
+        } else if (factoryWasEnabled && !factoryIsEnabled) {
+          s.factory.stop();
+        }
         if (patch.imageGeneration) s.images.invalidate();
         // A role moved to another provider gets a fresh session there (§8.1). Stopping the old
         // one can take the runner a while, so the response doesn't wait for it; failures are

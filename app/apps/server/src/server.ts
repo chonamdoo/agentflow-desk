@@ -631,7 +631,7 @@ async function startServerWithLock(
     },
     {
       automationsEnabled: isAfdeskFeatureEnabled(flags, "automations"),
-      factoryEnabled: isAfdeskFeatureEnabled(flags, "factory"),
+      factoryEnabled: isAfdeskFeatureEnabled(services.flags, "factory"),
       selfUpdateEnabled: isAfdeskFeatureEnabled(flags, "selfUpdate"),
       observePrInNormal: Boolean(
         services.afRuntime || opts.prObserver || opts.afInvoker || opts.invoker,

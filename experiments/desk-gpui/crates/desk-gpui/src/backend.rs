@@ -14,7 +14,8 @@ use desk_protocol::{
     BotTemplatesResponse, ConnectionState, CreateBotRequest, CreateBotRoutineRequest,
     CreateBotWorkflowRequest, CreateProviderAccountRequest, CreateQaRequestBody, DeskClient,
     DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
-    ExternalConnectorKind, ExternalConnectorStatus, GenUiBlock, HostMode, HostResumeResponse,
+    ExternalConnectorKind, ExternalConnectorStatus, FactorySettings, GenUiBlock, HostMode,
+    HostResumeResponse,
     HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
@@ -247,6 +248,7 @@ pub enum BackendMsg {
     },
     ProviderAccountsLoaded(Result<ProviderAccountsListResponse, String>),
     UsageLimitsLoaded(Result<RateLimitsResponse, String>),
+    FactorySettingsLoaded(Result<FactorySettings, String>),
     ProviderFailoverToast(ProviderFailoverEvent),
     ProviderAccountCreated(Result<(), String>),
     ProviderAccountActionResult(Result<(), String>),
@@ -1147,6 +1149,37 @@ impl BackendController {
                 .map(|_| ())
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn refresh_factory_settings(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_factory_settings()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::FactorySettingsLoaded(res)).await;
+        });
+    }
+
+    pub fn update_factory_settings(&self, enabled: Option<bool>, lessons_auto_inject: Option<bool>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::FactorySettingsLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .patch_factory_settings(enabled, lessons_auto_inject, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::FactorySettingsLoaded(res)).await;
         });
     }
 

@@ -192,7 +192,7 @@ export function HostModeBanner() {
           <p className="mt-0.5 text-3xs text-[var(--fg3)]">
             디스크가 읽기 전용으로 올라왔습니다. 재개로는 풀리지 않으며 터미널에서{" "}
             <code className="rounded-[var(--r-sm)] bg-[var(--sunk)] px-1.5 py-0.5 font-mono text-[var(--fg)] shadow-[inset_0_0_0_1px_var(--line-2)]">
-              codeden host adopt
+              agentflow host adopt
             </code>
             로만 풉니다.
           </p>
@@ -219,7 +219,7 @@ export function HostModeBanner() {
         <p className="mt-0.5 text-3xs text-[var(--fg3)]">
           이전 받기가 완료되지 않아 서버와 자동 실행이 잠겨 있습니다. 터미널에서{" "}
           <code className="rounded-[var(--r-sm)] bg-[var(--sunk)] px-1.5 py-0.5 font-mono text-[var(--fg)] shadow-[inset_0_0_0_1px_var(--line-2)]">
-            codeden host adopt
+            agentflow host adopt
           </code>
           를 다시 실행해 마무리하세요.
         </p>

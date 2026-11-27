@@ -251,6 +251,9 @@ struct DeskApp {
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     settings_diagnostics_open: bool,
+    factory_settings: desk_protocol::FactorySettings,
+    factory_settings_busy: bool,
+    factory_settings_error: Option<String>,
     show_sidebar: bool,
     show_diff_pane: bool,
     diff_manual_override: Option<bool>,
@@ -969,6 +972,9 @@ impl DeskApp {
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             settings_diagnostics_open: false,
+            factory_settings: desk_protocol::FactorySettings::default(),
+            factory_settings_busy: false,
+            factory_settings_error: None,
             show_sidebar: true,
             show_diff_pane: initial_show_diff,
             diff_manual_override: None,
@@ -1007,6 +1013,7 @@ impl DeskApp {
             app.backend.fetch_host_status();
             app.backend.refresh_qa_requests(None, None);
             app.backend.refresh_mcp_marketplace();
+            app.backend.refresh_factory_settings();
         }
 
         if initial_server_error.is_none()
@@ -1462,6 +1469,7 @@ impl DeskApp {
                 self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
                 self.backend.refresh_qa_requests(None, None);
+                self.backend.refresh_factory_settings();
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -1760,6 +1768,7 @@ impl DeskApp {
                 self.backend.refresh_mcp_marketplace();
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
+                self.backend.refresh_factory_settings();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -2715,6 +2724,19 @@ impl DeskApp {
                     cx.notify();
                 }
             }
+            BackendMsg::FactorySettingsLoaded(res) => {
+                self.factory_settings_busy = false;
+                match res {
+                    Ok(settings) => {
+                        self.factory_settings = settings;
+                        self.factory_settings_error = None;
+                    }
+                    Err(err) => {
+                        self.factory_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::ProviderFailoverToast(event) => {
                 self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
                 self.backend.refresh_provider_accounts();
@@ -2819,6 +2841,7 @@ impl DeskApp {
                 self.center_mode = CenterMode::Settings;
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
+                self.backend.refresh_factory_settings();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -4909,6 +4932,220 @@ impl DeskApp {
         col.child(content)
     }
 
+    fn render_self_improve_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let enabled = self.factory_settings.enabled;
+        let lessons_auto_inject = self.factory_settings.lessons_auto_inject;
+        let kill_switch = self.factory_settings.kill_switch;
+        let busy = self.factory_settings_busy;
+
+        let (status_label, status_tone) = if enabled && kill_switch {
+            ("일시 중지", StatusTone::Failed)
+        } else if enabled {
+            ("켜짐", StatusTone::Done)
+        } else {
+            ("꺼짐", StatusTone::Idle)
+        };
+        let status_badge = status_pill(palette, "●", status_label, status_tone);
+
+        let (enable_bg, enable_fg) = primary_action_style(palette, !busy);
+        let toggle_button = div()
+            .id("settings-toggle-self-improve")
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(radius::MD))
+            .bg(if enabled {
+                rgb(palette.surface_elevated)
+            } else {
+                enable_bg
+            })
+            .when(!busy, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .active(|s| s.shadow(palette.lift_1()))
+            })
+            .when(busy, |d| d.opacity(0.6))
+            .when(enabled, |d| {
+                d.border_1().border_color(rgba(palette.border_strong))
+            })
+            .shadow(palette.lift_1())
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if enabled {
+                rgb(palette.text_primary)
+            } else {
+                enable_fg
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.factory_settings_busy {
+                    return;
+                }
+                this.factory_settings_busy = true;
+                this.factory_settings_error = None;
+                this.backend
+                    .update_factory_settings(Some(!enabled), None);
+                cx.notify();
+            }))
+            .child(if enabled {
+                "자기 개선 끄기"
+            } else {
+                "자기 개선 켜기"
+            });
+
+        let mut card = div()
+            .relative()
+            .w_full()
+            .max_w(px(760.0))
+            .flex_shrink_0()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child("자기 개선"),
+                                    )
+                                    .child(status_badge),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child("프로젝트의 개선점을 스스로 탐색하고 이슈·수정 파이프라인을 자동으로 실행합니다. 끄면 실행 중인 루프를 즉시 중지합니다."),
+                            ),
+                    )
+                    .child(toggle_button),
+            );
+
+        if enabled {
+            let lessons_toggle = div()
+                .id("settings-toggle-lessons-inject")
+                .flex_shrink_0()
+                .px(px(11.0))
+                .py(px(4.5))
+                .rounded(px(radius::PILL))
+                .bg(if lessons_auto_inject {
+                    palette.tint_bg(palette.done)
+                } else {
+                    rgb(palette.surface_elevated)
+                })
+                .border_1()
+                .border_color(if lessons_auto_inject {
+                    palette.tint_border(palette.done)
+                } else {
+                    rgba(palette.border_strong)
+                })
+                .when(!busy, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.shadow(palette.lift_2()))
+                        .active(|s| s.shadow(palette.lift_1()))
+                })
+                .when(busy, |d| d.opacity(0.6))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if lessons_auto_inject {
+                    rgb(palette.done)
+                } else {
+                    rgb(palette.text_secondary)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.factory_settings_busy {
+                        return;
+                    }
+                    this.factory_settings_busy = true;
+                    this.factory_settings_error = None;
+                    this.backend
+                        .update_factory_settings(None, Some(!lessons_auto_inject));
+                    cx.notify();
+                }))
+                .child(if lessons_auto_inject { "켜짐" } else { "꺼짐" });
+
+            card = card
+                .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child("리뷰 교훈 자동 반영"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child("검증된 리뷰 교훈을 다음 작업 프롬프트에 자동 반영합니다."),
+                                ),
+                        )
+                        .child(lessons_toggle),
+                );
+        }
+
+        if let Some(err) = self.factory_settings_error.as_ref() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        card
+    }
+
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
@@ -5318,6 +5555,7 @@ impl DeskApp {
                             }),
                     ),
             )
+            .child(self.render_self_improve_card(palette, cx))
             .child(
                 div()
                     .w_full()

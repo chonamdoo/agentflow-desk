@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use reqwest::{Client, Method, RequestBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
 use url::Url;
@@ -52,6 +52,54 @@ struct DismissInboxBody {
     ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+}
+
+/// Global self-improvement loop controls returned under `settings.factory`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub lessons_auto_inject: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+}
+
+#[derive(Deserialize)]
+struct SettingsFactoryEnvelope {
+    #[serde(default)]
+    factory: Option<FactorySettings>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FactorySettingsPatchFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lessons_auto_inject: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kill_switch: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct FactorySettingsPatchBody {
+    factory: FactorySettingsPatchFields,
+}
+
+fn build_factory_settings_patch(
+    enabled: Option<bool>,
+    lessons_auto_inject: Option<bool>,
+    kill_switch: Option<bool>,
+) -> FactorySettingsPatchBody {
+    FactorySettingsPatchBody {
+        factory: FactorySettingsPatchFields {
+            enabled,
+            lessons_auto_inject,
+            kill_switch,
+        },
+    }
 }
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,6 +196,31 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/settings` and extracts `.factory`, defaulting cleanly when omitted.
+    pub async fn get_factory_settings(&self) -> Result<FactorySettings, DeskError> {
+        let envelope: SettingsFactoryEnvelope = self.get_json("api/settings").await?;
+        Ok(envelope.factory.unwrap_or_default())
+    }
+
+    /// Calls `PATCH /api/settings` with `{ "factory": { ... } }` and returns the updated `.factory`.
+    pub async fn patch_factory_settings(
+        &self,
+        enabled: Option<bool>,
+        lessons_auto_inject: Option<bool>,
+        kill_switch: Option<bool>,
+    ) -> Result<FactorySettings, DeskError> {
+        let url = self.config.http_url("api/settings")?;
+        let body = build_factory_settings_patch(enabled, lessons_auto_inject, kill_switch);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: SettingsFactoryEnvelope = decode_json_response(response).await?;
+        Ok(envelope.factory.unwrap_or_default())
     }
 
     /// Calls `GET /api/snapshot` with the active credential.
@@ -636,4 +709,107 @@ pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
         });
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn factory_settings_deserializes_full_and_missing_fields() {
+        let full: FactorySettings = serde_json::from_value(json!({
+            "enabled": true,
+            "lessonsAutoInject": true,
+            "killSwitch": false
+        }))
+        .expect("full factory settings");
+        assert_eq!(
+            full,
+            FactorySettings {
+                enabled: true,
+                lessons_auto_inject: true,
+                kill_switch: false,
+            }
+        );
+
+        let partial: FactorySettings =
+            serde_json::from_value(json!({ "enabled": true })).expect("partial factory settings");
+        assert_eq!(
+            partial,
+            FactorySettings {
+                enabled: true,
+                lessons_auto_inject: false,
+                kill_switch: false,
+            }
+        );
+
+        let envelope_missing: SettingsFactoryEnvelope =
+            serde_json::from_value(json!({})).expect("older server settings without factory");
+        assert_eq!(
+            envelope_missing.factory.unwrap_or_default(),
+            FactorySettings::default()
+        );
+
+        let envelope_null: SettingsFactoryEnvelope =
+            serde_json::from_value(json!({ "factory": null })).expect("null factory");
+        assert_eq!(
+            envelope_null.factory.unwrap_or_default(),
+            FactorySettings::default()
+        );
+    }
+
+    #[test]
+    fn factory_settings_roundtrip_uses_camel_case() {
+        let settings = FactorySettings {
+            enabled: true,
+            lessons_auto_inject: true,
+            kill_switch: true,
+        };
+        let encoded = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(
+            encoded,
+            json!({
+                "enabled": true,
+                "lessonsAutoInject": true,
+                "killSwitch": true,
+            })
+        );
+        let decoded: FactorySettings = serde_json::from_value(encoded).expect("roundtrip");
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn factory_settings_patch_omits_none_fields() {
+        let toggle_enabled =
+            serde_json::to_value(build_factory_settings_patch(Some(true), None, None))
+                .expect("serialize enabled patch");
+        assert_eq!(toggle_enabled, json!({ "factory": { "enabled": true } }));
+
+        let toggle_lessons =
+            serde_json::to_value(build_factory_settings_patch(None, Some(false), None))
+                .expect("serialize lessons patch");
+        assert_eq!(
+            toggle_lessons,
+            json!({ "factory": { "lessonsAutoInject": false } })
+        );
+
+        let toggle_all = serde_json::to_value(build_factory_settings_patch(
+            Some(false),
+            Some(true),
+            Some(true),
+        ))
+        .expect("serialize full patch");
+        assert_eq!(
+            toggle_all,
+            json!({
+                "factory": {
+                    "enabled": false,
+                    "lessonsAutoInject": true,
+                    "killSwitch": true,
+                }
+            })
+        );
+    }
 }

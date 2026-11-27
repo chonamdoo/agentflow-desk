@@ -2165,7 +2165,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 if [ "$port" = "4317" ]; then
-  echo "Port 4317 is in use. Try: codeden --port 4318" >&2
+  echo "Port 4317 is in use. Try: agentflow --port 4318" >&2
   exit 1
 fi
 cat > "{home}/server.json" <<EOF

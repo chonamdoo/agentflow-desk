@@ -572,19 +572,8 @@ impl ThemePalette {
     }
 }
 
-pub fn top_highlight_hairline(palette: &ThemePalette, strong: bool) -> Div {
-    let color = if strong {
-        palette.surface_highlight_strong()
-    } else {
-        palette.surface_highlight()
-    };
+pub fn top_highlight_hairline(_palette: &ThemePalette, _strong: bool) -> Div {
     div()
-        .absolute()
-        .top(px(1.0))
-        .left(px(10.0))
-        .right(px(10.0))
-        .h(px(1.0))
-        .bg(color)
 }
 
 pub fn card_surface(palette: &ThemePalette) -> Div {

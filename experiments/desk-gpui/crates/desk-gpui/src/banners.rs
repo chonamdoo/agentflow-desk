@@ -282,7 +282,7 @@ pub fn render_host_mode_banner(
                                             .text_size(px(11.0))
                                             .text_color(rgb(palette.fg2))
                                             .child(format!(
-                                                "{reason} 재개로는 풀리지 않으며 VM 터미널에서 `codeden host adopt`로만 풉니다."
+                                                "{reason} 재개로는 풀리지 않으며 VM 터미널에서 `agentflow host adopt`로만 풉니다."
                                             )),
                                     ),
                             ),
@@ -335,7 +335,7 @@ pub fn render_host_mode_banner(
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(rgb(palette.fg2))
-                                            .child("VM 터미널에서 `codeden host adopt --commit`을 완료하면 재개 대기로 올라옵니다."),
+                                            .child("VM 터미널에서 `agentflow host adopt --commit`을 완료하면 재개 대기로 올라옵니다."),
                                     ),
                             ),
                     )
@@ -766,7 +766,7 @@ pub fn render_vm_runtime_notice(
         }
         HostMode::Quarantine => {
             format!(
-                "{surface_name} — 격리(읽기 전용) 모드입니다. VM에서 `codeden host adopt`가 필요합니다."
+                "{surface_name} — 격리(읽기 전용) 모드입니다. VM에서 `agentflow host adopt`가 필요합니다."
             )
         }
         HostMode::Adopting => {
