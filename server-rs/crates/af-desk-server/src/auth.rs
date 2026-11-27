@@ -483,6 +483,16 @@ pub(crate) fn trim_ascii_cookie_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+fn is_valid_hono_cookie_value(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| {
+        b == 0x20
+            || b == 0x21
+            || (0x23..=0x3a).contains(&b)
+            || (0x3c..=0x5b).contains(&b)
+            || (0x5d..=0x7e).contains(&b)
+    })
+}
+
 fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
     for value in parts.headers.get_all(COOKIE) {
         for pair in value.as_bytes().split(|&b| b == b';') {
@@ -491,14 +501,18 @@ fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
                 continue;
             };
             let name = trim_ascii_cookie_bytes(&trimmed[..eq_idx]);
-            if name == cookie_name.as_bytes()
-                && let Ok(raw_val) =
-                    std::str::from_utf8(trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]))
-            {
-                let unquoted = raw_val
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(raw_val);
+            if name != cookie_name.as_bytes() {
+                continue;
+            }
+            let raw_val_bytes = trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]);
+            let unquoted_bytes = raw_val_bytes
+                .strip_prefix(b"\"")
+                .and_then(|s| s.strip_suffix(b"\""))
+                .unwrap_or(raw_val_bytes);
+            if !is_valid_hono_cookie_value(unquoted_bytes) {
+                continue;
+            }
+            if let Ok(unquoted) = std::str::from_utf8(unquoted_bytes) {
                 return Some(percent_decode_strict(unquoted));
             }
         }

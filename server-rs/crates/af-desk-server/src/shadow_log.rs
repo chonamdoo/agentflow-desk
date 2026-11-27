@@ -124,7 +124,7 @@ fn contains_bearer_scheme(s: &str) -> bool {
     false
 }
 
-fn contains_bearer_or_cookie_token(raw: &str) -> bool {
+fn contains_bearer_or_cookie_token_with_fallback(raw: &str, fail_closed_on_depth: bool) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(raw);
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         let lower = cur.to_ascii_lowercase();
@@ -144,7 +144,11 @@ fn contains_bearer_or_cookie_token(raw: &str) -> bool {
         }
         cur = std::borrow::Cow::Owned(decoded);
     }
-    true
+    fail_closed_on_depth
+}
+
+fn contains_bearer_or_cookie_token(raw: &str) -> bool {
+    contains_bearer_or_cookie_token_with_fallback(raw, true)
 }
 
 fn redact_url_query_or_frag(segment: &str) -> String {
@@ -152,7 +156,14 @@ fn redact_url_query_or_frag(segment: &str) -> String {
         && !before_q.contains('=')
         && !has_encoded_assignment_fail_closed(before_q)
     {
-        return format!("{before_q}?{}", redact_query_string_with_depth(after_q, 0));
+        return format!(
+            "{}?{}",
+            redact_url_path_portion(before_q),
+            redact_query_string_with_depth(after_q, 0)
+        );
+    }
+    if !segment.contains('=') && !has_encoded_assignment_fail_closed(segment) {
+        return redact_url_path_portion(segment);
     }
     redact_query_string_with_depth(segment, 0)
 }
@@ -349,6 +360,8 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
         };
         if let Some((raw_k, raw_v)) = seg.split_once('=') {
             out.push_str(&redact_kv_pair(raw_k, raw_v, depth));
+        } else if contains_bearer_or_cookie_token(seg) {
+            out.push_str("[REDACTED]");
         } else if has_encoded_assignment_fail_closed(seg) {
             let decoded_seg = crate::auth::percent_decode_strict(seg);
             if decoded_seg != seg {
@@ -362,7 +375,7 @@ fn redact_delimited_subpairs(input: &str, depth: usize) -> String {
                 out.push_str(seg);
             }
         } else {
-            out.push_str(seg);
+            out.push_str(&redact_url_path_portion(seg));
         }
         match sep {
             Some(ch) => {
@@ -379,8 +392,16 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
     if depth >= MAX_QUERY_REDACT_DEPTH {
         return "[REDACTED]".to_string();
     }
+    if contains_bearer_or_cookie_token_with_fallback(raw_v, !raw_v.contains(['?', '='])) {
+        return "[REDACTED]".to_string();
+    }
     if let Some((prefix, nested_q)) = raw_v.split_once('?') {
-        let redacted_prefix = redact_delimited_subpairs(prefix, depth + 1);
+        let redacted_prefix =
+            if !prefix.contains('=') && !has_encoded_assignment_fail_closed(prefix) {
+                redact_url_path_portion(prefix)
+            } else {
+                redact_delimited_subpairs(prefix, depth + 1)
+            };
         let redacted_nested = redact_query_string_with_depth(nested_q, depth + 1);
         return format!("{redacted_prefix}?{redacted_nested}");
     }
@@ -396,8 +417,18 @@ fn redact_subsegment(raw_v: &str, depth: usize) -> String {
             }
         }
     }
-    if contains_bearer_or_cookie_token(raw_v) {
-        return "[REDACTED]".to_string();
+    let direct_path = redact_url_path_portion(raw_v);
+    if direct_path != raw_v {
+        return direct_path;
+    }
+    if raw_v.contains('%') {
+        let decoded_v = crate::auth::percent_decode_strict(raw_v);
+        if decoded_v != raw_v {
+            let decoded_path = redact_url_path_portion(&decoded_v);
+            if decoded_path != decoded_v {
+                return decoded_path;
+            }
+        }
     }
     raw_v.to_string()
 }

@@ -30,9 +30,9 @@ use af_desk_server::auth::{
 use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
     Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_env_bool_flag,
-    parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_lock_home,
-    resolve_lock_home_for_mode, resolve_lock_home_with_ts_home_bases, resolve_os_home_without_env,
-    resolve_startup_host_mode, suffixes_equal_with_case_fold,
+    parse_passwd_home_for_uid, paths_refer_to_same_dir, resolve_host_mode_file_path,
+    resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_ts_home_bases,
+    resolve_os_home_without_env, resolve_startup_host_mode, suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -384,18 +384,65 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
         .expect("parse base remote image");
     assert_eq!(redact_uri_path(&grant_base), "/api/remote-image");
 
-    for q_uri in [
-        "/api/health?x=Bearer%09SYNTHETIC",
-        "/api/health?x=Bearer%0CSYNTHETIC",
+    for (q_uri, expected_q) in [
+        (
+            "/api/health?x=Bearer%09SYNTHETIC",
+            "/api/health?x=[REDACTED]",
+        ),
+        (
+            "/api/health?x=Bearer%0CSYNTHETIC",
+            "/api/health?x=[REDACTED]",
+        ),
+        (
+            "/api/health?x=Bearer%09SYNTHETIC?",
+            "/api/health?x=[REDACTED]",
+        ),
+        (
+            "/api/health?x=Bearer%20SYNTHETIC;a=b",
+            "/api/health?x=[REDACTED]",
+        ),
     ] {
         let parsed: http::Uri = q_uri.parse().expect("parse bearer query uri");
         let redacted = redact_uri_path(&parsed);
         assert!(
             !redacted.contains("SYNTHETIC"),
-            "leaked SYNTHETIC in {redacted}"
+            "leaked SYNTHETIC in {redacted} from {q_uri}"
         );
-        assert_eq!(redacted, "/api/health?x=[REDACTED]");
+        assert_eq!(redacted, expected_q);
     }
+
+    for nested_grant_uri in [
+        "/api/auth?next=/api/remote-image/grant-q-888",
+        "/api/auth?next=http://127.0.0.1:4317/api/remote-image/grant-q-888",
+        "/api/auth?next=%2Fapi%2Fremote-image%2Fgrant-q-888",
+    ] {
+        let parsed: http::Uri = nested_grant_uri.parse().expect("parse nested grant query");
+        let redacted = redact_uri_path(&parsed);
+        assert!(
+            !redacted.contains("grant-q-888"),
+            "leaked grant-q-888 in {redacted}"
+        );
+        assert!(
+            redacted.contains("[REDACTED sha256:"),
+            "missing redaction marker in {redacted}"
+        );
+    }
+
+    let mut hdr_frag_grant = HeaderMap::new();
+    hdr_frag_grant.insert(
+        REFERER,
+        HeaderValue::from_static("http://127.0.0.1:4317/dashboard#/remote-image/grant-f-999"),
+    );
+    let redacted_frag_grant = redact_headers(&hdr_frag_grant);
+    let frag_ref = redacted_frag_grant.get("referer").expect("frag referer");
+    assert!(
+        !frag_ref.contains("grant-f-999"),
+        "leaked grant-f-999 in {frag_ref}"
+    );
+    assert!(
+        frag_ref.contains("#/remote-image/[REDACTED sha256:"),
+        "unexpected frag grant redaction: {frag_ref}"
+    );
 
     let mut hdr_grant = HeaderMap::new();
     hdr_grant.insert(
@@ -1217,9 +1264,37 @@ fn config_startup_guards_and_token_file() {
 
     let bom_mode_path = temp_path("bom-mode", "txt");
     std::fs::write(&bom_mode_path, "\u{feff}boot-hold\n").expect("write bom mode");
+    let padded_explicit = PathBuf::from(format!("\u{feff} {} \u{feff}", bom_mode_path.display()));
     assert_eq!(
-        resolve_startup_host_mode(true, None, Some(&bom_mode_path)).expect("resolve bom mode"),
+        resolve_host_mode_file_path(Some(&padded_explicit)),
+        bom_mode_path
+    );
+    assert_eq!(
+        resolve_startup_host_mode(true, None, Some(&padded_explicit)).expect("resolve bom mode"),
         HostMode::BootHold
+    );
+    let mut env_bom_path_cmd = Command::new(bin);
+    let env_bom_lock = temp_path("env-bom-lock", "dir");
+    env_bom_path_cmd
+        .env("AFDESK_HEADLESS_HOST", "1")
+        .env(
+            "AFDESK_HOST_MODE_FILE",
+            format!("\u{feff} {} \u{feff}", bom_mode_path.display()),
+        )
+        .env("AFDESK_LOCK_HOME", &env_bom_lock)
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--host-mode",
+            "normal",
+        ]);
+    let env_bom_out = run_command_with_timeout(&mut env_bom_path_cmd, Duration::from_secs(5));
+    assert!(!env_bom_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&env_bom_out.stderr)
+            .contains("conflicts with host mode file 'boot-hold'")
     );
     let _ = std::fs::remove_file(bom_mode_path);
 
@@ -1309,6 +1384,26 @@ async fn auth_csp_redirect_and_security_match_ts() {
         non_ascii_cookie_resp.starts_with("HTTP/1.1 200"),
         "expected 200 with non-ASCII sibling cookie, got: {non_ascii_cookie_resp}"
     );
+
+    for bad_cookie_val in [
+        b"bad\xc3\xa9".as_slice(),
+        b"bad\\slash".as_slice(),
+        b"bad\"quote".as_slice(),
+        b"bad\ttab".as_slice(),
+    ] {
+        let mut invalid_first_req = format!(
+            "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: codeden_token_{port}="
+        )
+        .into_bytes();
+        invalid_first_req.extend_from_slice(bad_cookie_val);
+        invalid_first_req
+            .extend_from_slice(format!("; codeden_token_{port}={TEST_TOKEN}\r\n\r\n").as_bytes());
+        let invalid_first_resp = send_raw_http(port, &invalid_first_req).await;
+        assert!(
+            invalid_first_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 when skipping invalid cookie {bad_cookie_val:?}, got: {invalid_first_resp}"
+        );
+    }
 
     let reply = send_http(port, Method::GET, "/api/host/status", &[], None).await;
     assert_eq!(reply.status, 401);

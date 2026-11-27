@@ -848,13 +848,18 @@ pub fn parse_env_bool_flag(raw: &str) -> Option<bool> {
 }
 
 pub fn resolve_host_mode_file_path(explicit: Option<&Path>) -> PathBuf {
-    if let Some(path) = explicit
-        && !path.as_os_str().is_empty()
-    {
-        return path.to_path_buf();
+    if let Some(path) = explicit {
+        if let Some(raw) = path.to_str() {
+            let trimmed = trim_ecma_whitespace(raw);
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        } else if !path.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
     }
     if let Ok(env_val) = std::env::var(HOST_MODE_FILE_ENV_VAR) {
-        let trimmed = env_val.trim();
+        let trimmed = trim_ecma_whitespace(&env_val);
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
