@@ -130,13 +130,11 @@ fn contains_bearer_or_cookie_token(raw: &str) -> bool {
 }
 
 fn redact_url_query_or_frag(segment: &str) -> String {
-    if let Some((before_q, after_q)) = segment.split_once('?') {
-        if !before_q.contains('=') && !has_encoded_assignment_fail_closed(before_q) {
-            return format!("{before_q}?{}", redact_query_string_with_depth(after_q, 0));
-        }
-        let red_before = redact_query_string_with_depth(before_q, 0);
-        let red_after = redact_query_string_with_depth(after_q, 0);
-        return format!("{red_before}?{red_after}");
+    if let Some((before_q, after_q)) = segment.split_once('?')
+        && !before_q.contains('=')
+        && !has_encoded_assignment_fail_closed(before_q)
+    {
+        return format!("{before_q}?{}", redact_query_string_with_depth(after_q, 0));
     }
     redact_query_string_with_depth(segment, 0)
 }
@@ -226,15 +224,18 @@ fn is_sensitive_query_param(decoded_key: &str) -> bool {
 }
 
 fn has_encoded_assignment_with_limit(input: &str, fail_closed: bool) -> bool {
+    if input.contains('=') {
+        return true;
+    }
     let mut cur = std::borrow::Cow::Borrowed(input);
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
-        if cur.contains('=') {
-            return true;
-        }
         if !cur.contains('%') {
             return false;
         }
         let decoded = crate::auth::percent_decode_strict(&cur);
+        if decoded.contains('=') {
+            return true;
+        }
         if decoded == cur {
             return false;
         }

@@ -288,7 +288,7 @@ pub async fn forward_request(
     };
 
     let (mut res_parts, res_body) = upstream_res.into_parts();
-    let omit_csp = opts.skip_csp || res_parts.status == StatusCode::SWITCHING_PROTOCOLS;
+    let omit_csp = res_parts.status == StatusCode::SWITCHING_PROTOCOLS;
     translate_response_headers(
         &mut res_parts.headers,
         upstream.port,
@@ -590,7 +590,7 @@ fn format_ws_response_head(
     let dedup_cookie = rust_set_cookie.is_some();
     let mut out = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
     for (name, val) in pairs {
-        if name.eq_ignore_ascii_case("content-security-policy") {
+        if code == 101 && name.eq_ignore_ascii_case("content-security-policy") {
             continue;
         }
         if name.eq_ignore_ascii_case("set-cookie") {
@@ -637,16 +637,19 @@ pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -
     origin.to_string()
 }
 
+const PORT_SCOPED_COOKIE_PREFIXES: &[&str] = &["codeden_token_", "codeden_session_"];
+
 pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> String {
-    let from_name = format!("codeden_token_{from_port}");
-    let to_name = format!("codeden_token_{to_port}");
     raw.split(';')
         .map(|part| {
             let trimmed = part.trim();
-            if let Some((name, val)) = trimmed.split_once('=')
-                && name.trim() == from_name
-            {
-                return format!("{to_name}={}", val.trim());
+            if let Some((name, val)) = trimmed.split_once('=') {
+                let key = name.trim();
+                for prefix in PORT_SCOPED_COOKIE_PREFIXES {
+                    if key == format!("{prefix}{from_port}") {
+                        return format!("{prefix}{to_port}={}", val.trim());
+                    }
+                }
             }
             trimmed.to_string()
         })
@@ -661,15 +664,15 @@ fn is_exact_auth_set_cookie(raw: &[u8], rust_port: u16, upstream_port: u16) -> b
 }
 
 pub fn translate_set_cookie_bytes(raw: &[u8], from_port: u16, to_port: u16) -> Vec<u8> {
-    let from_prefix = format!("codeden_token_{from_port}=");
-    let to_prefix = format!("codeden_token_{to_port}=");
-    if let Some(rest) = raw.strip_prefix(from_prefix.as_bytes()) {
-        let mut out = to_prefix.into_bytes();
-        out.extend_from_slice(rest);
-        out
-    } else {
-        raw.to_vec()
+    for prefix in PORT_SCOPED_COOKIE_PREFIXES {
+        let from_prefix = format!("{prefix}{from_port}=");
+        if let Some(rest) = raw.strip_prefix(from_prefix.as_bytes()) {
+            let mut out = format!("{prefix}{to_port}=").into_bytes();
+            out.extend_from_slice(rest);
+            return out;
+        }
     }
+    raw.to_vec()
 }
 
 pub fn rewrite_csp_host(

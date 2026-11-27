@@ -270,6 +270,17 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(!redacted_deep_comma.contains("part"));
     assert!(!redacted_deep_comma.contains("tail"));
     assert_eq!(redacted_deep_comma, "/api/bots/status?a=1,token=[REDACTED]");
+    let mut eight_layer_eq = "b=2".to_string();
+    for _ in 0..8 {
+        eight_layer_eq = encode_uri_component(&eight_layer_eq);
+    }
+    let eighth_layer_uri: http::Uri = format!("/api/bots/status?a=1,token=part,{eight_layer_eq}")
+        .parse()
+        .expect("parse 8th layer eq uri");
+    assert_eq!(
+        redact_uri_path(&eighth_layer_uri),
+        "/api/bots/status?a=1,token=[REDACTED],[REDACTED]"
+    );
     let safe_pct: http::Uri = "/api/bots/status?msg=100%25ok"
         .parse()
         .expect("parse safe pct");
@@ -295,17 +306,41 @@ fn shadow_log_redacts_nested_encoded_comma_and_deep_queries() {
     assert!(!loc_val.contains("FRAG_SEC"));
     assert!(loc_val.contains("access_token=[REDACTED]"));
 
-    let mut frag_eq_q_hdr = HeaderMap::new();
-    frag_eq_q_hdr.insert(
-        REFERER,
-        HeaderValue::from_static("http://127.0.0.1:4100/dashboard#token%3DREF_SEC?x=1"),
-    );
-    let frag_eq_q_val = redact_headers(&frag_eq_q_hdr)
-        .get("referer")
-        .cloned()
-        .expect("frag eq q");
-    assert!(!frag_eq_q_val.contains("REF_SEC"));
-    assert!(frag_eq_q_val.contains("[REDACTED]"));
+    for (frag_input, forbidden, expected_frag) in [
+        (
+            "http://127.0.0.1:4100/dashboard#token=REF_SEC?part2",
+            &["REF_SEC", "part2"][..],
+            "http://127.0.0.1:4100/dashboard#token=[REDACTED]",
+        ),
+        (
+            "http://127.0.0.1:4100/dashboard#token%3DREF_SEC?part2",
+            &["REF_SEC", "part2"][..],
+            "http://127.0.0.1:4100/dashboard#[REDACTED]",
+        ),
+        (
+            "http://127.0.0.1:4100/dashboard#token%3DREF_SEC?x=1",
+            &["REF_SEC"][..],
+            "http://127.0.0.1:4100/dashboard#[REDACTED]?x=[REDACTED]",
+        ),
+        (
+            "http://127.0.0.1:4100/dashboard#/cb?token=REF_SEC",
+            &["REF_SEC"][..],
+            "http://127.0.0.1:4100/dashboard#/cb?token=[REDACTED]",
+        ),
+        (
+            "http://127.0.0.1:4100/dashboard#a=1?token=REF_SEC",
+            &["REF_SEC"][..],
+            "http://127.0.0.1:4100/dashboard#a=1?token=[REDACTED]",
+        ),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(REFERER, HeaderValue::from_static(frag_input));
+        let got = redact_headers(&h).get("referer").cloned().expect("frag referer");
+        for needle in forbidden {
+            assert!(!got.contains(needle), "leaked {needle} in {got} for {frag_input}");
+        }
+        assert_eq!(got, expected_frag, "unexpected fragment redaction for {frag_input}");
+    }
 
     for bearer_or_cookie in [
         "http://127.0.0.1:4100/cb?auth=Bearer%20tok",
@@ -2293,5 +2328,102 @@ async fn sse_downstream_abort_closes_upstream_within_500ms() {
     assert!(matches!(eof_res, Ok(0)), "expected clean upstream EOF Ok(0), got {eof_res:?}");
 
     server.shutdown().await;
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie() {
+    let seen_cookie = Arc::new(Mutex::new(None::<String>));
+    let seen_cookie_srv = Arc::clone(&seen_cookie);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let seen_cookie_conn = Arc::clone(&seen_cookie_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&buf);
+                        let cookie_hdr = head_text.lines().find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.trim().eq_ignore_ascii_case("cookie").then(|| val.trim().to_string())
+                        });
+                        *seen_cookie_conn.lock().await = cookie_hdr;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nSet-Cookie: codeden_session_{upstream_port}=; Max-Age=0; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let port = server.port();
+
+    let res = send_http(
+        port,
+        Method::GET,
+        "/api/remote-image",
+        &[
+            ("upgrade", "h2c"),
+            (
+                COOKIE.as_str(),
+                &format!("codeden_token_{port}={TEST_TOKEN}; codeden_session_{port}=abc"),
+            ),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    let set_cookie_vals: Vec<&str> = res
+        .headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert!(
+        set_cookie_vals.contains(&format!("codeden_session_{port}=; Max-Age=0; Path=/").as_str()),
+        "missing translated session cookie in {set_cookie_vals:?}"
+    );
+    let upstream_cookie = seen_cookie.lock().await.clone().expect("upstream cookie");
+    assert_eq!(
+        upstream_cookie,
+        format!("codeden_token_{upstream_port}={TEST_TOKEN}; codeden_session_{upstream_port}=abc")
+    );
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
     let _ = upstream_task.await;
 }
