@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{HOST, SET_COOKIE};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
-use http_body_util::Full;
 use hyper::Response;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -461,6 +460,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             DispatchArgs {
                 parts: head.parts,
                 body_bytes,
+                use_chunked: head.framing == crate::http1::BodyFraming::Chunked,
                 decoded_path: &auth_parts.decoded_path,
                 set_cookie: auth_parts.set_cookie,
                 strip_query_token: auth_parts.strip_query_token,
@@ -538,6 +538,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 struct DispatchArgs<'a> {
     parts: http::request::Parts,
     body_bytes: Bytes,
+    use_chunked: bool,
     decoded_path: &'a str,
     set_cookie: Option<String>,
     strip_query_token: bool,
@@ -550,6 +551,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
     let DispatchArgs {
         parts,
         body_bytes,
+        use_chunked,
         decoded_path,
         set_cookie,
         strip_query_token,
@@ -588,7 +590,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
     match &state.upstream {
         Some(upstream) => {
             let dedup_set_cookie = set_cookie.is_some();
-            let reconstructed = Request::from_parts(parts, Full::new(body_bytes));
+            let reconstructed = Request::from_parts(parts, body_bytes);
             let outcome = forward_request(
                 upstream,
                 reconstructed,
@@ -598,6 +600,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                     skip_csp,
                     strip_token: strip_query_token,
                     dedup_set_cookie,
+                    use_chunked,
                 },
             )
             .await;

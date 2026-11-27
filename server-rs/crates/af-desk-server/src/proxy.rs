@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,7 +11,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::Response;
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::TokioIo;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,7 +21,8 @@ use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
 use crate::routes_wave0::json_error_opts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -48,8 +51,62 @@ pub enum ProxyConfigError {
     UnsupportedScheme(String),
 }
 
+pub enum ProxyBody {
+    Sized(Full<Bytes>),
+    Chunked { data: Option<Bytes>, finished: bool },
+}
+
+impl ProxyBody {
+    pub fn chunked(bytes: Bytes) -> Self {
+        Self::Chunked {
+            data: (!bytes.is_empty()).then_some(bytes),
+            finished: false,
+        }
+    }
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match &mut *self {
+            Self::Sized(inner) => Pin::new(inner).poll_frame(cx),
+            Self::Chunked { data, finished } => {
+                if *finished {
+                    return Poll::Ready(None);
+                }
+                match data.take() {
+                    Some(bytes) if !bytes.is_empty() => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                    _ => {
+                        *finished = true;
+                        Poll::Ready(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Sized(inner) => inner.is_end_stream(),
+            Self::Chunked { finished, .. } => *finished,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Sized(inner) => inner.size_hint(),
+            Self::Chunked { .. } => SizeHint::default(),
+        }
+    }
+}
+
 pub type PinnedUpstreamConn =
-    Pin<Box<hyper::client::conn::http1::Connection<TokioIo<TcpStream>, Full<Bytes>>>>;
+    Pin<Box<hyper::client::conn::http1::Connection<TokioIo<TcpStream>, ProxyBody>>>;
 
 pub enum ProxyOutcome {
     Streamed {
@@ -65,6 +122,7 @@ pub struct ProxyForwardOpts<'a> {
     pub skip_csp: bool,
     pub strip_token: bool,
     pub dedup_set_cookie: bool,
+    pub use_chunked: bool,
 }
 
 pub struct WsUpgradeOpts<'a> {
@@ -137,7 +195,7 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 
 pub async fn forward_request(
     upstream: &UpstreamTarget,
-    req: Request<Full<Bytes>>,
+    req: Request<Bytes>,
     opts: ProxyForwardOpts<'_>,
 ) -> ProxyOutcome {
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
@@ -237,7 +295,13 @@ pub async fn forward_request(
         outbound = outbound.header(HOST, &upstream.authority);
     }
 
-    let outbound_req = match outbound.body(body) {
+    let proxy_body = if opts.use_chunked {
+        ProxyBody::chunked(body)
+    } else {
+        ProxyBody::Sized(Full::new(body))
+    };
+
+    let outbound_req = match outbound.body(proxy_body) {
         Ok(req) => req,
         Err(err) => {
             return ProxyOutcome::Buffered(json_error_opts(
@@ -440,7 +504,7 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
     }
 
     let mut up_buf = Vec::with_capacity(4096);
-    let read_deadline = tokio::time::Instant::now() + RESPONSE_HEADER_TIMEOUT;
+    let read_deadline = tokio::time::Instant::now() + WS_HANDSHAKE_TIMEOUT;
     let (head_len, code, reason, pairs) = loop {
         let read_res = tokio::time::timeout_at(read_deadline, async {
             loop {

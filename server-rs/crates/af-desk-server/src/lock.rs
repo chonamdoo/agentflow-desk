@@ -37,6 +37,18 @@ pub struct DeskServerLock {
 
 impl DeskServerLock {
     pub fn acquire(home_dir: &Path) -> Result<Self, LockError> {
+        Self::acquire_with_hooks(home_dir, || {}, || {})
+    }
+
+    fn acquire_with_hooks<F1, F2>(
+        home_dir: &Path,
+        before_unlink: F1,
+        after_create: F2,
+    ) -> Result<Self, LockError>
+    where
+        F1: FnOnce(),
+        F2: FnOnce(),
+    {
         fs::create_dir_all(home_dir).map_err(|source| LockError::Io {
             path: home_dir.to_path_buf(),
             source,
@@ -44,27 +56,44 @@ impl DeskServerLock {
         let _mutex_guard = acquire_home_mutex(home_dir)?;
         let lock_path = home_dir.join(DESK_SERVER_LOCK_FILENAME);
 
-        for attempt in 0..2 {
-            match create_pid_lock_via_link(&lock_path) {
-                Ok((dev, ino)) => {
-                    let _ = (dev, ino);
-                    return Ok(Self {
-                        home_dir: home_dir.to_path_buf(),
-                        lock_path,
-                        #[cfg(unix)]
-                        dev,
-                        #[cfg(unix)]
-                        ino,
-                        released: false,
-                    });
-                }
-                Err(LockError::AlreadyHeld(_)) if attempt == 0 => {
-                    reclaim_stale_lock(&lock_path)?;
-                }
-                Err(err) => return Err(err),
+        match create_pid_lock_via_link(&lock_path) {
+            Ok((dev, ino)) => {
+                return Ok(finish_acquired_lock(home_dir, lock_path, dev, ino));
             }
+            Err(LockError::AlreadyHeld(_)) => {}
+            Err(err) => return Err(err),
         }
-        Err(LockError::AlreadyHeld(lock_path))
+
+        let Some(owner) = read_lock_owner(&lock_path)? else {
+            let (dev, ino) = create_pid_lock_via_link(&lock_path)?;
+            return Ok(finish_acquired_lock(home_dir, lock_path, dev, ino));
+        };
+        if let Some(pid) = owner.pid
+            && is_pid_alive(pid)
+        {
+            return Err(LockError::AlreadyHeldByPid {
+                pid,
+                path: lock_path,
+            });
+        }
+        if owner.pid.is_none() && owner.size > 0 {
+            return Err(LockError::AlreadyHeld(lock_path));
+        }
+
+        let reclaim_guard = acquire_reclaim_guard(&lock_path)?;
+        before_unlink();
+        if !reclaim_guard.is_still_owned() {
+            return Err(LockError::AlreadyHeld(lock_path));
+        }
+        unlink_if_unchanged_stale(&lock_path, &owner)?;
+        let (dev, ino) = create_pid_lock_via_link(&lock_path)?;
+        after_create();
+        if !reclaim_guard.is_still_owned() {
+            remove_if_same_inode(&lock_path, dev, ino);
+            return Err(LockError::AlreadyHeld(lock_path));
+        }
+        drop(reclaim_guard);
+        Ok(finish_acquired_lock(home_dir, lock_path, dev, ino))
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -218,27 +247,36 @@ fn create_pid_lock_via_link(lock_path: &Path) -> Result<(u64, u64), LockError> {
     }
 }
 
-fn reclaim_stale_lock(lock_path: &Path) -> Result<(), LockError> {
-    let owner = match read_lock_owner(lock_path) {
-        Ok(Some(info)) => info,
-        Ok(None) => return Ok(()),
-        Err(err) => return Err(err),
+fn finish_acquired_lock(home_dir: &Path, lock_path: PathBuf, dev: u64, ino: u64) -> DeskServerLock {
+    let _ = (dev, ino);
+    DeskServerLock {
+        home_dir: home_dir.to_path_buf(),
+        lock_path,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        released: false,
+    }
+}
+
+fn remove_if_same_inode(path: &Path, expected_dev: u64, expected_ino: u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
     };
-
-    if let Some(pid) = owner.pid
-        && is_pid_alive(pid)
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    #[cfg(unix)]
     {
-        return Err(LockError::AlreadyHeldByPid {
-            pid,
-            path: lock_path.to_path_buf(),
-        });
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != expected_dev || meta.ino() != expected_ino {
+            return;
+        }
     }
-    if owner.pid.is_none() && owner.size > 0 {
-        return Err(LockError::AlreadyHeld(lock_path.to_path_buf()));
-    }
-
-    let _guard = acquire_reclaim_guard(lock_path)?;
-    unlink_if_unchanged_stale(lock_path, &owner)
+    #[cfg(not(unix))]
+    let _ = (expected_dev, expected_ino);
+    let _ = fs::remove_file(path);
 }
 
 fn unlink_if_unchanged_stale(path: &Path, expected: &LockOwnerInfo) -> Result<(), LockError> {
@@ -379,6 +417,26 @@ struct ReclaimGuard {
     ino: u64,
 }
 
+impl ReclaimGuard {
+    fn is_still_owned(&self) -> bool {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 impl Drop for ReclaimGuard {
     fn drop(&mut self) {
         let Ok(meta) = fs::symlink_metadata(&self.path) else {
@@ -427,4 +485,133 @@ fn acquire_reclaim_guard(lock_path: &Path) -> Result<ReclaimGuard, LockError> {
         }
     }
     Err(LockError::AlreadyHeld(reclaim_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempHome {
+        path: PathBuf,
+    }
+
+    impl TempHome {
+        fn new(tag: &str) -> Self {
+            let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "af-desk-lock-test-{tag}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp lock home");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn spawn_dead_pid() -> u32 {
+        #[cfg(unix)]
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exited child");
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exited child");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    #[test]
+    fn reclaim_aborts_before_unlink_when_guard_lost() {
+        let home = TempHome::new("before-unlink");
+        let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
+        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let dead_pid = spawn_dead_pid();
+        let stale_body = format!("{dead_pid}\n");
+        fs::write(&lock_path, &stale_body).expect("write stale lock");
+
+        let res = DeskServerLock::acquire_with_hooks(
+            &home.path,
+            || {
+                fs::remove_file(&reclaim_path).expect("remove reclaim guard");
+                fs::write(&reclaim_path, "999999\n").expect("replace reclaim guard");
+            },
+            || panic!("after_create hook must not execute when guard is lost before unlink"),
+        );
+
+        assert!(matches!(res, Err(LockError::AlreadyHeld(_))));
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("read preserved stale lock"),
+            stale_body
+        );
+        assert_eq!(
+            fs::read_to_string(&reclaim_path).expect("read foreign reclaim guard"),
+            "999999\n"
+        );
+    }
+
+    #[test]
+    fn reclaim_rolls_back_created_lock_when_guard_lost_after_create() {
+        let home = TempHome::new("after-create");
+        let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
+        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let dead_pid = spawn_dead_pid();
+        fs::write(&lock_path, format!("{dead_pid}\n")).expect("write stale lock");
+
+        let res = DeskServerLock::acquire_with_hooks(
+            &home.path,
+            || {},
+            || {
+                fs::remove_file(&reclaim_path).expect("delete reclaim guard after create");
+            },
+        );
+
+        assert!(matches!(res, Err(LockError::AlreadyHeld(_))));
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn reclaim_does_not_unlink_foreign_lock_when_guard_lost_after_create() {
+        let home = TempHome::new("foreign-after-create");
+        let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
+        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let dead_pid = spawn_dead_pid();
+        fs::write(&lock_path, format!("{dead_pid}\n")).expect("write stale lock");
+
+        let res = DeskServerLock::acquire_with_hooks(
+            &home.path,
+            || {},
+            || {
+                fs::remove_file(&reclaim_path).expect("delete reclaim guard after create");
+                fs::remove_file(&lock_path).expect("remove created lock");
+                fs::write(&lock_path, "777\n").expect("create foreign lock");
+            },
+        );
+
+        assert!(matches!(res, Err(LockError::AlreadyHeld(_))));
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("read foreign lock"),
+            "777\n"
+        );
+    }
 }

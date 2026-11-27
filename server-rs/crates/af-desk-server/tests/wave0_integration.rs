@@ -3519,6 +3519,14 @@ async fn proxy_restores_access_control_allow_origin_across_http_and_ws() {
                                 "https://example.test".to_string(),
                                 "ok",
                             ),
+                            "/api/cors-101" => {
+                                let resp = format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nContent-Security-Policy: default-src 'self'\r\nAccess-Control-Allow-Origin: http://LOCALHOST:{upstream_port}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                return;
+                            }
                             _ => (
                                 "403 Forbidden",
                                 format!("http://10.0.2.2:{upstream_port}"),
@@ -3601,6 +3609,27 @@ async fn proxy_restores_access_control_allow_origin_across_http_and_ws() {
     assert_eq!(
         r_ext.headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
         Some("https://example.test")
+    );
+
+    let raw_101 = send_raw_http(
+        port,
+        format!(
+            "GET /api/cors-101 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(raw_101.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected 101 response: {raw_101}");
+    assert!(!raw_101.to_ascii_lowercase().contains("content-security-policy:"));
+    assert!(
+        raw_101
+            .to_ascii_lowercase()
+            .contains(&format!("access-control-allow-origin: http://localhost:{port}")),
+        "expected restored 101 ACAO in: {raw_101}"
+    );
+    assert!(
+        raw_101.contains(&format!("http://LOCALHOST:{port}")),
+        "expected case-preserved 101 ACAO in: {raw_101}"
     );
 
     let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
@@ -3691,6 +3720,7 @@ async fn strangler_shutdown_proxy_exits_on_200_only() {
     )
     .await;
     assert_eq!(denied.status, 403);
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let health = send_http(port, Method::GET, "/api/health", &[], None).await;
     assert_eq!(health.status, 200);
     assert_eq!(server.current_host_mode(), HostMode::BootHold);
@@ -3788,4 +3818,155 @@ async fn strangler_shutdown_proxy_exits_on_200_only() {
     drop(client);
     let _ = stalled_tx.send(());
     let _ = stalled_task.await;
+}
+
+#[tokio::test]
+async fn proxy_response_header_timeout_supports_long_lived_requests() {
+    assert!(af_desk_server::proxy::RESPONSE_HEADER_TIMEOUT >= Duration::from_secs(180));
+}
+
+#[tokio::test]
+async fn proxy_preserves_chunked_request_framing() {
+    struct CapturedChunkedReq {
+        head: String,
+        body: Vec<u8>,
+    }
+
+    let captured: Arc<tokio::sync::Mutex<Vec<CapturedChunkedReq>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind chunked upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let cap = Arc::clone(&captured_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let head_end = loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head_text = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let mut rest = buf[head_end..].to_vec();
+                        let mut decoded = Vec::new();
+                        let mut cursor = 0usize;
+                        loop {
+                            while !rest[cursor..].windows(2).any(|w| w == b"\r\n") {
+                                let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                rest.extend_from_slice(&tmp[..n]);
+                            }
+                            let crlf_rel = rest[cursor..].windows(2).position(|w| w == b"\r\n").expect("crlf");
+                            let size_hex = std::str::from_utf8(&rest[cursor..cursor + crlf_rel]).expect("chunk size utf8");
+                            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).expect("chunk hex");
+                            cursor += crlf_rel + 2;
+                            if chunk_len == 0 {
+                                while rest.len() < cursor + 2 {
+                                    let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    rest.extend_from_slice(&tmp[..n]);
+                                }
+                                break;
+                            }
+                            while rest.len() < cursor + chunk_len + 2 {
+                                let Ok(n) = stream.read(&mut tmp).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                rest.extend_from_slice(&tmp[..n]);
+                            }
+                            decoded.extend_from_slice(&rest[cursor..cursor + chunk_len]);
+                            cursor += chunk_len + 2;
+                        }
+                        cap.lock().await.push(CapturedChunkedReq {
+                            head: head_text,
+                            body: decoded,
+                        });
+                        let body = b"{\"ok\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn chunked server");
+    let port = server.port();
+
+    let raw_nonempty = send_raw_http(
+        port,
+        format!(
+            "POST /api/stt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(raw_nonempty.starts_with("HTTP/1.1 200 OK"), "unexpected response: {raw_nonempty}");
+    assert!(raw_nonempty.contains("{\"ok\":true}"));
+
+    let raw_empty = send_raw_http(
+        port,
+        format!(
+            "POST /api/stt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(raw_empty.starts_with("HTTP/1.1 200 OK"), "unexpected empty response: {raw_empty}");
+
+    let seen = captured.lock().await;
+    assert_eq!(seen.len(), 2);
+    for (idx, req) in seen.iter().enumerate() {
+        let head = &req.head;
+        let body = &req.body;
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("transfer-encoding: chunked"),
+            "req {idx} missing transfer-encoding: chunked in:\n{head}"
+        );
+        assert!(
+            !lower.contains("content-length:"),
+            "req {idx} unexpectedly had content-length in:\n{head}"
+        );
+        if idx == 0 {
+            assert_eq!(body, b"hello world");
+        } else {
+            assert!(body.is_empty());
+        }
+    }
+    drop(seen);
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
 }
