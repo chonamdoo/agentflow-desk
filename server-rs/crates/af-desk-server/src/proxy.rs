@@ -293,13 +293,14 @@ pub async fn forward_websocket_upgrade(
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                let err_resp = json_error_opts(
+                let mut err_resp = json_error_opts(
                     StatusCode::BAD_GATEWAY,
                     "bad_gateway",
                     &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
                     opts.csp_host,
                     true,
                 );
+                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
                 let _ = crate::http1::write_buffered_response(
                     &mut client_stream,
                     err_resp,
@@ -311,13 +312,14 @@ pub async fn forward_websocket_upgrade(
                 return;
             }
             Err(_) => {
-                let err_resp = json_error_opts(
+                let mut err_resp = json_error_opts(
                     StatusCode::GATEWAY_TIMEOUT,
                     "gateway_timeout",
                     "Timed out connecting to legacy upstream for WebSocket",
                     opts.csp_host,
                     true,
                 );
+                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
                 let _ = crate::http1::write_buffered_response(
                     &mut client_stream,
                     err_resp,
@@ -333,13 +335,14 @@ pub async fn forward_websocket_upgrade(
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            let err_resp = json_error_opts(
+            let mut err_resp = json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 &format!("Invalid target URI: {err}"),
                 opts.csp_host,
                 true,
             );
+            attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
             let _ = crate::http1::write_buffered_response(
                 &mut client_stream,
                 err_resp,
@@ -406,104 +409,111 @@ pub async fn forward_websocket_upgrade(
     }
 
     let mut up_buf = Vec::with_capacity(4096);
-    let read_res = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
-        loop {
-            let mut headers = vec![httparse::EMPTY_HEADER; 2000];
-            let mut resp = httparse::Response::new(&mut headers);
-            match resp.parse(&up_buf) {
-                Ok(httparse::Status::Complete(head_len)) => {
-                    let code = resp.code.unwrap_or(502);
-                    let reason = resp.reason.unwrap_or("").to_string();
-                    let pairs: Vec<(String, Vec<u8>)> = resp
-                        .headers
-                        .iter()
-                        .map(|h| (h.name.to_string(), h.value.to_vec()))
-                        .collect();
-                    return Ok((head_len, code, reason, pairs));
-                }
-                Ok(httparse::Status::Partial) => {
-                    if up_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
-                        return Err("Upstream response headers exceed maximum size");
+    let read_deadline = tokio::time::Instant::now() + RESPONSE_HEADER_TIMEOUT;
+    let (head_len, code, reason, pairs) = loop {
+        let read_res = tokio::time::timeout_at(read_deadline, async {
+            loop {
+                let mut headers = vec![httparse::EMPTY_HEADER; 2000];
+                let mut resp = httparse::Response::new(&mut headers);
+                match resp.parse(&up_buf) {
+                    Ok(httparse::Status::Complete(head_len)) => {
+                        let code = resp.code.unwrap_or(502);
+                        let reason = resp.reason.unwrap_or("").to_string();
+                        let pairs: Vec<(String, Vec<u8>)> = resp
+                            .headers
+                            .iter()
+                            .map(|h| (h.name.to_string(), h.value.to_vec()))
+                            .collect();
+                        return Ok((head_len, code, reason, pairs));
                     }
-                    let mut chunk = [0u8; 4096];
-                    match upstream_stream.read(&mut chunk).await {
-                        Ok(0) => return Err("Upstream closed before completing handshake"),
-                        Ok(n) => up_buf.extend_from_slice(&chunk[..n]),
-                        Err(_) => return Err("Upstream socket read failed"),
+                    Ok(httparse::Status::Partial) => {
+                        if up_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
+                            return Err("Upstream response headers exceed maximum size");
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match upstream_stream.read(&mut chunk).await {
+                            Ok(0) => return Err("Upstream closed before completing handshake"),
+                            Ok(n) => up_buf.extend_from_slice(&chunk[..n]),
+                            Err(_) => return Err("Upstream socket read failed"),
+                        }
                     }
+                    Err(_) => return Err("Malformed upstream HTTP response"),
                 }
-                Err(_) => return Err("Malformed upstream HTTP response"),
             }
-        }
-    })
-    .await;
+        })
+        .await;
 
-    let (head_len, code, reason, pairs) = match read_res {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(msg)) => {
-            let err_resp = json_error_opts(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                msg,
-                opts.csp_host,
-                true,
+        let (head_len, code, reason, pairs) = match read_res {
+            Ok(Ok(parsed)) => parsed,
+            Ok(Err(msg)) => {
+                let mut err_resp = json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    msg,
+                    opts.csp_host,
+                    true,
+                );
+                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
+                let _ = crate::http1::write_buffered_response(
+                    &mut client_stream,
+                    err_resp,
+                    false,
+                    false,
+                    parts.version,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                let mut err_resp = json_error_opts(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    "Upstream WebSocket handshake timed out",
+                    opts.csp_host,
+                    true,
+                );
+                attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
+                let _ = crate::http1::write_buffered_response(
+                    &mut client_stream,
+                    err_resp,
+                    false,
+                    false,
+                    parts.version,
+                )
+                .await;
+                return;
+            }
+        };
+
+        if (100..=199).contains(&code) && code != 101 {
+            up_buf.drain(..head_len);
+            let head_bytes = format_ws_response_head(
+                code,
+                &reason,
+                &pairs,
+                opts.rust_port,
+                upstream.port,
+                None,
             );
-            let _ = crate::http1::write_buffered_response(
-                &mut client_stream,
-                err_resp,
-                false,
-                false,
-                parts.version,
-            )
-            .await;
-            return;
+            if client_stream.write_all(&head_bytes).await.is_err()
+                || client_stream.flush().await.is_err()
+            {
+                return;
+            }
+            continue;
         }
-        Err(_) => {
-            let err_resp = json_error_opts(
-                StatusCode::GATEWAY_TIMEOUT,
-                "gateway_timeout",
-                "Upstream WebSocket handshake timed out",
-                opts.csp_host,
-                true,
-            );
-            let _ = crate::http1::write_buffered_response(
-                &mut client_stream,
-                err_resp,
-                false,
-                false,
-                parts.version,
-            )
-            .await;
-            return;
-        }
+
+        break (head_len, code, reason, pairs);
     };
 
-    let dedup_cookie = opts.rust_set_cookie.is_some();
-    let mut initial_out = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
-    for (name, val) in pairs {
-        if name.eq_ignore_ascii_case("content-security-policy") {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("set-cookie") {
-            if dedup_cookie && is_exact_auth_set_cookie(&val, opts.rust_port, upstream.port) {
-                continue;
-            }
-            let translated = translate_set_cookie_bytes(&val, upstream.port, opts.rust_port);
-            initial_out.extend_from_slice(name.as_bytes());
-            initial_out.extend_from_slice(b": ");
-            initial_out.extend_from_slice(&translated);
-            initial_out.extend_from_slice(b"\r\n");
-            continue;
-        }
-        initial_out.extend_from_slice(name.as_bytes());
-        initial_out.extend_from_slice(b": ");
-        initial_out.extend_from_slice(&val);
-        initial_out.extend_from_slice(b"\r\n");
-    }
-    if let Some(cookie) = opts.rust_set_cookie {
-        initial_out.extend_from_slice(format!("set-cookie: {cookie}\r\n").as_bytes());
-    }
-    initial_out.extend_from_slice(b"\r\n");
+    let mut initial_out = format_ws_response_head(
+        code,
+        &reason,
+        &pairs,
+        opts.rust_port,
+        upstream.port,
+        opts.rust_set_cookie,
+    );
     initial_out.extend_from_slice(&up_buf[head_len..]);
 
     if client_stream.write_all(&initial_out).await.is_err() {
@@ -518,6 +528,51 @@ pub async fn forward_websocket_upgrade(
     } else {
         let _ = tokio::io::copy(&mut upstream_stream, &mut client_stream).await;
     }
+}
+
+fn attach_rust_set_cookie(resp: &mut Response<Full<Bytes>>, rust_set_cookie: Option<&str>) {
+    if let Some(cookie) = rust_set_cookie
+        && let Ok(val) = HeaderValue::from_str(cookie)
+    {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+}
+
+fn format_ws_response_head(
+    code: u16,
+    reason: &str,
+    pairs: &[(String, Vec<u8>)],
+    rust_port: u16,
+    upstream_port: u16,
+    rust_set_cookie: Option<&str>,
+) -> Vec<u8> {
+    let dedup_cookie = rust_set_cookie.is_some();
+    let mut out = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
+    for (name, val) in pairs {
+        if name.eq_ignore_ascii_case("content-security-policy") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("set-cookie") {
+            if dedup_cookie && is_exact_auth_set_cookie(val, rust_port, upstream_port) {
+                continue;
+            }
+            let translated = translate_set_cookie_bytes(val, upstream_port, rust_port);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&translated);
+            out.extend_from_slice(b"\r\n");
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(val);
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(cookie) = rust_set_cookie {
+        out.extend_from_slice(format!("set-cookie: {cookie}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 pub fn not_found_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {

@@ -550,11 +550,7 @@ pub fn decode_hono_path(resolved: &str) -> String {
     segments.join("/")
 }
 
-fn decode_uri_segment(seg: &str) -> String {
-    if !seg.contains('%') {
-        return seg.to_string();
-    }
-    let bytes = seg.as_bytes();
+fn decode_percent_run(bytes: &[u8]) -> Result<String, ()> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -574,10 +570,44 @@ fn decode_uri_segment(seg: &str) -> String {
         out.push(bytes[idx]);
         idx += 1;
     }
-    match String::from_utf8(out) {
-        Ok(valid) => valid,
-        Err(_) => seg.to_string(),
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn decode_uri_segment(seg: &str) -> String {
+    if !seg.contains('%') {
+        return seg.to_string();
     }
+    let bytes = seg.as_bytes();
+    if let Ok(valid) = decode_percent_run(bytes) {
+        return valid;
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && hex_val(bytes[idx + 1]).is_some()
+            && hex_val(bytes[idx + 2]).is_some()
+        {
+            let run_start = idx;
+            while idx + 2 < bytes.len()
+                && bytes[idx] == b'%'
+                && hex_val(bytes[idx + 1]).is_some()
+                && hex_val(bytes[idx + 2]).is_some()
+            {
+                idx += 3;
+            }
+            match decode_percent_run(&bytes[run_start..idx]) {
+                Ok(decoded) => out.push_str(&decoded),
+                Err(()) => out.push_str(&seg[run_start..idx]),
+            }
+            continue;
+        }
+        let ch = seg[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
 }
 
 fn is_uri_reserved(byte: u8) -> bool {

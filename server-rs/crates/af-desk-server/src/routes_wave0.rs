@@ -96,6 +96,10 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
     Arc::new(move || {
         let cmd = cmd.clone();
         Box::pin(async move {
+            let start = tokio::time::Instant::now();
+            let wait_deadline = start + RESUME_WAIT_BUDGET;
+            let hard_deadline = start + RESUME_WAIT_BUDGET + RESUME_KILL_BUDGET;
+
             let mut child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", &cmd])
                 .stdout(Stdio::null())
@@ -113,9 +117,9 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                 .take()
                 .map(|pipe| tokio::spawn(read_bounded_stderr(pipe)));
 
-            let wait_res = tokio::time::timeout(RESUME_WAIT_BUDGET, async {
+            let wait_res = tokio::time::timeout_at(wait_deadline, async {
                 let status = child.wait().await;
-                let err_bytes = match stderr_handle.take() {
+                let err_bytes = match stderr_handle.as_mut() {
                     Some(handle) => handle.await.unwrap_or_default(),
                     None => Vec::new(),
                 };
@@ -140,7 +144,7 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                         handle.abort();
                     }
                     let _ = child.start_kill();
-                    let _ = tokio::time::timeout(RESUME_KILL_BUDGET, child.wait()).await;
+                    let _ = tokio::time::timeout_at(hard_deadline, child.wait()).await;
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
                         code: "host_resume_failed".to_string(),
@@ -151,11 +155,11 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
             };
 
             if !status.success() {
-                let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
-                let detail = if stderr.is_empty() {
-                    format!("exit status {status}")
+                let err_raw = String::from_utf8_lossy(&err_bytes);
+                let detail = if err_raw.is_empty() {
+                    format!("Command failed: /bin/sh -c {cmd}")
                 } else {
-                    stderr
+                    format!("Command failed: /bin/sh -c {cmd}\n{err_raw}")
                 };
                 return Err(ResumeError {
                     status: StatusCode::BAD_GATEWAY,

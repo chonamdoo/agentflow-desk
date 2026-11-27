@@ -13,6 +13,8 @@ pub const DEFAULT_VERSION: &str = "0.7.10";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
 pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
 pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
+pub const LOCK_HOME_ENV_VAR: &str = "AFDESK_LOCK_HOME";
+pub const CODEDEN_HOME_ENV_VAR: &str = "CODEDEN_HOME";
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -64,7 +66,7 @@ pub struct Config {
     pub shadow_log: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub resume_cmd: Option<String>,
-    pub lock_home: Option<PathBuf>,
+    pub lock_home: PathBuf,
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +108,8 @@ pub enum ConfigError {
     TokenTooShort,
     #[error("install token must not start with reserved prefix 'cds_'")]
     ReservedTokenPrefix,
+    #[error("missing required lock home: pass --lock-home or set AFDESK_LOCK_HOME / CODEDEN_HOME")]
+    MissingLockHome,
 }
 
 impl Config {
@@ -167,6 +171,10 @@ impl Config {
             explicit_host_mode,
             host_mode_file.as_deref(),
         )?;
+        let env_afdesk = std::env::var(LOCK_HOME_ENV_VAR).ok();
+        let env_codeden = std::env::var(CODEDEN_HOME_ENV_VAR).ok();
+        let lock_home =
+            resolve_lock_home(lock_home, env_afdesk.as_deref(), env_codeden.as_deref())?;
 
         Ok(Self {
             host,
@@ -183,6 +191,23 @@ impl Config {
             lock_home,
         })
     }
+}
+
+pub fn resolve_lock_home(
+    cli_lock_home: Option<PathBuf>,
+    env_afdesk: Option<&str>,
+    env_codeden: Option<&str>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(dir) = cli_lock_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(dir);
+    }
+    for candidate in [env_afdesk, env_codeden].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Err(ConfigError::MissingLockHome)
 }
 
 fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {

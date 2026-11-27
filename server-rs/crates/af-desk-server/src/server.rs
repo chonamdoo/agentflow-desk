@@ -10,7 +10,8 @@ use http_body_util::Full;
 use hyper::Response;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::auth::{AuthConfig, AuthDecision, authorize_request, has_upgrade_header, with_csp_header};
 use crate::body_limit::resolve_request_body_limit;
@@ -52,11 +53,7 @@ impl ServerState {
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let lock = config
-            .lock_home
-            .as_deref()
-            .map(DeskServerLock::acquire)
-            .transpose()?;
+        let lock = Some(DeskServerLock::acquire(&config.lock_home)?);
         let upstream = config
             .legacy_upstream
             .as_deref()
@@ -174,7 +171,7 @@ where
     F: Future<Output = ()>,
 {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
-    let (conn_tx, mut conn_rx) = mpsc::channel::<()>(1);
+    let mut join_set = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
         if *shutdown_rx.borrow() {
@@ -190,23 +187,28 @@ where
                     break;
                 }
             }
+            Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
                 let conn_state = Arc::clone(&state);
-                let conn_guard = conn_tx.clone();
                 let conn_shutdown = state.shutdown_tx.subscribe();
-                tokio::spawn(async move {
-                    let _guard = conn_guard;
+                join_set.spawn(async move {
                     handle_connection(stream, peer_addr.ip(), conn_state, conn_shutdown).await;
                 });
             }
         }
     }
-    drop(conn_tx);
-    let _ = tokio::time::timeout(DRAIN_CONNECTIONS_TIMEOUT, conn_rx.recv()).await;
+    let drain_res = tokio::time::timeout(DRAIN_CONNECTIONS_TIMEOUT, async {
+        while join_set.join_next().await.is_some() {}
+    })
+    .await;
+    if drain_res.is_err() {
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+    }
     state.release_lock();
     Ok(())
 }
@@ -395,20 +397,27 @@ async fn handle_connection(
 
         let keep_alive = match outcome {
             ProxyOutcome::Buffered(resp) => {
-                if write_buffered_response(&mut stream, resp, is_head, conn_keep_alive, req_version)
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                let write_res = write_buffered_response(
+                    &mut stream,
+                    resp,
+                    is_head,
+                    conn_keep_alive,
+                    req_version,
+                )
+                .await;
                 if resume_succeeded {
-                    let _ = stream.flush().await;
-                    let _ = stream.shutdown().await;
+                    if write_res.is_ok() {
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                    }
                     let shutdown_tx = state.shutdown_tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(RESUME_SHUTDOWN_DELAY).await;
                         let _ = shutdown_tx.send(true);
                     });
+                    break;
+                }
+                if write_res.is_err() {
                     break;
                 }
                 conn_keep_alive
