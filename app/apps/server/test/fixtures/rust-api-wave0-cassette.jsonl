@@ -1,0 +1,5 @@
+{"id":"health-public","method":"GET","path":"/api/health","auth":"none","body":null,"volatile":{"$.uptimeSec":"number_non_negative","$.instanceId":"non_empty_string"}}
+{"id":"host-status-auth","method":"GET","path":"/api/host/status","auth":"bearer","body":null,"volatile":{"$.instanceId":"non_empty_string"}}
+{"id":"host-status-unauth","method":"GET","path":"/api/host/status","auth":"none","body":null,"volatile":{}}
+{"id":"host-resume-normal","method":"POST","path":"/api/host/resume","auth":"bearer","body":null,"volatile":{}}
+{"id":"bots-status-proxy","method":"GET","path":"/api/bots/status","auth":"bearer","body":null,"volatile":{}}
