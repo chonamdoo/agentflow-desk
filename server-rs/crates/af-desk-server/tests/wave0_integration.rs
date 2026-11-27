@@ -34,8 +34,8 @@ use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{
     Config, ConfigError, HostMode, parse_dscl_nfs_home, parse_passwd_home_for_uid,
     paths_refer_to_same_dir, resolve_lock_home, resolve_lock_home_for_mode,
-    resolve_lock_home_with_ts_home_bases, resolve_lock_home_with_ts_homes,
-    resolve_os_home_without_env, suffixes_equal_with_case_fold,
+    resolve_lock_home_with_ts_home_bases, resolve_os_home_without_env,
+    suffixes_equal_with_case_fold,
 };
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
@@ -571,38 +571,38 @@ fn config_startup_guards_and_token_file() {
         PathBuf::from("/tmp/afdesk-home")
     );
     assert!(matches!(
-        resolve_lock_home_with_ts_homes(
+        resolve_lock_home_with_ts_home_bases(
             Some(PathBuf::from("/tmp/custom-legacy/./")),
             None,
             None,
             None,
-            Some(Path::new("/tmp/custom-legacy")),
-            None,
+            &[PathBuf::from("/tmp/custom-legacy")],
+            &[],
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
-    let fake_user_home = Path::new("/tmp/fake-user-home");
+    let fake_user_home = PathBuf::from("/tmp/fake-user-home");
     assert!(matches!(
-        resolve_lock_home_with_ts_homes(
+        resolve_lock_home_with_ts_home_bases(
             Some(fake_user_home.join(".agentflow-desk")),
             None,
             None,
             None,
-            None,
-            Some(fake_user_home),
+            &[],
+            std::slice::from_ref(&fake_user_home),
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_homes(
+        resolve_lock_home_with_ts_home_bases(
             None,
             fake_user_home.join(".codeden").to_str(),
             None,
             None,
-            None,
-            Some(fake_user_home),
+            &[],
+            std::slice::from_ref(&fake_user_home),
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
@@ -613,7 +613,7 @@ fn config_startup_guards_and_token_file() {
             None,
             None,
             None,
-            None,
+            &[],
             &[],
             true
         ),
@@ -625,7 +625,7 @@ fn config_startup_guards_and_token_file() {
             None,
             None,
             None,
-            None,
+            &[],
             &[],
             true
         ),
@@ -637,7 +637,7 @@ fn config_startup_guards_and_token_file() {
             None,
             None,
             None,
-            None,
+            &[],
             &[],
             true
         )
@@ -920,6 +920,31 @@ fn config_startup_guards_and_token_file() {
     assert!(!shared_legacy_env_out.status.success());
     assert!(
         String::from_utf8_lossy(&shared_legacy_env_out.stderr)
+            .contains("--legacy-upstream cannot share lock home with TS data home")
+    );
+
+    let dual_legacy_env_match_out = Command::new(bin)
+        .env_remove("AFDESK_HOME")
+        .env_remove("CODEDEN_HOME")
+        .env_remove("AFDESK_LOCK_HOME")
+        .env("AFDESK_LEGACY_HOME", "/tmp/ts-env-legacy-home")
+        .args([
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--legacy-upstream",
+            "http://127.0.0.1:1",
+            "--legacy-home",
+            "/tmp/ts-cli-legacy-home",
+            "--lock-home",
+            "/tmp/ts-env-legacy-home/.",
+        ])
+        .output()
+        .expect("run af-desk-server strangler with dual legacy-home env collision");
+    assert!(!dual_legacy_env_match_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dual_legacy_env_match_out.stderr)
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
@@ -3255,9 +3280,48 @@ async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
     assert_eq!(rewrite_host_for_upstream("example.com:4100", 4100, 4200), "example.com:4100");
     assert_eq!(rewrite_host_for_upstream("127.0.0.1:41000", 4100, 4200), "127.0.0.1:41000");
     assert_eq!(rewrite_host_for_upstream("localhost", 4100, 4200), "localhost");
+    assert_eq!(rewrite_host_for_upstream("127.0.0.1", 80, 4317), "127.0.0.1:4317");
+    assert_eq!(rewrite_host_for_upstream("localhost", 80, 4317), "localhost:4317");
+    assert_eq!(rewrite_host_for_upstream("LOCALHOST", 80, 4317), "LOCALHOST:4317");
+    assert_eq!(rewrite_host_for_upstream("[::1]", 80, 4317), "[::1]:4317");
+    assert_eq!(rewrite_host_for_upstream("10.0.2.2", 80, 4317), "10.0.2.2:4317");
+    assert_eq!(rewrite_host_for_upstream("example.com", 80, 4317), "example.com");
+    assert_eq!(rewrite_host_for_upstream("127.0.0.1", 80, 80), "127.0.0.1");
     assert_eq!(
         af_desk_server::proxy::rewrite_origin_for_upstream("http://10.0.2.2:4100", 4100, 4200),
         "http://10.0.2.2:4200"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://127.0.0.1", 80, 4317),
+        "http://127.0.0.1:4317"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://localhost", 80, 4317),
+        "http://localhost:4317"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://LOCALHOST", 80, 4317),
+        "http://LOCALHOST:4317"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://[::1]", 80, 4317),
+        "http://[::1]:4317"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://10.0.2.2", 80, 4317),
+        "http://10.0.2.2:4317"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://example.com", 80, 4317),
+        "http://example.com"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://127.0.0.1", 80, 80),
+        "http://127.0.0.1"
+    );
+    assert_eq!(
+        af_desk_server::proxy::rewrite_origin_for_upstream("http://127.0.0.1", 4100, 4317),
+        "http://127.0.0.1"
     );
 
     assert_eq!(
@@ -4733,13 +4797,13 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &abs_dangling_target.join("sub")
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_homes(
+        resolve_lock_home_with_ts_home_bases(
             Some(abs_dangling_link.clone()),
             None,
             abs_dangling_target.to_str(),
             None,
-            None,
-            None,
+            &[],
+            &[],
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
@@ -4755,22 +4819,17 @@ fn desk_server_lock_rejects_symlink_with_trailing_slash_and_non_directory() {
         &rel_dangling_target.join("sub")
     ));
     assert!(matches!(
-        resolve_lock_home_with_ts_homes(
+        resolve_lock_home_with_ts_home_bases(
             Some(rel_dangling_link.join("sub")),
             None,
             None,
             None,
-            Some(&rel_dangling_target.join("sub")),
-            None,
+            &[rel_dangling_target.join("sub")],
+            &[],
             true
         ),
         Err(ConfigError::StranglerLockHomeSharesTsHome)
     ));
-
-    if let Some(os_home) = resolve_os_home_without_env() {
-        assert!(!os_home.as_os_str().is_empty());
-        assert!(os_home.is_absolute());
-    }
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -4806,7 +4865,7 @@ fn config_home_resolution_case_fold_and_os_home_parsers() {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    let passwd_sample = "# comment\n+\n+::::::\nshort:x:1\nroot:x:0:0:root:/var/root:/bin/sh\nalice:x:501:20:Alice:/Users/alice:/bin/zsh\nempty:x:502:20:::/bin/false\n";
+    let passwd_sample = "# comment\n+\n+::::::\nshort:x:1\nalice:x:501:20:Alice:/Users/wrong\nalice:x:501:20:Alice:/Users/extra:/bin/zsh:ignored\nroot:x:0:0:root:/var/root:/bin/sh\nalice:x:501:20:Alice:/Users/alice:/bin/zsh\nempty:x:502:20:::/bin/false\n";
     assert_eq!(
         parse_passwd_home_for_uid(passwd_sample, 501),
         Some(PathBuf::from("/Users/alice"))
@@ -4824,9 +4883,15 @@ fn config_home_resolution_case_fold_and_os_home_parsers() {
     );
     assert_eq!(parse_dscl_nfs_home("OtherKey: /tmp\n"), None);
 
-    if let Some(os_home) = resolve_os_home_without_env() {
-        assert!(!os_home.as_os_str().is_empty());
+    #[cfg(unix)]
+    {
+        let os_home = resolve_os_home_without_env()
+            .expect("Unix OS home must resolve without HOME");
         assert!(os_home.is_absolute());
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(resolve_os_home_without_env().is_none());
     }
 }
 

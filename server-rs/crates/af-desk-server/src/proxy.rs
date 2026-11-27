@@ -776,29 +776,45 @@ pub fn not_found_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Fu
     )
 }
 
+fn is_loopback_host_name(name: &str) -> bool {
+    name == "127.0.0.1"
+        || name == "[::1]"
+        || name == "10.0.2.2"
+        || name.eq_ignore_ascii_case("localhost")
+}
+
 pub fn rewrite_host_for_upstream(host: &str, from_port: u16, to_port: u16) -> String {
     let from_suffix = format!(":{from_port}");
     if let Some(name) = host.strip_suffix(&from_suffix)
-        && (name == "127.0.0.1"
-            || name == "[::1]"
-            || name == "10.0.2.2"
-            || name.eq_ignore_ascii_case("localhost"))
+        && is_loopback_host_name(name)
     {
         return format!("{name}:{to_port}");
+    }
+    if from_port == 80 && is_loopback_host_name(host) {
+        return if to_port == 80 {
+            host.to_string()
+        } else {
+            format!("{host}:{to_port}")
+        };
     }
     host.to_string()
 }
 
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
     let from_suffix = format!(":{from_port}");
-    if let Some(rest) = origin.strip_prefix("http://")
-        && let Some(host) = rest.strip_suffix(&from_suffix)
-        && (host == "127.0.0.1"
-            || host == "[::1]"
-            || host == "10.0.2.2"
-            || host.eq_ignore_ascii_case("localhost"))
-    {
-        return format!("http://{host}:{to_port}");
+    if let Some(rest) = origin.strip_prefix("http://") {
+        if let Some(host) = rest.strip_suffix(&from_suffix)
+            && is_loopback_host_name(host)
+        {
+            return format!("http://{host}:{to_port}");
+        }
+        if from_port == 80 && is_loopback_host_name(rest) {
+            return if to_port == 80 {
+                origin.to_string()
+            } else {
+                format!("http://{rest}:{to_port}")
+            };
+        }
     }
     origin.to_string()
 }

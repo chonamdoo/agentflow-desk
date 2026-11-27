@@ -188,20 +188,24 @@ impl Config {
         let env_afdesk_home = std::env::var(AFDESK_HOME_ENV_VAR).ok();
         let env_codeden_home = std::env::var(CODEDEN_HOME_ENV_VAR).ok();
         let env_legacy_home = std::env::var(LEGACY_HOME_ENV_VAR).ok();
-        let effective_legacy_home = legacy_home
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| {
-                env_legacy_home
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
+        let mut legacy_homes = Vec::new();
+        if let Some(cli_lh) = legacy_home.filter(|p| !p.as_os_str().is_empty()) {
+            legacy_homes.push(cli_lh);
+        }
+        if let Some(env_lh) = env_legacy_home.filter(|s| !s.is_empty()) {
+            let env_path = PathBuf::from(env_lh);
+            if !legacy_homes.contains(&env_path) {
+                legacy_homes.push(env_path);
+            }
+        }
+        let effective_legacy_home = legacy_homes.first().cloned();
         let user_homes = resolve_user_home_dirs();
         let lock_home = resolve_lock_home_with_ts_home_bases(
             lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
-            effective_legacy_home.as_deref(),
+            &legacy_homes,
             &user_homes,
             legacy_upstream.is_some(),
         )?;
@@ -252,7 +256,9 @@ pub fn parse_passwd_home_for_uid(passwd: &str, uid: u32) -> Option<PathBuf> {
             continue;
         }
         let mut fields = trimmed.split(':');
-        let (Some(_), Some(_), Some(uid_str), Some(_), Some(_), Some(home)) = (
+        let (Some(_), Some(_), Some(uid_str), Some(_), Some(_), Some(home), Some(_shell), None) = (
+            fields.next(),
+            fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
@@ -427,10 +433,6 @@ pub fn resolve_user_home_dirs() -> Vec<PathBuf> {
         }
         out
     }
-}
-
-pub fn resolve_user_home_dir() -> Option<PathBuf> {
-    resolve_user_home_dirs().into_iter().next()
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -698,28 +700,7 @@ pub fn resolve_lock_home_for_mode(
         env_lock_home,
         env_afdesk_home,
         env_codeden_home,
-        None,
-        &user_homes,
-        requires_dedicated,
-    )
-}
-
-pub fn resolve_lock_home_with_ts_homes(
-    cli_lock_home: Option<PathBuf>,
-    env_lock_home: Option<&str>,
-    env_afdesk_home: Option<&str>,
-    env_codeden_home: Option<&str>,
-    legacy_home: Option<&Path>,
-    user_home: Option<&Path>,
-    requires_dedicated: bool,
-) -> Result<PathBuf, ConfigError> {
-    let user_homes: Vec<PathBuf> = user_home.map(Path::to_path_buf).into_iter().collect();
-    resolve_lock_home_with_ts_home_bases(
-        cli_lock_home,
-        env_lock_home,
-        env_afdesk_home,
-        env_codeden_home,
-        legacy_home,
+        &[],
         &user_homes,
         requires_dedicated,
     )
@@ -730,7 +711,7 @@ pub fn resolve_lock_home_with_ts_home_bases(
     env_lock_home: Option<&str>,
     env_afdesk_home: Option<&str>,
     env_codeden_home: Option<&str>,
-    legacy_home: Option<&Path>,
+    legacy_homes: &[PathBuf],
     user_homes: &[PathBuf],
     requires_dedicated: bool,
 ) -> Result<PathBuf, ConfigError> {
@@ -755,10 +736,10 @@ pub fn resolve_lock_home_with_ts_home_bases(
                 return Err(ConfigError::StranglerLockHomeSharesTsHome);
             }
         }
-        if let Some(lh) = legacy_home.filter(|p| !p.as_os_str().is_empty())
-            && paths_refer_to_same_dir(&resolved, lh)
-        {
-            return Err(ConfigError::StranglerLockHomeSharesTsHome);
+        for lh in legacy_homes.iter().filter(|p| !p.as_os_str().is_empty()) {
+            if paths_refer_to_same_dir(&resolved, lh) {
+                return Err(ConfigError::StranglerLockHomeSharesTsHome);
+            }
         }
         let non_empty_homes: Vec<&PathBuf> =
             user_homes.iter().filter(|p| !p.as_os_str().is_empty()).collect();
