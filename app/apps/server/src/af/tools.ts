@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { AfProjectRegistration } from "@codeden/contracts";
+import { AfProjectRegistration, type AfStartRefusalDiagnostic } from "@codeden/contracts";
 import { usesLoginShellPath } from "@codeden/providers";
 import { z } from "zod";
 
@@ -218,21 +218,27 @@ const KNOWN_EXIT_78_CODES: ReadonlyArray<{
   },
 ];
 
-function extractJsonDiagnosticCode(text: string): string | null {
+function parseJsonRecord(text: string): Record<string, unknown> | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith("{")) return null;
   try {
-    const parsed = JSON.parse(trimmed) as {
-      error?: unknown;
-      code?: unknown;
-      kit?: { action?: unknown };
-    };
-    if (typeof parsed.code === "string") return parsed.code;
-    if (typeof parsed.error === "string") return parsed.error;
-    if (parsed.kit?.action === "blocked") return "kit_upgrade_blocked";
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
+}
+
+function extractJsonDiagnosticCode(text: string): string | null {
+  const parsed = parseJsonRecord(text);
+  if (!parsed) return null;
+  if (typeof parsed.code === "string") return parsed.code;
+  if (typeof parsed.error === "string") return parsed.error;
+  if (typeof parsed.refused === "string") return parsed.refused;
+  const kit = parsed.kit as { action?: unknown } | undefined;
+  if (kit?.action === "blocked") return "kit_upgrade_blocked";
   return null;
 }
 
@@ -294,6 +300,49 @@ export function diagnoseAfExit(result: {
     message: combined.split(/\r?\n/)[0] ?? "af exited with configuration error 78",
     hint: "Run `af doctor` to inspect configuration diagnostics.",
   };
+}
+
+export type AfStartRefusalMatch = AfStartRefusalDiagnostic & {
+  readonly status: 409 | 422;
+};
+
+const COMPOSITION_INVALID_HINT =
+  "Fix the custom v2 YAML composition validation errors and retry `af start`.";
+
+export function classifyAfStartRefusal(result: {
+  code: number;
+  stdout: string;
+  stderr: string;
+}): AfStartRefusalMatch | null {
+  if (result.code === 2) {
+    const stdoutJson = parseJsonRecord(result.stdout);
+    const explicitCode =
+      extractAfLineCode(result.stderr) ??
+      extractJsonDiagnosticCode(result.stdout) ??
+      extractJsonDiagnosticCode(result.stderr) ??
+      extractAfLineCode(result.stdout);
+    if (explicitCode !== "composition_invalid") return null;
+    const errors = Array.isArray(stdoutJson?.errors) ? stdoutJson.errors : undefined;
+    return {
+      status: 422,
+      code: "composition_invalid",
+      exitCode: 2,
+      hint: COMPOSITION_INVALID_HINT,
+      ...(errors !== undefined ? { errors } : {}),
+    };
+  }
+  if (result.code === 78) {
+    const diag = diagnoseAfExit(result);
+    if (diag?.code === "kit_too_old" || diag?.code === "kit_upgrade_blocked") {
+      return {
+        status: 409,
+        code: diag.code,
+        exitCode: 78,
+        hint: diag.hint,
+      };
+    }
+  }
+  return null;
 }
 
 export interface V1RegistrationRefusal {

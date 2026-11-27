@@ -325,6 +325,13 @@ function parseBoardOutput(result: AfResult): AfBoardProjectBoard {
 function sanitizeRouteErrorMessage(op: "start" | "abort" | "act", code: string): string {
   if (code === "af_start_timeout") return `af ${op} timed out`;
   if (code === "invalid_start_response") return "af start did not confirm the requested run";
+  if (code === "composition_invalid") return "af start refused: invalid custom composition";
+  if (code === "kit_too_old") {
+    return "af start refused: repository kit is too old; run `af install`";
+  }
+  if (code === "kit_upgrade_blocked") {
+    return "af start refused: repository kit upgrade is blocked by unfinished runs";
+  }
   return `af ${op} failed`;
 }
 

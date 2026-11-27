@@ -19,6 +19,7 @@ import {
   type ProjectionReader,
   toAfInvokeFn,
 } from "../af/routes-table";
+import { classifyAfStartRefusal } from "../af/tools";
 import { badRequest, notFound, ServiceError } from "../services/errors";
 import { errorResponse } from "./validate";
 
@@ -53,7 +54,7 @@ export type AfRouteResponse = AfOperationResult;
 export type AfExecutionOutcome =
   | { readonly status: 200; readonly body: AfRouteResponse }
   | {
-      readonly status: 502 | 504;
+      readonly status: 409 | 422 | 502 | 504;
       readonly body: AfRouteResponse & {
         readonly error: { readonly code: string; readonly message: string };
       };
@@ -213,6 +214,29 @@ function invokeUntilRequestedLine(
           }
           if (result.code !== 0) {
             const detail = (result.stderr || result.stdout).trim();
+            const refusal = classifyAfStartRefusal(result);
+            if (refusal) {
+              resolve({
+                status: refusal.status,
+                body: {
+                  error: {
+                    code: refusal.code,
+                    message: detail || `af start refused (${refusal.code})`,
+                  },
+                  code: result.code,
+                  stdout: result.stdout,
+                  stderr: result.stderr,
+                  timedOut: false,
+                  diagnostic: {
+                    code: refusal.code,
+                    exitCode: refusal.exitCode,
+                    hint: refusal.hint,
+                    ...(refusal.errors !== undefined ? { errors: refusal.errors } : {}),
+                  },
+                },
+              });
+              return;
+            }
             resolve({
               status: 502,
               body: {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AfStartRefusalDiagnostic } from "./af-diagnostics";
 import { Usage } from "./agent-events";
 import { CheckRounds } from "./checks";
 import {
@@ -127,6 +128,7 @@ export const AfOperationResult = z.object({
   origin: z.string().optional(),
   run: z.string().optional(),
   registration: AfProjectRegistration.optional(),
+  diagnostic: AfStartRefusalDiagnostic.optional(),
 });
 export type AfOperationResult = z.infer<typeof AfOperationResult>;
 

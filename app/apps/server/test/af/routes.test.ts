@@ -2370,4 +2370,192 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]?.argv).not.toContain("--model");
   });
+
+  it("ADR-0007 (afdesk/5): passes through custom v2 composition ids/paths, rejects unsafe paths, and maps composition_invalid / kit_too_old cleanly", async () => {
+    const h = createHarness();
+    h.setResponder((call) => {
+      const reqId = call.argv[call.argv.indexOf("--request-id") + 1] ?? "";
+      const origin = call.argv[call.argv.indexOf("--origin") + 1] ?? "";
+      call.onLine?.(JSON.stringify({ requested: reqId, origin, run: "run-custom-1" }));
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    });
+
+    for (const validComposition of [
+      "my-custom-flow",
+      "my-custom-flow@2",
+      ".agent-flow/compositions/custom-flow.yaml",
+      ".agent-flow/compositions/team/custom-flow.yml",
+      "./.agent-flow/compositions/custom-flow.yaml",
+      "compositions/custom-flow.yaml",
+    ]) {
+      h.calls.length = 0;
+      const res = await postOp(h.app, "start", {
+        project: "proj-1",
+        card: "c-custom",
+        title: "Custom v2 flow",
+        provider: "claude",
+        composition: validComposition,
+        task: "Run custom v2 composition",
+      });
+      expect(res.status, validComposition).toBe(200);
+      expect(h.calls).toHaveLength(1);
+      const compIdx = h.calls[0]?.argv.indexOf("--composition") ?? -1;
+      expect(compIdx).toBeGreaterThan(-1);
+      expect(h.calls[0]?.argv[compIdx + 1]).toBe(validComposition);
+      expect(h.calls[0]?.human).toBe(true);
+    }
+
+    h.calls.length = 0;
+    for (const unsafeComposition of [
+      "--managed",
+      "-x",
+      " --flag",
+      "../outside.yaml",
+      ".agent-flow/compositions/../../etc/passwd.yaml",
+      "..",
+      "a/../b.yaml",
+      "foo..bar",
+      "/etc/passwd",
+      "/tmp/custom.yaml",
+      "~/custom.yaml",
+      "C:/evil.yaml",
+      ".agent-flow\\compositions\\custom.yaml",
+      ".agent-flow/compositions/not-yaml.txt",
+      ".agent-flow/compositions//custom.yaml",
+      "a/./b.yaml",
+      "custom\n--managed",
+      "custom\0",
+      "custom flow",
+    ]) {
+      const res = await postOp(h.app, "start", {
+        project: "proj-1",
+        card: "c-unsafe",
+        title: "Unsafe composition",
+        provider: "claude",
+        composition: unsafeComposition,
+        task: "Must be rejected before af spawn",
+      });
+      expect(res.status, unsafeComposition).toBe(400);
+      expect(res.json).toMatchObject({ error: { code: "bad_request" } });
+    }
+    expect(h.calls).toHaveLength(0);
+
+    const validationErrors = [{ code: "V07", path: "edges.review", message: "forward cycle" }];
+    const invalidStdout = JSON.stringify({
+      refused: "composition_invalid",
+      message: "forward cycle detected",
+      errors: validationErrors,
+    });
+    h.setResponder(() => ({
+      code: 2,
+      stdout: `${invalidStdout}\n`,
+      stderr: "af: composition_invalid: V07 forward cycle detected\n",
+      timedOut: false,
+    }));
+    const invalidComp = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-invalid-yaml",
+      title: "Invalid v2 YAML",
+      provider: "claude",
+      composition: ".agent-flow/compositions/bad.yaml",
+      task: "Should return 422 composition_invalid",
+    });
+    expect(invalidComp.status).toBe(422);
+    expect(invalidComp.json).toEqual({
+      error: {
+        code: "composition_invalid",
+        message: "af: composition_invalid: V07 forward cycle detected",
+      },
+      code: 2,
+      stdout: `${invalidStdout}\n`,
+      stderr: "af: composition_invalid: V07 forward cycle detected\n",
+      timedOut: false,
+      diagnostic: {
+        code: "composition_invalid",
+        exitCode: 2,
+        hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+        errors: validationErrors,
+      },
+    });
+    expect(h.backgroundErrors).toHaveLength(0);
+
+    h.setResponder(() => ({
+      code: 78,
+      stdout: "",
+      stderr: "af: kit_too_old: custom compositions require capability afdesk/5\n",
+      timedOut: false,
+    }));
+    const oldKit = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-old-kit",
+      title: "Old kit",
+      provider: "claude",
+      composition: ".agent-flow/compositions/custom.yaml",
+      task: "Should return 409 kit_too_old",
+    });
+    expect(oldKit.status).toBe(409);
+    expect(oldKit.json).toEqual({
+      error: {
+        code: "kit_too_old",
+        message: "af: kit_too_old: custom compositions require capability afdesk/5",
+      },
+      code: 78,
+      stdout: "",
+      stderr: "af: kit_too_old: custom compositions require capability afdesk/5\n",
+      timedOut: false,
+      diagnostic: {
+        code: "kit_too_old",
+        exitCode: 78,
+        hint: "Run `af install` for this repository after unfinished runs settle.",
+      },
+    });
+
+    h.setResponder(() => ({
+      code: 78,
+      stdout: "",
+      stderr: "af: kit_upgrade_blocked: 1 unfinished run uses an older kit\n",
+      timedOut: false,
+    }));
+    const blockedKit = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-blocked-kit",
+      title: "Blocked kit upgrade",
+      provider: "claude",
+      composition: ".agent-flow/compositions/custom.yaml",
+      task: "Should return 409 kit_upgrade_blocked",
+    });
+    expect(blockedKit.status).toBe(409);
+    expect(blockedKit.json).toMatchObject({
+      error: { code: "kit_upgrade_blocked" },
+      code: 78,
+      diagnostic: {
+        code: "kit_upgrade_blocked",
+        exitCode: 78,
+      },
+    });
+
+    h.calls.length = 0;
+    h.setResponder(() => ({
+      code: 2,
+      stdout: '{"refused":"secret_shaped"}\n',
+      stderr: "af: secret_shaped: argument looks like a secret\n",
+      timedOut: false,
+    }));
+    const secretRes = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-secret",
+      title: "Secret check",
+      provider: "claude",
+      composition: "sk-1234567890abcdef1234567890abcdef",
+      task: "Delegated to af seal_all",
+    });
+    expect(secretRes.status).toBe(502);
+    expect(secretRes.json).toMatchObject({
+      error: { code: "af_start_failed" },
+      code: 2,
+      stdout: '{"refused":"secret_shaped"}\n',
+    });
+    expect(h.calls).toHaveLength(1);
+    expect(h.backgroundErrors).toHaveLength(0);
+  });
 });

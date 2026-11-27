@@ -343,6 +343,105 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
       expect((error as ServiceError).code).toBe("invalid_start_response");
       expect((error as ServiceError).message).not.toContain("/private/secret");
     }
+
+    const customArgvs: string[][] = [];
+    const customBridge = makeEnabledBridge(
+      async (call) => {
+        customArgvs.push(call.argv);
+        const reqId = call.argv[call.argv.indexOf("--request-id") + 1] ?? "";
+        const origin = call.argv[call.argv.indexOf("--origin") + 1] ?? "";
+        const line = JSON.stringify({ requested: reqId, origin, run: "run-custom-bridge" });
+        call.onLine?.(line);
+        return okResult(`${line}\n`);
+      },
+      { testMode: true },
+    );
+    const customStart = await customBridge.execute(
+      {
+        op: "start",
+        project: "demo",
+        card: "CARD-100",
+        title: "Custom YAML",
+        provider: "codex",
+        composition: ".agent-flow/compositions/custom.yaml",
+        task: "Run custom graph",
+      },
+      { human: true },
+    );
+    expect(customStart.op).toBe("start");
+    if (customStart.op !== "start") throw new Error("expected start");
+    const compIdx = customStart.executedArgv.indexOf("--composition");
+    expect(compIdx).toBeGreaterThan(-1);
+    expect(customStart.executedArgv[compIdx + 1]).toBe(".agent-flow/compositions/custom.yaml");
+
+    await expect(
+      customBridge.execute(
+        {
+          op: "start",
+          project: "demo",
+          card: "CARD-101",
+          title: "Traversal",
+          provider: "codex",
+          composition: "../outside.yaml",
+          task: "Must reject traversal",
+        },
+        { human: true },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_bridge_command" });
+
+    const invalidCompBridge = makeEnabledBridge(async () => ({
+      code: 2,
+      stdout: '{"refused":"composition_invalid","message":"V07"}\n',
+      stderr: "af: composition_invalid: /private/secret/bad.yaml failed V07\n",
+      timedOut: false,
+    }));
+    try {
+      await invalidCompBridge.execute(
+        {
+          op: "start",
+          project: "demo",
+          card: "CARD-102",
+          title: "Invalid YAML",
+          provider: "codex",
+          composition: ".agent-flow/compositions/bad.yaml",
+          task: "Run invalid graph",
+        },
+        { human: true },
+      );
+      throw new Error("expected composition_invalid");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ServiceError);
+      expect((error as ServiceError).status).toBe(422);
+      expect((error as ServiceError).code).toBe("composition_invalid");
+      expect((error as ServiceError).message).not.toContain("/private/secret");
+    }
+
+    const oldKitBridge = makeEnabledBridge(async () => ({
+      code: 78,
+      stdout: "",
+      stderr: "af: kit_too_old: /private/secret/kit lacks afdesk/5\n",
+      timedOut: false,
+    }));
+    try {
+      await oldKitBridge.execute(
+        {
+          op: "start",
+          project: "demo",
+          card: "CARD-103",
+          title: "Old kit",
+          provider: "codex",
+          composition: ".agent-flow/compositions/custom.yaml",
+          task: "Run on old kit",
+        },
+        { human: true },
+      );
+      throw new Error("expected kit_too_old");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ServiceError);
+      expect((error as ServiceError).status).toBe(409);
+      expect((error as ServiceError).code).toBe("kit_too_old");
+      expect((error as ServiceError).message).not.toContain("/private/secret");
+    }
   });
 
   it("enforces human principal for approval actions and propagates human flag on af invocations", async () => {

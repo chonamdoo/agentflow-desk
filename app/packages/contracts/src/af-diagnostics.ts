@@ -189,3 +189,20 @@ export const AfDiagnosticsToggle = z.object({
   enabled: z.boolean(),
 });
 export type AfDiagnosticsToggle = z.infer<typeof AfDiagnosticsToggle>;
+
+/** Structured pre-genesis start refusal codes surfaced by `af start` (`CONTRACTS.md` §3.4, §11, §25.4). */
+export const AfStartRefusalCode = z.enum([
+  "composition_invalid",
+  "kit_too_old",
+  "kit_upgrade_blocked",
+]);
+export type AfStartRefusalCode = z.infer<typeof AfStartRefusalCode>;
+
+/** Structured refusal metadata passed through from `af start` without failing sessions. */
+export const AfStartRefusalDiagnostic = z.object({
+  code: AfStartRefusalCode,
+  exitCode: z.union([z.literal(2), z.literal(78)]),
+  hint: z.string().min(1),
+  errors: z.array(z.unknown()).optional(),
+});
+export type AfStartRefusalDiagnostic = z.infer<typeof AfStartRefusalDiagnostic>;

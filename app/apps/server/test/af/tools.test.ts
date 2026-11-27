@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AfToolsError,
+  classifyAfStartRefusal,
   markLoginShellPathApplied,
   parseV1RegistrationRefusal,
   readToolsLock,
@@ -133,5 +134,88 @@ describe("apps/server/src/af/tools.ts", () => {
     });
 
     expect(parseV1RegistrationRefusal("af: project_moved: moved")).toBeNull();
+  });
+
+  it("classifies composition_invalid (exit 2) and kit_too_old / kit_upgrade_blocked (exit 78) start refusals", () => {
+    expect(
+      classifyAfStartRefusal({
+        code: 2,
+        stdout: JSON.stringify({
+          refused: "composition_invalid",
+          message: "V14 missing rounds_max",
+          errors: [{ code: "V14", path: "nodes.review" }],
+        }),
+        stderr: "af: composition_invalid: V14 missing rounds_max\n",
+      }),
+    ).toEqual({
+      status: 422,
+      code: "composition_invalid",
+      exitCode: 2,
+      hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+      errors: [{ code: "V14", path: "nodes.review" }],
+    });
+
+    expect(
+      classifyAfStartRefusal({
+        code: 2,
+        stdout: '{"refused":"composition_invalid","message":"bad yaml"}\n',
+        stderr: "",
+      }),
+    ).toEqual({
+      status: 422,
+      code: "composition_invalid",
+      exitCode: 2,
+      hint: "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+    });
+
+    expect(
+      classifyAfStartRefusal({
+        code: 78,
+        stdout: "",
+        stderr: "af: kit_too_old: requires afdesk/5\n",
+      }),
+    ).toEqual({
+      status: 409,
+      code: "kit_too_old",
+      exitCode: 78,
+      hint: "Run `af install` for this repository after unfinished runs settle.",
+    });
+
+    expect(
+      classifyAfStartRefusal({
+        code: 78,
+        stdout: '{"refused":"kit_upgrade_blocked"}\n',
+        stderr: "",
+      }),
+    ).toEqual({
+      status: 409,
+      code: "kit_upgrade_blocked",
+      exitCode: 78,
+      hint: "Finish or abort unfinished runs in this repository, then run `af project add` or `af install`.",
+    });
+
+    expect(
+      classifyAfStartRefusal({
+        code: 2,
+        stdout: "",
+        stderr: "af: on_hold: repo is held\n",
+      }),
+    ).toBeNull();
+
+    expect(
+      classifyAfStartRefusal({
+        code: 1,
+        stdout: "",
+        stderr: "af: composition_invalid: wrong exit code\n",
+      }),
+    ).toBeNull();
+
+    expect(
+      classifyAfStartRefusal({
+        code: 2,
+        stdout: "",
+        stderr: "af: kit_too_old: wrong exit code\n",
+      }),
+    ).toBeNull();
   });
 });
