@@ -498,7 +498,9 @@ pub async fn write_buffered_response(
             head.push_str("\r\n");
         }
     }
-    head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
+    if !is_head {
+        head.push_str(&format!("content-length: {}\r\n", body_bytes.len()));
+    }
     head.push_str(if keep_alive {
         "connection: keep-alive\r\n\r\n"
     } else {

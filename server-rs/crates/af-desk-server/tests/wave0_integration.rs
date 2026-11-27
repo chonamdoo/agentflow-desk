@@ -414,13 +414,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
     let head_health = send_http(port, Method::HEAD, "/api/health", &[], None).await;
     assert_eq!(head_health.status, 200);
     assert!(head_health.body.is_empty());
-    let head_cl: usize = head_health
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .expect("HEAD content-length");
-    assert!(head_cl > 0);
+    assert!(!head_health.headers.contains_key(CONTENT_LENGTH));
 
     server.shutdown().await;
 }
