@@ -197,11 +197,18 @@ pub async fn forward_request(
     let override_auth = opts.inject_bearer_token.is_some();
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
     let mut has_host = false;
+    let mut outbound_host: Option<String> = None;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host" {
             has_host = true;
-            outbound = outbound.header(name, value);
+            if let Ok(host_str) = value.to_str() {
+                let rewritten = rewrite_host_for_upstream(host_str, opts.rust_port, upstream.port);
+                outbound_host = Some(rewritten.clone());
+                outbound = outbound.header(HOST, rewritten);
+            } else {
+                outbound = outbound.header(name, value);
+            }
             continue;
         }
         if lower == "content-length"
@@ -289,14 +296,20 @@ pub async fn forward_request(
 
     let (mut res_parts, res_body) = upstream_res.into_parts();
     let omit_csp = res_parts.status == StatusCode::SWITCHING_PROTOCOLS;
+    let extra_authority = outbound_host
+        .as_deref()
+        .filter(|h| *h != upstream.authority);
     translate_response_headers(
         &mut res_parts.headers,
-        upstream.port,
-        opts.rust_port,
-        &upstream.authority,
-        opts.csp_host,
-        opts.dedup_set_cookie,
-        omit_csp,
+        ResponseHeaderOpts {
+            from_port: upstream.port,
+            to_port: opts.rust_port,
+            upstream_authority: &upstream.authority,
+            extra_authority,
+            csp_host: opts.csp_host,
+            dedup_set_cookie: opts.dedup_set_cookie,
+            omit_csp,
+        },
     );
     let rebuilt = Response::from_parts(res_parts, res_body);
     let response = if omit_csp || opts.skip_csp {
@@ -382,12 +395,13 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
             }
         };
 
+    let rewritten_ws_host = rewrite_host_for_upstream(ws_host, opts.rust_port, upstream.port);
     let override_auth = opts.inject_bearer_token.is_some();
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
         target_uri,
-        ws_host
+        rewritten_ws_host
     );
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -626,6 +640,16 @@ pub fn not_found_response(csp_host: Option<&str>, skip_csp: bool) -> Response<Fu
     )
 }
 
+pub fn rewrite_host_for_upstream(host: &str, from_port: u16, to_port: u16) -> String {
+    let from_suffix = format!(":{from_port}");
+    if let Some(name) = host.strip_suffix(&from_suffix)
+        && (name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost"))
+    {
+        return format!("{name}:{to_port}");
+    }
+    host.to_string()
+}
+
 pub fn rewrite_origin_for_upstream(origin: &str, from_port: u16, to_port: u16) -> String {
     let hosts = ["127.0.0.1", "localhost", "[::1]"];
     for host in hosts {
@@ -675,39 +699,84 @@ pub fn translate_set_cookie_bytes(raw: &[u8], from_port: u16, to_port: u16) -> V
     raw.to_vec()
 }
 
+fn is_csp_authority_boundary(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b';' | b',' | b'/' | b'\'' | b'"' | b'\r' | b'\n'
+    )
+}
+
+fn replace_authority_bounded(input: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(from) {
+        out.push_str(&rest[..pos]);
+        let after_idx = pos + from.len();
+        let at_boundary = rest
+            .as_bytes()
+            .get(after_idx)
+            .is_none_or(|b| is_csp_authority_boundary(*b));
+        if at_boundary {
+            out.push_str(to);
+        } else {
+            out.push_str(from);
+        }
+        rest = &rest[after_idx..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn rewrite_csp_host(
     raw_csp: &str,
     upstream_authority: &str,
+    rust_host: Option<&str>,
+) -> String {
+    rewrite_csp_hosts(raw_csp, &[upstream_authority], rust_host)
+}
+
+pub fn rewrite_csp_hosts(
+    raw_csp: &str,
+    upstream_authorities: &[&str],
     rust_host: Option<&str>,
 ) -> String {
     let Some(target) = rust_host.filter(|h| is_valid_csp_host(h)) else {
         return raw_csp.to_string();
     };
     let mut updated = raw_csp.to_string();
-    for scheme in ["ws://", "wss://"] {
-        let from = format!("{scheme}{upstream_authority}");
-        let to = format!("{scheme}{target}");
-        updated = updated.replace(&from, &to);
+    for authority in upstream_authorities {
+        for scheme in ["ws://", "wss://"] {
+            let from = format!("{scheme}{authority}");
+            let to = format!("{scheme}{target}");
+            updated = replace_authority_bounded(&updated, &from, &to);
+        }
     }
     updated
 }
 
-fn translate_response_headers(
-    headers: &mut HeaderMap,
+struct ResponseHeaderOpts<'a> {
     from_port: u16,
     to_port: u16,
-    upstream_authority: &str,
-    csp_host: Option<&str>,
+    upstream_authority: &'a str,
+    extra_authority: Option<&'a str>,
+    csp_host: Option<&'a str>,
     dedup_set_cookie: bool,
     omit_csp: bool,
-) {
+}
+
+fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<'_>) {
     let mut updated_cookies = Vec::new();
     for value in headers.get_all(SET_COOKIE) {
         let bytes = value.as_bytes();
-        if dedup_set_cookie && is_exact_auth_set_cookie(bytes, to_port, from_port) {
+        if opts.dedup_set_cookie
+            && is_exact_auth_set_cookie(bytes, opts.to_port, opts.from_port)
+        {
             continue;
         }
-        updated_cookies.push(translate_set_cookie_bytes(bytes, from_port, to_port));
+        updated_cookies.push(translate_set_cookie_bytes(bytes, opts.from_port, opts.to_port));
     }
     headers.remove(SET_COOKIE);
     for cookie_bytes in updated_cookies {
@@ -717,15 +786,23 @@ fn translate_response_headers(
     }
 
     let csp_name = HeaderName::from_static("content-security-policy");
-    if omit_csp {
+    if opts.omit_csp {
         headers.remove(&csp_name);
         return;
+    }
+
+    let mut authorities = Vec::with_capacity(2);
+    authorities.push(opts.upstream_authority);
+    if let Some(extra) = opts.extra_authority
+        && extra != opts.upstream_authority
+    {
+        authorities.push(extra);
     }
 
     let mut rewritten_csps: Vec<HeaderValue> = Vec::new();
     for val in headers.get_all(&csp_name) {
         if let Ok(existing) = val.to_str() {
-            let rewritten = rewrite_csp_host(existing, upstream_authority, csp_host);
+            let rewritten = rewrite_csp_hosts(existing, &authorities, opts.csp_host);
             if let Ok(new_val) = HeaderValue::from_str(&rewritten) {
                 rewritten_csps.push(new_val);
             } else {

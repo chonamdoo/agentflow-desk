@@ -29,7 +29,10 @@ use af_desk_server::boot_hold::is_boot_hold_blocked_start_path;
 use af_desk_server::config::{Config, ConfigError, HostMode, resolve_lock_home};
 use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
 use af_desk_server::lock::{DeskServerLock, interpret_kill_probe};
-use af_desk_server::proxy::{UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade};
+use af_desk_server::proxy::{
+    UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
+    rewrite_host_for_upstream,
+};
 use af_desk_server::routes_wave0::{
     HostResumeResponse, ResumeHandler, command_resume_handler_with_budgets,
 };
@@ -1819,22 +1822,22 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     drop(ws_stream);
 
     let rec = captured.lock().await;
-    let expected_client_host = format!("127.0.0.1:{port}");
+    let expected_upstream_host = format!("127.0.0.1:{upstream_port}");
     assert_eq!(rec[0].method, "GET");
     assert_eq!(rec[0].uri, "/api/health");
-    assert_eq!(rec[0].host.as_deref(), Some(expected_client_host.as_str()));
+    assert_eq!(rec[0].host.as_deref(), Some(expected_upstream_host.as_str()));
     assert_eq!(rec[0].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert!(rec[0].origin.is_none());
     assert!(rec[0].cookie.is_none());
     assert_eq!(rec[1].method, "POST");
     assert_eq!(rec[1].uri, "/api/health");
-    assert_eq!(rec[1].host.as_deref(), Some(expected_client_host.as_str()));
+    assert_eq!(rec[1].host.as_deref(), Some(expected_upstream_host.as_str()));
     assert_eq!(rec[1].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert_eq!(
         rec[2].uri,
         "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4"
     );
-    assert_eq!(rec[2].host.as_deref(), Some(expected_client_host.as_str()));
+    assert_eq!(rec[2].host.as_deref(), Some(expected_upstream_host.as_str()));
     assert_eq!(rec[2].auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
     assert_eq!(
         rec[2].origin.as_deref(),
@@ -1851,9 +1854,9 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         .iter()
         .find(|r| r.uri == "/ws?ticket=ws-ticket-1")
         .expect("ws ticket capture");
-    assert_eq!(ticket_capture.host.as_deref(), Some(expected_client_host.as_str()));
+    assert_eq!(ticket_capture.host.as_deref(), Some(expected_upstream_host.as_str()));
     let ws_capture = rec.iter().find(|r| r.uri == "/ws").expect("ws capture");
-    assert_eq!(ws_capture.host.as_deref(), Some(expected_client_host.as_str()));
+    assert_eq!(ws_capture.host.as_deref(), Some(expected_upstream_host.as_str()));
     assert_eq!(ws_capture.auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
     assert_eq!(ws_capture.body, "ws-init");
     drop(rec);
@@ -2899,6 +2902,223 @@ async fn duplicate_and_empty_upgrade_header_csp_parity() {
             .contains("content-security-policy:"),
         "unexpected CSP on duplicate empty Upgrade + 200: {dup_empty_ok}"
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_rewrites_loopback_host_and_bounds_csp_authority() {
+    assert_eq!(rewrite_host_for_upstream("127.0.0.1:4100", 4100, 4200), "127.0.0.1:4200");
+    assert_eq!(rewrite_host_for_upstream("LOCALHOST:4100", 4100, 4200), "LOCALHOST:4200");
+    assert_eq!(rewrite_host_for_upstream("[::1]:4100", 4100, 4200), "[::1]:4200");
+    assert_eq!(rewrite_host_for_upstream("example.com:4100", 4100, 4200), "example.com:4100");
+    assert_eq!(rewrite_host_for_upstream("127.0.0.1:41000", 4100, 4200), "127.0.0.1:41000");
+    assert_eq!(rewrite_host_for_upstream("localhost", 4100, 4200), "localhost");
+
+    assert_eq!(
+        rewrite_csp_host(
+            "connect-src 'self' ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:300",
+            "127.0.0.1:300",
+            Some("127.0.0.1:3001"),
+        ),
+        "connect-src 'self' ws://127.0.0.1:3001 ws://127.0.0.1:3000 ws://127.0.0.1:3001"
+    );
+
+    let seen_hosts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_hosts_srv = Arc::clone(&seen_hosts);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind host rewrite upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let hosts_conn = Arc::clone(&seen_hosts_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&buf);
+                        let is_ws = head_text.lines().next().is_some_and(|l| l.starts_with("GET /ws"));
+                        let host_hdr = head_text.lines().find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.trim().eq_ignore_ascii_case("host").then(|| val.trim().to_string())
+                        });
+                        hosts_conn.lock().await.push(host_hdr.clone());
+                        if is_ws {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                                .await;
+                            let _ = stream.flush().await;
+                        } else {
+                            let csp_authority = host_hdr.unwrap_or_else(|| format!("127.0.0.1:{upstream_port}"));
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Security-Policy: connect-src 'self' ws://{csp_authority}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let port = server.port();
+
+    let send_with_host = |host_hdr: String| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let req = format!(
+            "GET /api/custom HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.expect("write");
+        s.flush().await.expect("flush");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let localhost_resp = send_with_host(format!("localhost:{port}")).await;
+    assert!(localhost_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        localhost_resp.contains(&format!("ws://localhost:{port}")),
+        "expected back-translated localhost CSP in: {localhost_resp}"
+    );
+    assert!(!localhost_resp.contains(&format!("ws://localhost:{upstream_port}")));
+
+    let ipv6_resp = send_with_host(format!("[::1]:{port}")).await;
+    assert!(ipv6_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        ipv6_resp.contains(&format!("ws://[::1]:{port}")),
+        "expected back-translated [::1] CSP in: {ipv6_resp}"
+    );
+
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).await.expect("connect ws");
+    let ws_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    ws.write_all(ws_req.as_bytes()).await.expect("write ws");
+    ws.flush().await.expect("flush ws");
+    let mut ws_buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), ws.read(&mut ws_buf))
+        .await
+        .expect("ws timeout")
+        .expect("ws read");
+    assert!(String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101"));
+    drop(ws);
+
+    let recorded = seen_hosts.lock().await;
+    assert_eq!(
+        *recorded,
+        vec![
+            Some(format!("localhost:{upstream_port}")),
+            Some(format!("[::1]:{upstream_port}")),
+            Some(format!("localhost:{upstream_port}")),
+        ]
+    );
+    drop(recorded);
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn proxy_only_cds_large_body_reaches_upstream_before_body_limit() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind cds large body upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut up_rx => {}
+            accepted = upstream_listener.accept() => {
+                if let Ok((mut stream, _)) = accepted {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while buf.len() < 1_572_864 {
+                        let Ok(n) = stream.read(&mut tmp).await else { break; };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = "{\"error\":{\"code\":\"mobile_scope_denied\",\"message\":\"Only the primary event WebSocket is reachable for mobile sessions.\"}}";
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        }
+    });
+
+    let mut cfg = test_config(0, HostMode::Normal);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let port = server.port();
+
+    let large_body = vec![b'x'; 1_572_864];
+    let resp = send_http(
+        port,
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), "Bearer cds_readonly")],
+        Some(&large_body),
+    )
+    .await;
+    assert_eq!(resp.status, 403);
+    let json_body: Value = serde_json::from_slice(&resp.body).expect("parse 403 json");
+    assert_eq!(json_body["error"]["code"], json!("mobile_scope_denied"));
+
+    server.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn duplicate_authorization_headers_rejected_like_hono() {
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw");
+    let req = format!(
+        "GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nAuthorization: Bearer extra\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.expect("write raw");
+    s.flush().await.expect("flush raw");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(resp.starts_with("HTTP/1.1 401 "), "expected 401 on duplicate Authorization: {resp}");
 
     server.shutdown().await;
 }

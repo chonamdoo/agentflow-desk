@@ -17,7 +17,7 @@ use crate::auth::{
     AuthConfig, AuthDecision, authorize_request, decode_hono_path, has_upgrade_header,
     with_csp_header,
 };
-use crate::body_limit::resolve_request_body_limit;
+use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_request_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
@@ -374,8 +374,11 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         };
 
-        let max_body_bytes =
-            resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path);
+        let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
+            ATTACHMENT_API_BODY_LIMIT_BYTES
+        } else {
+            resolve_request_body_limit(&head.parts.method, &auth_parts.resolved_path)
+        };
         let body_bytes = match read_http1_body(
             &mut stream,
             &mut buf,

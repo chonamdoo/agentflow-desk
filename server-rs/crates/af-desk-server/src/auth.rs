@@ -227,8 +227,10 @@ pub fn authorize_request(
     let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
 
     let bearer_header = extract_bearer_header(parts);
-    let is_cds_bearer =
-        matches!(bearer_header, BearerHeader::Present(Some(bearer)) if bearer.starts_with("cds_"));
+    let is_cds_bearer = matches!(
+        bearer_header,
+        BearerHeader::Present(Some(ref bearer)) if bearer.starts_with("cds_")
+    );
 
     if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
         if has_upstream {
@@ -323,7 +325,7 @@ pub fn authorize_request(
 
     match bearer_header {
         BearerHeader::Present(Some(bearer)) => {
-            if tokens_equal(bearer, &config.token) {
+            if tokens_equal(&bearer, &config.token) {
                 return AuthDecision::Allow {
                     set_cookie: None,
                     strip_query_token: false,
@@ -438,21 +440,24 @@ fn hostname_of(host: &str) -> String {
     }
 }
 
-enum BearerHeader<'a> {
+enum BearerHeader {
     Absent,
-    Present(Option<&'a str>),
+    Present(Option<String>),
 }
 
-fn extract_bearer_header(parts: &Parts) -> BearerHeader<'_> {
-    let Some(auth_val) = parts.headers.get(AUTHORIZATION) else {
-        return BearerHeader::Absent;
-    };
-    let bytes = auth_val.as_bytes();
-    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+fn extract_bearer_header(parts: &Parts) -> BearerHeader {
+    let mut joined = Vec::new();
+    for (idx, val) in parts.headers.get_all(AUTHORIZATION).iter().enumerate() {
+        if idx > 0 {
+            joined.extend_from_slice(b", ");
+        }
+        joined.extend_from_slice(val.as_bytes());
+    }
+    if joined.len() < 7 || !joined[..7].eq_ignore_ascii_case(b"bearer ") {
         return BearerHeader::Absent;
     }
-    match std::str::from_utf8(&bytes[7..]) {
-        Ok(rest) => BearerHeader::Present(Some(rest.trim())),
+    match std::str::from_utf8(&joined[7..]) {
+        Ok(rest) => BearerHeader::Present(Some(rest.trim().to_string())),
         Err(_) => BearerHeader::Present(None),
     }
 }
