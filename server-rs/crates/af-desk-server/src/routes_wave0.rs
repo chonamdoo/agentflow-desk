@@ -257,6 +257,13 @@ impl HostRuntimeState {
         self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
     }
 
+    pub fn mark_resumed(&self, new_mode: HostMode) {
+        if let Ok(mut guard) = self.mode.write() {
+            *guard = new_mode;
+        }
+        self.resuming.store(false, Ordering::SeqCst);
+    }
+
     pub fn try_begin_resume(&self) -> Result<ResumeGuard<'_>, HostMode> {
         let mode = self.current_mode();
         if mode != HostMode::BootHold {
@@ -288,10 +295,7 @@ pub struct ResumeGuard<'a> {
 
 impl ResumeGuard<'_> {
     pub fn complete(mut self, new_mode: HostMode) {
-        if let Ok(mut guard) = self.state.mode.write() {
-            *guard = new_mode;
-        }
-        self.state.resuming.store(false, Ordering::SeqCst);
+        self.state.mark_resumed(new_mode);
         self.settled = true;
     }
 }
@@ -314,6 +318,7 @@ pub struct Wave0Context<'a> {
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub proxy_only: bool,
+    pub has_upstream: bool,
 }
 
 pub async fn try_handle_wave0(
@@ -358,7 +363,7 @@ pub async fn try_handle_wave0(
         ));
     }
 
-    if *method == Method::POST && path == "/api/host/resume" {
+    if *method == Method::POST && path == "/api/host/resume" && !ctx.has_upstream {
         let guard = match ctx.host_state.try_begin_resume() {
             Ok(guard) => guard,
             Err(mode) => {

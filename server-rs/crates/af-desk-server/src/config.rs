@@ -111,6 +111,8 @@ pub enum ConfigError {
     ReservedTokenPrefix,
     #[error("missing required lock home: pass --lock-home or set AFDESK_LOCK_HOME / AFDESK_HOME / CODEDEN_HOME")]
     MissingLockHome,
+    #[error("--resume-cmd cannot be combined with --legacy-upstream")]
+    ResumeCmdWithLegacyUpstream,
 }
 
 impl Config {
@@ -181,6 +183,10 @@ impl Config {
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
         )?;
+
+        if legacy_upstream.is_some() && resume_cmd.is_some() {
+            return Err(ConfigError::ResumeCmdWithLegacyUpstream);
+        }
 
         Ok(Self {
             host,

@@ -1515,7 +1515,6 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     let mut cfg = test_config(0, HostMode::BootHold);
     cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
     cfg.shadow_log = Some(shadow_path.clone());
-    cfg.resume_cmd = Some("true".to_string());
 
     let server = spawn_server(cfg, None).await.expect("spawn proxy server");
     let port = server.port();
@@ -2533,4 +2532,305 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
     server.shutdown().await;
     let _ = up_tx.send(());
     let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn strangler_config_rejects_resume_cmd_with_legacy_upstream() {
+    let token_path = temp_path("strangler-cfg-tok", "txt");
+    std::fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod token");
+    }
+    let cfg_lock_home = temp_path("strangler-cfg-lock", "dir");
+
+    let err = Config::from_args(vec![
+        "af-desk-server".into(),
+        "--port".into(),
+        "0".into(),
+        "--token-file".into(),
+        token_path.display().to_string(),
+        "--legacy-upstream".into(),
+        "http://127.0.0.1:4000".into(),
+        "--resume-cmd".into(),
+        "true".into(),
+        "--lock-home".into(),
+        cfg_lock_home.display().to_string(),
+    ])
+    .expect_err("reject legacy-upstream + resume-cmd");
+    assert!(matches!(err, ConfigError::ResumeCmdWithLegacyUpstream));
+
+    let mut cfg_cmd = test_config(0, HostMode::BootHold);
+    cfg_cmd.legacy_upstream = Some("http://127.0.0.1:4000".to_string());
+    cfg_cmd.resume_cmd = Some("true".to_string());
+    let cmd_err = spawn_server(cfg_cmd, None)
+        .await
+        .err()
+        .expect("spawn_server rejects legacy_upstream + resume_cmd");
+    assert!(cmd_err.to_string().contains("--resume-cmd cannot be combined with --legacy-upstream"));
+
+    let mut cfg_hook = test_config(0, HostMode::BootHold);
+    cfg_hook.legacy_upstream = Some("http://127.0.0.1:4000".to_string());
+    let hook: ResumeHandler = Arc::new(|| {
+        Box::pin(async {
+            Ok(HostResumeResponse {
+                ok: true,
+                mode: HostMode::Normal,
+                restarting: true,
+            })
+        })
+    });
+    let hook_err = spawn_server(cfg_hook, Some(hook))
+        .await
+        .err()
+        .expect("spawn_server rejects legacy_upstream + resume_handler");
+    assert!(hook_err.to_string().contains("--resume-cmd cannot be combined with --legacy-upstream"));
+
+    let _ = std::fs::remove_file(token_path);
+    let _ = std::fs::remove_dir_all(cfg_lock_home);
+}
+
+#[tokio::test]
+async fn strangler_host_resume_proxies_to_upstream_flips_mode_and_exits() {
+    let runtime_state = af_desk_server::routes_wave0::HostRuntimeState::new(HostMode::BootHold);
+    assert_eq!(runtime_state.current_mode(), HostMode::BootHold);
+    runtime_state.mark_resumed(HostMode::Normal);
+    assert_eq!(runtime_state.current_mode(), HostMode::Normal);
+
+    let resume_calls = Arc::new(AtomicU64::new(0));
+    let resume_calls_srv = Arc::clone(&resume_calls);
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock strangler upstream");
+    let upstream_port = upstream_listener.local_addr().expect("upstream addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let calls = Arc::clone(&resume_calls_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (status, body) = match seq {
+                            1 => (
+                                "409 Conflict",
+                                "{\"error\":{\"code\":\"host_resume_forbidden\",\"message\":\"Host cannot resume from mode \\\"normal\\\"\"}}",
+                            ),
+                            2 => (
+                                "502 Bad Gateway",
+                                "{\"error\":{\"code\":\"host_resume_failed\",\"message\":\"upstream failed\"}}",
+                            ),
+                            _ => (
+                                "200 OK",
+                                "{\"ok\":true,\"mode\":\"normal\",\"restarting\":true}",
+                            ),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut cfg = test_config(0, HostMode::BootHold);
+    cfg.headless_host = true;
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    cfg.resume_cmd = None;
+    let server = spawn_server(cfg, None).await.expect("spawn strangler server");
+    let port = server.port();
+
+    let blocked_start = send_http(
+        port,
+        Method::POST,
+        "/api/sessions",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(blocked_start.status, 409);
+
+    let first_resume = send_http(
+        port,
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(first_resume.status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first_resume.body).expect("parse 409 resume"),
+        json!({
+            "error": {
+                "code": "host_resume_forbidden",
+                "message": "Host cannot resume from mode \"normal\""
+            }
+        })
+    );
+    let status_after_409 = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status_after_409.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status_after_409.body).expect("status json")["mode"],
+        json!("boot-hold")
+    );
+    let still_blocked = send_http(
+        port,
+        Method::POST,
+        "/api/sessions",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(still_blocked.status, 409);
+
+    let second_resume = send_http(
+        port,
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(second_resume.status, 502);
+    let status_after_502 = send_http(
+        port,
+        Method::GET,
+        "/api/host/status",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status_after_502.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status_after_502.body).expect("status json")["mode"],
+        json!("boot-hold")
+    );
+
+    let third_resume = send_http(
+        port,
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), "Bearer cds_mobile_owner")],
+        None,
+    )
+    .await;
+    assert_eq!(third_resume.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&third_resume.body).expect("parse 200 resume"),
+        json!({
+            "ok": true,
+            "mode": "normal",
+            "restarting": true
+        })
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), server.wait())
+        .await
+        .expect("strangler server exit timeout")
+        .expect("strangler server exit clean");
+
+    assert_eq!(resume_calls.load(Ordering::SeqCst), 3);
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn duplicate_and_empty_upgrade_header_csp_parity() {
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = server.port();
+
+    let send_raw = |raw: String| async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect raw");
+        s.write_all(raw.as_bytes()).await.expect("write raw");
+        s.flush().await.expect("flush raw");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let single_empty_bad = send_raw(format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(single_empty_bad.starts_with("HTTP/1.1 400 "));
+    assert!(
+        single_empty_bad
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "expected default CSP on single empty Upgrade + 400: {single_empty_bad}"
+    );
+
+    let single_ws_bad = send_raw(format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:   \r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(single_ws_bad.starts_with("HTTP/1.1 400 "));
+    assert!(
+        single_ws_bad
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "expected default CSP on whitespace Upgrade + 400: {single_ws_bad}"
+    );
+
+    let dup_empty_bad = send_raw(format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nUpgrade:\r\nContent-Length: +5\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(dup_empty_bad.starts_with("HTTP/1.1 400 "));
+    assert!(
+        !dup_empty_bad
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "unexpected CSP on duplicate empty Upgrade + 400: {dup_empty_bad}"
+    );
+
+    let dup_empty_ok = send_raw(format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade:\r\nUpgrade:\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(dup_empty_ok.starts_with("HTTP/1.1 200 "));
+    assert!(
+        !dup_empty_ok
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "unexpected CSP on duplicate empty Upgrade + 200: {dup_empty_ok}"
+    );
+
+    server.shutdown().await;
 }

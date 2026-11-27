@@ -165,9 +165,12 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
 
     buf.drain(..head_len);
 
-    let skip_csp = header_pairs.iter().any(|(name, val)| {
-        name.eq_ignore_ascii_case("upgrade") && crate::auth::has_non_empty_upgrade_bytes(val)
-    });
+    let skip_csp = crate::auth::has_upgrade_header_values(
+        header_pairs
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
+            .map(|(_, val)| val.as_slice()),
+    );
 
     let mut header_map = HeaderMap::new();
     for (name, val) in header_pairs {

@@ -13,7 +13,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::auth::{AuthConfig, AuthDecision, authorize_request, has_upgrade_header, with_csp_header};
+use crate::auth::{
+    AuthConfig, AuthDecision, authorize_request, decode_hono_path, has_upgrade_header,
+    with_csp_header,
+};
 use crate::body_limit::resolve_request_body_limit;
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
@@ -54,6 +57,11 @@ impl ServerState {
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if config.legacy_upstream.is_some()
+            && (config.resume_cmd.is_some() || resume_handler.is_some())
+        {
+            return Err(Box::new(crate::config::ConfigError::ResumeCmdWithLegacyUpstream));
+        }
         let lock = Some(DeskServerLock::acquire(&config.lock_home)?);
         let upstream = config
             .legacy_upstream
@@ -347,8 +355,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
             } => AuthParts {
                 set_cookie: None,
                 strip_query_token,
+                decoded_path: decode_hono_path(&resolved_path),
                 resolved_path,
-                decoded_path: String::new(),
                 proxy_only: true,
             },
             AuthDecision::Respond(resp) => {
@@ -439,8 +447,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 .await;
         }
 
-        let is_resume_call = !auth_parts.proxy_only
-            && head.parts.method == Method::POST
+        let is_resume_call = head.parts.method == Method::POST
             && auth_parts.decoded_path == "/api/host/resume";
 
         let outcome = dispatch_authenticated(
@@ -459,58 +466,56 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         .await;
 
         let resume_succeeded = is_resume_call
-            && matches!(&outcome, ProxyOutcome::Buffered(r) if r.status() == StatusCode::OK);
+            && match &outcome {
+                ProxyOutcome::Buffered(r) => r.status() == StatusCode::OK,
+                ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
+            };
+        if resume_succeeded {
+            state.host_state.mark_resumed(HostMode::Normal);
+        }
         let conn_keep_alive = head.keep_alive && !resume_succeeded;
 
-        let keep_alive = match outcome {
-            ProxyOutcome::Buffered(resp) => {
-                let write_res = write_buffered_response(
-                    &mut stream,
-                    resp,
-                    is_head,
-                    conn_keep_alive,
-                    req_version,
-                )
-                .await;
-                if resume_succeeded {
-                    if write_res.is_ok() {
-                        let _ = stream.flush().await;
-                        let _ = stream.shutdown().await;
-                    }
-                    let _ = state.resume_deadline_tx.send_if_modified(|current| {
-                        if current.is_some() {
-                            false
-                        } else {
-                            *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
-                            true
-                        }
-                    });
-                    break;
-                }
-                if write_res.is_err() {
-                    break;
-                }
-                conn_keep_alive
-            }
+        let write_outcome = match outcome {
+            ProxyOutcome::Buffered(resp) => write_buffered_response(
+                &mut stream,
+                resp,
+                is_head,
+                conn_keep_alive,
+                req_version,
+            )
+            .await
+            .map(|()| conn_keep_alive),
             ProxyOutcome::Streamed {
                 response,
                 upstream_conn,
-            } => {
-                match write_streamed_response(
-                    &mut stream,
-                    &mut buf,
-                    response,
-                    upstream_conn,
-                    is_head,
-                    conn_keep_alive,
-                    req_version,
-                )
-                .await
-                {
-                    Ok(ka) => ka,
-                    Err(_) => break,
-                }
+            } => write_streamed_response(
+                &mut stream,
+                &mut buf,
+                response,
+                upstream_conn,
+                is_head,
+                conn_keep_alive,
+                req_version,
+            )
+            .await,
+        };
+        if resume_succeeded {
+            if write_outcome.is_ok() {
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
             }
+            let _ = state.resume_deadline_tx.send_if_modified(|current| {
+                if current.is_some() {
+                    false
+                } else {
+                    *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
+                    true
+                }
+            });
+            break;
+        }
+        let Ok(keep_alive) = write_outcome else {
+            break;
         };
 
         if !keep_alive {
@@ -564,6 +569,7 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
         csp_host,
         skip_csp,
         proxy_only,
+        has_upstream: state.upstream.is_some(),
     };
     if let Some(resp) = try_handle_wave0(&parts.method, decoded_path, &wave0_ctx).await {
         return ProxyOutcome::Buffered(attach_cookie(resp, set_cookie));

@@ -136,12 +136,22 @@ pub fn has_non_empty_upgrade_bytes(val: &[u8]) -> bool {
     val.iter().any(|b| !b.is_ascii_whitespace())
 }
 
+pub fn has_upgrade_header_values<'a, I>(values: I) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut count = 0usize;
+    for val in values {
+        count += 1;
+        if count >= 2 || has_non_empty_upgrade_bytes(val) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn has_upgrade_header(parts: &Parts) -> bool {
-    parts
-        .headers
-        .get_all(UPGRADE)
-        .iter()
-        .any(|v| has_non_empty_upgrade_bytes(v.as_bytes()))
+    has_upgrade_header_values(parts.headers.get_all(UPGRADE).iter().map(HeaderValue::as_bytes))
 }
 
 pub fn authorize_request(
