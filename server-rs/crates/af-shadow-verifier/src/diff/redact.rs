@@ -709,6 +709,12 @@ enum ContainerFrame {
     ArrExpectCommaOrClose { start: usize },
 }
 
+enum ValueStep {
+    Complete(usize),
+    Push(ContainerFrame, usize),
+    Invalid,
+}
+
 struct JsonTailValidator<'a> {
     bytes: &'a [u8],
     tail_cache: Vec<u8>,
@@ -761,6 +767,51 @@ impl<'a> JsonTailValidator<'a> {
         }
     }
 
+    fn scan_strict_value_step(&self, val_pos: usize) -> ValueStep {
+        match self.bytes.get(val_pos) {
+            Some(b'{' | b'[') => {
+                if let Some(&cached) = self.container_end_cache.get(&val_pos) {
+                    return match cached {
+                        Some(end) => ValueStep::Complete(end),
+                        None => ValueStep::Invalid,
+                    };
+                }
+                let frame = if self.bytes[val_pos] == b'{' {
+                    ContainerFrame::ObjExpectKeyOrClose { start: val_pos }
+                } else {
+                    ContainerFrame::ArrExpectElemOrClose { start: val_pos }
+                };
+                ValueStep::Push(frame, val_pos + 1)
+            }
+            _ => match self.scan_strict_primitive(val_pos) {
+                Some(end) => ValueStep::Complete(end),
+                None => ValueStep::Invalid,
+            },
+        }
+    }
+
+    fn scan_object_member_step(
+        &self,
+        cur: usize,
+        f_start: usize,
+        frames: &mut [ContainerFrame],
+        last_idx: usize,
+    ) -> ValueStep {
+        if self.bytes.get(cur) != Some(&b'"') {
+            return ValueStep::Invalid;
+        }
+        let Some(key_end) = scan_strict_json_string(self.bytes, cur) else {
+            return ValueStep::Invalid;
+        };
+        let colon = skip_rfc8259_ws(self.bytes, key_end);
+        if self.bytes.get(colon) != Some(&b':') {
+            return ValueStep::Invalid;
+        }
+        let val_pos = skip_rfc8259_ws(self.bytes, colon + 1);
+        frames[last_idx] = ContainerFrame::ObjExpectCommaOrClose { start: f_start };
+        self.scan_strict_value_step(val_pos)
+    }
+
     fn scan_strict_json_container(&mut self, start: usize) -> Option<usize> {
         if let Some(&cached) = self.container_end_cache.get(&start) {
             return cached;
@@ -775,110 +826,19 @@ impl<'a> JsonTailValidator<'a> {
         while !frames.is_empty() {
             cur = skip_rfc8259_ws(self.bytes, cur);
             let last_idx = frames.len() - 1;
-            let mut push_frame: Option<ContainerFrame> = None;
             let mut pop_done: Option<(usize, usize)> = None;
-            let mut failed = false;
+            let mut step = ValueStep::Complete(cur);
             match frames[last_idx] {
                 ContainerFrame::ObjExpectKeyOrClose { start: f_start } => {
                     if self.bytes.get(cur) == Some(&b'}') {
                         cur += 1;
                         pop_done = Some((f_start, cur));
-                    } else if self.bytes.get(cur) == Some(&b'"') {
-                        if let Some(key_end) = scan_strict_json_string(self.bytes, cur) {
-                            let colon = skip_rfc8259_ws(self.bytes, key_end);
-                            if self.bytes.get(colon) != Some(&b':') {
-                                failed = true;
-                            } else {
-                                let val_pos = skip_rfc8259_ws(self.bytes, colon + 1);
-                                frames[last_idx] =
-                                    ContainerFrame::ObjExpectCommaOrClose { start: f_start };
-                                match self.bytes.get(val_pos) {
-                                    Some(b'{' | b'[') => {
-                                        if let Some(&cached) =
-                                            self.container_end_cache.get(&val_pos)
-                                        {
-                                            if let Some(end) = cached {
-                                                cur = end;
-                                            } else {
-                                                failed = true;
-                                            }
-                                        } else {
-                                            push_frame = Some(if self.bytes[val_pos] == b'{' {
-                                                ContainerFrame::ObjExpectKeyOrClose {
-                                                    start: val_pos,
-                                                }
-                                            } else {
-                                                ContainerFrame::ArrExpectElemOrClose {
-                                                    start: val_pos,
-                                                }
-                                            });
-                                            cur = val_pos + 1;
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(end) = self.scan_strict_primitive(val_pos) {
-                                            cur = end;
-                                        } else {
-                                            failed = true;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            failed = true;
-                        }
                     } else {
-                        failed = true;
+                        step = self.scan_object_member_step(cur, f_start, &mut frames, last_idx);
                     }
                 }
                 ContainerFrame::ObjExpectKey { start: f_start } => {
-                    if self.bytes.get(cur) == Some(&b'"') {
-                        if let Some(key_end) = scan_strict_json_string(self.bytes, cur) {
-                            let colon = skip_rfc8259_ws(self.bytes, key_end);
-                            if self.bytes.get(colon) != Some(&b':') {
-                                failed = true;
-                            } else {
-                                let val_pos = skip_rfc8259_ws(self.bytes, colon + 1);
-                                frames[last_idx] =
-                                    ContainerFrame::ObjExpectCommaOrClose { start: f_start };
-                                match self.bytes.get(val_pos) {
-                                    Some(b'{' | b'[') => {
-                                        if let Some(&cached) =
-                                            self.container_end_cache.get(&val_pos)
-                                        {
-                                            if let Some(end) = cached {
-                                                cur = end;
-                                            } else {
-                                                failed = true;
-                                            }
-                                        } else {
-                                            push_frame = Some(if self.bytes[val_pos] == b'{' {
-                                                ContainerFrame::ObjExpectKeyOrClose {
-                                                    start: val_pos,
-                                                }
-                                            } else {
-                                                ContainerFrame::ArrExpectElemOrClose {
-                                                    start: val_pos,
-                                                }
-                                            });
-                                            cur = val_pos + 1;
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(end) = self.scan_strict_primitive(val_pos) {
-                                            cur = end;
-                                        } else {
-                                            failed = true;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            failed = true;
-                        }
-                    } else {
-                        failed = true;
-                    }
+                    step = self.scan_object_member_step(cur, f_start, &mut frames, last_idx);
                 }
                 ContainerFrame::ObjExpectCommaOrClose { start: f_start } => {
                     match self.bytes.get(cur) {
@@ -889,9 +849,10 @@ impl<'a> JsonTailValidator<'a> {
                         Some(b',') => {
                             cur += 1;
                             frames[last_idx] = ContainerFrame::ObjExpectKey { start: f_start };
+                            step = ValueStep::Complete(cur);
                         }
                         _ => {
-                            failed = true;
+                            step = ValueStep::Invalid;
                         }
                     }
                 }
@@ -901,60 +862,12 @@ impl<'a> JsonTailValidator<'a> {
                         pop_done = Some((f_start, cur));
                     } else {
                         frames[last_idx] = ContainerFrame::ArrExpectCommaOrClose { start: f_start };
-                        match self.bytes.get(cur) {
-                            Some(b'{' | b'[') => {
-                                if let Some(&cached) = self.container_end_cache.get(&cur) {
-                                    if let Some(end) = cached {
-                                        cur = end;
-                                    } else {
-                                        failed = true;
-                                    }
-                                } else {
-                                    push_frame = Some(if self.bytes[cur] == b'{' {
-                                        ContainerFrame::ObjExpectKeyOrClose { start: cur }
-                                    } else {
-                                        ContainerFrame::ArrExpectElemOrClose { start: cur }
-                                    });
-                                    cur += 1;
-                                }
-                            }
-                            _ => {
-                                if let Some(end) = self.scan_strict_primitive(cur) {
-                                    cur = end;
-                                } else {
-                                    failed = true;
-                                }
-                            }
-                        }
+                        step = self.scan_strict_value_step(cur);
                     }
                 }
                 ContainerFrame::ArrExpectElem { start: f_start } => {
                     frames[last_idx] = ContainerFrame::ArrExpectCommaOrClose { start: f_start };
-                    match self.bytes.get(cur) {
-                        Some(b'{' | b'[') => {
-                            if let Some(&cached) = self.container_end_cache.get(&cur) {
-                                if let Some(end) = cached {
-                                    cur = end;
-                                } else {
-                                    failed = true;
-                                }
-                            } else {
-                                push_frame = Some(if self.bytes[cur] == b'{' {
-                                    ContainerFrame::ObjExpectKeyOrClose { start: cur }
-                                } else {
-                                    ContainerFrame::ArrExpectElemOrClose { start: cur }
-                                });
-                                cur += 1;
-                            }
-                        }
-                        _ => {
-                            if let Some(end) = self.scan_strict_primitive(cur) {
-                                cur = end;
-                            } else {
-                                failed = true;
-                            }
-                        }
-                    }
+                    step = self.scan_strict_value_step(cur);
                 }
                 ContainerFrame::ArrExpectCommaOrClose { start: f_start } => {
                     match self.bytes.get(cur) {
@@ -965,34 +878,43 @@ impl<'a> JsonTailValidator<'a> {
                         Some(b',') => {
                             cur += 1;
                             frames[last_idx] = ContainerFrame::ArrExpectElem { start: f_start };
+                            step = ValueStep::Complete(cur);
                         }
                         _ => {
-                            failed = true;
+                            step = ValueStep::Invalid;
                         }
                     }
                 }
             }
-            if failed {
-                for frame in frames {
-                    let f_start = match frame {
-                        ContainerFrame::ObjExpectKeyOrClose { start }
-                        | ContainerFrame::ObjExpectKey { start }
-                        | ContainerFrame::ObjExpectCommaOrClose { start }
-                        | ContainerFrame::ArrExpectElemOrClose { start }
-                        | ContainerFrame::ArrExpectElem { start }
-                        | ContainerFrame::ArrExpectCommaOrClose { start } => start,
-                    };
-                    self.container_end_cache.insert(f_start, None);
-                }
-                return None;
-            }
-            if let Some(frame) = push_frame {
-                frames.push(frame);
-            } else if let Some((f_start, end)) = pop_done {
+            if let Some((f_start, end)) = pop_done {
                 frames.pop();
                 self.container_end_cache.insert(f_start, Some(end));
                 if frames.is_empty() {
                     return Some(end);
+                }
+                continue;
+            }
+            match step {
+                ValueStep::Complete(next_cur) => {
+                    cur = next_cur;
+                }
+                ValueStep::Push(frame, next_cur) => {
+                    frames.push(frame);
+                    cur = next_cur;
+                }
+                ValueStep::Invalid => {
+                    for frame in frames {
+                        let f_start = match frame {
+                            ContainerFrame::ObjExpectKeyOrClose { start }
+                            | ContainerFrame::ObjExpectKey { start }
+                            | ContainerFrame::ObjExpectCommaOrClose { start }
+                            | ContainerFrame::ArrExpectElemOrClose { start }
+                            | ContainerFrame::ArrExpectElem { start }
+                            | ContainerFrame::ArrExpectCommaOrClose { start } => start,
+                        };
+                        self.container_end_cache.insert(f_start, None);
+                    }
+                    return None;
                 }
             }
         }
@@ -1006,36 +928,32 @@ impl<'a> JsonTailValidator<'a> {
         }
     }
 
-    fn is_valid_after_object_close(&mut self, close_brace_idx: usize) -> bool {
-        let mut cur = skip_rfc8259_ws(self.bytes, close_brace_idx + 1);
-        let mut expected_closer: Option<u8> = None;
+    fn is_valid_tail_from(
+        &mut self,
+        start_pos: usize,
+        initial_expected_closer: Option<u8>,
+    ) -> bool {
+        let mut cur = skip_rfc8259_ws(self.bytes, start_pos);
+        let mut expected_closer = initial_expected_closer;
         let mut visited: Vec<(usize, Option<u8>)> = Vec::new();
-        loop {
+        let ok = 'tail: loop {
             let cached = self.get_tail_cache(cur, expected_closer);
             if cached != 0 {
-                let ok = cached == 1;
-                self.record_tail_results(&visited, ok);
-                return ok;
+                break 'tail cached == 1;
             }
             visited.push((cur, expected_closer));
             match self.bytes.get(cur) {
-                None => {
-                    let ok = expected_closer.is_none();
-                    self.record_tail_results(&visited, ok);
-                    return ok;
-                }
+                None => break 'tail expected_closer != Some(b']'),
                 Some(b'}') => {
                     if expected_closer == Some(b']') {
-                        self.record_tail_results(&visited, false);
-                        return false;
+                        break 'tail false;
                     }
                     cur = skip_rfc8259_ws(self.bytes, cur + 1);
                     expected_closer = None;
                 }
                 Some(b']') => {
                     if expected_closer == Some(b'}') {
-                        self.record_tail_results(&visited, false);
-                        return false;
+                        break 'tail false;
                     }
                     cur = skip_rfc8259_ws(self.bytes, cur + 1);
                     expected_closer = None;
@@ -1044,60 +962,47 @@ impl<'a> JsonTailValidator<'a> {
                     let next = skip_rfc8259_ws(self.bytes, cur + 1);
                     if self.bytes.get(next) == Some(&b'"') {
                         let Some(str_end) = scan_strict_json_string(self.bytes, next) else {
-                            self.record_tail_results(&visited, false);
-                            return false;
+                            break 'tail false;
                         };
                         let after_str = skip_rfc8259_ws(self.bytes, str_end);
                         if self.bytes.get(after_str) == Some(&b':') {
                             if expected_closer == Some(b']') {
-                                self.record_tail_results(&visited, false);
-                                return false;
+                                break 'tail false;
                             }
                             let val_pos = skip_rfc8259_ws(self.bytes, after_str + 1);
                             let Some(val_end) = self.scan_strict_json_value(val_pos) else {
-                                self.record_tail_results(&visited, false);
-                                return false;
+                                break 'tail false;
                             };
                             cur = skip_rfc8259_ws(self.bytes, val_end);
                             expected_closer = Some(b'}');
                             continue;
                         }
                         if expected_closer == Some(b'}') {
-                            self.record_tail_results(&visited, false);
-                            return false;
+                            break 'tail false;
                         }
                         cur = after_str;
                         expected_closer = Some(b']');
                         continue;
                     }
                     if expected_closer == Some(b'}') {
-                        self.record_tail_results(&visited, false);
-                        return false;
+                        break 'tail false;
                     }
                     let Some(val_end) = self.scan_strict_json_value(next) else {
-                        self.record_tail_results(&visited, false);
-                        return false;
+                        break 'tail false;
                     };
                     cur = skip_rfc8259_ws(self.bytes, val_end);
                     expected_closer = Some(b']');
                 }
-                Some(_) => {
-                    self.record_tail_results(&visited, false);
-                    return false;
-                }
+                Some(_) => break 'tail false,
             }
-        }
+        };
+        self.record_tail_results(&visited, ok);
+        ok
     }
-}
 
-fn is_valid_next_object_member(text: &str, pos: usize) -> bool {
-    let bytes = text.as_bytes();
-    let after = skip_json_ws(text, pos);
-    if bytes.get(after) != Some(&b'"') {
-        return false;
+    fn is_valid_after_object_close(&mut self, close_brace_idx: usize) -> bool {
+        self.is_valid_tail_from(close_brace_idx + 1, None)
     }
-    let (end, closed, _) = scan_json_like_quoted_or_eof(text, after);
-    closed && bytes.get(skip_json_ws(text, end)) == Some(&b':')
 }
 
 fn consume_json_like_value<'a>(
@@ -1161,7 +1066,8 @@ fn consume_json_like_value<'a>(
                 trimmed_end = i;
             }
             b',' if stack.is_empty() => {
-                if is_valid_next_object_member(text, i + 1) {
+                let tv = validator.get_or_insert_with(|| JsonTailValidator::new(text));
+                if tv.is_valid_tail_from(i, Some(b'}')) {
                     break;
                 }
                 i += 1;
@@ -1361,10 +1267,17 @@ fn is_url_dot_segment(seg: &str) -> bool {
 }
 
 fn is_remote_image_segment(seg: &str) -> bool {
-    seg.eq_ignore_ascii_case("remote-image")
-        || seg
-            .rsplit_once(['&', '=', '(', '\'', ',', ';', ':', '`'])
-            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("remote-image"))
+    let bytes = seg.as_bytes();
+    if bytes.len() < 12 || !bytes[bytes.len() - 12..].eq_ignore_ascii_case(b"remote-image") {
+        return false;
+    }
+    if bytes.len() == 12 {
+        return true;
+    }
+    let Some(prev) = seg[..seg.len() - 12].chars().next_back() else {
+        return true;
+    };
+    !prev.is_ascii_alphanumeric() && prev != '-' && prev != '_'
 }
 
 fn redact_path_segments_pass(
@@ -1546,11 +1459,18 @@ fn redact_path_and_collect_grants(
     (out, true, grants)
 }
 
+fn layer_matches_any_grant(cur: &str, grants: &BTreeSet<String>) -> bool {
+    grants.contains(cur)
+        || cur
+            .split(['/', '\\'])
+            .any(|sub| !sub.is_empty() && grants.contains(sub))
+}
+
 fn segment_matches_any_grant(seg: &str, grants: &BTreeSet<String>) -> bool {
     if seg.is_empty() || is_exact_redacted_marker(seg) || grants.is_empty() {
         return false;
     }
-    if grants.contains(seg) {
+    if layer_matches_any_grant(seg, grants) {
         return true;
     }
     let mut cur = seg.to_string();
@@ -1562,7 +1482,7 @@ fn segment_matches_any_grant(seg: &str, grants: &BTreeSet<String>) -> bool {
         if next == cur {
             break;
         }
-        if grants.contains(&next) {
+        if layer_matches_any_grant(&next, grants) {
             return true;
         }
         cur = next;
@@ -1649,7 +1569,7 @@ fn redact_remote_image_token(raw: &str, depth: usize) -> String {
 fn is_remote_image_token_boundary(ch: char) -> bool {
     (!matches!(ch, '\t' | '\r' | '\n') && (ch as u32) <= 0x20)
         || ch == '\u{7f}'
-        || matches!(ch, '"' | '<' | '>' | '{' | '}' | '[' | ']' | '?' | '#')
+        || matches!(ch, '"' | '<' | '>' | '{' | '}' | '?' | '#')
 }
 
 fn redact_remote_image_paths_with_depth(text: &str, depth: usize) -> String {
@@ -2842,8 +2762,8 @@ mod tests {
         assert!(bad_obj_elem.contains("[REDACTED sha256:"));
 
         let mut large_arr = String::from(r#"[{"token":1}"#);
-        for idx in 0..5000 {
-            let _ = write!(large_arr, r#",{{"i":{idx}}}"#);
+        for _ in 0..5000 {
+            large_arr.push_str(r#",{"token":1}"#);
         }
         large_arr.push(']');
         let arr_start = std::time::Instant::now();
@@ -2852,8 +2772,9 @@ mod tests {
             arr_start.elapsed() < std::time::Duration::from_millis(500),
             "non-linear slowdown on 5000-element JSON array"
         );
-        assert!(arr_out.ends_with(r#",{"i":4999}]"#), "got suffix");
-        assert!(!arr_out.contains(r#"{"token":1}"#));
+        assert!(arr_out.starts_with(r#"[{"token":"[REDACTED sha256:"#));
+        assert!(arr_out.ends_with(r#"{"token":"[REDACTED sha256:"#) || arr_out.ends_with(r#"}]"#));
+        assert!(!arr_out.contains(r#""token":1"#));
 
         for valid_edge in [
             r#"{"token":"s","bad":"\uD800"}"#,
@@ -2864,6 +2785,52 @@ mod tests {
             assert!(!out.contains("\"s\""), "leaked token in {out}");
             assert!(out.contains("[REDACTED sha256:"));
             assert!(out.ends_with('}') || out.ends_with(']'));
+        }
+
+        for (raw, leaks) in [
+            (
+                "/api/remote-image/grant-a/%2Fremote-image%2Fgrant-b",
+                vec!["grant-a", "grant-b"],
+            ),
+            (
+                "/api/remote-image/g1/remote-image%5Csecret",
+                vec!["g1", "secret"],
+            ),
+            (
+                "/api/remote-image/x/..%2Fremote-image%2Fsecret",
+                vec!["x", "secret"],
+            ),
+            (
+                "/api/remote-image/[tmp]/../grant-synthetic",
+                vec!["grant-synthetic"],
+            ),
+            ("|remote-image/secret|", vec!["secret"]),
+            ("**remote-image/secret**", vec!["secret"]),
+            ("[remote-image/secret]", vec!["secret"]),
+        ] {
+            let loc_out = redact_location_preview(raw);
+            let txt_out = redact_sensitive_text(raw);
+            for leak in leaks {
+                assert!(!loc_out.contains(leak), "leaked {leak} in {loc_out}");
+                assert!(!txt_out.contains(leak), "leaked {leak} in {txt_out}");
+            }
+            assert!(loc_out.contains("[REDACTED sha256:"));
+            assert!(txt_out.contains("[REDACTED sha256:"));
+        }
+
+        for (raw, leak) in [
+            (
+                r#"{"a":{"token":"x"},"b":{SYNTHETIC_PRIVATE}}"#,
+                "SYNTHETIC_PRIVATE",
+            ),
+            (
+                r#"{"token":"x","b":{SYNTHETIC_PRIVATE}}"#,
+                "SYNTHETIC_PRIVATE",
+            ),
+        ] {
+            let out = format_bytes_preview(raw.as_bytes());
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(out.contains("[REDACTED sha256:"));
         }
     }
 }
