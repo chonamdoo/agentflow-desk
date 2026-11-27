@@ -271,7 +271,7 @@ pub fn authorize_request(
         );
         if parts.method == Method::GET && !decoded_path.starts_with("/api/") && decoded_path != "/ws"
         {
-            let location = strip_query_param(parts.uri.path(), parts.uri.query(), "token");
+            let location = strip_query_param(&resolved_path, parts.uri.query(), "token");
             let builder = Response::builder()
                 .status(StatusCode::FOUND)
                 .header(LOCATION, location)
@@ -577,11 +577,16 @@ fn decode_uri_segment(seg: &str) -> String {
     if !seg.contains('%') {
         return seg.to_string();
     }
-    let bytes = seg.as_bytes();
+    let expanded = if seg.contains("%25") {
+        std::borrow::Cow::Owned(seg.replace("%25", "%2525"))
+    } else {
+        std::borrow::Cow::Borrowed(seg)
+    };
+    let bytes = expanded.as_bytes();
     if let Ok(valid) = decode_percent_run(bytes) {
         return valid;
     }
-    let mut out = String::with_capacity(seg.len());
+    let mut out = String::with_capacity(expanded.len());
     let mut idx = 0;
     while idx < bytes.len() {
         if bytes[idx] == b'%'
@@ -599,11 +604,11 @@ fn decode_uri_segment(seg: &str) -> String {
             }
             match decode_percent_run(&bytes[run_start..idx]) {
                 Ok(decoded) => out.push_str(&decoded),
-                Err(()) => out.push_str(&seg[run_start..idx]),
+                Err(()) => out.push_str(&expanded[run_start..idx]),
             }
             continue;
         }
-        let ch = seg[idx..].chars().next().unwrap_or('\0');
+        let ch = expanded[idx..].chars().next().unwrap_or('\0');
         out.push(ch);
         idx += ch.len_utf8();
     }
@@ -613,7 +618,7 @@ fn decode_uri_segment(seg: &str) -> String {
 fn is_uri_reserved(byte: u8) -> bool {
     matches!(
         byte,
-        b'%' | b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
     )
 }
 

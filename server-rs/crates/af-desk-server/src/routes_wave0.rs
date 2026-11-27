@@ -19,7 +19,31 @@ use crate::config::HostMode;
 
 const RESUME_WAIT_BUDGET: Duration = Duration::from_millis(14_500);
 const RESUME_KILL_BUDGET: Duration = Duration::from_millis(500);
-const MAX_RESUME_STDERR_BYTES: usize = 64 * 1024;
+const MAX_RESUME_STDERR_BYTES: usize = 1024 * 1024;
+
+pub struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    pub fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub fn handle_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<T>> {
+        self.0.as_mut()
+    }
+
+    pub fn abort_now(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,23 +97,21 @@ pub type ResumeHandler = Arc<
         + Sync,
 >;
 
-async fn read_bounded_stderr(mut pipe: tokio::process::ChildStderr) -> Vec<u8> {
+async fn read_bounded_stderr(mut pipe: tokio::process::ChildStderr) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match pipe.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => return Ok(out),
+            Err(_) => return Ok(out),
             Ok(n) => {
-                let remaining = MAX_RESUME_STDERR_BYTES.saturating_sub(out.len());
-                if remaining == 0 {
-                    continue;
+                if out.len().saturating_add(n) > MAX_RESUME_STDERR_BYTES {
+                    return Err(());
                 }
-                let take = n.min(remaining);
-                out.extend_from_slice(&chunk[..take]);
+                out.extend_from_slice(&chunk[..n]);
             }
         }
     }
-    out
 }
 
 pub fn command_resume_handler(cmd: String) -> ResumeHandler {
@@ -115,23 +137,44 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
             let mut stderr_handle = child
                 .stderr
                 .take()
-                .map(|pipe| tokio::spawn(read_bounded_stderr(pipe)));
+                .map(|pipe| AbortOnDrop::new(tokio::spawn(read_bounded_stderr(pipe))));
 
             let wait_res = tokio::time::timeout_at(wait_deadline, async {
-                let status = child.wait().await;
-                let err_bytes = match stderr_handle.as_mut() {
-                    Some(handle) => handle.await.unwrap_or_default(),
-                    None => Vec::new(),
+                let stderr_res = match stderr_handle.as_mut().and_then(AbortOnDrop::handle_mut) {
+                    Some(handle) => match handle.await {
+                        Ok(Ok(bytes)) => Ok(bytes),
+                        Ok(Err(())) => Err(()),
+                        Err(_) => Ok(Vec::new()),
+                    },
+                    None => Ok(Vec::new()),
                 };
-                (status, err_bytes)
+                if stderr_res.is_err() {
+                    return Err(());
+                }
+                let status = child.wait().await;
+                Ok((status, stderr_res.unwrap_or_default()))
             })
             .await;
 
             let (status, err_bytes) = match wait_res {
-                Ok((Ok(status), bytes)) => (status, bytes),
-                Ok((Err(err), _)) => {
-                    if let Some(handle) = stderr_handle.take() {
-                        handle.abort();
+                Ok(Ok((Ok(status), bytes))) => (status, bytes),
+                Ok(Err(())) => {
+                    if let Some(mut handle) = stderr_handle.take() {
+                        handle.abort_now();
+                    }
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout_at(hard_deadline, child.wait()).await;
+                    return Err(ResumeError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "host_resume_failed".to_string(),
+                        message:
+                            "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
+                                .to_string(),
+                    });
+                }
+                Ok(Ok((Err(err), _))) => {
+                    if let Some(mut handle) = stderr_handle.take() {
+                        handle.abort_now();
                     }
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
@@ -140,31 +183,45 @@ pub fn command_resume_handler(cmd: String) -> ResumeHandler {
                     });
                 }
                 Err(_) => {
-                    if let Some(handle) = stderr_handle.take() {
-                        handle.abort();
-                    }
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout_at(hard_deadline, child.wait()).await;
+                    let err_bytes = match stderr_handle.as_mut().and_then(AbortOnDrop::handle_mut)
+                    {
+                        Some(handle) => match tokio::time::timeout_at(hard_deadline, handle).await {
+                            Ok(Ok(Ok(bytes))) => bytes,
+                            Ok(Ok(Err(()))) => {
+                                return Err(ResumeError {
+                                    status: StatusCode::BAD_GATEWAY,
+                                    code: "host_resume_failed".to_string(),
+                                    message: "Failed to invoke host resume helper: stderr maxBuffer length exceeded".to_string(),
+                                });
+                            }
+                            _ => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    };
+                    if let Some(mut handle) = stderr_handle.take() {
+                        handle.abort_now();
+                    }
+                    let err_raw = String::from_utf8_lossy(&err_bytes);
                     return Err(ResumeError {
                         status: StatusCode::BAD_GATEWAY,
                         code: "host_resume_failed".to_string(),
-                        message: "Failed to invoke host resume helper: timed out after 15000ms"
-                            .to_string(),
+                        message: format!(
+                            "Failed to invoke host resume helper: Command failed: /bin/sh -c {cmd}\n{err_raw}"
+                        ),
                     });
                 }
             };
 
             if !status.success() {
                 let err_raw = String::from_utf8_lossy(&err_bytes);
-                let detail = if err_raw.is_empty() {
-                    format!("Command failed: /bin/sh -c {cmd}")
-                } else {
-                    format!("Command failed: /bin/sh -c {cmd}\n{err_raw}")
-                };
                 return Err(ResumeError {
                     status: StatusCode::BAD_GATEWAY,
                     code: "host_resume_failed".to_string(),
-                    message: format!("Failed to invoke host resume helper: {detail}"),
+                    message: format!(
+                        "Failed to invoke host resume helper: Command failed: /bin/sh -c {cmd}\n{err_raw}"
+                    ),
                 });
             }
 

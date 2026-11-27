@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
-use crate::routes_wave0::json_error_opts;
+use crate::routes_wave0::{AbortOnDrop, json_error_opts};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,7 +47,10 @@ pub enum ProxyConfigError {
 }
 
 pub enum ProxyOutcome {
-    Streamed(Response<Incoming>),
+    Streamed {
+        response: Response<Incoming>,
+        _conn_guard: AbortOnDrop<()>,
+    },
     Buffered(Response<Full<Bytes>>),
 }
 
@@ -171,9 +174,9 @@ pub async fn forward_request(
             ));
         }
     };
-    tokio::spawn(async move {
+    let _conn_guard = AbortOnDrop::new(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let (parts, body) = req.into_parts();
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
@@ -192,10 +195,15 @@ pub async fn forward_request(
     let dynamic_hop_headers = parse_connection_headers(&parts.headers);
     let override_auth = opts.inject_bearer_token.is_some();
     let mut outbound = Request::builder().method(parts.method).uri(target_uri);
+    let mut has_host = false;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host"
-            || lower == "content-length"
+        if lower == "host" {
+            has_host = true;
+            outbound = outbound.header(name, value);
+            continue;
+        }
+        if lower == "content-length"
             || (override_auth && lower == "authorization")
             || HOP_BY_HOP_HEADERS.contains(&lower.as_str())
             || dynamic_hop_headers.contains(&lower)
@@ -221,7 +229,9 @@ pub async fn forward_request(
     if let Some(token) = opts.inject_bearer_token {
         outbound = outbound.header(AUTHORIZATION, format!("Bearer {token}"));
     }
-    outbound = outbound.header(HOST, &upstream.authority);
+    if !has_host {
+        outbound = outbound.header(HOST, &upstream.authority);
+    }
 
     let outbound_req = match outbound.body(body) {
         Ok(req) => req,
@@ -273,10 +283,14 @@ pub async fn forward_request(
         omit_csp,
     );
     let rebuilt = Response::from_parts(res_parts, res_body);
-    if omit_csp {
-        ProxyOutcome::Streamed(rebuilt)
+    let response = if omit_csp {
+        rebuilt
     } else {
-        ProxyOutcome::Streamed(with_csp_header(rebuilt, opts.csp_host))
+        with_csp_header(rebuilt, opts.csp_host)
+    };
+    ProxyOutcome::Streamed {
+        response,
+        _conn_guard,
     }
 }
 
@@ -356,11 +370,17 @@ pub async fn forward_websocket_upgrade(
     };
 
     let override_auth = opts.inject_bearer_token.is_some();
+    let ws_host = parts
+        .headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&upstream.authority);
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nhost: {}\r\n",
         parts.method.as_str(),
         target_uri,
-        upstream.authority
+        ws_host
     );
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();

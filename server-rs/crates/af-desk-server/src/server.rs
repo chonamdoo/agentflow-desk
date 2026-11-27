@@ -156,10 +156,31 @@ pub async fn serve_until_ctrl_c(
     listener: TcpListener,
     state: Arc<ServerState>,
 ) -> Result<(), std::io::Error> {
-    serve_with_shutdown(listener, state, async {
+    serve_with_shutdown(listener, state, shutdown_signal()).await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
+    }
 }
 
 async fn serve_with_shutdown<F>(
@@ -422,10 +443,13 @@ async fn handle_connection(
                 }
                 conn_keep_alive
             }
-            ProxyOutcome::Streamed(resp) => {
+            ProxyOutcome::Streamed {
+                response,
+                _conn_guard,
+            } => {
                 match write_streamed_response(
                     &mut stream,
-                    resp,
+                    response,
                     is_head,
                     conn_keep_alive,
                     req_version,
@@ -520,9 +544,13 @@ async fn dispatch_authenticated(args: DispatchArgs<'_>, state: &ServerState) -> 
                 ProxyOutcome::Buffered(resp) => {
                     ProxyOutcome::Buffered(attach_cookie(resp, set_cookie))
                 }
-                ProxyOutcome::Streamed(resp) => {
-                    ProxyOutcome::Streamed(attach_cookie(resp, set_cookie))
-                }
+                ProxyOutcome::Streamed {
+                    response,
+                    _conn_guard,
+                } => ProxyOutcome::Streamed {
+                    response: attach_cookie(response, set_cookie),
+                    _conn_guard,
+                },
             }
         }
         None if proxy_only => ProxyOutcome::Buffered(json_error_opts(

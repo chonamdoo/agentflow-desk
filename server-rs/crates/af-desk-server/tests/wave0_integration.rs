@@ -161,6 +161,8 @@ fn path_resolution_and_hono_decoding_match_ts() {
         "/api/a%e0%a4%a-sessions"
     );
     assert_eq!(decode_hono_path("/api/%e0%a4%80/%73"), "/api/\u{0900}/s");
+    assert_eq!(decode_hono_path("/api/%FF%25%73"), "/api/%FF%2525s");
+    assert_eq!(decode_hono_path("/api/%FF%25/%73"), "/api/%FF%2525/s");
 }
 
 #[test]
@@ -253,19 +255,35 @@ fn config_startup_guards_and_token_file() {
     assert_eq!(cfg.lock_home, cfg_lock_home);
 
     assert!(matches!(
-        resolve_lock_home(None, None, None),
+        resolve_lock_home(None, None, None, None),
+        Err(ConfigError::MissingLockHome)
+    ));
+    assert!(matches!(
+        resolve_lock_home(None, Some(""), Some(""), Some("")),
         Err(ConfigError::MissingLockHome)
     ));
     assert_eq!(
-        resolve_lock_home(None, Some("/tmp/afdesk-lock"), Some("/tmp/codeden-lock"))
-            .expect("prefer AFDESK_LOCK_HOME"),
+        resolve_lock_home(
+            None,
+            Some("/tmp/afdesk-lock"),
+            Some("/tmp/afdesk-home"),
+            Some("/tmp/codeden-lock")
+        )
+        .expect("prefer AFDESK_LOCK_HOME"),
         PathBuf::from("/tmp/afdesk-lock")
     );
     assert_eq!(
-        resolve_lock_home(None, None, Some("/tmp/codeden-lock")).expect("fallback CODEDEN_HOME"),
-        PathBuf::from("/tmp/codeden-lock")
+        resolve_lock_home(None, None, Some("/tmp/afdesk-home"), Some("/tmp/codeden-lock"))
+            .expect("prefer AFDESK_HOME before CODEDEN_HOME"),
+        PathBuf::from("/tmp/afdesk-home")
+    );
+    assert_eq!(
+        resolve_lock_home(None, None, None, Some(" /tmp/codeden space "))
+            .expect("preserve whitespace verbatim"),
+        PathBuf::from(" /tmp/codeden space ")
     );
     if std::env::var_os("AFDESK_LOCK_HOME").is_none()
+        && std::env::var_os("AFDESK_HOME").is_none()
         && std::env::var_os("CODEDEN_HOME").is_none()
     {
         let missing_lock_err = Config::from_args(vec![
@@ -641,6 +659,20 @@ async fn auth_csp_redirect_and_security_match_ts() {
         Some(format!("codeden_token_{port}={TEST_TOKEN}; Path=/; HttpOnly; SameSite=Strict").as_str())
     );
 
+    let dot_redirect = send_http(
+        port,
+        Method::GET,
+        &format!("/folder/../?foo=bar%20baz&token={TEST_TOKEN}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(dot_redirect.status, 302);
+    assert_eq!(
+        dot_redirect.headers.get(LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/?foo=bar+baz")
+    );
+
     let head_health = send_http(port, Method::HEAD, "/api/health", &[], None).await;
     assert_eq!(head_health.status, 200);
     assert!(!head_health.headers.contains_key(CONTENT_LENGTH));
@@ -773,11 +805,36 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         json!({
             "error": {
                 "code": "host_resume_failed",
-                "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7"
+                "message": "Failed to invoke host resume helper: Command failed: /bin/sh -c exit 7\n"
             }
         })
     );
     quiet_fail_server.shutdown().await;
+
+    let mut overflow_cfg = test_config(0, HostMode::BootHold);
+    overflow_cfg.resume_cmd = Some("dd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'a' >&2".to_string());
+    let overflow_server = spawn_server(overflow_cfg, None)
+        .await
+        .expect("spawn overflow resume server");
+    let overflow_res = send_http(
+        overflow_server.port(),
+        Method::POST,
+        "/api/host/resume",
+        &[(AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(overflow_res.status, 502);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&overflow_res.body).expect("parse overflow 502"),
+        json!({
+            "error": {
+                "code": "host_resume_failed",
+                "message": "Failed to invoke host resume helper: stderr maxBuffer length exceeded"
+            }
+        })
+    );
+    overflow_server.shutdown().await;
 
     let hook: ResumeHandler = Arc::new(|| {
         Box::pin(async {
@@ -814,19 +871,10 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         .await
         .expect("server shuts down cleanly after resume");
 
-    let slow_hook: ResumeHandler = Arc::new(|| {
-        Box::pin(async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            Ok(HostResumeResponse {
-                ok: true,
-                mode: HostMode::Normal,
-                restarting: true,
-            })
-        })
-    });
-    let drop_cfg = test_config(0, HostMode::BootHold);
+    let mut drop_cfg = test_config(0, HostMode::BootHold);
+    drop_cfg.resume_cmd = Some("sleep 0.15".to_string());
     let drop_lock_home = drop_cfg.lock_home.clone();
-    let drop_server = spawn_server(drop_cfg, Some(slow_hook))
+    let drop_server = spawn_server(drop_cfg, None)
         .await
         .expect("spawn disconnect resume server");
     let drop_port = drop_server.port();
@@ -850,6 +898,7 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
 struct CapturedUpstreamRequest {
     method: String,
     uri: String,
+    host: Option<String>,
     auth: Option<String>,
     origin: Option<String>,
     cookie: Option<String>,
@@ -886,6 +935,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                             cap.lock().await.push(CapturedUpstreamRequest {
                                 method: head.parts.method.to_string(),
                                 uri: head.parts.uri.to_string(),
+                                host: head.parts.headers.get(HOST).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                                 auth: head.parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                                 origin: head.parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                                 cookie: head.parts.headers.get(COOKIE).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
@@ -893,7 +943,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                             });
                             if head.parts.uri.to_string().contains("reject=1") {
                                 let reject_resp = format!(
-                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 18\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: codeden_token_other=keep; Path=/\r\n\r\n{{\"rejected\":true}}"
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 17\r\nSet-Cookie: codeden_token_{upstream_port}=up-dup; Path=/\r\nSet-Cookie: codeden_token_other=keep; Path=/\r\n\r\n{{\"rejected\":true}}"
                                 );
                                 let _ = stream.write_all(reject_resp.as_bytes()).await;
                                 let _ = stream.flush().await;
@@ -929,6 +979,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                         cap.lock().await.push(CapturedUpstreamRequest {
                             method: head.parts.method.to_string(),
                             uri: head.parts.uri.to_string(),
+                            host: head.parts.headers.get(HOST).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                             auth: head.parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                             origin: head.parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
                             cookie: head.parts.headers.get(COOKIE).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
@@ -1232,7 +1283,31 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert!(reject_text.contains(&format!("codeden_token_{port}={TEST_TOKEN}")));
     assert!(reject_text.contains("codeden_token_other=keep; Path=/"));
     assert!(!reject_text.contains("up-dup"));
+    assert!(reject_text.ends_with("{\"rejected\":true}"));
     drop(ws_reject_stream);
+
+    let mut ws_ticket_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect ws ticket");
+    let ws_ticket_req = format!(
+        "GET /ws?ticket=ws-ticket-1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_ticket_stream.write_all(ws_ticket_req.as_bytes()).await.expect("write ws ticket req");
+    ws_ticket_stream.flush().await.expect("flush ws ticket req");
+    let mut ticket_buf = Vec::new();
+    let mut ticket_tmp = [0u8; 512];
+    loop {
+        let m = ws_ticket_stream.read(&mut ticket_tmp).await.expect("read ws ticket handshake");
+        assert!(m > 0);
+        ticket_buf.extend_from_slice(&ticket_tmp[..m]);
+        if let Some(pos) = ticket_buf.windows(4).position(|w| w == b"\r\n\r\n")
+            && ticket_buf.len() >= pos + 4 + 8
+        {
+            break;
+        }
+    }
+    assert!(String::from_utf8_lossy(&ticket_buf).starts_with("HTTP/1.1 101"));
+    drop(ws_ticket_stream);
 
     let mut ws_stream = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1267,18 +1342,22 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     drop(ws_stream);
 
     let rec = captured.lock().await;
+    let expected_client_host = format!("127.0.0.1:{port}");
     assert_eq!(rec[0].method, "GET");
     assert_eq!(rec[0].uri, "/api/health");
+    assert_eq!(rec[0].host.as_deref(), Some(expected_client_host.as_str()));
     assert_eq!(rec[0].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert!(rec[0].origin.is_none());
     assert!(rec[0].cookie.is_none());
     assert_eq!(rec[1].method, "POST");
     assert_eq!(rec[1].uri, "/api/health");
+    assert_eq!(rec[1].host.as_deref(), Some(expected_client_host.as_str()));
     assert_eq!(rec[1].auth.as_deref(), Some("Bearer cds_mobile_session"));
     assert_eq!(
         rec[2].uri,
         "/api/bots/status?limit=5&hub.verify_token=wa-sec&access_token=acc-1&refresh_token=ref-2&api_key=key-3&client_secret=sec-4"
     );
+    assert_eq!(rec[2].host.as_deref(), Some(expected_client_host.as_str()));
     assert_eq!(rec[2].auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
     assert_eq!(
         rec[2].origin.as_deref(),
@@ -1291,7 +1370,13 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
     assert_eq!(rec[2].body, "{\"password\":\"top-secret-pw\"}");
     let expect_capture = rec.iter().find(|r| r.uri == "/api/bots/expect").expect("expect capture");
     assert_eq!(expect_capture.body, "hello");
+    let ticket_capture = rec
+        .iter()
+        .find(|r| r.uri == "/ws?ticket=ws-ticket-1")
+        .expect("ws ticket capture");
+    assert_eq!(ticket_capture.host.as_deref(), Some(expected_client_host.as_str()));
     let ws_capture = rec.iter().find(|r| r.uri == "/ws").expect("ws capture");
+    assert_eq!(ws_capture.host.as_deref(), Some(expected_client_host.as_str()));
     assert_eq!(ws_capture.auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
     assert_eq!(ws_capture.body, "ws-init");
     drop(rec);
@@ -1532,6 +1617,44 @@ async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     let exit_status = child.wait().expect("wait for server exit");
     assert!(exit_status.success(), "expected exit 0, got {exit_status}");
     assert!(!lock_home.join("desk.server.lock").exists());
+
+    #[cfg(unix)]
+    {
+        let term_lock_home = temp_path("cli-term-lock", "dir");
+        let mut term_child = Command::new(bin)
+            .args([
+                "--port",
+                "0",
+                "--host",
+                "127.0.0.1",
+                "--token-file",
+                token_path.to_str().unwrap(),
+                "--lock-home",
+                term_lock_home.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server for sigterm");
+        let term_stdout = term_child.stdout.take().expect("capture term stdout");
+        let mut term_reader = BufReader::new(term_stdout);
+        let mut term_ready = String::new();
+        term_reader
+            .read_line(&mut term_ready)
+            .expect("read term ready line");
+        assert!(term_lock_home.join("desk.server.lock").exists());
+
+        let term_status = Command::new("/bin/kill")
+            .args(["-TERM", &term_child.id().to_string()])
+            .status()
+            .expect("send sigterm");
+        assert!(term_status.success());
+
+        let term_exit = term_child.wait().expect("wait for sigterm exit");
+        assert!(term_exit.success(), "expected exit 0 on SIGTERM, got {term_exit}");
+        assert!(!term_lock_home.join("desk.server.lock").exists());
+        let _ = std::fs::remove_dir_all(term_lock_home);
+    }
 
     let _ = std::fs::remove_file(token_path);
     let _ = std::fs::remove_file(mode_path);
