@@ -180,7 +180,7 @@ public struct BriefingView: View {
                 )
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { board.send(.load) }
         .screenBackground(palette)

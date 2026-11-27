@@ -292,22 +292,25 @@ public struct BotBrowserCardView: View {
 
     private func screenshotPreviewSheet(palette: AgentFlowPalette) -> some View {
         NavigationStack {
-            VStack(spacing: AgentFlowSpace.u3) {
-                if let url = activity.currentUrl {
-                    Text(url)
-                        .font(AgentFlowFont.monoSmall)
-                        .foregroundStyle(palette.fg2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView {
+                VStack(spacing: AgentFlowSpace.u3) {
+                    if let url = activity.currentUrl {
+                        Text(url)
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.fg2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let data = screenshotData, let image = platformImage(from: data) {
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
+                    }
                 }
-                if let data = screenshotData, let image = platformImage(from: data) {
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-                }
-                Spacer(minLength: 0)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
-            .padding(AgentFlowSpace.u4)
             .background(palette.bg.ignoresSafeArea())
             .navigationTitle("브라우저 화면")
             #if os(iOS)

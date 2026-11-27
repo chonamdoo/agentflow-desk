@@ -34,7 +34,8 @@ public struct AuthoritySummaryCard: View {
                     .foregroundStyle(palette.fg2)
                     .font(.system(size: 13, weight: .semibold))
                 Text(summary.title.isEmpty ? "AgentFlow 검증 요약" : summary.title)
-                    .font(AgentFlowFont.xxs.weight(.bold))
+                    .font(AgentFlowFont.xxxs.weight(.bold))
+                    .tracking(0.6)
                     .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
             }
@@ -112,7 +113,8 @@ public struct BotProseCard: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text("봇이 쓴 글 (참고용, 판단 근거 아님) · \(agentName)")
-                    .font(AgentFlowFont.xxxs)
+                    .font(AgentFlowFont.xxxs.weight(.bold))
+                    .tracking(0.6)
                     .foregroundStyle(palette.fg4)
                 Spacer(minLength: 0)
             }

@@ -31,7 +31,9 @@ private struct ReferenceScroll<Content: View>: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) { content }
-                .padding(AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle(title)
@@ -174,7 +176,7 @@ public struct TokensReferenceView: View {
                 }
                 SectionHeading(text: "모서리")
                 FlowRow {
-                    ForEach([("xs", AgentFlowRadius.xs), ("sm", AgentFlowRadius.sm), ("md", AgentFlowRadius.md), ("lg", AgentFlowRadius.lg), ("xl", AgentFlowRadius.xl)], id: \.0) { item in
+                    ForEach([("xs", AgentFlowRadius.xs), ("sm", AgentFlowRadius.sm), ("md", AgentFlowRadius.md), ("lg", AgentFlowRadius.lg), ("xl", AgentFlowRadius.xl), ("2xl", AgentFlowRadius.xl2)], id: \.0) { item in
                         VStack(spacing: 4) {
                             RoundedRectangle(cornerRadius: item.1, style: .continuous).fill(palette.s3).frame(width: 44, height: 44)
                             Text("\(item.0) \(Int(item.1))").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
@@ -203,36 +205,7 @@ private struct FlowRow<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        FlowLayout(spacing: AgentFlowSpace.u2) { content }
+        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct FlowLayout: Layout {
-    var spacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(width: proposal.width ?? 320, subviews: subviews).size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let result = arrange(width: bounds.width, subviews: subviews)
-        for (index, origin) in result.origins.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
-        }
-    }
-
-    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
-        var origins: [CGPoint] = []
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxX: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
-            origins.append(CGPoint(x: x, y: y))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-            maxX = max(maxX, x - spacing)
-        }
-        return (CGSize(width: maxX, height: y + rowHeight), origins)
     }
 }

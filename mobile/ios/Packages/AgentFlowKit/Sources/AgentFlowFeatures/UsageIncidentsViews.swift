@@ -87,10 +87,16 @@ public struct UsageView: View {
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                 }
-                Text("읽기 전용입니다. 예산과 한도는 데스크톱에서만 바꿉니다.")
-                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                InlineNotice(
+                    tone: .failed,
+                    icon: "lock",
+                    title: "모바일에서는 읽기만 합니다",
+                    detail: "예산을 더하거나 고치는 것, 가격표를 바꾸는 것, CSV를 받는 것은 데스크톱에서만 됩니다."
+                )
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { store.send(.load) }
         .screenBackground(palette)
@@ -112,14 +118,14 @@ public struct UsageView: View {
 
     private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
         let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
-        return HStack(alignment: .bottom, spacing: 3) {
+        return HStack(alignment: .bottom, spacing: 4) {
             ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
                 RoundedRectangle(cornerRadius: 3)
                     .fill(palette.running)
-                    .frame(height: max(2, 72 * value / maxValue))
+                    .frame(height: max(2, 100 * value / maxValue))
             }
         }
-        .frame(height: 76, alignment: .bottom)
+        .frame(height: 104, alignment: .bottom)
         .accessibilityHidden(true)
     }
 
@@ -217,7 +223,9 @@ public struct IncidentsView: View {
                     ProgressView().frame(maxWidth: .infinity)
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { store.send(.load) }
         .screenBackground(palette)

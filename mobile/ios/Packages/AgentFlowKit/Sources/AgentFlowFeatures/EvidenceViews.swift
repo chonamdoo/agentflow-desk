@@ -115,14 +115,14 @@ public struct EvidenceListView: View {
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(palette.fg3)
                                 }
-                                HStack(spacing: 6) {
+                                AgentFlowWrapLayout(spacing: 7) {
                                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)
                                     if let label = card.localizedKindLabelKo {
                                         KindTag(label)
                                     }
                                 }
                             }
-                            .padding(AgentFlowSpace.u3)
+                            .padding(13)
                             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                             .agentFlowCard()
                         }
@@ -155,7 +155,8 @@ public struct EvidenceListView: View {
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u2)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable {
             board.send(.load)
@@ -230,7 +231,9 @@ public struct EvidenceDetailView: View {
                     actionsSection(item, state: state, palette: palette)
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle(card.title)
@@ -258,6 +261,10 @@ public struct EvidenceDetailView: View {
                     evidence.send(.setLayout(layout))
                 }
             }
+            if !item.diffFiles.isEmpty {
+                KindTag("\(item.diffFiles.count) files")
+            }
+            Spacer(minLength: 0)
         }
         if item.diffFiles.isEmpty {
             EmptyStateCard(title: "Diff가 없습니다", detail: "변경된 파일이 아직 없습니다.")

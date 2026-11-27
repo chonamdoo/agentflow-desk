@@ -191,7 +191,9 @@ public struct QaRequestListView: View {
                     detail: "커밋과 suite를 고르는 일은 데스크톱에서 합니다. 폰은 승인하고 결과를 봅니다."
                 )
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { qa.send(.load(projectId: nil, afRun: nil)) }
         .screenBackground(palette)
@@ -300,7 +302,9 @@ public struct QaApprovalSheetView: View {
                         detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 병합을 자동 승인하지 않습니다."
                     )
                 }
-                .padding(AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
             .screenBackground(palette)
             .navigationTitle("모바일 QA 승인")
@@ -387,7 +391,9 @@ public struct QaResultDetailView: View {
                     )
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable {
             qa.send(.selectRequest(requestId: requestId, afRun: afRun, platform: initialPlatform, attempt: initialAttempt))

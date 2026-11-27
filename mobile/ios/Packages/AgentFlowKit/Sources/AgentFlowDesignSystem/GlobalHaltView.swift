@@ -25,14 +25,16 @@ public struct GlobalHaltView: View {
                     activeBanner(palette: palette)
                     HStack {
                         Spacer()
-                        VStack(spacing: 8) {
-                            BotCharacterView(seed: "global-halt", state: .estopped, size: 88, groundColor: palette.bg)
+                        VStack(spacing: 12) {
+                            BotCharacterView(seed: "global-halt", state: .estopped, size: 76, groundColor: palette.bg)
                             Text("캐릭터의 빈 눈이 정지 상태를 보여 줍니다.")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
+                                .multilineTextAlignment(.center)
                         }
                         Spacer()
                     }
+                    .padding(.vertical, AgentFlowSpace.u2)
                     resumeChecklistCard(palette: palette)
                     releaseSection(palette: palette)
                 } else {
@@ -75,7 +77,9 @@ public struct GlobalHaltView: View {
                     .agentFlowCard()
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .background(palette.bg.ignoresSafeArea())
         .navigationTitle("전체 봇 멈춤")
@@ -132,10 +136,14 @@ public struct GlobalHaltView: View {
                     .foregroundStyle(palette.fg3)
             }
         }
-        .padding(AgentFlowSpace.u4)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.failed.opacity(0.10)))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: 1))
+        .agentFlowCard(
+            cornerRadius: AgentFlowRadius.xl,
+            elevation: .lift1,
+            borderColor: palette.failed.opacity(0.46),
+            tintColor: palette.failed.opacity(0.10)
+        )
     }
 
     private func engageSection(palette: AgentFlowPalette) -> some View {

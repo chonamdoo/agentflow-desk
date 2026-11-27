@@ -84,7 +84,9 @@ public struct BotCatalogView: View {
                     }
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable {
             bots.send(.loadTemplates(botId: nil))
@@ -122,7 +124,7 @@ public struct BotCatalogView: View {
                 KindTag(template.categoryLabelKo)
             }
 
-            HStack(spacing: AgentFlowSpace.u2) {
+            AgentFlowWrapLayout(spacing: 7) {
                 if let trigger = template.defaultTriggerWhenKo, !trigger.isEmpty {
                     KindTag(trigger)
                 }
@@ -134,7 +136,7 @@ public struct BotCatalogView: View {
                 }
             }
         }
-        .padding(AgentFlowSpace.u3)
+        .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(cornerRadius: AgentFlowRadius.xl, elevation: .lift1)
     }
@@ -208,7 +210,9 @@ public struct BotCatalogView: View {
                         .agentFlowCard()
                     }
                 }
-                .padding(AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
             .screenBackground(palette)
             .navigationTitle(template.titleKo)

@@ -70,7 +70,9 @@ public struct PairingFlowView: View {
                         failedStep(reason, palette: palette)
                     }
                 }
-                .padding(AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: connection.state.stage)
             }
             .screenBackground(palette)
@@ -243,6 +245,7 @@ public struct PairingFlowView: View {
                     Text("데스크톱에 표시된 코드").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     Text(code)
                         .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .tracking(3.5)
                         .foregroundStyle(palette.fg)
                     Text("두 화면의 코드가 같아야 합니다")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
@@ -293,12 +296,37 @@ public struct PairingFlowView: View {
         scopeCard(title: "승인·검토", label: "승인 가능", detail: "확인 목록을 보고 승인·거절할 수 있습니다. 고위험 건은 Face ID가 따로 붙습니다.", selected: granted == .standard, palette: palette)
         scopeCard(title: "보기만", label: "읽기 전용", detail: "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다.", selected: granted == .readonly, palette: palette)
         SectionHeading(text: "어느 쪽을 골라도 막히는 것")
-        KeyValueCard(rows: [
-            ("인계 받기", "데스크톱 로컬 전용"),
-            ("비밀 키 원문 보기", "차단"),
-            ("원시 백업 내보내기", "차단"),
-            ("확인 기준·안전 규칙 편집", "금지")
-        ])
+        VStack(spacing: 0) {
+            let blockedRows: [(String, String)] = [
+                ("인계 받기", "데스크톱 로컬 전용"),
+                ("비밀 키 원문 보기", "차단"),
+                ("원시 백업 내보내기", "차단"),
+                ("확인 기준·안전 규칙 편집", "금지")
+            ]
+            ForEach(Array(blockedRows.enumerated()), id: \.offset) { index, row in
+                HStack(spacing: AgentFlowSpace.u3) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(palette.failed)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.0)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Text(row.1)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 15)
+                .padding(.vertical, 11)
+                if index < blockedRows.count - 1 {
+                    Rectangle().fill(palette.line).frame(height: 1)
+                }
+            }
+        }
+        .agentFlowCard()
         Button("이 권한으로 연결") { connection.send(.scopeAccepted) }
             .buttonStyle(AchromaticPrimaryButtonStyle())
     }
@@ -428,20 +456,23 @@ public struct PairingFlowView: View {
 
     private func relaunchGuide(palette: AgentFlowPalette) -> some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                ForEach(Array([
-                    "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
-                    "기존 QR이 만료됐다면 코드를 새로 띄웁니다. 티켓은 짧은 시간만 유효합니다.",
-                    "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
-                ].enumerated()), id: \.offset) { index, text in
-                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
-                        Text("\(index + 1)").font(AgentFlowFont.mono.weight(.bold)).foregroundStyle(palette.fg3)
-                        Text(text).font(AgentFlowFont.body).foregroundStyle(palette.fg)
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    ForEach(Array([
+                        "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
+                        "기존 QR이 만료됐다면 코드를 새로 띄웁니다. 티켓은 짧은 시간만 유효합니다.",
+                        "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
+                    ].enumerated()), id: \.offset) { index, text in
+                        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
+                            Text("\(index + 1)").font(AgentFlowFont.mono.weight(.bold)).foregroundStyle(palette.fg3)
+                            Text(text).font(AgentFlowFont.body).foregroundStyle(palette.fg)
+                        }
                     }
                 }
-                Spacer(minLength: 0)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
-            .padding(AgentFlowSpace.u4)
             .screenBackground(palette)
             .navigationTitle("코드 다시 띄우기")
             #if os(iOS)
@@ -458,10 +489,14 @@ public struct PairingFlowView: View {
             Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
             Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
         }
-        .padding(AgentFlowSpace.u3)
+        .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(active ? palette.failed : Color.clear, lineWidth: 1.5))
+        .agentFlowCard(
+            cornerRadius: AgentFlowRadius.xl,
+            elevation: .lift1,
+            borderColor: active ? palette.failed.opacity(0.65) : nil,
+            tintColor: active ? palette.failed.opacity(0.08) : nil
+        )
         .opacity(active ? 1 : 0.6)
     }
 }

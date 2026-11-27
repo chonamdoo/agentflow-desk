@@ -188,7 +188,7 @@ public enum AgentFlowRadius {
 
 public enum AgentFlowFont {
     public static let hero = Font.system(size: 40, weight: .bold)
-    public static let display = Font.system(size: 27, weight: .semibold)
+    public static let display = Font.system(size: 27, weight: .bold)
     public static let h2 = Font.system(size: 19, weight: .semibold)
     public static let title = Font.system(size: 15.5, weight: .semibold)
     public static let body = Font.system(size: 14, weight: .regular)
@@ -198,6 +198,23 @@ public enum AgentFlowFont {
     public static let mono = Font.system(size: 12, weight: .regular, design: .monospaced)
     public static let monoSmall = Font.system(size: 11, weight: .medium, design: .monospaced)
     public static let monoXxs = Font.system(size: 10, weight: .semibold, design: .monospaced)
+}
+
+public enum AgentFlowDuration {
+    public static let d1: TimeInterval = 0.12
+    public static let d2: TimeInterval = 0.18
+    public static let d3: TimeInterval = 0.26
+    public static let d4: TimeInterval = 0.42
+}
+
+public enum AgentFlowLayout {
+    /// Additive bottom clearance inside vertical ScrollViews so bottom cards, buttons, and captions never clip
+    /// behind the translucent tab bar or home indicator across iPhone sizes and Dynamic Type scales.
+    public static let scrollBottomClearance: CGFloat = 44
+    /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
+    public static let sheetBottomClearance: CGFloat = 36
+    public static let tabBarTopPadding: CGFloat = 8
+    public static let tabBarBottomPadding: CGFloat = 8
 }
 
 public enum AgentFlowMotion {
@@ -232,23 +249,24 @@ public enum AgentFlowElevation: Sendable {
     }
 
     public func shadowColor(isDark: Bool) -> Color {
+        let lightShadowTint = Color(red: 0.0737, green: 0.0865, blue: 0.1119)
         switch self {
         case .flat:
             return .clear
         case .lift1:
-            return Color.black.opacity(isDark ? 0.34 : 0.07)
+            return isDark ? Color.black.opacity(0.34) : lightShadowTint.opacity(0.07)
         case .lift2:
-            return Color.black.opacity(isDark ? 0.52 : 0.13)
+            return isDark ? Color.black.opacity(0.52) : lightShadowTint.opacity(0.13)
         case .lift3:
-            return Color.black.opacity(isDark ? 0.68 : 0.18)
+            return isDark ? Color.black.opacity(0.68) : lightShadowTint.opacity(0.18)
         }
     }
 
-    public func highlightColor(in palette: AgentFlowPalette) -> Color? {
+    public func highlightColor(in palette: AgentFlowPalette, isDark: Bool = true) -> Color? {
         switch self {
         case .flat: return nil
         case .lift1: return palette.hl
-        case .lift2, .lift3: return palette.hl2
+        case .lift2, .lift3: return isDark ? palette.hl2 : palette.hl
         }
     }
 
@@ -437,11 +455,52 @@ public struct SurfaceCardModifier: ViewModifier {
                 }
             )
             .overlay {
-                if let highlight = elevation.highlightColor(in: palette) {
+                if let highlight = elevation.highlightColor(in: palette, isDark: isDark) {
                     TopHighlightOverlay(cornerRadius: cornerRadius, color: highlight)
                 }
             }
             .overlay(shape.strokeBorder(borderColor ?? elevation.borderColor(in: palette), lineWidth: 1))
+    }
+}
+
+/// Wrapping horizontal layout matching `ds.css` `.cluster` so status pills and tags wrap cleanly on narrow screens.
+public struct AgentFlowWrapLayout: Layout {
+    public var spacing: CGFloat
+
+    public init(spacing: CGFloat = 7) {
+        self.spacing = spacing
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(width: proposal.width ?? 320, subviews: subviews).size
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = arrange(width: bounds.width, subviews: subviews)
+        for (index, origin) in result.origins.enumerated() {
+            subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
+        var origins: [CGPoint] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxX: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            origins.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            maxX = max(maxX, x - spacing)
+        }
+        return (CGSize(width: maxX, height: y + rowHeight), origins)
     }
 }
 

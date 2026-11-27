@@ -1,43 +1,45 @@
 import SwiftUI
 
 public struct BrandMonogramShape: Shape {
-    public init() {}
+    private static let aPathData =
+        "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z"
+
+    private let opticalSmall: Bool
+
+    public init(opticalSmall: Bool = false) {
+        self.opticalSmall = opticalSmall
+    }
 
     public func path(in rect: CGRect) -> Path {
         let scale = min(rect.width, rect.height) / 1024.0
         let offsetX = rect.minX + (rect.width - 1024.0 * scale) / 2.0
         let offsetY = rect.minY + (rect.height - 1024.0 * scale) / 2.0
 
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: offsetX + x * scale, y: offsetY + y * scale)
+        var path = SvgPathShape(Self.aPathData, viewBox: 1024).path(in: rect)
+
+        let barRect: CGRect
+        let barCorner: CGFloat
+        if opticalSmall {
+            barRect = CGRect(
+                x: offsetX + 358 * scale,
+                y: offsetY + 574 * scale,
+                width: 308 * scale,
+                height: 118 * scale
+            )
+            barCorner = 59 * scale
+        } else {
+            barRect = CGRect(
+                x: offsetX + 372 * scale,
+                y: offsetY + 588 * scale,
+                width: 280 * scale,
+                height: 90 * scale
+            )
+            barCorner = 45 * scale
         }
 
-        var path = Path()
-        path.move(to: pt(478, 190))
-        path.addLine(to: pt(546, 190))
-        path.addQuadCurve(to: pt(587, 218), control: pt(575, 190))
-        path.addLine(to: pt(783, 738))
-        path.addQuadCurve(to: pt(746, 792), control: pt(796, 774))
-        path.addLine(to: pt(706, 792))
-        path.addQuadCurve(to: pt(665, 764), control: pt(677, 792))
-        path.addLine(to: pt(512, 400))
-        path.addLine(to: pt(359, 764))
-        path.addQuadCurve(to: pt(318, 792), control: pt(347, 792))
-        path.addLine(to: pt(278, 792))
-        path.addQuadCurve(to: pt(241, 738), control: pt(228, 774))
-        path.addLine(to: pt(437, 218))
-        path.addQuadCurve(to: pt(478, 190), control: pt(449, 190))
-        path.closeSubpath()
-
-        let barRect = CGRect(
-            x: offsetX + 372 * scale,
-            y: offsetY + 588 * scale,
-            width: 280 * scale,
-            height: 90 * scale
-        )
         path.addRoundedRect(
             in: barRect,
-            cornerSize: CGSize(width: 45 * scale, height: 45 * scale)
+            cornerSize: CGSize(width: barCorner, height: barCorner)
         )
         return path
     }
@@ -56,6 +58,8 @@ public struct BrandLogoView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tileRadius = size * 0.24
+        let useSmallOptical = !showTile && size <= 22
+        let fill = showTile ? palette.tileFg : palette.ember
         ZStack {
             if showTile {
                 RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
@@ -66,9 +70,15 @@ public struct BrandLogoView: View {
                             .strokeBorder(palette.line2, lineWidth: 1)
                     )
             }
-            BrandMonogramShape()
-                .fill(showTile ? palette.tileFg : palette.ember)
-                .padding(showTile ? size * 0.12 : 0)
+            ZStack {
+                BrandMonogramShape(opticalSmall: useSmallOptical)
+                    .fill(fill)
+                if useSmallOptical {
+                    BrandMonogramShape(opticalSmall: true)
+                        .stroke(fill, style: StrokeStyle(lineWidth: size * (36.0 / 1024.0), lineJoin: .round))
+                }
+            }
+            .padding(showTile ? size * 0.12 : 0)
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AgentFlow")

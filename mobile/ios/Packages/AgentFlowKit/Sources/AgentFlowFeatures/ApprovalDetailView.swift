@@ -40,7 +40,9 @@ public struct ApprovalDetailView: View {
                     EmptyStateCard(title: "확인 요청이 없습니다", detail: "이미 처리됐거나 만료된 요청입니다.")
                 }
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.confirmationsTitle)
@@ -214,7 +216,9 @@ public struct ApprovalDetailView: View {
             TextField("거절 이유", text: $reason, axis: .vertical)
                 .lineLimit(2...5)
                 .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg)
                 .padding(AgentFlowSpace.u3)
+                .frame(minHeight: 44)
                 .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                 .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                 .accessibilityIdentifier("deny-reason-field")

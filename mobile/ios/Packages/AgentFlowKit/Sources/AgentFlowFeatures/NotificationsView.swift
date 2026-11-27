@@ -93,7 +93,9 @@ public struct NotificationsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .agentFlowCard()
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { store.send(.load) }
         .screenBackground(palette)

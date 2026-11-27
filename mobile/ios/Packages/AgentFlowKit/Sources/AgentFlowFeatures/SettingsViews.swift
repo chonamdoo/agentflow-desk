@@ -82,8 +82,8 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SectionHeading(text: "이 기기")
                 group([
-                    AnyView(valueRow("알림", detail: "결정이 기다릴 때만 보냅니다", value: notificationsAuthorized.map { $0 ? "허용됨" : "꺼짐" } ?? "확인 중", palette: palette)),
-                    AnyView(valueRow("Face ID", detail: "결제·영구 삭제 승인과 정지 해제에 필요합니다", value: Self.biometricKeyLabel(faceIdAvailable: faceIdAvailable, registered: state.currentDeviceBiometricKeyRegistered), palette: palette)),
+                    AnyView(valueRow("알림", detail: "결정이 기다릴 때만 보냅니다", value: notificationsAuthorized.map { $0 ? "허용됨" : "꺼짐" } ?? "확인 중", tone: notificationsAuthorized == true ? .done : nil, palette: palette)),
+                    AnyView(valueRow("Face ID", detail: "결제·영구 삭제 승인과 정지 해제에 필요합니다", value: Self.biometricKeyLabel(faceIdAvailable: faceIdAvailable, registered: state.currentDeviceBiometricKeyRegistered), tone: (faceIdAvailable && state.currentDeviceBiometricKeyRegistered == true) ? .done : nil, palette: palette)),
                     AnyView(
                         Toggle(isOn: $readAloud) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -91,7 +91,7 @@ public struct SettingsView: View {
                                 Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                             }
                         }
-                        .tint(palette.action)
+                        .tint(palette.ember)
                         .frame(minHeight: 52)
                         .accessibilityIdentifier("read-aloud-toggle")
                     ),
@@ -113,7 +113,7 @@ public struct SettingsView: View {
                             Spacer(minLength: 0)
                             Toggle("조용한 시간", isOn: $quietEnabled)
                                 .labelsHidden()
-                                .tint(palette.action)
+                                .tint(palette.ember)
                         }
                         .frame(minHeight: 52)
                     )
@@ -122,7 +122,7 @@ public struct SettingsView: View {
                 SectionHeading(text: "연결")
                 if let profile = state.activeProfile {
                     group([
-                        AnyView(valueRow("호스트", detail: profile.label, value: connectionStatus(state), palette: palette)),
+                        AnyView(valueRow("호스트", detail: profile.label, value: connectionStatus(state), tone: state.health?.ok == true ? .done : nil, palette: palette)),
                         AnyView(valueRow("권한 범위", detail: nil, value: profile.scope.localizedLabelKo, palette: palette))
                     ], palette: palette)
                     DeviceListSection(connection: connection)
@@ -224,10 +224,28 @@ public struct SettingsView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
-                Text("AgentFlow Mobile \(Self.versionString)")
-                    .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                SectionHeading(text: "정보")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("AgentFlow Mobile")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        Text("v\(Self.versionString)")
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.fg4)
+                    }
+                    Text("계정도 원격 수집도 없습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                .padding(15)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle("설정")
@@ -274,6 +292,7 @@ public struct SettingsView: View {
                     .disabled(!quietEnabled)
                 Section(footer: Text("이 시간에 생긴 승인 요청은 알림을 울리지 않고 대기함에만 쌓입니다.")) { EmptyView() }
             }
+            .contentMargins(.bottom, AgentFlowSpace.u6, for: .scrollContent)
             .navigationTitle("조용한 시간")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -310,14 +329,26 @@ public struct SettingsView: View {
         .agentFlowCard()
     }
 
-    private func valueRow(_ title: String, detail: String?, value: String, palette: AgentFlowPalette) -> some View {
+    private func valueRow(_ title: String, detail: String?, value: String, tone: StatusTone? = nil, palette: AgentFlowPalette) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
             }
             Spacer(minLength: 0)
-            Text(value).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+            if let tone {
+                let tint = palette.color(for: tone)
+                let textColor = palette.badgeTextColor(for: tone, isDark: colorScheme == .dark)
+                Text(value)
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(textColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
+            } else {
+                Text(value).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+            }
         }
         .frame(minHeight: 52)
     }
@@ -390,7 +421,9 @@ public struct CapabilitiesView: View {
                     ("확인 기준 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
                 ], palette: palette)
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle("모바일 능력 경계")
@@ -457,7 +490,9 @@ public struct ResultCodesView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .agentFlowCard()
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle("결과 코드")

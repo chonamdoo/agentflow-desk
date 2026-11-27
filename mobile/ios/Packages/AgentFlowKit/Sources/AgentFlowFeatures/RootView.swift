@@ -111,7 +111,7 @@ public struct RootView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !keyboardVisible {
+            if !keyboardVisible && !isBotThreadActive {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     confirmationsBadgeCount: stores.board.state.titleCount
@@ -166,6 +166,13 @@ public struct RootView: View {
         .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
             stores.refreshData()
         }
+    }
+
+    private var isBotThreadActive: Bool {
+        if router.selectedTab == .bots, case .botThread = router.botsPath.last {
+            return true
+        }
+        return false
     }
 
     private func open(_ card: BoardCard) {

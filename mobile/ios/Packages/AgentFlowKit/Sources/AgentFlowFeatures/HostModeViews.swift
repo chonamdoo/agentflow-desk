@@ -212,7 +212,9 @@ public struct HostModeResumeDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .agentFlowCard()
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle(hostLabel)
@@ -283,7 +285,9 @@ public struct RemoteStopHandoffView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .agentFlowCard(borderColor: palette.failed.opacity(0.40))
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
         .navigationTitle("중단 안내")

@@ -60,9 +60,14 @@ public struct GenUiFrameView: View {
         HStack(spacing: 0) {
             Rectangle().fill(band).frame(width: 3)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("\(block.agentName) 봇이 그린 화면")
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg4)
+                HStack(spacing: 6) {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.fg4)
+                    Text("\(block.agentName) 봇이 그린 화면")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg4)
+                }
 
                 if kind == .form && isLongForm {
                     longFormRow(palette: palette)
@@ -135,32 +140,46 @@ public struct GenUiFrameView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    Text("\(block.agentName) 봇이 그린 화면")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.3.layers.3d")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.fg3)
+                        Text("\(block.agentName) 봇이 그린 화면")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
                     fieldList(palette: palette)
                 }
-                .padding(AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
             .background(palette.bg.ignoresSafeArea())
             .navigationTitle(block.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 6) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 8) {
                     submitButton
                         .accessibilityIdentifier("form-submit")
                     Text("보내면 확인 요청으로 올라갑니다")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
-                .padding(AgentFlowSpace.u4)
-                .background(.ultraThinMaterial)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u3)
+                .padding(.bottom, AgentFlowSpace.u4)
+                .frame(maxWidth: .infinity)
+                .background(palette.s2, ignoresSafeAreaEdges: .bottom)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(palette.line2).frame(height: 0.5)
+                }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
     private var submitButton: some View {

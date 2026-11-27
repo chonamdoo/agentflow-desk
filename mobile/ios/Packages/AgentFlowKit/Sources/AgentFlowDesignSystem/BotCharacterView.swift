@@ -248,34 +248,38 @@ public struct BotCharacterView: View {
                 context.stroke(SvgPathShape("M54 41c2.8-7.5 13-7.5 15.6 0", viewBox: 100).path(in: box), with: .color(ground), style: style)
             }
         case .cancelled:
+            let c1 = compact ? CGPoint(x: 32 * s, y: 46 * s) : CGPoint(x: 38 * s, y: 45 * s)
+            let c2 = compact ? CGPoint(x: 64 * s, y: 41 * s) : CGPoint(x: 62 * s, y: 40 * s)
             let r1: CGFloat = (compact ? 7.5 : 5.5) * s
             let r2: CGFloat = (compact ? 7.0 : 5.0) * s
             context.fill(
-                Path(ellipseIn: CGRect(x: 38 * s - r1, y: 45 * s - r1, width: r1 * 2, height: r1 * 2)),
+                Path(ellipseIn: CGRect(x: c1.x - r1, y: c1.y - r1, width: r1 * 2, height: r1 * 2)),
                 with: .color(ground)
             )
             context.fill(
-                Path(ellipseIn: CGRect(x: 62 * s - r2, y: 40 * s - r2, width: r2 * 2, height: r2 * 2)),
+                Path(ellipseIn: CGRect(x: c2.x - r2, y: c2.y - r2, width: r2 * 2, height: r2 * 2)),
                 with: .color(ground)
             )
         case .estopped:
-            let sw: CGFloat = (compact ? 7.0 : 6.0) * s
-            let r1: CGFloat = 10 * s
-            let r2: CGFloat = 9 * s
+            let sw: CGFloat = (compact ? 8.0 : 6.0) * s
+            let c1 = compact ? CGPoint(x: 32 * s, y: 46 * s) : CGPoint(x: 38 * s, y: 45 * s)
+            let c2 = compact ? CGPoint(x: 64 * s, y: 41 * s) : CGPoint(x: 62 * s, y: 40 * s)
+            let r1: CGFloat = (compact ? 12.5 : 10.0) * s
+            let r2: CGFloat = (compact ? 11.5 : 9.0) * s
             context.stroke(
-                Path(ellipseIn: CGRect(x: 38 * s - r1, y: 45 * s - r1, width: r1 * 2, height: r1 * 2)),
+                Path(ellipseIn: CGRect(x: c1.x - r1, y: c1.y - r1, width: r1 * 2, height: r1 * 2)),
                 with: .color(ground),
                 lineWidth: sw
             )
             context.stroke(
-                Path(ellipseIn: CGRect(x: 62 * s - r2, y: 40 * s - r2, width: r2 * 2, height: r2 * 2)),
+                Path(ellipseIn: CGRect(x: c2.x - r2, y: c2.y - r2, width: r2 * 2, height: r2 * 2)),
                 with: .color(ground),
                 lineWidth: sw
             )
         case .idle:
             if compact {
-                roundedRect(22, 40, 21, 13, 6.5)
-                roundedRect(55, 35, 19, 12, 6)
+                roundedRect(21, 39, 22, 14, 7)
+                roundedRect(55, 34, 20, 13, 6.5)
             } else {
                 roundedRect(30, 40, 17, 11, 5.5)
                 roundedRect(54, 35, 15.5, 10, 5)

@@ -61,6 +61,13 @@ public struct ThreadsView: View {
                     EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
                 }
 
+                if connection.state.activeProfile != nil, (!state.bots.isEmpty || !state.rooms.isEmpty) {
+                    HStack {
+                        KindTag("봇 \(state.bots.count) · 그룹 \(state.rooms.count)")
+                        Spacer(minLength: 0)
+                    }
+                }
+
                 ForEach(state.bots) { bot in
                     Button {
                         onOpenBot(bot)
@@ -95,21 +102,29 @@ public struct ThreadsView: View {
                 if !state.rooms.isEmpty {
                     SectionHeading(text: "그룹 대화")
                     ForEach(state.rooms) { room in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(room.name)
-                                .font(AgentFlowFont.ui.weight(.semibold))
-                                .foregroundStyle(palette.fg)
-                            Text(room.metaLine)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(room.name)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                Text(room.metaLine)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.fg4)
                         }
-                        .padding(AgentFlowSpace.u3)
+                        .padding(13)
                         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                         .agentFlowCard()
                     }
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u2)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .refreshable { bots.send(.load) }
         .screenBackground(palette)
@@ -459,7 +474,9 @@ public struct BotLiveRunView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
             }
-            .padding(AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -467,7 +484,7 @@ public struct BotLiveRunView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack(spacing: AgentFlowSpace.u2) {
                 TextField("\(botName)에게 말하기", text: $draft)
                     .focused($composerFocused)
@@ -496,8 +513,9 @@ public struct BotLiveRunView: View {
                 .accessibilityLabel("보내기")
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .background(palette.s2)
+            .padding(.top, AgentFlowSpace.u2)
+            .padding(.bottom, AgentFlowSpace.u3)
+            .background(palette.s2, ignoresSafeAreaEdges: .bottom)
             .overlay(alignment: .top) {
                 Rectangle().fill(palette.line2).frame(height: 0.5)
             }

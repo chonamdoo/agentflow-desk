@@ -10,9 +10,10 @@ struct SectionHeading: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         Text(text)
-            .font(AgentFlowFont.xxs.weight(.semibold))
-            .foregroundStyle(palette.fg3)
-            .padding(.top, AgentFlowSpace.u2)
+            .font(AgentFlowFont.xxxs.weight(.bold))
+            .tracking(0.8)
+            .foregroundStyle(palette.fg4)
+            .padding(.top, AgentFlowSpace.u3)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -28,9 +29,9 @@ struct KeyValueCard: View {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                     Text(row.0)
-                        .font(AgentFlowFont.xxs)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
-                        .frame(width: 112, alignment: .leading)
+                        .frame(minWidth: 78, alignment: .leading)
                     Text(row.1)
                         .font(AgentFlowFont.monoSmall)
                         .foregroundStyle(palette.fg)
@@ -39,7 +40,7 @@ struct KeyValueCard: View {
                 }
             }
         }
-        .padding(AgentFlowSpace.u3)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
     }

@@ -213,8 +213,9 @@ public struct RefusalNoticeBanner: View {
                 .accessibilityLabel("닫기")
             }
         }
-        .padding(AgentFlowSpace.u3)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.10)))
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.11)))
         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
     }
 }
@@ -237,11 +238,11 @@ public struct InlineNotice: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tint = palette.color(for: tone)
-        HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -254,9 +255,10 @@ public struct InlineNotice: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(AgentFlowSpace.u3)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(tint.opacity(0.10)))
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(tint.opacity(0.11)))
         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
     }
 }
@@ -392,9 +394,10 @@ public struct AgentFlowTabBar: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(.top, 6)
-        .background(palette.bg.opacity(0.86))
-        .background(.ultraThinMaterial)
+        .padding(.top, AgentFlowLayout.tabBarTopPadding)
+        .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
+        .background(palette.bg.opacity(0.86), ignoresSafeAreaEdges: .bottom)
+        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .bottom)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line).frame(height: 0.5)
         }

@@ -77,7 +77,7 @@ public struct BoardView: View {
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowSpace.u4)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: state.filter)
         }
         .refreshable { board.send(.load) }
@@ -191,7 +191,7 @@ public struct BoardView: View {
                     Spacer(minLength: 0)
                     KindTag(card.primaryCategoryLabelKo)
                 }
-                HStack(spacing: 6) {
+                AgentFlowWrapLayout(spacing: 7) {
                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)
                     if card.waitingKind != .none {
                         WaitingKindChip(
@@ -204,7 +204,7 @@ public struct BoardView: View {
                     }
                 }
             }
-            .padding(AgentFlowSpace.u3)
+            .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
         }
