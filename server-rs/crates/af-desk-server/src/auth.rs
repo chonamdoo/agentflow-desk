@@ -34,7 +34,11 @@ const PWA_FILES: &[&str] = &[
     "/icons/maskable-512.png",
 ];
 
-const AUTH_PATHS: &[&str] = &["/api/auth/status", "/api/auth/sign-in", "/api/auth/sign-out"];
+const AUTH_PATHS: &[&str] = &[
+    "/api/auth/status",
+    "/api/auth/sign-in",
+    "/api/auth/sign-out",
+];
 
 const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>AgentFlow</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
 
@@ -103,7 +107,8 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
             }
             let segments = v6.segments();
             segments[..6] == [0, 0, 0, 0, 0, 0]
-                && Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7])).is_loopback()
+                && Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]))
+                    .is_loopback()
                 && !v6.is_unspecified()
         }
     }
@@ -156,7 +161,13 @@ where
 }
 
 pub fn has_upgrade_header(parts: &Parts) -> bool {
-    has_upgrade_header_values(parts.headers.get_all(UPGRADE).iter().map(HeaderValue::as_bytes))
+    has_upgrade_header_values(
+        parts
+            .headers
+            .get_all(UPGRADE)
+            .iter()
+            .map(HeaderValue::as_bytes),
+    )
 }
 
 pub fn authorize_request(
@@ -285,7 +296,9 @@ pub fn authorize_request(
             config.cookie_name(),
             encode_uri_component(&config.token)
         );
-        if parts.method == Method::GET && !decoded_path.starts_with("/api/") && decoded_path != "/ws"
+        if parts.method == Method::GET
+            && !decoded_path.starts_with("/api/")
+            && decoded_path != "/ws"
         {
             let location = strip_query_param(&resolved_path, parts.uri.query(), "token");
             let builder = Response::builder()
@@ -321,11 +334,7 @@ pub fn authorize_request(
                 resolved_path,
             };
         }
-        return AuthDecision::Respond(unauthorized_response(
-            parts,
-            raw_host_header,
-            skip_csp,
-        ));
+        return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
     }
 
     match bearer_header {
@@ -362,12 +371,11 @@ fn unauthorized_response(
     raw_host_header: Option<&str>,
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
-    if parts
-        .headers
-        .get_all(ACCEPT)
-        .iter()
-        .any(|v| v.as_bytes().windows(b"text/html".len()).any(|w| w == b"text/html"))
-    {
+    if parts.headers.get_all(ACCEPT).iter().any(|v| {
+        v.as_bytes()
+            .windows(b"text/html".len())
+            .any(|w| w == b"text/html")
+    }) {
         return html_response(
             StatusCode::UNAUTHORIZED,
             UNAUTHORIZED_PAGE,
@@ -415,7 +423,10 @@ fn normalize_host_header(raw: &str) -> String {
         match (trimmed.find(':'), trimmed.rfind(':')) {
             (None, _) => (trimmed, String::new()),
             (Some(first), Some(last)) if first != last => (format!("[{trimmed}]"), String::new()),
-            (Some(colon), _) => (trimmed[..colon].to_string(), trimmed[colon + 1..].to_string()),
+            (Some(colon), _) => (
+                trimmed[..colon].to_string(),
+                trimmed[colon + 1..].to_string(),
+            ),
         }
     };
 

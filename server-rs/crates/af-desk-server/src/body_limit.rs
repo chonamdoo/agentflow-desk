@@ -45,7 +45,8 @@ pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
         return QA_ARTIFACT_UPLOAD_BODY_LIMIT_BYTES;
     }
 
-    if (*method == Method::PUT && matches!(segments.as_slice(), ["files"] | ["agent-config", "file"]))
+    if (*method == Method::PUT
+        && matches!(segments.as_slice(), ["files"] | ["agent-config", "file"]))
         || (*method == Method::POST
             && matches!(segments.as_slice(), ["agent-config", "file" | "diff"]))
     {

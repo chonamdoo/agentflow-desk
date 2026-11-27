@@ -85,7 +85,13 @@ impl ShadowLogger {
         })
     }
 
-    pub async fn log_request(&self, method: &str, uri: &http::Uri, headers: &HeaderMap, body: &[u8]) {
+    pub async fn log_request(
+        &self,
+        method: &str,
+        uri: &http::Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) {
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
         let record = ShadowLogRecord {
             id: format!("req-{id_num:06}"),
@@ -373,10 +379,33 @@ fn redact_query_string_with_depth(query: &str, depth: usize) -> String {
     redacted_pairs.join("&")
 }
 
+fn redact_path_segments(path: &str) -> String {
+    let resolved = crate::auth::resolve_pathname(path);
+    let decoded = crate::auth::decode_hono_path(&resolved);
+    if let Some(rest) = decoded.strip_prefix("/api/remote-image/") {
+        let trimmed_rest = rest.trim_start_matches('/');
+        let (grant_id, tail) = match trimmed_rest.split_once('/') {
+            Some((id, suffix)) => (id, Some(suffix)),
+            None => (trimmed_rest, None),
+        };
+        if !grant_id.is_empty() {
+            let digest = sha256_hex(grant_id.as_bytes());
+            let short_hash = &digest[..12];
+            return match tail {
+                Some(suffix) => {
+                    format!("/api/remote-image/[REDACTED sha256:{short_hash}]/{suffix}")
+                }
+                None => format!("/api/remote-image/[REDACTED sha256:{short_hash}]"),
+            };
+        }
+    }
+    path.to_string()
+}
+
 pub fn redact_uri_path(uri: &http::Uri) -> String {
-    let path = uri.path();
+    let path = redact_path_segments(uri.path());
     let Some(query) = uri.query() else {
-        return path.to_string();
+        return path;
     };
     format!("{path}?{}", redact_query_string_with_depth(query, 0))
 }

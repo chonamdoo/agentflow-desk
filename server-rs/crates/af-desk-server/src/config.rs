@@ -15,6 +15,7 @@ pub const DEFAULT_VERSION: &str = "0.7.10";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
 pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
 pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
+pub const HEADLESS_HOST_ENV_VAR: &str = "AFDESK_HEADLESS_HOST";
 pub const LOCK_HOME_ENV_VAR: &str = "AFDESK_LOCK_HOME";
 pub const AFDESK_HOME_ENV_VAR: &str = "AFDESK_HOME";
 pub const CODEDEN_HOME_ENV_VAR: &str = "CODEDEN_HOME";
@@ -90,10 +91,7 @@ pub enum ConfigError {
     #[error("boot-hold mode requires --headless-host")]
     BootHoldRequiresHeadless,
     #[error("explicit --host-mode '{explicit}' conflicts with host mode file '{file_mode}'")]
-    HostModeConflict {
-        explicit: String,
-        file_mode: String,
-    },
+    HostModeConflict { explicit: String, file_mode: String },
     #[error("token file '{0}' must be a regular file")]
     TokenFileNotRegular(String),
     #[error("token file '{0}' permissions must be 0600")]
@@ -112,7 +110,9 @@ pub enum ConfigError {
     TokenTooShort,
     #[error("install token must not start with reserved prefix 'cds_'")]
     ReservedTokenPrefix,
-    #[error("missing required lock home: pass --lock-home or set AFDESK_LOCK_HOME / AFDESK_HOME / CODEDEN_HOME")]
+    #[error(
+        "missing required lock home: pass --lock-home or set AFDESK_LOCK_HOME / AFDESK_HOME / CODEDEN_HOME"
+    )]
     MissingLockHome,
     #[error("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")]
     MissingStranglerLockHome,
@@ -176,6 +176,11 @@ impl Config {
             }
         }
 
+        let headless_host = headless_host
+            || std::env::var(HEADLESS_HOST_ENV_VAR)
+                .ok()
+                .and_then(|v| parse_env_bool_flag(&v))
+                .unwrap_or(false);
         let port = port.ok_or(ConfigError::MissingRequired("--port"))?;
         let token = resolve_token(token_file.as_deref())?;
         let host_mode = resolve_startup_host_mode(
@@ -334,9 +339,10 @@ pub fn resolve_os_home_without_env() -> Option<PathBuf> {
     {
         if let Some(uid) = current_unix_uid() {
             let uid_arg = uid.to_string();
-            if let Some(getent_line) =
-                run_command_stdout(&["/usr/bin/getent", "/bin/getent", "getent"], &["passwd", &uid_arg])
-                && let Some(home) = parse_passwd_home_for_uid(&getent_line, uid)
+            if let Some(getent_line) = run_command_stdout(
+                &["/usr/bin/getent", "/bin/getent", "getent"],
+                &["passwd", &uid_arg],
+            ) && let Some(home) = parse_passwd_home_for_uid(&getent_line, uid)
             {
                 return Some(home);
             }
@@ -351,9 +357,10 @@ pub fn resolve_os_home_without_env() -> Option<PathBuf> {
             if let Some(user) = run_command_stdout(&["/usr/bin/id", "id"], &["-un"]) {
                 let target = format!("/Users/{user}");
                 for node in ["/Search", "."] {
-                    if let Some(out) =
-                        run_command_stdout(&["/usr/bin/dscl"], &[node, "-read", &target, "NFSHomeDirectory"])
-                        && let Some(home) = parse_dscl_nfs_home(&out)
+                    if let Some(out) = run_command_stdout(
+                        &["/usr/bin/dscl"],
+                        &[node, "-read", &target, "NFSHomeDirectory"],
+                    ) && let Some(home) = parse_dscl_nfs_home(&out)
                     {
                         return Some(home);
                     }
@@ -667,7 +674,10 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
 
 fn lock_home_ends_with_default_ts_dir(path: &Path) -> bool {
     let case_insensitive = cfg!(any(target_os = "macos", windows));
-    let candidates = [normalize_lexical(path), normalize_lexical(&expand_path_symlinks(path))];
+    let candidates = [
+        normalize_lexical(path),
+        normalize_lexical(&expand_path_symlinks(path)),
+    ];
     for cand in candidates {
         if let Some(name) = cand.file_name() {
             let raw = name.to_string_lossy();
@@ -738,8 +748,10 @@ pub fn resolve_lock_home_with_ts_home_bases(
                 return Err(ConfigError::StranglerLockHomeSharesTsHome);
             }
         }
-        let non_empty_homes: Vec<&PathBuf> =
-            user_homes.iter().filter(|p| !p.as_os_str().is_empty()).collect();
+        let non_empty_homes: Vec<&PathBuf> = user_homes
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
         if non_empty_homes.is_empty() {
             if lock_home_ends_with_default_ts_dir(&resolved) {
                 return Err(ConfigError::StranglerLockHomeSharesTsHome);
@@ -783,14 +795,18 @@ fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(|source| ConfigError::TokenFileRead {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let meta = file.metadata().map_err(|source| ConfigError::TokenFileRead {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut file = options
+        .open(path)
+        .map_err(|source| ConfigError::TokenFileRead {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|source| ConfigError::TokenFileRead {
+            path: path.display().to_string(),
+            source,
+        })?;
     if !meta.is_file() {
         return Err(ConfigError::TokenFileNotRegular(path.display().to_string()));
     }
@@ -810,6 +826,17 @@ fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {
             source,
         })?;
     Ok(contents.trim().to_string())
+}
+
+pub fn parse_env_bool_flag(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub fn resolve_host_mode_file_path(explicit: Option<&Path>) -> PathBuf {
@@ -848,10 +875,11 @@ pub fn resolve_startup_host_mode(
     }
 
     let resolved_path = resolve_host_mode_file_path(mode_file);
-    let contents = fs::read_to_string(&resolved_path).map_err(|source| ConfigError::ModeFileRead {
-        path: resolved_path.display().to_string(),
-        source,
-    })?;
+    let contents =
+        fs::read_to_string(&resolved_path).map_err(|source| ConfigError::ModeFileRead {
+            path: resolved_path.display().to_string(),
+            source,
+        })?;
     let file_mode = HostMode::from_str(contents.trim())?;
 
     if let Some(explicit) = explicit_mode {

@@ -482,7 +482,9 @@ fn read_lock_owner(lock_path: &Path) -> Result<Option<LockOwnerInfo>, LockError>
 
 fn parse_lock_pid(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('0') || !trimmed.bytes().all(|b| b.is_ascii_digit())
+    if trimmed.is_empty()
+        || trimmed.starts_with('0')
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -656,7 +658,9 @@ mod tests {
     fn reclaim_aborts_before_unlink_when_guard_lost() {
         let home = TempHome::new("before-unlink");
         let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
-        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let reclaim_path = home
+            .path
+            .join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
         let dead_pid = spawn_dead_pid();
         let stale_body = format!("{dead_pid}\n");
         fs::write(&lock_path, &stale_body).expect("write stale lock");
@@ -686,7 +690,9 @@ mod tests {
     fn reclaim_rolls_back_created_lock_when_guard_lost_after_create() {
         let home = TempHome::new("after-create");
         let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
-        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let reclaim_path = home
+            .path
+            .join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
         let dead_pid = spawn_dead_pid();
         fs::write(&lock_path, format!("{dead_pid}\n")).expect("write stale lock");
 
@@ -707,7 +713,9 @@ mod tests {
     fn reclaim_does_not_unlink_foreign_lock_when_guard_lost_after_create() {
         let home = TempHome::new("foreign-after-create");
         let lock_path = home.path.join(DESK_SERVER_LOCK_FILENAME);
-        let reclaim_path = home.path.join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
+        let reclaim_path = home
+            .path
+            .join(format!("{DESK_SERVER_LOCK_FILENAME}.reclaim"));
         let dead_pid = spawn_dead_pid();
         fs::write(&lock_path, format!("{dead_pid}\n")).expect("write stale lock");
 

@@ -60,7 +60,9 @@ impl ServerState {
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
         {
-            return Err(Box::new(crate::config::ConfigError::ResumeCmdWithLegacyUpstream));
+            return Err(Box::new(
+                crate::config::ConfigError::ResumeCmdWithLegacyUpstream,
+            ));
         }
         let lock = Some(if config.legacy_upstream.is_some() {
             DeskServerLock::acquire_dedicated(&config.lock_home)?
@@ -78,12 +80,8 @@ impl ServerState {
         };
         let auth = AuthConfig::new(config.token.clone(), bound_port, &config.allowed_origins);
         let host_state = HostRuntimeState::new(config.host_mode);
-        let effective_resume_handler = resume_handler.or_else(|| {
-            config
-                .resume_cmd
-                .clone()
-                .map(command_resume_handler)
-        });
+        let effective_resume_handler =
+            resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
         Ok(Self {
@@ -187,12 +185,8 @@ impl ShutdownSignals {
         #[cfg(unix)]
         {
             Ok(Self {
-                sigterm: tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )?,
-                sigint: tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::interrupt(),
-                )?,
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
             })
         }
         #[cfg(not(unix))]
@@ -316,7 +310,14 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut buf = Vec::with_capacity(4096);
     let mut is_keepalive_reuse = false;
     loop {
-        let head = match read_http1_head(&mut stream, &mut buf, is_keepalive_reuse, &mut shutdown_rx).await {
+        let head = match read_http1_head(
+            &mut stream,
+            &mut buf,
+            is_keepalive_reuse,
+            &mut shutdown_rx,
+        )
+        .await
+        {
             Ok(Some(parsed)) => parsed,
             Ok(None) => break,
             Err(head_err) => {
@@ -343,52 +344,48 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let skip_csp = has_upgrade_header(&head.parts);
         let is_ws_upgrade = is_websocket_upgrade(&head.parts.headers);
 
-        let auth_parts = match authorize_request(
-            &head.parts,
-            peer_ip,
-            &state.auth,
-            state.upstream.is_some(),
-        ) {
-            AuthDecision::Allow {
-                set_cookie,
-                strip_query_token,
-                resolved_path,
-                decoded_path,
-            } => AuthParts {
-                set_cookie,
-                strip_query_token,
-                resolved_path,
-                decoded_path,
-                proxy_only: false,
-            },
-            AuthDecision::ProxyOnly {
-                strip_query_token,
-                resolved_path,
-            } => AuthParts {
-                set_cookie: None,
-                strip_query_token,
-                decoded_path: decode_hono_path(&resolved_path),
-                resolved_path,
-                proxy_only: true,
-            },
-            AuthDecision::Respond(resp) => {
-                let resp = if is_ws_upgrade {
-                    resp.map(|_| Full::new(Bytes::new()))
-                } else {
-                    resp
-                };
-                let _ = write_buffered_response(
-                    &mut stream,
-                    resp,
-                    is_head && !is_ws_upgrade,
-                    false,
-                    req_version,
-                )
-                .await;
-                finish_early_response(&mut stream).await;
-                break;
-            }
-        };
+        let auth_parts =
+            match authorize_request(&head.parts, peer_ip, &state.auth, state.upstream.is_some()) {
+                AuthDecision::Allow {
+                    set_cookie,
+                    strip_query_token,
+                    resolved_path,
+                    decoded_path,
+                } => AuthParts {
+                    set_cookie,
+                    strip_query_token,
+                    resolved_path,
+                    decoded_path,
+                    proxy_only: false,
+                },
+                AuthDecision::ProxyOnly {
+                    strip_query_token,
+                    resolved_path,
+                } => AuthParts {
+                    set_cookie: None,
+                    strip_query_token,
+                    decoded_path: decode_hono_path(&resolved_path),
+                    resolved_path,
+                    proxy_only: true,
+                },
+                AuthDecision::Respond(resp) => {
+                    let resp = if is_ws_upgrade {
+                        resp.map(|_| Full::new(Bytes::new()))
+                    } else {
+                        resp
+                    };
+                    let _ = write_buffered_response(
+                        &mut stream,
+                        resp,
+                        is_head && !is_ws_upgrade,
+                        false,
+                        req_version,
+                    )
+                    .await;
+                    finish_early_response(&mut stream).await;
+                    break;
+                }
+            };
 
         let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
             ATTACHMENT_API_BODY_LIMIT_BYTES
@@ -460,14 +457,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     auth_parts.set_cookie,
                 )
                 .map(|_| Full::new(Bytes::new()));
-                let _ = write_buffered_response(
-                    &mut stream,
-                    resp,
-                    is_head && !is_ws_upgrade,
-                    false,
-                    req_version,
-                )
-                .await;
+                let _ = write_buffered_response(&mut stream, resp, false, false, req_version).await;
             }
             break;
         }
@@ -485,8 +475,8 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 .await;
         }
 
-        let is_resume_call = head.parts.method == Method::POST
-            && auth_parts.decoded_path == "/api/host/resume";
+        let is_resume_call =
+            head.parts.method == Method::POST && auth_parts.decoded_path == "/api/host/resume";
         let is_shutdown_call = state.upstream.is_some()
             && head.parts.method == Method::POST
             && auth_parts.decoded_path == "/api/shutdown";
@@ -533,28 +523,26 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let conn_keep_alive = head.keep_alive && !shutdown_triggered;
 
         let write_outcome = match outcome {
-            ProxyOutcome::Buffered(resp) => write_buffered_response(
-                &mut stream,
-                resp,
-                is_head,
-                conn_keep_alive,
-                req_version,
-            )
-            .await
-            .map(|()| conn_keep_alive),
+            ProxyOutcome::Buffered(resp) => {
+                write_buffered_response(&mut stream, resp, is_head, conn_keep_alive, req_version)
+                    .await
+                    .map(|()| conn_keep_alive)
+            }
             ProxyOutcome::Streamed {
                 response,
                 upstream_conn,
-            } => write_streamed_response(
-                &mut stream,
-                &mut buf,
-                response,
-                upstream_conn,
-                is_head,
-                conn_keep_alive,
-                req_version,
-            )
-            .await,
+            } => {
+                write_streamed_response(
+                    &mut stream,
+                    &mut buf,
+                    response,
+                    upstream_conn,
+                    is_head,
+                    conn_keep_alive,
+                    req_version,
+                )
+                .await
+            }
             ProxyOutcome::ClientDisconnected => break,
         };
         if shutdown_triggered {

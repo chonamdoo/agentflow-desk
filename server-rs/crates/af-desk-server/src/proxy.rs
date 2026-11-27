@@ -163,7 +163,11 @@ impl UpstreamTarget {
         })
     }
 
-    pub fn target_uri(&self, req_uri: &Uri, strip_token: bool) -> Result<Uri, http::uri::InvalidUri> {
+    pub fn target_uri(
+        &self,
+        req_uri: &Uri,
+        strip_token: bool,
+    ) -> Result<Uri, http::uri::InvalidUri> {
         let pq = if strip_token {
             strip_query_param(req_uri.path(), req_uri.query(), "token")
         } else {
@@ -493,10 +497,7 @@ pub async fn forward_websocket_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>
     let mut omit_port_80 = false;
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host"
-            || lower == "content-length"
-            || lower == "transfer-encoding"
-        {
+        if lower == "host" || lower == "content-length" || lower == "transfer-encoding" {
             continue;
         }
         let Ok(val_str) = value.to_str() else {
@@ -688,8 +689,8 @@ async fn write_ws_error<S: AsyncWrite + Unpin>(
 ) {
     let mut err_resp = json_error_opts(status, code, message, opts.csp_host, true);
     attach_rust_set_cookie(&mut err_resp, opts.rust_set_cookie);
-    let _ = crate::http1::write_buffered_response(client_stream, err_resp, false, false, version)
-        .await;
+    let _ =
+        crate::http1::write_buffered_response(client_stream, err_resp, false, false, version).await;
 }
 
 struct WsHeadOpts<'a> {
@@ -762,8 +763,7 @@ fn format_ws_response_head(
             if dedup_cookie && is_exact_auth_set_cookie(val, opts.rust_port, opts.upstream_port) {
                 continue;
             }
-            let translated =
-                translate_set_cookie_bytes(val, opts.upstream_port, opts.rust_port);
+            let translated = translate_set_cookie_bytes(val, opts.upstream_port, opts.rust_port);
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
             out.extend_from_slice(&translated);
@@ -867,17 +867,23 @@ const PORT_SCOPED_COOKIE_PREFIXES: &[&str] = &["codeden_token_", "codeden_sessio
 
 pub fn translate_cookie_header(raw: &str, from_port: u16, to_port: u16) -> String {
     raw.split(';')
-        .map(|part| {
+        .filter_map(|part| {
             let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
             if let Some((name, val)) = trimmed.split_once('=') {
                 let key = name.trim();
                 for prefix in PORT_SCOPED_COOKIE_PREFIXES {
+                    if from_port != to_port && key == format!("{prefix}{to_port}") {
+                        return None;
+                    }
                     if key == format!("{prefix}{from_port}") {
-                        return format!("{prefix}{to_port}={}", val.trim());
+                        return Some(format!("{prefix}{to_port}={}", val.trim()));
                     }
                 }
             }
-            trimmed.to_string()
+            Some(trimmed.to_string())
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -923,9 +929,7 @@ fn replace_authority_bounded(input: &str, from: &str, to: &str) -> String {
         let start = cursor + rel;
         let end = start + from.len();
         let left_ok = start == 0 || is_csp_left_boundary(bytes[start - 1]);
-        let right_ok = bytes
-            .get(end)
-            .is_none_or(|b| is_csp_right_boundary(*b));
+        let right_ok = bytes.get(end).is_none_or(|b| is_csp_right_boundary(*b));
         out.push_str(&input[cursor..start]);
         if left_ok && right_ok {
             out.push_str(to);
@@ -980,12 +984,14 @@ fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<
     let mut updated_cookies = Vec::new();
     for value in headers.get_all(SET_COOKIE) {
         let bytes = value.as_bytes();
-        if opts.dedup_set_cookie
-            && is_exact_auth_set_cookie(bytes, opts.to_port, opts.from_port)
-        {
+        if opts.dedup_set_cookie && is_exact_auth_set_cookie(bytes, opts.to_port, opts.from_port) {
             continue;
         }
-        updated_cookies.push(translate_set_cookie_bytes(bytes, opts.from_port, opts.to_port));
+        updated_cookies.push(translate_set_cookie_bytes(
+            bytes,
+            opts.from_port,
+            opts.to_port,
+        ));
     }
     headers.remove(SET_COOKIE);
     for cookie_bytes in updated_cookies {
@@ -997,12 +1003,8 @@ fn translate_response_headers(headers: &mut HeaderMap, opts: ResponseHeaderOpts<
     let mut rewritten_acaos: Vec<HeaderValue> = Vec::new();
     for val in headers.get_all(&ACCESS_CONTROL_ALLOW_ORIGIN) {
         if let Ok(existing) = val.to_str() {
-            let rewritten = rewrite_acao_for_client(
-                existing,
-                opts.from_port,
-                opts.to_port,
-                opts.omit_port_80,
-            );
+            let rewritten =
+                rewrite_acao_for_client(existing, opts.from_port, opts.to_port, opts.omit_port_80);
             if let Ok(new_val) = HeaderValue::from_str(&rewritten) {
                 rewritten_acaos.push(new_val);
             } else {

@@ -216,13 +216,14 @@ pub async fn read_http1_head<S: AsyncRead + Unpin>(
         )
     })?;
 
-    let mut builder = Request::builder().method(method).uri(uri).version(
-        if minor_version == 0 {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(if minor_version == 0 {
             Version::HTTP_10
         } else {
             Version::HTTP_11
-        },
-    );
+        });
     if let Some(headers_mut) = builder.headers_mut() {
         *headers_mut = header_map;
     }
@@ -379,10 +380,10 @@ fn determine_keep_alive(minor_version: u8, headers: &HeaderMap) -> bool {
 }
 
 fn has_expect_100_continue(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(EXPECT)
-        .iter()
-        .any(|val| val.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue")))
+    headers.get_all(EXPECT).iter().any(|val| {
+        val.to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("100-continue"))
+    })
 }
 
 pub async fn read_http1_body<S: AsyncRead + AsyncWrite + Unpin>(
@@ -623,7 +624,11 @@ async fn drain_chunk_trailers<S: AsyncRead + Unpin>(
     }
 }
 
-fn payload_too_large(max_size: usize, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
+fn payload_too_large(
+    max_size: usize,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
     json_error_opts(
         StatusCode::PAYLOAD_TOO_LARGE,
         "payload_too_large",
@@ -764,7 +769,9 @@ pub async fn write_streamed_response<S: AsyncRead + AsyncWrite + Unpin>(
     let mut probe = [0u8; 512];
     loop {
         let watch_client = read_buf.len() < MAX_HEADER_BYTES;
-        let max_read = MAX_HEADER_BYTES.saturating_sub(read_buf.len()).min(probe.len());
+        let max_read = MAX_HEADER_BYTES
+            .saturating_sub(read_buf.len())
+            .min(probe.len());
         let frame_res = tokio::select! {
             next_frame = body.frame() => match next_frame {
                 Some(res) => res,
