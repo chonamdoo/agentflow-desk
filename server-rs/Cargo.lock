@@ -23,6 +23,7 @@ dependencies = [
  "af-redact",
  "bytes",
  "chrono",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -36,6 +37,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
 ]
