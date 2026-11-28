@@ -22,8 +22,6 @@ const MEMORY_SQLITE_TABLES = [
   "p4_bot_memory_meta",
 ] as const;
 
-const NOTE_REV_PREFIX = "note_rev:";
-
 export class MemoryRevisionConflictError extends Error {
   readonly code = "revision_conflict" as const;
 
@@ -39,6 +37,7 @@ export interface MemoryNoteMutation {
   readonly kind: "upsert" | "delete";
   readonly expectedRev: number;
   readonly note?: MutableMemoryNote;
+  readonly forgottenAt?: number;
 }
 
 export interface MemoryRunProposalDelta {
@@ -61,6 +60,7 @@ export interface MemorySaveDelta {
 
 export interface SaveMemoryStoreStateResult {
   readonly committedNoteRevs: ReadonlyMap<string, number>;
+  readonly committedTombstones: ReadonlyMap<string, number>;
   readonly committedRunProposalCount?: { readonly sourceRunId: string; readonly count: number };
   readonly committedTitleFamily?: {
     readonly familyKey: string;
@@ -70,31 +70,71 @@ export interface SaveMemoryStoreStateResult {
   readonly committedSeqCounter?: number;
 }
 
-function noteRevMetaKey(botId: string, noteId: string): string {
-  return `${NOTE_REV_PREFIX}${JSON.stringify([botId, noteId])}`;
-}
-
 function defaultNoteStorageKey(botId: string, noteId: string): string {
   return JSON.stringify([botId, noteId]);
 }
 
-function parseNoteRevMeta(raw: string | undefined): {
-  readonly rev: number;
-  readonly deleted: boolean;
-} {
-  if (raw === undefined) {
-    return { rev: 0, deleted: false };
-  }
-  if (raw.startsWith("deleted:")) {
-    const parsed = Number(raw.slice("deleted:".length));
-    return { rev: Number.isInteger(parsed) && parsed > 0 ? parsed : 1, deleted: true };
-  }
-  const parsed = Number(raw);
-  return { rev: Number.isInteger(parsed) && parsed > 0 ? parsed : 0, deleted: false };
+function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName),
+  );
 }
 
-function upsertNoteRow(db: DatabaseSync, note: MutableMemoryNote, isInsert: boolean): void {
+function hasTableColumn(db: DatabaseSync, tableName: string, columnName: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    readonly name: string;
+  }>;
+  return rows.some((row) => row.name === columnName);
+}
+
+function bumpBotMemoryGenerationIfPresent(db: DatabaseSync, botId: string): void {
+  if (!hasSqliteTable(db, "bots") || !hasTableColumn(db, "bots", "memory_generation")) {
+    return;
+  }
+  db.prepare("UPDATE bots SET memory_generation = memory_generation + 1 WHERE bot_id = ?").run(
+    botId,
+  );
+}
+
+function upsertNoteRow(
+  db: DatabaseSync,
+  note: MutableMemoryNote,
+  isInsert: boolean,
+  nextRev: number,
+  expectedRev: number,
+  hasRevColumn: boolean,
+): void {
   if (isInsert) {
+    if (hasRevColumn) {
+      db.prepare(`
+        INSERT INTO p4_bot_memory_notes (
+          bot_id, note_id, rev, title, body, body_sha256, provenance, status, source_run_id,
+          source_taint, source_ref, pinned, priority, expires_at, created_at, updated_at,
+          expiry_notice_emitted
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        note.botId,
+        note.noteId,
+        nextRev,
+        note.title,
+        note.body,
+        note.bodySha256,
+        note.provenance,
+        note.status,
+        note.sourceRunId,
+        note.sourceTaint,
+        note.sourceRef,
+        note.pinned ? 1 : 0,
+        note.priority,
+        note.expiresAt,
+        note.createdAt,
+        note.updatedAt,
+        note.expiryNoticeEmitted ? 1 : 0,
+      );
+      return;
+    }
     db.prepare(`
       INSERT INTO p4_bot_memory_notes (
         bot_id, note_id, title, body, body_sha256, provenance, status, source_run_id,
@@ -121,6 +161,54 @@ function upsertNoteRow(db: DatabaseSync, note: MutableMemoryNote, isInsert: bool
     );
     return;
   }
+
+  if (hasRevColumn) {
+    const res = db
+      .prepare(`
+        UPDATE p4_bot_memory_notes
+        SET rev = ?,
+            title = ?,
+            body = ?,
+            body_sha256 = ?,
+            provenance = ?,
+            status = ?,
+            source_run_id = ?,
+            source_taint = ?,
+            source_ref = ?,
+            pinned = ?,
+            priority = ?,
+            expires_at = ?,
+            updated_at = ?,
+            expiry_notice_emitted = ?
+        WHERE bot_id = ? AND note_id = ? AND rev = ?
+      `)
+      .run(
+        nextRev,
+        note.title,
+        note.body,
+        note.bodySha256,
+        note.provenance,
+        note.status,
+        note.sourceRunId,
+        note.sourceTaint,
+        note.sourceRef,
+        note.pinned ? 1 : 0,
+        note.priority,
+        note.expiresAt,
+        note.updatedAt,
+        note.expiryNoticeEmitted ? 1 : 0,
+        note.botId,
+        note.noteId,
+        expectedRev,
+      );
+    if (Number(res.changes ?? 0) !== 1) {
+      throw new MemoryRevisionConflictError(
+        `Revision conflict updating memory note (${note.botId}, ${note.noteId}): expected rev ${expectedRev}`,
+      );
+    }
+    return;
+  }
+
   db.prepare(`
     UPDATE p4_bot_memory_notes
     SET title = ?,
@@ -172,11 +260,37 @@ export function readMemorySeqCounter(db: DatabaseSync): number {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
-export function noteExistsInMemoryDb(db: DatabaseSync, botId: string, noteId: string): boolean {
-  const row = db
+export function readBotMemoryTokenCap(db: DatabaseSync, botId: string): number | null {
+  if (!hasSqliteTable(db, "bots") || !hasTableColumn(db, "bots", "memory_token_cap")) {
+    return null;
+  }
+  const row = db.prepare("SELECT memory_token_cap FROM bots WHERE bot_id = ? LIMIT 1").get(botId) as
+    | { memory_token_cap: number | null }
+    | undefined;
+  if (!row || row.memory_token_cap === null || row.memory_token_cap === undefined) {
+    return null;
+  }
+  return Number(row.memory_token_cap);
+}
+
+export function noteExistsOrTombstonedInMemoryDb(
+  db: DatabaseSync,
+  botId: string,
+  noteId: string,
+): boolean {
+  const noteRow = db
     .prepare("SELECT 1 AS hit FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
     .get(botId, noteId);
-  return row !== undefined;
+  if (noteRow !== undefined) {
+    return true;
+  }
+  if (hasSqliteTable(db, "bot_memory_tombstones")) {
+    const tombRow = db
+      .prepare("SELECT 1 AS hit FROM bot_memory_tombstones WHERE bot_id = ? AND note_id = ?")
+      .get(botId, noteId);
+    return tombRow !== undefined;
+  }
+  return false;
 }
 
 export function ensureMemorySqliteSchema(db: DatabaseSync): void {
@@ -185,6 +299,7 @@ export function ensureMemorySqliteSchema(db: DatabaseSync): void {
       CREATE TABLE IF NOT EXISTS p4_bot_memory_notes (
         bot_id TEXT NOT NULL,
         note_id TEXT NOT NULL,
+        rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
         title TEXT NOT NULL CHECK (length(title) <= 120),
         body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 2048),
         body_sha256 TEXT NOT NULL,
@@ -193,6 +308,7 @@ export function ensureMemorySqliteSchema(db: DatabaseSync): void {
         source_run_id TEXT,
         source_taint INTEGER NOT NULL CHECK (source_taint IN (0, 1)),
         source_ref TEXT,
+        scope_ref TEXT,
         pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
         priority INTEGER NOT NULL,
         expires_at INTEGER,
@@ -203,6 +319,13 @@ export function ensureMemorySqliteSchema(db: DatabaseSync): void {
         CHECK (NOT (provenance = 'bot_proposed' AND status = 'active')),
         CHECK (NOT (provenance = 'bot_proposed' AND (pinned != 0 OR priority != 0))),
         CHECK (provenance != 'verified' OR expires_at IS NOT NULL)
+      );
+      CREATE TABLE IF NOT EXISTS bot_memory_tombstones (
+        bot_id TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        rev INTEGER NOT NULL CHECK (rev >= 1),
+        forgotten_at INTEGER NOT NULL CHECK (forgotten_at >= 0),
+        PRIMARY KEY (bot_id, note_id)
       );
       CREATE TABLE IF NOT EXISTS p4_bot_memory_run_proposals (
         source_run_id TEXT PRIMARY KEY,
@@ -222,24 +345,48 @@ export function ensureMemorySqliteSchema(db: DatabaseSync): void {
   });
 }
 
+function readTombstoneRev(db: DatabaseSync, botId: string, noteId: string): number | null {
+  if (!hasSqliteTable(db, "bot_memory_tombstones")) {
+    return null;
+  }
+  const row = db
+    .prepare("SELECT rev FROM bot_memory_tombstones WHERE bot_id = ? AND note_id = ? LIMIT 1")
+    .get(botId, noteId) as { rev: number } | undefined;
+  return row !== undefined ? Number(row.rev) : null;
+}
+
 function applyTargetedNoteMutation(
   db: DatabaseSync,
   mutation: MemoryNoteMutation,
   storageKeyFn: (botId: string, noteId: string) => string,
   committedNoteRevs: Map<string, number>,
+  committedTombstones: Map<string, number>,
+  hasRevColumn: boolean,
 ): void {
-  const metaKey = noteRevMetaKey(mutation.botId, mutation.noteId);
-  const existingRow = db
-    .prepare("SELECT 1 AS hit FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
-    .get(mutation.botId, mutation.noteId);
-  const metaRow = db.prepare("SELECT value FROM p4_bot_memory_meta WHERE key = ?").get(metaKey) as
-    | { value: string }
-    | undefined;
+  const storageKey = storageKeyFn(mutation.botId, mutation.noteId);
+  const tombstoneRev = readTombstoneRev(db, mutation.botId, mutation.noteId);
+  if (tombstoneRev !== null) {
+    throw new MemoryRevisionConflictError(
+      `Memory note (${mutation.botId}, ${mutation.noteId}) was forgotten at rev ${tombstoneRev}`,
+    );
+  }
+
+  const existingRow = hasRevColumn
+    ? (db
+        .prepare("SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ? LIMIT 1")
+        .get(mutation.botId, mutation.noteId) as { rev: number } | undefined)
+    : (db
+        .prepare(
+          "SELECT 1 AS hit FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ? LIMIT 1",
+        )
+        .get(mutation.botId, mutation.noteId) as { hit: number } | undefined);
 
   const dbExists = existingRow !== undefined;
-  const meta = parseNoteRevMeta(metaRow?.value);
-  const currentActiveRev = dbExists ? (meta.deleted || meta.rev === 0 ? 1 : meta.rev) : 0;
-  const storageKey = storageKeyFn(mutation.botId, mutation.noteId);
+  const currentActiveRev = dbExists
+    ? hasRevColumn && "rev" in existingRow
+      ? Number(existingRow.rev)
+      : 1
+    : 0;
 
   if (mutation.kind === "delete") {
     if (mutation.expectedRev <= 0 || !dbExists || currentActiveRev !== mutation.expectedRev) {
@@ -247,16 +394,31 @@ function applyTargetedNoteMutation(
         `Revision conflict deleting memory note (${mutation.botId}, ${mutation.noteId}): expected rev ${mutation.expectedRev}, actual rev ${currentActiveRev}`,
       );
     }
-    const deleted = db
-      .prepare("DELETE FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
-      .run(mutation.botId, mutation.noteId);
+    const deleted = hasRevColumn
+      ? db
+          .prepare("DELETE FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ? AND rev = ?")
+          .run(mutation.botId, mutation.noteId, mutation.expectedRev)
+      : db
+          .prepare("DELETE FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
+          .run(mutation.botId, mutation.noteId);
     if (Number(deleted.changes ?? 0) !== 1) {
       throw new MemoryRevisionConflictError(
         `Concurrent delete conflict for memory note (${mutation.botId}, ${mutation.noteId})`,
       );
     }
-    upsertMetaValue(db, metaKey, `deleted:${currentActiveRev + 1}`);
+    const nextTombstoneRev = currentActiveRev + 1;
+    if (hasSqliteTable(db, "bot_memory_tombstones")) {
+      db.prepare(`
+        INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(bot_id, note_id) DO UPDATE SET
+          rev = MAX(bot_memory_tombstones.rev, excluded.rev),
+          forgotten_at = excluded.forgotten_at
+      `).run(mutation.botId, mutation.noteId, nextTombstoneRev, mutation.forgottenAt ?? Date.now());
+    }
+    bumpBotMemoryGenerationIfPresent(db, mutation.botId);
     committedNoteRevs.set(storageKey, 0);
+    committedTombstones.set(storageKey, nextTombstoneRev);
     return;
   }
 
@@ -272,8 +434,8 @@ function applyTargetedNoteMutation(
         `Revision conflict inserting memory note (${mutation.botId}, ${mutation.noteId}): row already exists at rev ${currentActiveRev}`,
       );
     }
-    nextRev = meta.deleted ? meta.rev + 1 : 1;
-    upsertNoteRow(db, note, true);
+    nextRev = 1;
+    upsertNoteRow(db, note, true, nextRev, 0, hasRevColumn);
   } else {
     if (!dbExists || currentActiveRev !== mutation.expectedRev) {
       throw new MemoryRevisionConflictError(
@@ -281,7 +443,7 @@ function applyTargetedNoteMutation(
       );
     }
     nextRev = mutation.expectedRev + 1;
-    upsertNoteRow(db, note, false);
+    upsertNoteRow(db, note, false, nextRev, mutation.expectedRev, hasRevColumn);
   }
 
   if (note.status === "active") {
@@ -298,7 +460,7 @@ function applyTargetedNoteMutation(
     }
   }
 
-  upsertMetaValue(db, metaKey, String(nextRev));
+  bumpBotMemoryGenerationIfPresent(db, mutation.botId);
   committedNoteRevs.set(storageKey, nextRev);
 }
 
@@ -321,6 +483,7 @@ export function saveMemoryStoreState(
 ): SaveMemoryStoreStateResult {
   const storageKeyFn = state.noteStorageKey ?? defaultNoteStorageKey;
   const committedNoteRevs = new Map<string, number>();
+  const committedTombstones = new Map<string, number>();
   let committedRunProposalCount:
     | { readonly sourceRunId: string; readonly count: number }
     | undefined;
@@ -328,11 +491,19 @@ export function saveMemoryStoreState(
     | { readonly familyKey: string; readonly updateCount: number; readonly promoted: boolean }
     | undefined;
   let committedSeqCounter: number | undefined;
+  const hasRevColumn = hasTableColumn(db, "p4_bot_memory_notes", "rev");
 
   runInSavepoint(db, () => {
     if (state.delta !== undefined) {
       for (const mutation of state.delta.notes) {
-        applyTargetedNoteMutation(db, mutation, storageKeyFn, committedNoteRevs);
+        applyTargetedNoteMutation(
+          db,
+          mutation,
+          storageKeyFn,
+          committedNoteRevs,
+          committedTombstones,
+          hasRevColumn,
+        );
       }
 
       if (state.delta.runProposalDelta !== undefined) {
@@ -394,6 +565,12 @@ export function saveMemoryStoreState(
     }
 
     for (const [key, note] of state.notes.entries()) {
+      const tombstoneRev = readTombstoneRev(db, note.botId, note.noteId);
+      if (tombstoneRev !== null) {
+        throw new MemoryRevisionConflictError(
+          `Memory note (${note.botId}, ${note.noteId}) was forgotten at rev ${tombstoneRev}`,
+        );
+      }
       const expectedRev = state.noteRevisions?.get(key);
       if (expectedRev !== undefined) {
         applyTargetedNoteMutation(
@@ -407,23 +584,29 @@ export function saveMemoryStoreState(
           },
           storageKeyFn,
           committedNoteRevs,
+          committedTombstones,
+          hasRevColumn,
         );
       } else {
-        const exists = noteExistsInMemoryDb(db, note.botId, note.noteId);
-        upsertNoteRow(db, note, !exists);
-        const metaKey = noteRevMetaKey(note.botId, note.noteId);
-        const metaRow = db
-          .prepare("SELECT value FROM p4_bot_memory_meta WHERE key = ?")
-          .get(metaKey) as { value: string } | undefined;
-        const meta = parseNoteRevMeta(metaRow?.value);
-        const nextRev = exists
-          ? meta.rev > 0
-            ? meta.rev + 1
-            : 2
-          : meta.deleted
-            ? meta.rev + 1
-            : 1;
-        upsertMetaValue(db, metaKey, String(nextRev));
+        const existingRow = hasRevColumn
+          ? (db
+              .prepare(
+                "SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ? LIMIT 1",
+              )
+              .get(note.botId, note.noteId) as { rev: number } | undefined)
+          : (db
+              .prepare(
+                "SELECT 1 AS hit FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ? LIMIT 1",
+              )
+              .get(note.botId, note.noteId) as { hit: number } | undefined);
+        const exists = existingRow !== undefined;
+        const curRev = exists
+          ? hasRevColumn && "rev" in existingRow
+            ? Number(existingRow.rev)
+            : 1
+          : 0;
+        const nextRev = curRev + 1;
+        upsertNoteRow(db, note, !exists, nextRev, curRev, hasRevColumn);
         committedNoteRevs.set(key, nextRev);
       }
     }
@@ -460,6 +643,7 @@ export function saveMemoryStoreState(
 
   return {
     committedNoteRevs,
+    committedTombstones,
     committedRunProposalCount,
     committedTitleFamily,
     committedSeqCounter,
@@ -471,6 +655,7 @@ export function loadMemoryStoreState(
   targets: {
     readonly notes: Map<string, MutableMemoryNote>;
     readonly noteRevisions?: Map<string, number>;
+    readonly tombstones?: Map<string, number>;
     readonly proposalsPerRun: Map<string, { readonly botId: string; count: number }>;
     readonly seenTitleFamilies: Set<string>;
     readonly titleFamilyUpdates: Map<string, number>;
@@ -479,12 +664,18 @@ export function loadMemoryStoreState(
     readonly noteStorageKey: (botId: string, noteId: string) => string;
   },
 ): number {
-  const revMetaRows = db
-    .prepare("SELECT key, value FROM p4_bot_memory_meta WHERE key LIKE 'note_rev:%'")
-    .all() as { key: string; value: string }[];
-  const revByMetaKey = new Map<string, string>();
-  for (const row of revMetaRows) {
-    revByMetaKey.set(row.key, row.value);
+  const tombstonedKeys = new Set<string>();
+  if (hasSqliteTable(db, "bot_memory_tombstones")) {
+    const tombRows = db.prepare("SELECT bot_id, note_id, rev FROM bot_memory_tombstones").all() as {
+      bot_id: string;
+      note_id: string;
+      rev: number;
+    }[];
+    for (const row of tombRows) {
+      const key = targets.noteStorageKey(row.bot_id, row.note_id);
+      tombstonedKeys.add(key);
+      targets.tombstones?.set(key, Number(row.rev));
+    }
   }
 
   const noteRows = db.prepare("SELECT * FROM p4_bot_memory_notes").all() as Record<
@@ -492,11 +683,15 @@ export function loadMemoryStoreState(
     unknown
   >[];
   for (const row of noteRows) {
+    const botId = String(row.bot_id);
+    const noteId = String(row.note_id);
+    const key = targets.noteStorageKey(botId, noteId);
+    if (tombstonedKeys.has(key)) {
+      continue;
+    }
     const provenance = String(row.provenance) as MemoryProvenance;
     const status = String(row.status) as MemoryNoteStatus;
     targets.assertNoteInvariant(provenance, status);
-    const botId = String(row.bot_id);
-    const noteId = String(row.note_id);
     const title = String(row.title);
     const body = String(row.body);
     const note: MutableMemoryNote = {
@@ -518,11 +713,10 @@ export function loadMemoryStoreState(
       warnings: scanImperativeWarnings(title, body),
       expiryNoticeEmitted: Number(row.expiry_notice_emitted) === 1,
     };
-    const key = targets.noteStorageKey(botId, noteId);
     targets.notes.set(key, note);
     if (targets.noteRevisions !== undefined) {
-      const meta = parseNoteRevMeta(revByMetaKey.get(noteRevMetaKey(botId, noteId)));
-      targets.noteRevisions.set(key, !meta.deleted && meta.rev > 0 ? meta.rev : 1);
+      const rawRev = row.rev !== undefined && row.rev !== null ? Number(row.rev) : 1;
+      targets.noteRevisions.set(key, Number.isInteger(rawRev) && rawRev >= 1 ? rawRev : 1);
     }
   }
 

@@ -184,6 +184,7 @@ describe("Bug #1: Paired mobile access to bot chat, runs, and approval execute",
         actionExecutions += 1;
         return { ok: true, summary: "전송 완료", externalEffectRef: `ext-${actionExecutions}` };
       },
+      registeredTools: [{ tool: "slack.post_message", class: "send", reversible: false }],
       resolveActor: () => currentActor,
     });
 

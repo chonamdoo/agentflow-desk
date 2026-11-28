@@ -27,7 +27,7 @@ import {
 } from "../core/bot-chat-store";
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
-import { isEstopFlagActive } from "../core/bot-validation";
+import { BotStoreError, isEstopFlagActive } from "../core/bot-validation";
 import { readActiveVitestFaults } from "../core/vitest-fault-harness";
 import { classifyAction, decide as evaluateBotPolicy } from "../policy/policy-engine";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
@@ -843,13 +843,26 @@ export async function consumeAndExecutePendingAction(input: {
   }
 
   if (approvalRow.status === "pending") {
-    const approved = approveRequestRecord(input.db, input.approvalId, {
-      approvedBy: input.actorId,
-      channel: input.channel,
-      paired: input.paired ?? true,
-      biometricVerified: input.biometricVerified ?? false,
-      nowMs,
-    });
+    let approved: ReturnType<typeof approveRequestRecord> = null;
+    try {
+      approved = approveRequestRecord(input.db, input.approvalId, {
+        approvedBy: input.actorId,
+        channel: input.channel,
+        paired: input.paired ?? true,
+        biometricVerified: input.biometricVerified ?? false,
+        nowMs,
+      });
+    } catch (err) {
+      if (err instanceof BotStoreError) {
+        return {
+          ok: false,
+          status: 403,
+          code: err.code,
+          message: err.message,
+        };
+      }
+      throw err;
+    }
     if (!approved) {
       return {
         ok: false,
