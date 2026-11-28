@@ -1,0 +1,361 @@
+import type { Session, SessionFileEntry } from "@codeden/contracts";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { FilesPanel } from "@/components/workbench/files-panel";
+import { RightPanel } from "@/components/workbench/right-panel";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { useLayoutStore } from "@/stores/layout";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+vi.mock("@pierre/diffs/react", () => ({
+  File: ({ file }: { file: { name: string; contents: string } }) => (
+    <pre data-testid="pierre-file-view" data-file-name={file.name}>
+      {file.contents}
+    </pre>
+  ),
+  PatchDiff: ({ fileDiff }: { fileDiff?: { name?: string } }) => (
+    <div data-testid="pierre-patch-diff">{fileDiff?.name ?? "patch"}</div>
+  ),
+}));
+
+const WORKTREE_SESSION = makeSession({
+  id: "s-wt-files",
+  projectId: "p-storefront",
+  role: "agent",
+  status: "running",
+  provider: "claude",
+  purpose: "Upgrade files panel",
+  workKey: "files-panel",
+  cwd: "/repo/wt/files-panel",
+  worktreePath: "/repo/wt/files-panel",
+  branch: "feat/files-panel",
+  baseBranch: "main",
+  rootThreadId: "t-wt-files",
+});
+
+const IN_PLACE_SESSION = makeSession({
+  id: "s-inplace-files",
+  projectId: "p-storefront",
+  role: "agent",
+  status: "running",
+  provider: "claude",
+  purpose: "Inspect repo in place",
+  workKey: "inplace",
+  cwd: "/repo/storefront",
+  worktreePath: null,
+  branch: "main",
+  baseBranch: null,
+  rootThreadId: "t-inplace-files",
+});
+
+const TREE_ENTRIES: SessionFileEntry[] = [
+  { path: "src", kind: "dir" },
+  { path: "src/components", kind: "dir" },
+  { path: "src/components/App.tsx", kind: "file", sizeBytes: 120 },
+  { path: "src/components/Header.tsx", kind: "file", sizeBytes: 90 },
+  { path: "src/utils.ts", kind: "file", sizeBytes: 60 },
+  { path: "docs", kind: "dir" },
+  { path: "docs/guide.md", kind: "file", sizeBytes: 42 },
+  { path: "README.md", kind: "file", sizeBytes: 88 },
+  { path: "notes.mdx", kind: "file", sizeBytes: 54 },
+  { path: "old.ts", kind: "file", sizeBytes: 18 },
+];
+
+function makeClient(
+  sessions: Session[],
+  opts: {
+    gitStatus?: CodeDenClient["gitStatus"];
+    files?: Record<string, string>;
+    entries?: SessionFileEntry[];
+    diffFilesCount?: number;
+  } = {},
+): CodeDenClient {
+  const base = createMockClient();
+  const contents: Record<string, string> = {
+    "README.md": "# 제목\n\n**굵은 설명**입니다.",
+    "notes.mdx": "## 노트\n\n`mdx` 내용입니다.",
+    "src/components/App.tsx": "export function App() { return null; }\n",
+    "src/utils.ts": "export const answer = 42;\n",
+    ...(opts.files ?? {}),
+  };
+
+  return {
+    ...base,
+    getSnapshot: async () => {
+      const snap = await base.getSnapshot();
+      return { ...snap, sessions: [...snap.sessions, ...sessions] };
+    },
+    listFiles: async () => ({
+      root: "/repo/storefront",
+      entries: opts.entries ?? TREE_ENTRIES,
+      truncated: false,
+    }),
+    readFile: async (_sessionId, path) => {
+      const content = contents[path] ?? `content of ${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: content.length,
+        binary: false,
+        truncated: false,
+      };
+    },
+    gitStatus:
+      opts.gitStatus ??
+      (async () => ({
+        branch: "feat/files-panel",
+        baseBranch: "main",
+        ahead: 2,
+        behind: 1,
+        files: [
+          { path: "src/components/App.tsx", status: "M" },
+          { path: "src/utils.ts", status: "A" },
+          { path: "old.ts", status: "D" },
+          { path: "README.md", status: "R" },
+          { path: "notes.mdx", status: "M" },
+          { path: "src/components/Header.tsx", status: "M" },
+          { path: "docs/guide.md", status: "M" },
+        ],
+      })),
+    getDiff: async (_sessionId, scope) => ({
+      scope,
+      files: Array.from({ length: opts.diffFilesCount ?? 0 }, (_, idx) => ({
+        path: `src/file-${idx}.ts`,
+        change: "modify" as const,
+        additions: 1,
+        deletions: 0,
+        patch: `@@ -1 +1 @@\n-a\n+b`,
+      })),
+      turns: [],
+    }),
+  };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  useLocaleStore.setState({ language: "en" });
+  useLayoutStore.setState({
+    rightOpen: false,
+    rightSheetOpen: false,
+    rightTab: "files",
+    childThread: null,
+    sideChat: null,
+    dismissedRightForSession: {},
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("FilesPanel and RightPanel workbench upgrades", () => {
+  it("renders repo context strip, changed files card top 5, +N overflow button switching to diff tab, and 99+ cap", async () => {
+    const client = makeClient([WORKTREE_SESSION]);
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    expect(await screen.findByText("Storefront")).toBeTruthy();
+    expect(screen.getByText("feat/files-panel")).toBeTruthy();
+    expect(screen.getByText("↑2 ↓1")).toBeTruthy();
+    expect(screen.getByText("worktree에서 작업 중")).toBeTruthy();
+
+    const card = await screen.findByTestId("changed-files-card");
+    expect(within(card).getByText("이 에이전트가 고친 파일")).toBeTruthy();
+    expect(within(card).getByText("7")).toBeTruthy();
+    expect(within(card).getByText("App.tsx")).toBeTruthy();
+    expect(within(card).getByText("src/components")).toBeTruthy();
+    expect(within(card).getByText("R")).toBeTruthy();
+    expect(within(card).queryByText("Header.tsx")).toBeNull();
+
+    const overflowBtn = within(card).getByRole("button", {
+      name: "+2개 더 · 변경 탭에서 보기",
+    });
+    fireEvent.click(overflowBtn);
+    expect(useLayoutStore.getState().rightTab).toBe("diff");
+    expect(useLayoutStore.getState().rightOpen).toBe(true);
+
+    const manyFiles = Array.from({ length: 105 }, (_, i) => ({
+      path: `src/f-${i}.ts`,
+      status: "M",
+    }));
+    const largeClient = makeClient([IN_PLACE_SESSION], {
+      gitStatus: async () => ({
+        branch: "main",
+        baseBranch: null,
+        ahead: 0,
+        behind: 0,
+        files: manyFiles,
+      }),
+    });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, largeClient);
+    expect(await screen.findByText("worktree 없이 저장소에서 바로 작업 중")).toBeTruthy();
+    expect(await screen.findByText("99+")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "+100개 더 · 변경 탭에서 보기" })).toBeTruthy();
+  });
+
+  it("propagates warm amber indicator dots to ancestor directories with modified descendants", async () => {
+    const client = makeClient([WORKTREE_SESSION], {
+      gitStatus: async () => ({
+        branch: "feat/files-panel",
+        baseBranch: "main",
+        ahead: 0,
+        behind: 0,
+        files: [{ path: "src/components/App.tsx", status: "M" }],
+      }),
+    });
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    const srcDot = await screen.findByTestId("dir-dirty-dot-src");
+    expect(srcDot.className).toContain("bg-[var(--needs,var(--status-waiting))]");
+    expect(screen.getByTestId("dir-dirty-dot-src/components")).toBeTruthy();
+    expect(screen.queryByTestId("dir-dirty-dot-docs")).toBeNull();
+  });
+
+  it("filters tree with '파일 찾기' search, '변경만' toggle, and handles '따라가기' on refresh", async () => {
+    let statusCalls = 0;
+    const client = makeClient([WORKTREE_SESSION], {
+      gitStatus: async () => {
+        statusCalls += 1;
+        return {
+          branch: "feat/files-panel",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files:
+            statusCalls === 1
+              ? [{ path: "src/components/App.tsx", status: "M" }]
+              : [
+                  { path: "src/components/App.tsx", status: "M" },
+                  { path: "src/utils.ts", status: "A" },
+                ],
+        };
+      },
+    });
+
+    const { queryClient } = renderWithClient(
+      <FilesPanel sessionId={WORKTREE_SESSION.id} />,
+      client,
+    );
+
+    await screen.findByText("README.md");
+
+    const searchInput = screen.getByPlaceholderText("파일 찾기");
+    fireEvent.change(searchInput, { target: { value: "App.tsx" } });
+    const tree = screen.getByTestId("files-tree");
+    expect(within(tree).getByText("src")).toBeTruthy();
+    expect(within(tree).getByText("components")).toBeTruthy();
+    expect(within(tree).getByText("App.tsx")).toBeTruthy();
+    expect(within(tree).queryByText("README.md")).toBeNull();
+    expect(within(tree).queryByText("docs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "검색 지우기" }));
+    expect(within(screen.getByTestId("files-tree")).getByText("README.md")).toBeTruthy();
+
+    const changedOnlyBtn = screen.getByRole("button", { name: "변경만" });
+    expect(changedOnlyBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(changedOnlyBtn);
+    expect(changedOnlyBtn.getAttribute("aria-pressed")).toBe("true");
+    const filteredTree = screen.getByTestId("files-tree");
+    expect(within(filteredTree).getByText("App.tsx")).toBeTruthy();
+    expect(within(filteredTree).queryByText("Header.tsx")).toBeNull();
+    expect(within(filteredTree).queryByText("README.md")).toBeNull();
+
+    const followBtn = screen.getByRole("button", { name: "따라가기" });
+    expect(followBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["git-status", WORKTREE_SESSION.id] });
+    });
+
+    await waitFor(() => {
+      const view = screen.getByTestId("pierre-file-view");
+      expect(view.getAttribute("data-file-name")).toBe("src/utils.ts");
+    });
+
+    fireEvent.click(followBtn);
+    expect(followBtn.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("shows 미리보기 | 코드 toggle for .md/.mdx files defaulting to 미리보기 and switching to FileView", async () => {
+    const client = makeClient([WORKTREE_SESSION], {
+      gitStatus: async () => ({
+        branch: "feat/files-panel",
+        baseBranch: "main",
+        ahead: 0,
+        behind: 0,
+        files: [{ path: "README.md", status: "M" }],
+      }),
+    });
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    const card = await screen.findByTestId("changed-files-card");
+    fireEvent.click(within(card).getByText("README.md"));
+
+    const preview = await screen.findByTestId("files-markdown-preview");
+    expect(preview.textContent).toContain("굵은 설명");
+    expect(screen.queryByTestId("pierre-file-view")).toBeNull();
+
+    const previewBtn = screen.getByRole("button", { name: "미리보기" });
+    const codeBtn = screen.getByRole("button", { name: "코드" });
+    expect(previewBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(codeBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(codeBtn);
+    expect(codeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(await screen.findByTestId("pierre-file-view")).toBeTruthy();
+    expect(screen.queryByTestId("files-markdown-preview")).toBeNull();
+  });
+
+  it("auto-opens RightPanel when session changes exist, respects manual dismissal per session, and localizes tabs cleanly", async () => {
+    const gitStatusSpy = vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+      branch: "feat/files-panel",
+      baseBranch: "main",
+      ahead: 1,
+      behind: 0,
+      files: [{ path: "src/components/App.tsx", status: "M" }],
+    }));
+    const client = makeClient([WORKTREE_SESSION, IN_PLACE_SESSION], {
+      gitStatus: gitStatusSpy,
+      diffFilesCount: 2,
+    });
+
+    const view = renderWithClient(
+      <RightPanel sessionId={WORKTREE_SESSION.id} width={460} />,
+      client,
+    );
+
+    await waitFor(() => expect(useLayoutStore.getState().rightOpen).toBe(true));
+    expect(gitStatusSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    expect(useLayoutStore.getState().rightOpen).toBe(false);
+    expect(useLayoutStore.getState().dismissedRightForSession[WORKTREE_SESSION.id]).toBe(true);
+
+    const wrap = (id: string) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <RightPanel sessionId={id} width={460} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+
+    view.rerender(wrap(WORKTREE_SESSION.id));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(useLayoutStore.getState().rightOpen).toBe(false);
+
+    view.rerender(wrap(IN_PLACE_SESSION.id));
+    await waitFor(() => expect(useLayoutStore.getState().rightOpen).toBe(true));
+
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    expect(screen.getByRole("tab", { name: "변경" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "폴더" })).toBeTruthy();
+  });
+});

@@ -37,10 +37,12 @@ interface LayoutState {
   drawerOpen: boolean;
   drawerHeight: number;
   expandedProjects: Record<string, boolean>;
+  dismissedRightForSession: Record<string, boolean>;
   setSidebarWidth: (w: number) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number) => void;
-  toggleRight: (open?: boolean) => void;
+  toggleRight: (open?: boolean, sessionId?: string) => void;
+  autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
@@ -65,13 +67,27 @@ export const useLayoutStore = create<LayoutState>()(
       drawerOpen: false,
       drawerHeight: DRAWER.default,
       expandedProjects: { "p-storefront": true, "p-billing": true },
+      dismissedRightForSession: {},
       setSidebarWidth: (w) => set({ sidebarWidth: clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setRightWidth: (w) => set({ rightWidth: clamp(w, RIGHT.min, RIGHT.max) }),
-      toggleRight: (open) =>
+      toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
-          return { rightOpen: next, rightSheetOpen: next };
+          if (!sessionId) return { rightOpen: next, rightSheetOpen: next };
+          return {
+            rightOpen: next,
+            rightSheetOpen: next,
+            dismissedRightForSession: {
+              ...s.dismissedRightForSession,
+              [sessionId]: !next,
+            },
+          };
+        }),
+      autoOpenRightForSession: (sessionId) =>
+        set((s) => {
+          if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
+          return { rightOpen: true };
         }),
       openRightTab: (tab) => set({ rightTab: tab, rightOpen: true, rightSheetOpen: true }),
       openChildThread: (sessionId, threadId, focusItemId) =>

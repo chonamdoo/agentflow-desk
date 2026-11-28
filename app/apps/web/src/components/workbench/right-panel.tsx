@@ -1,3 +1,5 @@
+import type { DiffScope } from "@codeden/contracts";
+import { useQuery } from "@tanstack/react-query";
 import {
   Bot,
   FileDiff,
@@ -10,11 +12,13 @@ import {
   SquareTerminal,
   X,
 } from "lucide-react";
+import { useEffect, useMemo } from "react";
 import { DiffPanel, FilesPanel, TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
-import { hasRightPanel } from "@/lib/session-workspace";
+import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
@@ -23,21 +27,20 @@ import { DetailsPanel } from "./details-panel";
 import { GitHubPanel } from "./github-panel";
 import { SideChatPanel } from "./side-chat-panel";
 
-const TABS: { id: RightTab; label: string; icon: LucideIcon }[] = [
-  { id: "diff", label: "Diff", icon: FileDiff },
-  { id: "files", label: "Files", icon: Files },
-  { id: "browser", label: "Browser", icon: Globe },
-  { id: "terminal", label: "Terminal", icon: SquareTerminal },
-  { id: "github", label: "Issue / PR", icon: GitPullRequest },
-  { id: "details", label: "Details", icon: Info },
-];
+const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
 
-/** Right panel (§13): diff, files, browser, terminal, issue/PR, details, and subagent threads. */
+function formatTabCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
 export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const client = useClient();
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
+  const autoOpenRightForSession = useLayoutStore((s) => s.autoOpenRightForSession);
+  const dismissedForSession = useLayoutStore((s) => Boolean(s.dismissedRightForSession[sessionId]));
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -45,6 +48,49 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const hasWorkbench = hasRightPanel(session);
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
+
+  const git = useQuery({
+    queryKey: ["git-status", sessionId],
+    queryFn: () => client.gitStatus(sessionId),
+    enabled: hasWorkbench,
+    staleTime: 10_000,
+    retry: false,
+    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
+  });
+  const diff = useQuery({
+    queryKey: ["diff", sessionId, SESSION_DIFF_SCOPE],
+    queryFn: () => client.getDiff(sessionId, SESSION_DIFF_SCOPE),
+    enabled: hasWorkbench,
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const modifiedCount = useMemo(() => {
+    const paths = new Set<string>();
+    for (const f of git.data?.files ?? []) paths.add(f.path);
+    for (const f of diff.data?.files ?? []) paths.add(f.path);
+    return paths.size;
+  }, [git.data?.files, diff.data?.files]);
+
+  useEffect(() => {
+    if (!hasWorkbench || dismissedForSession || modifiedCount === 0) return;
+    autoOpenRightForSession(sessionId);
+  }, [hasWorkbench, dismissedForSession, modifiedCount, sessionId, autoOpenRightForSession]);
+
+  const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
+    {
+      id: "diff",
+      label: lang === "ko" ? "변경" : "Diff",
+      icon: FileDiff,
+      ...(modifiedCount > 0 ? { count: formatTabCount(modifiedCount) } : {}),
+    },
+    { id: "files", label: lang === "ko" ? "폴더" : "Files", icon: Files },
+    { id: "browser", label: lang === "ko" ? "브라우저" : "Browser", icon: Globe },
+    { id: "terminal", label: lang === "ko" ? "터미널" : "Terminal", icon: SquareTerminal },
+    { id: "github", label: lang === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
+    { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
+  ];
+
   const active =
     !hasWorkbench && showSideChat
       ? "side-chat"
@@ -78,18 +124,19 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               active={active === "thread"}
               onClick={() => openTab("thread")}
               icon={Bot}
-              label="Subagent"
+              label={lang === "ko" ? "서브에이전트" : "Subagent"}
               accent
             />
           )}
           {hasWorkbench &&
-            TABS.map((t) => (
+            tabs.map((item) => (
               <TabButton
-                key={t.id}
-                active={active === t.id}
-                onClick={() => openTab(t.id)}
-                icon={t.icon}
-                label={t.label}
+                key={item.id}
+                active={active === item.id}
+                onClick={() => openTab(item.id)}
+                icon={item.icon}
+                label={item.label}
+                count={item.count}
                 compact={typeof width === "number" && width < 470}
               />
             ))}
@@ -98,7 +145,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           variant="ghost"
           size="icon-sm"
           className="shrink-0 text-muted-foreground"
-          onClick={() => toggleRight(false)}
+          onClick={() => toggleRight(false, sessionId)}
           aria-label="Close panel"
         >
           <X />
@@ -127,7 +174,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
             sessionId={sideChat.sessionId}
             onClose={() => {
               closeSideChat();
-              if (!hasWorkbench) toggleRight(false);
+              if (!hasWorkbench) toggleRight(false, sessionId);
             }}
           />
         )}
@@ -141,6 +188,7 @@ function TabButton({
   onClick,
   icon: Icon,
   label,
+  count,
   compact,
   accent,
 }: {
@@ -148,6 +196,7 @@ function TabButton({
   onClick: () => void;
   icon: LucideIcon;
   label: string;
+  count?: string;
   compact?: boolean;
   accent?: boolean;
 }) {
@@ -156,6 +205,7 @@ function TabButton({
       type="button"
       role="tab"
       aria-selected={active}
+      aria-label={label}
       title={label}
       onClick={onClick}
       className={cn(
@@ -166,7 +216,15 @@ function TabButton({
       )}
     >
       <Icon className="size-3.5" />
-      {(!compact || active) && label}
+      {(!compact || active) && <span>{label}</span>}
+      {count && (
+        <span
+          aria-hidden="true"
+          className="rounded-full bg-[var(--s3,var(--muted))] px-1.5 py-px font-mono text-[10px] leading-none text-[var(--fg2,var(--foreground))] tabular-nums"
+        >
+          {count}
+        </span>
+      )}
     </button>
   );
 }

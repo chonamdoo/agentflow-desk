@@ -1,34 +1,157 @@
 import { File as FileView } from "@pierre/diffs/react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, File, Files, Folder, FolderOpen } from "lucide-react";
-import { useMemo, useState } from "react";
+import {
+  ChevronRight,
+  File,
+  Files,
+  Folder,
+  FolderGit2,
+  FolderOpen,
+  GitBranch,
+  Search,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
+import { Markdown } from "@/components/thread/markdown";
+import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { buildFileTree } from "@/lib/file-tree";
+import { useProject, useSession } from "@/lib/queries";
+import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
+import { useLayoutStore } from "@/stores/layout";
 import { useResolvedTheme } from "@/stores/theme";
 
-const statusColor = {
-  added: "text-diff-add",
-  modified: "text-status-waiting",
-  deleted: "text-diff-del",
-};
+type GitChangeLetter = "M" | "A" | "D" | "R";
+
+function formatBadgeCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
+function splitFilePath(path: string): { name: string; dir: string } {
+  const normalized = path.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  if (idx === -1) return { name: normalized, dir: "" };
+  return { name: normalized.slice(idx + 1), dir: normalized.slice(0, idx) };
+}
+
+function gitChangeMeta(rawStatus: string): {
+  letter: GitChangeLetter;
+  colorClass: string;
+} {
+  const code = rawStatus.trim().toUpperCase();
+  if (code.includes("R")) {
+    return { letter: "R", colorClass: "text-[var(--running,var(--primary))]" };
+  }
+  if (code === "??" || code.includes("A")) {
+    return { letter: "A", colorClass: "text-[var(--diff-add,var(--done))]" };
+  }
+  if (code.includes("D")) {
+    return { letter: "D", colorClass: "text-[var(--diff-del,var(--failed))]" };
+  }
+  return { letter: "M", colorClass: "text-[var(--needs,var(--status-waiting))]" };
+}
+
+function collectDirtyDirs(nodes: FileNode[]): Set<string> {
+  const dirty = new Set<string>();
+  const visit = (node: FileNode): boolean => {
+    if (node.kind === "file") return Boolean(node.status);
+    let hasDirtyDescendant = false;
+    for (const child of node.children ?? []) {
+      if (visit(child)) hasDirtyDescendant = true;
+    }
+    if (hasDirtyDescendant) dirty.add(node.path);
+    return hasDirtyDescendant;
+  };
+  for (const node of nodes) visit(node);
+  return dirty;
+}
+
+function filterFileTree(nodes: FileNode[], query: string, changedOnly: boolean): FileNode[] {
+  const q = query.trim().toLowerCase();
+  if (!q && !changedOnly) return nodes;
+  const filterNode = (node: FileNode): FileNode | null => {
+    if (node.kind === "file") {
+      if (changedOnly && !node.status) return null;
+      if (q && !node.path.toLowerCase().includes(q) && !node.name.toLowerCase().includes(q)) {
+        return null;
+      }
+      return node;
+    }
+    const filteredChildren = (node.children ?? [])
+      .map(filterNode)
+      .filter((child): child is FileNode => child !== null);
+    if (filteredChildren.length > 0) {
+      return { ...node, children: filteredChildren };
+    }
+    if (
+      !changedOnly &&
+      q &&
+      (node.path.toLowerCase().includes(q) || node.name.toLowerCase().includes(q))
+    ) {
+      return { ...node, children: [] };
+    }
+    return null;
+  };
+  return nodes.map(filterNode).filter((node): node is FileNode => node !== null);
+}
+
+function isMarkdownPath(path: string | null): boolean {
+  return Boolean(path && /\.(md|mdx)$/i.test(path));
+}
+
+function repoNameFromPath(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1);
+}
 
 function TreeNode({
   node,
   depth,
   selected,
+  dirtyDirs,
+  gitMetaByPath,
+  forceExpand,
   onSelect,
 }: {
   node: FileNode;
   depth: number;
   selected: string | null;
+  dirtyDirs: Set<string>;
+  gitMetaByPath: Map<string, { letter: GitChangeLetter; colorClass: string }>;
+  forceExpand: boolean;
   onSelect: (p: string) => void;
 }) {
   const [open, setOpen] = useState(depth < 1 && (node.children?.length ?? 0) < 40);
   const isDir = node.kind === "dir";
+  const isDirtyDir = isDir && dirtyDirs.has(node.path);
+  const fileMeta = !isDir ? gitMetaByPath.get(node.path) : undefined;
+  const fallbackStatusClass =
+    node.status === "added"
+      ? "text-[var(--diff-add,var(--done))]"
+      : node.status === "deleted"
+        ? "text-[var(--diff-del,var(--failed))]"
+        : node.status === "modified"
+          ? "text-[var(--needs,var(--status-waiting))]"
+          : undefined;
+  const statusClass = fileMeta?.colorClass ?? fallbackStatusClass;
+  const statusLetter = fileMeta?.letter ?? node.status?.[0]?.toUpperCase();
+
+  useEffect(() => {
+    if (forceExpand && isDir) setOpen(true);
+  }, [forceExpand, isDir]);
+
+  useEffect(() => {
+    if (!isDir || !selected) return;
+    const prefix = `${node.path}/`;
+    if (selected.startsWith(prefix)) setOpen(true);
+  }, [isDir, node.path, selected]);
+
   return (
     <>
       <button
@@ -36,33 +159,41 @@ function TreeNode({
         onClick={() => (isDir ? setOpen((v) => !v) : onSelect(node.path))}
         style={{ paddingLeft: 8 + depth * 14 }}
         className={cn(
-          "flex h-[26px] w-full items-center gap-1.5 rounded-md pr-2 text-left text-[12.5px] text-foreground/85 hover:bg-accent/60",
-          selected === node.path && "bg-accent text-foreground",
+          "flex h-[26px] w-full items-center gap-1.5 rounded-[var(--r-sm)] pr-2 text-left text-[12.5px] text-[var(--fg2,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/70",
+          selected === node.path &&
+            "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))]",
         )}
       >
         {isDir ? (
           <ChevronRight
             className={cn(
-              "size-3 shrink-0 text-muted-foreground transition-transform",
+              "size-3 shrink-0 text-[var(--fg4,var(--muted-foreground))] transition-transform",
               open && "rotate-90",
             )}
           />
         ) : (
-          <span className="w-3" />
+          <span className="w-3 shrink-0" />
         )}
         {isDir ? (
           open ? (
-            <FolderOpen className="size-3.5 shrink-0 text-primary/70" />
+            <FolderOpen className="size-3.5 shrink-0 text-[var(--fg3,var(--primary))]" />
           ) : (
-            <Folder className="size-3.5 shrink-0 text-primary/70" />
+            <Folder className="size-3.5 shrink-0 text-[var(--fg3,var(--primary))]" />
           )
         ) : (
-          <File className="size-3.5 shrink-0 text-muted-foreground" />
+          <File className="size-3.5 shrink-0 text-[var(--fg4,var(--muted-foreground))]" />
         )}
-        <span className={cn("truncate", node.status && statusColor[node.status])}>{node.name}</span>
-        {node.status && (
-          <span className={cn("ml-auto font-mono text-3xs", statusColor[node.status])}>
-            {node.status[0]?.toUpperCase()}
+        <span className={cn("truncate", statusClass)}>{node.name}</span>
+        {isDirtyDir && (
+          <span
+            data-testid={`dir-dirty-dot-${node.path}`}
+            aria-hidden="true"
+            className="ml-auto size-1.5 shrink-0 rounded-full bg-[var(--needs,var(--status-waiting))]"
+          />
+        )}
+        {!isDir && statusLetter && (
+          <span className={cn("ml-auto font-mono text-3xs font-semibold", statusClass)}>
+            {statusLetter}
           </span>
         )}
       </button>
@@ -74,6 +205,9 @@ function TreeNode({
             node={c}
             depth={depth + 1}
             selected={selected}
+            dirtyDirs={dirtyDirs}
+            gitMetaByPath={gitMetaByPath}
+            forceExpand={forceExpand}
             onSelect={onSelect}
           />
         ))}
@@ -81,11 +215,17 @@ function TreeNode({
   );
 }
 
-/** The session folder's file tree (worktree or in place) plus a highlighted viewer (§12.3). */
 export function FilesPanel({ sessionId }: { sessionId: string }) {
   const client = useClient();
   const theme = useResolvedTheme();
+  const session = useSession(sessionId);
+  const project = useProject(session?.projectId);
   const [selected, setSelected] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [followChanges, setFollowChanges] = useState(true);
+  const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
+
   const list = useQuery({
     queryKey: ["files", sessionId],
     queryFn: () => client.listFiles(sessionId),
@@ -93,12 +233,64 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const git = useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
+    staleTime: 10_000,
     retry: false,
+    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
   });
+
+  const prevSessionRef = useRef(sessionId);
+  const seenChangedRef = useRef<Set<string> | null>(null);
+
+  useEffect(() => {
+    if (prevSessionRef.current !== sessionId) {
+      prevSessionRef.current = sessionId;
+      seenChangedRef.current = null;
+      setSelected(null);
+      setSearchQuery("");
+      setChangedOnly(false);
+      setMdMode("preview");
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!git.data) return;
+    const currentPaths = git.data.files.map((f) => f.path);
+    if (seenChangedRef.current === null) {
+      seenChangedRef.current = new Set(currentPaths);
+      return;
+    }
+    const prev = seenChangedRef.current;
+    const added = currentPaths.filter((p) => !prev.has(p));
+    seenChangedRef.current = new Set(currentPaths);
+    if (followChanges && added.length > 0) {
+      const nextPath = added[added.length - 1];
+      if (nextPath) {
+        setSelected(nextPath);
+        setMdMode("preview");
+      }
+    }
+  }, [git.data, followChanges]);
+
+  const changedFiles = git.data?.files ?? [];
+  const gitMetaByPath = useMemo(() => {
+    const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
+    for (const f of changedFiles) {
+      map.set(f.path.replace(/\\/g, "/"), gitChangeMeta(f.status));
+    }
+    return map;
+  }, [changedFiles]);
+
   const tree = useMemo(
     () => (list.data ? buildFileTree(list.data.entries, git.data?.files) : []),
-    [list.data, git.data],
+    [list.data, git.data?.files],
   );
+  const dirtyDirs = useMemo(() => collectDirtyDirs(tree), [tree]);
+  const filteredTree = useMemo(
+    () => filterFileTree(tree, searchQuery, changedOnly),
+    [tree, searchQuery, changedOnly],
+  );
+  const isFiltering = Boolean(searchQuery.trim()) || changedOnly;
+
   const file = useQuery({
     queryKey: ["file", sessionId, selected],
     queryFn: () => client.readFile(sessionId, selected ?? ""),
@@ -106,53 +298,264 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     retry: false,
   });
 
+  const selectFile = (path: string) => {
+    setSelected(path);
+    setMdMode("preview");
+  };
+
+  const repoLabel =
+    project?.name ??
+    repoNameFromPath(list.data?.root) ??
+    repoNameFromPath(session?.cwd) ??
+    "저장소";
+  const branchLabel = git.data?.branch ?? session?.branch ?? null;
+  const worktreeSubtitle = session?.worktreePath
+    ? "worktree에서 작업 중"
+    : "worktree 없이 저장소에서 바로 작업 중";
+  const topChanged = changedFiles.slice(0, 5);
+  const extraChangedCount = Math.max(0, changedFiles.length - 5);
+  const showMarkdownPreview = isMarkdownPath(selected) && mdMode === "preview";
+
   return (
-    <div className="flex h-full flex-col">
-      <div className="max-h-[42%] shrink-0 overflow-y-auto border-b border-border p-1.5 scroll-thin">
+    <div className="flex h-full flex-col bg-[var(--s1,var(--panel))]">
+      <div className="flex shrink-0 flex-col gap-1 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/70 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <FolderGit2 className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
+          <span className="min-w-0 truncate text-xs font-semibold text-[var(--fg,var(--foreground))]">
+            {repoLabel}
+          </span>
+          {branchLabel && (
+            <Chip className="ml-auto shrink-0 py-0.5 text-3xs">
+              <GitBranch className="size-3" />
+              <span className="max-w-32 truncate font-mono">{branchLabel}</span>
+            </Chip>
+          )}
+          {git.data && (git.data.ahead > 0 || git.data.behind > 0) && (
+            <span className="shrink-0 font-mono text-3xs text-[var(--fg3,var(--muted-foreground))] tabular-nums">
+              ↑{git.data.ahead} ↓{git.data.behind}
+            </span>
+          )}
+        </div>
+        <div className="truncate text-2xs text-[var(--fg3,var(--muted-foreground))]">
+          {worktreeSubtitle}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] px-2.5 py-2">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--fg4,var(--muted-foreground))]" />
+          <Input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="파일 찾기"
+            aria-label="파일 찾기"
+            className="h-7 bg-[var(--sunk,var(--muted))] pr-6 pl-7 text-xs"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label="검색 지우기"
+              className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-[var(--fg4)] hover:text-[var(--fg)]"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </div>
+        <FilterChip
+          pressed={changedOnly}
+          onClick={() => setChangedOnly((v) => !v)}
+          className="shrink-0 py-1 text-2xs"
+        >
+          변경만
+        </FilterChip>
+        <FilterChip
+          pressed={followChanges}
+          onClick={() => setFollowChanges((v) => !v)}
+          className="shrink-0 py-1 text-2xs"
+        >
+          따라가기
+        </FilterChip>
+      </div>
+
+      <div className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin">
+        {changedFiles.length > 0 && (
+          <Card
+            flat
+            className="mb-2 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] p-2"
+            data-testid="changed-files-card"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+              <span className="text-2xs font-semibold text-[var(--fg,var(--foreground))]">
+                이 에이전트가 고친 파일
+              </span>
+              <Badge tone="needs">{formatBadgeCount(changedFiles.length)}</Badge>
+            </div>
+            <div className="space-y-0.5">
+              {topChanged.map((item) => {
+                const { name, dir } = splitFilePath(item.path);
+                const meta = gitChangeMeta(item.status);
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={() => selectFile(item.path)}
+                    className={cn(
+                      "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
+                      selected === item.path && "bg-[var(--s3,var(--accent))]",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "w-3.5 shrink-0 font-mono text-2xs font-semibold",
+                        meta.colorClass,
+                      )}
+                    >
+                      {meta.letter}
+                    </span>
+                    <span className="min-w-0 truncate font-medium text-[var(--fg,var(--foreground))]">
+                      {name}
+                    </span>
+                    {dir && (
+                      <span className="ml-auto min-w-0 truncate font-mono text-3xs text-[var(--fg4,var(--muted-foreground))]">
+                        {dir}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {extraChangedCount > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="mt-1.5 w-full justify-center text-[var(--fg2,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]"
+                onClick={() => useLayoutStore.getState().openRightTab("diff")}
+              >
+                +{extraChangedCount}개 더 · 변경 탭에서 보기
+              </Button>
+            )}
+          </Card>
+        )}
+
         {list.error ? (
-          <div className="p-2 text-xs text-status-failed">{list.error.message}</div>
+          <div className="p-2 text-xs text-[var(--failed,var(--status-failed))]">
+            {list.error.message}
+          </div>
         ) : list.isLoading ? (
           <div className="space-y-1.5 p-2">
             {[0, 1, 2, 3].map((i) => (
               <Skeleton key={i} className="h-4 w-3/4" />
             ))}
           </div>
+        ) : filteredTree.length === 0 ? (
+          <div className="px-2 py-4 text-center text-2xs text-[var(--fg3,var(--muted-foreground))]">
+            {changedOnly ? "변경된 파일이 없습니다" : "일치하는 파일이 없습니다"}
+          </div>
         ) : (
-          tree.map((n) => (
-            <TreeNode key={n.path} node={n} depth={0} selected={selected} onSelect={setSelected} />
-          ))
-        )}
-      </div>
-      <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
-        {!selected ? (
-          <EmptyState icon={<Files />} title="Pick a file" className="h-full">
-            Browse the session's folder.
-          </EmptyState>
-        ) : file.error ? (
-          <EmptyState icon={<Files />} title="Can't show this file" className="h-full">
-            {file.error.message}
-          </EmptyState>
-        ) : file.data?.binary ? (
-          <EmptyState icon={<Files />} title="Binary file" className="h-full">
-            {file.data.path} isn't shown as text.
-          </EmptyState>
-        ) : file.data ? (
-          <FileView
-            file={{ name: file.data.path, contents: file.data.content }}
-            options={{
-              theme: { dark: "pierre-dark", light: "pierre-light" },
-              themeType: theme,
-              overflow: "scroll",
-              stickyHeader: true,
-            }}
-          />
-        ) : (
-          <div className="space-y-2 p-3">
-            {[0, 1, 2, 3, 4].map((i) => (
-              <Skeleton key={i} className="h-3.5" style={{ width: `${50 + ((i * 17) % 45)}%` }} />
+          <div data-testid="files-tree">
+            {filteredTree.map((n) => (
+              <TreeNode
+                key={n.path}
+                node={n}
+                depth={0}
+                selected={selected}
+                dirtyDirs={dirtyDirs}
+                gitMetaByPath={gitMetaByPath}
+                forceExpand={isFiltering}
+                onSelect={selectFile}
+              />
             ))}
           </div>
         )}
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col">
+        {selected && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/60 px-3 py-1.5">
+            <span
+              className="min-w-0 truncate font-mono text-2xs text-[var(--fg2,var(--foreground))]"
+              title={selected}
+            >
+              {selected}
+            </span>
+            {isMarkdownPath(selected) && (
+              <fieldset
+                aria-label="마크다운 보기 전환"
+                className="inline-flex shrink-0 items-center rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={mdMode === "preview"}
+                  onClick={() => setMdMode("preview")}
+                  className={cn(
+                    "rounded-[var(--r-sm)] px-2 py-0.5 text-3xs font-medium transition-colors",
+                    mdMode === "preview"
+                      ? "bg-[var(--s1,var(--background))] text-[var(--fg,var(--foreground))] shadow-[var(--lift-1)]"
+                      : "text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]",
+                  )}
+                >
+                  미리보기
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={mdMode === "code"}
+                  onClick={() => setMdMode("code")}
+                  className={cn(
+                    "rounded-[var(--r-sm)] px-2 py-0.5 text-3xs font-medium transition-colors",
+                    mdMode === "code"
+                      ? "bg-[var(--s1,var(--background))] text-[var(--fg,var(--foreground))] shadow-[var(--lift-1)]"
+                      : "text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]",
+                  )}
+                >
+                  코드
+                </button>
+              </fieldset>
+            )}
+          </div>
+        )}
+
+        <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
+          {!selected ? (
+            <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
+              작업 폴더의 파일을 탐색하거나 검색하세요.
+            </EmptyState>
+          ) : file.error ? (
+            <EmptyState icon={<Files />} title="파일을 표시할 수 없습니다" className="h-full">
+              {file.error.message}
+            </EmptyState>
+          ) : file.data?.binary ? (
+            <EmptyState icon={<Files />} title="바이너리 파일" className="h-full">
+              {file.data.path} 파일은 텍스트로 표시할 수 없습니다.
+            </EmptyState>
+          ) : file.data ? (
+            showMarkdownPreview ? (
+              <div
+                className="p-4 text-[13px] leading-relaxed text-[var(--fg,var(--foreground))]"
+                data-testid="files-markdown-preview"
+              >
+                <Markdown>{file.data.content}</Markdown>
+              </div>
+            ) : (
+              <FileView
+                file={{ name: file.data.path, contents: file.data.content }}
+                options={{
+                  theme: { dark: "pierre-dark", light: "pierre-light" },
+                  themeType: theme,
+                  overflow: "scroll",
+                  stickyHeader: true,
+                }}
+              />
+            )
+          ) : (
+            <div className="space-y-2 p-3">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <Skeleton key={i} className="h-3.5" style={{ width: `${50 + ((i * 17) % 45)}%` }} />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
