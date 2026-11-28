@@ -14,7 +14,7 @@ cargo build --release --manifest-path experiments/desk-gpui/Cargo.toml
 
 ### Standalone Autostart & Real Desk Launcher (Zero Flags)
 
-`desk-gpui` first checks for a running local Desk server (`AFDESK_HOME`, `CODEDEN_HOME`, `~/.agentflow-desk`, or `~/.codeden`). If none is running and `--no-autostart` is not passed, it automatically launches a managed standalone local Desk server (`../Resources/desk-server/cli.js` inside the `.app` bundle, or `app/apps/cli/dist/cli.js` in a dev checkout) and stops only the process it spawned when GPUI quits. Externally started servers are reused (`auto: <home>`) and left running on quit.
+`desk-gpui` first checks for a running local Desk server (`AFDESK_HOME` or `~/.agentflow-desk`). If none is running and `--no-autostart` is not passed, it automatically launches the standalone Rust `af-desk-server` (`../Resources/bin/af-desk-server` inside the `.app` bundle, or `server-rs/target/{release,debug}/af-desk-server` in a dev checkout) with `--home`, `--port`, `--migrations-dir`, and `--web-dir`, and stops only the process it spawned when GPUI quits. Externally started servers are reused (`auto: <home>`) and left running on quit.
 
 ```bash
 sh experiments/desk-gpui/scripts/launch-real-desk.sh
@@ -24,7 +24,7 @@ Auto-discovery reads `server.json` + `install-token`, verifies `GET /api/health`
 
 ### Unsigned Local macOS `.app` Bundle
 
-Build a standalone `experiments/desk-gpui/dist/AgentFlow.app` (bundling `desk-gpui`, `Resources/desk-server/`, runtime `node_modules`, and `Resources/bin/af` when available):
+Build a standalone `experiments/desk-gpui/dist/AgentFlow.app` (bundling `desk-gpui`, `Resources/bin/af-desk-server`, `Resources/drizzle`, `Resources/web` when available, and `Resources/bin/af` when available):
 
 ```bash
 sh experiments/desk-gpui/scripts/bundle-macos-app.sh
@@ -46,8 +46,8 @@ open "experiments/desk-gpui/dist/AgentFlow.app"
 Additional flags:
 - `--home <PATH>`: explicit Desk home directory for auto-discovery and standalone server startup.
 - `--no-autostart`: disable standalone local Desk server autostart (only connect to an already-running server).
-- `--server-entry <PATH>` or `AFDESK_SERVER_ENTRY` env: explicit path to the local Desk server `cli.js` (or `server.js`) entry.
-- `--node-bin <PATH>` or `AFDESK_NODE_BIN` env: explicit path to the Node.js binary used for standalone server autostart.
+- `--server-entry <PATH>` or `AFDESK_SERVER_BIN` / `AFDESK_RUST_SERVER_BIN` env: explicit path to `af-desk-server` (or pass a `.js`/`.mjs` path via `--server-entry` / `AFDESK_SERVER_ENTRY` to use the legacy Node `cli.js` backend).
+- `--node-bin <PATH>` or `AFDESK_NODE_BIN` env: explicit path to the Node.js binary when using a legacy `.js`/`.mjs` server entry.
 - `--token <TOKEN>` or `DESK_TOKEN` env: bearer token override.
 - `--diff-scope <session|uncommitted>`: initial diff scope.
 - `--bench-report <JSON_PATH>`: write startup, thread, inbox, PTY, and diff timing JSON metrics.

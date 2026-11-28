@@ -5,15 +5,14 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
+SERVER_MANIFEST="$REPO_ROOT/server-rs/Cargo.toml"
 BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
+SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-desk-server"
 ICON_SVG="$ROOT_DIR/assets/app-icon-macos.svg"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-CLI_DIR="$REPO_ROOT/app/apps/cli"
-CLI_DIST_DIR="$CLI_DIR/dist"
-DESK_SERVER_DIR="$RESOURCES_DIR/desk-server"
 PRIMARY_REPO_ROOT=""
 if command -v git >/dev/null 2>&1; then
   GIT_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
@@ -30,11 +29,14 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 cargo build --release --manifest-path "$MANIFEST"
+cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
 
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$RESOURCES_DIR/bin"
 cp "$BIN_SRC" "$MACOS_DIR/desk-gpui"
 chmod +x "$MACOS_DIR/desk-gpui"
+cp "$SERVER_BIN_SRC" "$RESOURCES_DIR/bin/af-desk-server"
+chmod +x "$RESOURCES_DIR/bin/af-desk-server"
 
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
@@ -173,89 +175,31 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-if [ ! -f "$CLI_DIST_DIR/cli.js" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -f "$PRIMARY_REPO_ROOT/app/apps/cli/dist/cli.js" ]; then
-  CLI_DIR="$PRIMARY_REPO_ROOT/app/apps/cli"
-  CLI_DIST_DIR="$CLI_DIR/dist"
+DRIZZLE_DIR="$REPO_ROOT/app/apps/server/drizzle"
+if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/app/apps/server/drizzle" ]; then
+  DRIZZLE_DIR="$PRIMARY_REPO_ROOT/app/apps/server/drizzle"
+fi
+if [ -d "$DRIZZLE_DIR" ]; then
+  mkdir -p "$RESOURCES_DIR/drizzle"
+  cp -R "$DRIZZLE_DIR/." "$RESOURCES_DIR/drizzle/"
+else
+  echo "Warning: $DRIZZLE_DIR not found; skipping $RESOURCES_DIR/drizzle" >&2
 fi
 
-if [ ! -f "$CLI_DIST_DIR/cli.js" ]; then
-  if [ -d "$REPO_ROOT/app/node_modules" ] && command -v pnpm >/dev/null 2>&1; then
-    echo "Building standalone Desk server in $CLI_DIR..."
-    if [ ! -d "$REPO_ROOT/app/apps/web/dist" ]; then
-      (cd "$REPO_ROOT/app" && pnpm --filter @codeden/web build)
-    fi
-    (cd "$REPO_ROOT/app" && pnpm --filter codeden build)
-  else
-    echo "Warning: $CLI_DIST_DIR/cli.js not found; skipping bundled Desk server (build with: pnpm --dir app build)" >&2
-  fi
+WEB_DIST_DIR="$REPO_ROOT/app/apps/web/dist"
+if [ ! -d "$WEB_DIST_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/app/apps/web/dist" ]; then
+  WEB_DIST_DIR="$PRIMARY_REPO_ROOT/app/apps/web/dist"
 fi
-
-if [ -f "$CLI_DIST_DIR/cli.js" ]; then
-  mkdir -p "$DESK_SERVER_DIR/dist"
-  cp -R "$CLI_DIST_DIR/." "$DESK_SERVER_DIR/dist/"
-  find "$DESK_SERVER_DIR/dist" -name '*.map' -delete
-
-  CLI_PKG_VERSION="0.0.0"
-  if [ -f "$CLI_DIR/package.json" ]; then
-    PARSED_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLI_DIR/package.json" | head -n 1)"
-    if [ -n "$PARSED_VER" ]; then
-      CLI_PKG_VERSION="$PARSED_VER"
-    fi
-  fi
-
-  if command -v node >/dev/null 2>&1 && [ -f "$CLI_DIR/package.json" ]; then
-    node - "$CLI_DIR/package.json" "$DESK_SERVER_DIR/package.json" <<'NODE'
-const fs = require("node:fs");
-const [srcPath, dstPath] = process.argv.slice(2);
-const src = JSON.parse(fs.readFileSync(srcPath, "utf8"));
-const runtimePkg = {
-  name: "agentflow-desk-server",
-  private: true,
-  version: typeof src.version === "string" && src.version.trim() ? src.version.trim() : "0.0.0",
-  type: "module",
-  dependencies: src.dependencies || {},
-};
-fs.writeFileSync(dstPath, `${JSON.stringify(runtimePkg, null, 2)}\n`, "utf8");
-NODE
-  else
-    cat > "$DESK_SERVER_DIR/package.json" <<PKG
-{
-  "name": "agentflow-desk-server",
-  "private": true,
-  "version": "${CLI_PKG_VERSION}",
-  "type": "module",
-  "dependencies": {
-    "@napi-rs/keyring": "^2.1.2",
-    "node-pty": "1.1.0",
-    "playwright-core": "1.64.1"
-  }
-}
-PKG
-  fi
-
-  PREBUILT_NM=""
-  for candidate_nm in \
-    "$REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/app/node_modules" \
-    "$REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/app/node_modules" \
-    "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/app/node_modules}" \
-    "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/app/node_modules}" \
-    "/Applications/AgentFlow.app/Contents/Resources/app/node_modules"
-  do
-    if [ -n "$candidate_nm" ] && [ -d "$candidate_nm/@napi-rs/keyring" ] && [ -d "$candidate_nm/node-pty" ] && [ -d "$candidate_nm/playwright-core" ]; then
-      PREBUILT_NM="$candidate_nm"
-      break
-    fi
-  done
-
-  if [ -n "$PREBUILT_NM" ]; then
-    cp -R "$PREBUILT_NM" "$DESK_SERVER_DIR/node_modules"
-    echo "Bundled Desk server runtime dependencies from $PREBUILT_NM"
-  elif command -v npm >/dev/null 2>&1; then
-    echo "Installing Desk server runtime dependencies in $DESK_SERVER_DIR..."
-    (cd "$DESK_SERVER_DIR" && npm install --omit=dev --no-audit --no-fund --no-package-lock)
-  else
-    echo "Warning: Desk server runtime dependencies (@napi-rs/keyring, node-pty, playwright-core) were not staged in $DESK_SERVER_DIR/node_modules" >&2
-  fi
+if [ ! -d "$WEB_DIST_DIR" ] && [ -d "$REPO_ROOT/app/node_modules" ] && command -v pnpm >/dev/null 2>&1; then
+  echo "Building Web UI (@codeden/web)..."
+  (cd "$REPO_ROOT/app" && pnpm --filter @codeden/web build)
+  WEB_DIST_DIR="$REPO_ROOT/app/apps/web/dist"
+fi
+if [ -d "$WEB_DIST_DIR" ]; then
+  mkdir -p "$RESOURCES_DIR/web"
+  cp -R "$WEB_DIST_DIR/." "$RESOURCES_DIR/web/"
+else
+  echo "Warning: $WEB_DIST_DIR not found; skipping $RESOURCES_DIR/web" >&2
 fi
 
 ARCH_KEY="darwin-arm64"
@@ -270,10 +214,6 @@ for candidate_af in \
   "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/vendor/af/$ARCH_KEY/af}" \
   "$REPO_ROOT/../agentFlow/target/release/af" \
   "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/../agentFlow/target/release/af}" \
-  "$REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af" \
-  "$REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af" \
-  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af}" \
-  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af}" \
   "/Applications/AgentFlow.app/Contents/Resources/bin/af"
 do
   if [ -n "$candidate_af" ] && [ -f "$candidate_af" ] && [ -x "$candidate_af" ]; then

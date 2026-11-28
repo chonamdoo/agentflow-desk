@@ -405,7 +405,15 @@ fn has_server_entrypoint_token(command_without_home: &str) -> bool {
         let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
         if matches!(
             base,
-            "cli.js" | "server.js" | "codeden" | "afdesk" | "agentflow" | "agentflow-desk" | "desk-server"
+            "af-desk-server"
+                | "af-desk-server.exe"
+                | "cli.js"
+                | "server.js"
+                | "codeden"
+                | "afdesk"
+                | "agentflow"
+                | "agentflow-desk"
+                | "desk-server"
         ) {
             return true;
         }
@@ -420,33 +428,36 @@ fn has_server_entrypoint_token(command_without_home: &str) -> bool {
 }
 
 fn split_home_arg(normalized_cmd: &str) -> (String, Option<String>) {
-    if let Some(idx) = normalized_cmd.find(" --home ") {
-        let val_start = idx + " --home ".len();
-        let rest = &normalized_cmd[val_start..];
-        let val_len = rest.find(" --").unwrap_or(rest.len());
-        let value = rest[..val_len]
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .to_string();
-        let mut stripped = String::with_capacity(normalized_cmd.len());
-        stripped.push_str(&normalized_cmd[..idx]);
-        stripped.push_str(&rest[val_len..]);
-        return (stripped, (!value.is_empty()).then_some(value));
+    let mut cmd = normalized_cmd.to_string();
+    let mut extracted = None;
+    for flag in ["--home", "--data-dir", "--lock-home"] {
+        let (next_cmd, val) = strip_flag_arg(&cmd, flag);
+        cmd = next_cmd;
+        if extracted.is_none() {
+            extracted = val;
+        }
     }
-    if let Some(idx) = normalized_cmd.find(" --home=") {
-        let val_start = idx + " --home=".len();
-        let rest = &normalized_cmd[val_start..];
-        let val_len = rest.find(" --").unwrap_or(rest.len());
-        let value = rest[..val_len]
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .to_string();
-        let mut stripped = String::with_capacity(normalized_cmd.len());
-        stripped.push_str(&normalized_cmd[..idx]);
-        stripped.push_str(&rest[val_len..]);
-        return (stripped, (!value.is_empty()).then_some(value));
+    (cmd, extracted)
+}
+
+fn strip_flag_arg(cmd: &str, flag: &str) -> (String, Option<String>) {
+    for sep in [' ', '='] {
+        let pat = format!(" {flag}{sep}");
+        if let Some(idx) = cmd.find(&pat) {
+            let val_start = idx + pat.len();
+            let rest = &cmd[val_start..];
+            let val_len = rest.find(" --").unwrap_or(rest.len());
+            let value = rest[..val_len]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string();
+            let mut stripped = String::with_capacity(cmd.len());
+            stripped.push_str(&cmd[..idx]);
+            stripped.push_str(&rest[val_len..]);
+            return (stripped, (!value.is_empty()).then_some(value));
+        }
     }
-    (normalized_cmd.to_string(), None)
+    (cmd.to_string(), None)
 }
 
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
@@ -740,6 +751,64 @@ mod tests {
                 "2026-11-26T22:20:12.000Z",
                 &live,
                 Some(&backend_mismatch),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_server_command_line_accepts_af_desk_server_and_data_lock_flags() {
+        let home = Path::new("/tmp/My Desk Home");
+        verify_server_command_line(
+            4242,
+            r#"af-desk-server --home "/tmp/My Desk Home" --port 4317"#,
+            home,
+        )
+        .expect("af-desk-server with matching --home should pass");
+
+        verify_server_command_line(
+            4242,
+            r#"/Applications/AgentFlow.app/Contents/Resources/bin/af-desk-server --data-dir="/tmp/My Desk Home" --port 4317"#,
+            home,
+        )
+        .expect("af-desk-server with matching --data-dir= should pass");
+
+        verify_server_command_line(
+            4242,
+            r#"C:\AgentFlow\bin\af-desk-server.exe --lock-home "/tmp/My Desk Home" --port 4317"#,
+            home,
+        )
+        .expect("af-desk-server.exe with matching --lock-home should pass");
+
+        assert!(
+            verify_server_command_line(
+                4242,
+                r#"af-desk-server --home "/tmp/Other Desk Home" --port 4317"#,
+                home,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_server_command_line(
+                4242,
+                r#"af-desk-server --data-dir /tmp/Other --port 4317"#,
+                home,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_server_command_line(
+                4242,
+                r#"af-desk-server --lock-home=/tmp/Other --port 4317"#,
+                home,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_server_command_line(
+                4242,
+                r#"/bin/sleep --data-dir "/tmp/My Desk Home" --port 4317"#,
+                home,
             )
             .is_err()
         );

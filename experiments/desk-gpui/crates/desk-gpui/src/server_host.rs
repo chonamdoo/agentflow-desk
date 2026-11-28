@@ -37,6 +37,10 @@ const NODE_EXE_NAME: &str = "node.exe";
 #[cfg(not(windows))]
 const NODE_EXE_NAME: &str = "node";
 #[cfg(windows)]
+const RUST_SERVER_EXE_NAME: &str = "af-desk-server.exe";
+#[cfg(not(windows))]
+const RUST_SERVER_EXE_NAME: &str = "af-desk-server";
+#[cfg(windows)]
 const AF_EXE_NAME: &str = "af.exe";
 #[cfg(not(windows))]
 const AF_EXE_NAME: &str = "af";
@@ -446,8 +450,46 @@ pub fn resolve_server_entry(explicit: Option<&Path>) -> Result<PathBuf> {
     )
 }
 
+/// Resolves the standalone Rust Desk server binary (`af-desk-server`).
+///
+/// Search order:
+/// 1. `explicit` override (`--server-entry`, when not `.js`/`.mjs`)
+/// 2. `AFDESK_SERVER_BIN` environment variable
+/// 3. `AFDESK_RUST_SERVER_BIN` environment variable
+/// 4. App bundle relative `../Resources/bin/af-desk-server` (or `bin/` / sibling next to `current_exe`)
+/// 5. Dev repository relative `server-rs/target/release/af-desk-server`
+/// 6. Dev repository relative `server-rs/target/debug/af-desk-server`
+pub fn resolve_rust_server_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+    let env_server_bin = std::env::var_os("AFDESK_SERVER_BIN").map(PathBuf::from);
+    let env_rust_server_bin = std::env::var_os("AFDESK_RUST_SERVER_BIN").map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+
+    resolve_rust_server_binary_with(
+        explicit,
+        env_server_bin.as_deref(),
+        env_rust_server_bin.as_deref(),
+        current_exe.as_deref(),
+        current_dir.as_deref(),
+    )
+}
+
+fn resolve_migrations_dir() -> Option<PathBuf> {
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    resolve_migrations_dir_with(current_exe.as_deref(), current_dir.as_deref())
+}
+
+fn resolve_web_dir() -> Option<PathBuf> {
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    resolve_web_dir_with(current_exe.as_deref(), current_dir.as_deref())
+}
+
 /// Ensures a local AgentFlow Desk server is reachable, reusing an existing server when available
-/// or starting a managed standalone Node server when `opts.autostart` is enabled.
+/// or starting a managed standalone Rust `af-desk-server` (or legacy Node `cli.js` when explicitly
+/// requested via `--server-entry` / `AFDESK_SERVER_ENTRY` ending in `.js`/`.mjs`) when
+/// `opts.autostart` is enabled.
 pub async fn ensure_local_desk_running(
     opts: &ServerLaunchOptions,
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
@@ -477,13 +519,34 @@ pub async fn ensure_local_desk_running(
         | RecoveryOutcome::Recovered { .. } => {}
     }
 
-    let node_bin = resolve_node_binary(opts.node_bin.as_deref())?;
-    let server_entry = resolve_server_entry(opts.server_entry.as_deref())?;
+    let explicit_entry = non_empty_path(opts.server_entry.as_deref());
+    let env_entry = std::env::var_os("AFDESK_SERVER_ENTRY").map(PathBuf::from);
+    if should_use_legacy_node(explicit_entry, env_entry.as_deref()) {
+        let node_bin = resolve_node_binary(opts.node_bin.as_deref())?;
+        let server_entry = resolve_server_entry(explicit_entry)?;
+        return spawn_and_wait_for_server_with_ports(
+            &home_dir,
+            ServerBackend::LegacyNode {
+                node_bin: &node_bin,
+                server_entry: &server_entry,
+            },
+            &PORT_CANDIDATES,
+            STARTUP_TIMEOUT,
+            STARTUP_POLL_INTERVAL,
+        )
+        .await;
+    }
 
+    let rust_server_bin = resolve_rust_server_binary(explicit_entry)?;
+    let migrations_dir = resolve_migrations_dir();
+    let web_dir = resolve_web_dir();
     spawn_and_wait_for_server_with_ports(
         &home_dir,
-        &node_bin,
-        &server_entry,
+        ServerBackend::Rust {
+            bin: &rust_server_bin,
+            migrations_dir: migrations_dir.as_deref(),
+            web_dir: web_dir.as_deref(),
+        },
         &PORT_CANDIDATES,
         STARTUP_TIMEOUT,
         STARTUP_POLL_INTERVAL,
@@ -491,18 +554,78 @@ pub async fn ensure_local_desk_running(
     .await
 }
 
+#[derive(Clone, Copy)]
+enum ServerBackend<'a> {
+    Rust {
+        bin: &'a Path,
+        migrations_dir: Option<&'a Path>,
+        web_dir: Option<&'a Path>,
+    },
+    LegacyNode {
+        node_bin: &'a Path,
+        server_entry: &'a Path,
+    },
+}
+
+impl<'a> ServerBackend<'a> {
+    fn launch_bin(&self) -> &'a Path {
+        match self {
+            Self::Rust { bin, .. } => bin,
+            Self::LegacyNode { node_bin, .. } => node_bin,
+        }
+    }
+
+    fn backend_entry(&self) -> &'a Path {
+        match self {
+            Self::Rust { bin, .. } => bin,
+            Self::LegacyNode { server_entry, .. } => server_entry,
+        }
+    }
+
+    fn build_args(&self, home_dir: &Path, port: u16) -> Vec<OsString> {
+        match self {
+            Self::Rust {
+                migrations_dir,
+                web_dir,
+                ..
+            } => build_rust_server_args(home_dir, port, *migrations_dir, *web_dir),
+            Self::LegacyNode { server_entry, .. } => {
+                build_server_args(server_entry, home_dir, port)
+            }
+        }
+    }
+
+    fn is_legacy_node(&self) -> bool {
+        matches!(self, Self::LegacyNode { .. })
+    }
+
+    fn spawn_context(&self) -> String {
+        match self {
+            Self::Rust { bin, .. } => {
+                format!("failed to spawn local Desk server ({})", bin.display())
+            }
+            Self::LegacyNode {
+                node_bin,
+                server_entry,
+            } => format!(
+                "failed to spawn local Desk server ({} {})",
+                node_bin.display(),
+                server_entry.display()
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 async fn spawn_and_wait_for_server(
     home_dir: &Path,
-    node_bin: &Path,
-    server_entry: &Path,
+    backend: ServerBackend<'_>,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
     spawn_and_wait_for_server_with_ports(
         home_dir,
-        node_bin,
-        server_entry,
+        backend,
         &PORT_CANDIDATES,
         timeout,
         poll_interval,
@@ -512,8 +635,7 @@ async fn spawn_and_wait_for_server(
 
 async fn spawn_and_wait_for_server_with_ports(
     home_dir: &Path,
-    node_bin: &Path,
-    server_entry: &Path,
+    backend: ServerBackend<'_>,
     ports: &[u16],
     timeout: Duration,
     poll_interval: Duration,
@@ -530,11 +652,13 @@ async fn spawn_and_wait_for_server_with_ports(
     } else {
         ports
     };
+    let launch_bin = backend.launch_bin();
+    let backend_entry = backend.backend_entry();
     let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
     let enriched_path = build_server_path(
         std::env::var_os("PATH").as_deref(),
         bundled_bin_dir.as_deref(),
-        node_bin,
+        launch_bin,
     );
     sync_bundled_af_if_present(bundled_bin_dir.as_deref(), &enriched_path);
 
@@ -544,9 +668,9 @@ async fn spawn_and_wait_for_server_with_ports(
         rotate_log_if_oversized(&log_path);
         let (stdout_file, stderr_file, log_start_offset) = open_server_log(&log_path)?;
 
-        let args = build_server_args(server_entry, home_dir, port);
+        let args = backend.build_args(home_dir, port);
 
-        let mut command = Command::new(node_bin);
+        let mut command = Command::new(launch_bin);
         command
             .args(&args)
             .env("AFDESK_HOME", home_dir)
@@ -555,11 +679,13 @@ async fn spawn_and_wait_for_server_with_ports(
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
-        if std::env::var_os("CODEDEN_DEPS_INSTALLER").is_none() {
-            command.env("CODEDEN_DEPS_INSTALLER", "registry");
-        }
-        if std::env::var_os("CODEDEN_NO_SWITCH").is_none() {
-            command.env("CODEDEN_NO_SWITCH", "1");
+        if backend.is_legacy_node() {
+            if std::env::var_os("CODEDEN_DEPS_INSTALLER").is_none() {
+                command.env("CODEDEN_DEPS_INSTALLER", "registry");
+            }
+            if std::env::var_os("CODEDEN_NO_SWITCH").is_none() {
+                command.env("CODEDEN_NO_SWITCH", "1");
+            }
         }
 
         #[cfg(unix)]
@@ -568,13 +694,7 @@ async fn spawn_and_wait_for_server_with_ports(
             command.process_group(0);
         }
 
-        let child = command.spawn().with_context(|| {
-            format!(
-                "failed to spawn local Desk server ({} {})",
-                node_bin.display(),
-                server_entry.display()
-            )
-        })?;
+        let child = command.spawn().with_context(|| backend.spawn_context())?;
 
         #[cfg(unix)]
         let mut managed = ManagedDeskServer::from_child_with_options(
@@ -622,7 +742,7 @@ async fn spawn_and_wait_for_server_with_ports(
                     return Ok((discovered, None));
                 }
                 let actual_port = discovered.config.base_url().port().unwrap_or(port);
-                let _ = record_desktop_backend(home_dir, managed.pid(), actual_port, server_entry);
+                let _ = record_desktop_backend(home_dir, managed.pid(), actual_port, backend_entry);
                 return Ok((discovered, Some(managed)));
             }
 
@@ -800,6 +920,161 @@ fn resolve_server_entry_with(
     )
 }
 
+fn is_js_entrypoint(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
+}
+
+fn should_use_legacy_node(explicit_entry: Option<&Path>, env_entry: Option<&Path>) -> bool {
+    match non_empty_path(explicit_entry) {
+        Some(path) => is_js_entrypoint(path),
+        None => non_empty_path(env_entry).is_some_and(is_js_entrypoint),
+    }
+}
+
+fn resolve_rust_server_binary_with(
+    explicit: Option<&Path>,
+    env_server_bin: Option<&Path>,
+    env_rust_server_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(path) = non_empty_path(explicit).filter(|p| !is_js_entrypoint(p)) {
+        if is_executable_file(path) {
+            return Ok(path.to_path_buf());
+        }
+        bail!(
+            "explicit --server-entry binary is not an executable file: {}",
+            path.display()
+        );
+    }
+
+    for (var_name, env_path) in [
+        ("AFDESK_SERVER_BIN", env_server_bin),
+        ("AFDESK_RUST_SERVER_BIN", env_rust_server_bin),
+    ] {
+        if let Some(path) = non_empty_path(env_path) {
+            if is_executable_file(path) {
+                return Ok(path.to_path_buf());
+            }
+            bail!("{var_name} is not an executable file: {}", path.display());
+        }
+    }
+
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        let bundle_rel_res = format!("../Resources/bin/{RUST_SERVER_EXE_NAME}");
+        let bundle_rel_bin = format!("bin/{RUST_SERVER_EXE_NAME}");
+        for rel in [
+            bundle_rel_res.as_str(),
+            bundle_rel_bin.as_str(),
+            RUST_SERVER_EXE_NAME,
+        ] {
+            let candidate = exe_dir.join(rel);
+            if is_executable_file(&candidate) {
+                return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+
+    let release_rel = format!("server-rs/target/release/{RUST_SERVER_EXE_NAME}");
+    let debug_rel = format!("server-rs/target/debug/{RUST_SERVER_EXE_NAME}");
+    for rel in [release_rel.as_str(), debug_rel.as_str()] {
+        for start_dir in [current_exe.and_then(Path::parent), current_dir]
+            .into_iter()
+            .flatten()
+        {
+            for ancestor in start_dir.ancestors() {
+                let candidate = ancestor.join(rel);
+                if is_executable_file(&candidate) {
+                    return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+                }
+            }
+        }
+    }
+
+    bail!(
+        "could not locate {RUST_SERVER_EXE_NAME} binary (checked ../Resources/bin/{RUST_SERVER_EXE_NAME} and server-rs/target/{{release,debug}}/{RUST_SERVER_EXE_NAME}); build with `cargo build --release --manifest-path server-rs/Cargo.toml --offline --locked`, pass --server-entry <PATH>, or set AFDESK_SERVER_BIN"
+    )
+}
+
+fn resolve_migrations_dir_with(
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_or_repo_dir(
+        &["../Resources/drizzle", "drizzle"],
+        "app/apps/server/drizzle",
+        current_exe,
+        current_dir,
+    )
+}
+
+fn resolve_web_dir_with(
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_or_repo_dir(
+        &["../Resources/web", "web"],
+        "app/apps/web/dist",
+        current_exe,
+        current_dir,
+    )
+}
+
+fn resolve_bundled_or_repo_dir(
+    bundle_rels: &[&str],
+    repo_rel: &str,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        for rel in bundle_rels {
+            let candidate = exe_dir.join(rel);
+            if candidate.is_dir() {
+                return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+
+    for start_dir in [current_exe.and_then(Path::parent), current_dir]
+        .into_iter()
+        .flatten()
+    {
+        for ancestor in start_dir.ancestors() {
+            let candidate = ancestor.join(repo_rel);
+            if candidate.is_dir() {
+                return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+
+    None
+}
+
+fn build_rust_server_args(
+    home_dir: &Path,
+    port: u16,
+    migrations_dir: Option<&Path>,
+    web_dir: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--home"),
+        home_dir.as_os_str().to_os_string(),
+        OsString::from("--port"),
+        OsString::from(port.to_string()),
+    ];
+    if let Some(dir) = migrations_dir {
+        args.push(OsString::from("--migrations-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    if let Some(dir) = web_dir {
+        args.push(OsString::from("--web-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args
+}
+
 fn build_server_args(server_entry: &Path, home_dir: &Path, port: u16) -> Vec<OsString> {
     let mut args = vec![server_entry.as_os_str().to_os_string()];
     let port_str = port.to_string();
@@ -823,12 +1098,13 @@ fn is_port_in_use_failure(log_tail: &str) -> bool {
     lower.contains("eaddrinuse")
         || lower.contains("is in use")
         || lower.contains("address already in use")
+        || lower.contains("only one usage of each socket address")
 }
 
 fn build_server_path(
     current_path: Option<&OsStr>,
     bundled_bin_dir: Option<&Path>,
-    node_bin: &Path,
+    launch_bin: &Path,
 ) -> OsString {
     let mut entries: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -845,8 +1121,8 @@ fn build_server_path(
         push_unique(dir.to_path_buf());
     }
 
-    if let Some(node_dir) = node_bin.parent() {
-        push_unique(node_dir.to_path_buf());
+    if let Some(bin_dir) = launch_bin.parent() {
+        push_unique(bin_dir.to_path_buf());
     }
 
     if let Some(existing) = current_path {
@@ -2072,12 +2348,194 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rust_server_binary_checks_explicit_env_bundle_and_dev_repo() {
+        let root = temp_dir("rust-server-bin");
+        let explicit = root.join("custom-af-desk-server");
+        let js_explicit = root.join("legacy-cli.js");
+        let env_server_bin = root.join("env-server-bin");
+        let env_rust_bin = root.join("env-rust-bin");
+        write_executable(&explicit, "#!/bin/sh\nexit 0\n");
+        fs::write(&js_explicit, "// js\n").expect("write js");
+        write_executable(&env_server_bin, "#!/bin/sh\nexit 0\n");
+        write_executable(&env_rust_bin, "#!/bin/sh\nexit 0\n");
+
+        let mac_exe = root.join("AgentFlow.app/Contents/MacOS/desk-gpui");
+        let mac_bundle_bin = root
+            .join("AgentFlow.app/Contents/Resources/bin")
+            .join(RUST_SERVER_EXE_NAME);
+        fs::create_dir_all(mac_exe.parent().expect("macos dir")).expect("mkdir macos");
+        fs::write(&mac_exe, "").expect("write exe");
+        write_executable(&mac_bundle_bin, "#!/bin/sh\nexit 0\n");
+
+        let repo_root = root.join("repo");
+        let dev_cwd = repo_root.join("experiments/desk-gpui");
+        fs::create_dir_all(&dev_cwd).expect("mkdir cwd");
+        let dev_debug = repo_root
+            .join("server-rs/target/debug")
+            .join(RUST_SERVER_EXE_NAME);
+        let dev_release = repo_root
+            .join("server-rs/target/release")
+            .join(RUST_SERVER_EXE_NAME);
+        write_executable(&dev_debug, "#!/bin/sh\nexit 0\n");
+
+        assert_eq!(
+            resolve_rust_server_binary_with(
+                Some(&explicit),
+                Some(&env_server_bin),
+                Some(&env_rust_bin),
+                Some(&mac_exe),
+                Some(&dev_cwd),
+            )
+            .expect("explicit non-js"),
+            explicit
+        );
+        assert_eq!(
+            resolve_rust_server_binary_with(
+                Some(&js_explicit),
+                Some(&env_server_bin),
+                Some(&env_rust_bin),
+                Some(&mac_exe),
+                Some(&dev_cwd),
+            )
+            .expect("js explicit ignored for rust binary"),
+            env_server_bin
+        );
+        assert_eq!(
+            resolve_rust_server_binary_with(
+                None,
+                None,
+                Some(&env_rust_bin),
+                Some(&mac_exe),
+                Some(&dev_cwd),
+            )
+            .expect("AFDESK_RUST_SERVER_BIN"),
+            env_rust_bin
+        );
+        assert_eq!(
+            resolve_rust_server_binary_with(None, None, None, Some(&mac_exe), Some(&dev_cwd))
+                .expect("mac bundle"),
+            fs::canonicalize(&mac_bundle_bin).expect("canonical mac bundle")
+        );
+        assert_eq!(
+            resolve_rust_server_binary_with(None, None, None, None, Some(&dev_cwd))
+                .expect("dev debug fallback"),
+            fs::canonicalize(&dev_debug).expect("canonical dev debug")
+        );
+
+        write_executable(&dev_release, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            resolve_rust_server_binary_with(None, None, None, None, Some(&dev_cwd))
+                .expect("dev release preferred over debug"),
+            fs::canonicalize(&dev_release).expect("canonical dev release")
+        );
+
+        let win_dir = root.join("AgentFlow-Desk-GPUI-windows-x64");
+        let win_exe = win_dir.join("desk-gpui.exe");
+        let win_bin = win_dir.join("bin").join(RUST_SERVER_EXE_NAME);
+        fs::create_dir_all(&win_dir).expect("mkdir win");
+        fs::write(&win_exe, "").expect("write win exe");
+        write_executable(&win_bin, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            resolve_rust_server_binary_with(None, None, None, Some(&win_exe), None)
+                .expect("win bundle"),
+            fs::canonicalize(&win_bin).expect("canonical win bundle")
+        );
+
+        let missing = root.join("missing-server");
+        assert!(resolve_rust_server_binary_with(Some(&missing), None, None, None, None).is_err());
+        assert!(resolve_rust_server_binary_with(None, Some(&missing), None, None, None).is_err());
+        assert!(resolve_rust_server_binary_with(None, None, Some(&missing), None, None).is_err());
+
+        assert!(!should_use_legacy_node(None, None));
+        assert!(!should_use_legacy_node(
+            Some(Path::new("/bin/af-desk-server")),
+            None
+        ));
+        assert!(should_use_legacy_node(Some(Path::new("/tmp/cli.js")), None));
+        assert!(should_use_legacy_node(
+            Some(Path::new("/tmp/cli.mjs")),
+            None
+        ));
+        assert!(should_use_legacy_node(None, Some(Path::new("/tmp/cli.js"))));
+        assert!(!should_use_legacy_node(
+            Some(Path::new("/bin/af-desk-server")),
+            Some(Path::new("/tmp/cli.js")),
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_migrations_and_web_dirs_check_bundle_and_dev_repo() {
+        let root = temp_dir("rust-assets");
+        let mac_exe = root.join("AgentFlow.app/Contents/MacOS/desk-gpui");
+        let bundle_drizzle = root.join("AgentFlow.app/Contents/Resources/drizzle");
+        let bundle_web = root.join("AgentFlow.app/Contents/Resources/web");
+        fs::create_dir_all(mac_exe.parent().expect("macos")).expect("mkdir macos");
+        fs::create_dir_all(&bundle_drizzle).expect("mkdir bundle drizzle");
+        fs::create_dir_all(&bundle_web).expect("mkdir bundle web");
+        fs::write(&mac_exe, "").expect("write exe");
+
+        let repo_root = root.join("repo");
+        let dev_cwd = repo_root.join("experiments/desk-gpui");
+        let repo_drizzle = repo_root.join("app/apps/server/drizzle");
+        let repo_web = repo_root.join("app/apps/web/dist");
+        fs::create_dir_all(&dev_cwd).expect("mkdir cwd");
+        fs::create_dir_all(&repo_drizzle).expect("mkdir repo drizzle");
+        fs::create_dir_all(&repo_web).expect("mkdir repo web");
+
+        assert_eq!(
+            resolve_migrations_dir_with(Some(&mac_exe), Some(&dev_cwd)).expect("bundle drizzle"),
+            fs::canonicalize(&bundle_drizzle).expect("canonical bundle drizzle")
+        );
+        assert_eq!(
+            resolve_web_dir_with(Some(&mac_exe), Some(&dev_cwd)).expect("bundle web"),
+            fs::canonicalize(&bundle_web).expect("canonical bundle web")
+        );
+        assert_eq!(
+            resolve_migrations_dir_with(None, Some(&dev_cwd)).expect("repo drizzle"),
+            fs::canonicalize(&repo_drizzle).expect("canonical repo drizzle")
+        );
+        assert_eq!(
+            resolve_web_dir_with(None, Some(&dev_cwd)).expect("repo web"),
+            fs::canonicalize(&repo_web).expect("canonical repo web")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn build_server_args_and_path_match_expected_contract() {
         let root = temp_dir("args-path");
         let bundled_bin = root.join("Resources/bin");
         fs::create_dir_all(&bundled_bin).expect("mkdir bin");
         let node_bin = root.join("node-dir/node");
         let home = root.join("desk-home");
+        let migrations = root.join("Resources/drizzle");
+        let web = root.join("Resources/web");
+
+        assert_eq!(
+            build_rust_server_args(&home, 4317, None, None),
+            vec![
+                OsString::from("--home"),
+                home.as_os_str().to_os_string(),
+                OsString::from("--port"),
+                OsString::from("4317"),
+            ]
+        );
+        assert_eq!(
+            build_rust_server_args(&home, 4317, Some(&migrations), Some(&web)),
+            vec![
+                OsString::from("--home"),
+                home.as_os_str().to_os_string(),
+                OsString::from("--port"),
+                OsString::from("4317"),
+                OsString::from("--migrations-dir"),
+                migrations.as_os_str().to_os_string(),
+                OsString::from("--web-dir"),
+                web.as_os_str().to_os_string(),
+            ]
+        );
 
         let cli_args = build_server_args(Path::new("/tmp/desk-server/cli.js"), &home, 4317);
         assert_eq!(
@@ -2147,19 +2605,20 @@ mod tests {
     async fn ensure_local_desk_running_fails_fast_when_child_exits_early() {
         let root = temp_dir("early-exit");
         let home = root.join("home");
-        let fake_node = root.join("fake-node.sh");
-        let fake_entry = root.join("fake-cli.js");
+        let fake_server = root.join("af-desk-server");
         write_executable(
-            &fake_node,
+            &fake_server,
             "#!/bin/sh\necho 'boom: missing runtime addon' >&2\nexit 7\n",
         );
-        fs::write(&fake_entry, "// stub\n").expect("write stub");
 
         let started = Instant::now();
         let err = spawn_and_wait_for_server(
             &home,
-            &fake_node,
-            &fake_entry,
+            ServerBackend::Rust {
+                bin: &fake_server,
+                migrations_dir: None,
+                web_dir: None,
+            },
             Duration::from_secs(10),
             Duration::from_millis(50),
         )
@@ -2615,8 +3074,11 @@ mod tests {
             }
         });
 
-        let fake_entry = root.join("cli.js");
-        let fake_node = root.join("fake-node.sh");
+        let fake_server = root.join("af-desk-server");
+        let migrations_dir = root.join("drizzle");
+        let web_dir = root.join("web");
+        fs::create_dir_all(&migrations_dir).unwrap();
+        fs::create_dir_all(&web_dir).unwrap();
         let script = format!(
             r#"#!/bin/sh
 port=""
@@ -2629,11 +3091,11 @@ for arg in "$@"; do
   prev="$arg"
 done
 if [ "$port" = "4317" ]; then
-  echo "Port 4317 is in use. Try: agentflow --port 4318" >&2
+  echo "failed to bind listener: Address already in use (os error 48)" >&2
   exit 1
 fi
 cat > "{home}/server.json" <<EOF
-{{"pid":$$,"port":{fallback_port},"version":"0.7.8","startedAt":"{started_at}"}}
+{{"pid":$$,"port":{fallback_port},"version":"0.7.10","startedAt":"{started_at}"}}
 EOF
 trap 'exit 0' TERM INT
 while true; do sleep 1; done
@@ -2642,13 +3104,15 @@ while true; do sleep 1; done
             fallback_port = fallback_port,
             started_at = current_utc_iso8601(),
         );
-        write_executable(&fake_node, &script);
-        fs::write(&fake_entry, "// stub\n").unwrap();
+        write_executable(&fake_server, &script);
 
         let (discovered, managed_opt) = spawn_and_wait_for_server_with_ports(
             &home,
-            &fake_node,
-            &fake_entry,
+            ServerBackend::Rust {
+                bin: &fake_server,
+                migrations_dir: Some(&migrations_dir),
+                web_dir: Some(&web_dir),
+            },
             &[4317, 0],
             Duration::from_secs(5),
             Duration::from_millis(25),
@@ -2663,7 +3127,7 @@ while true; do sleep 1; done
         assert_eq!(record.pid, managed.pid());
         assert_eq!(record.port, fallback_port);
         assert_eq!(record.home, absolutize_or_canonical(&home));
-        assert_eq!(record.entry, absolutize_or_canonical(&fake_entry));
+        assert_eq!(record.entry, absolutize_or_canonical(&fake_server));
         assert!(!record.start_time.is_empty());
         assert!(!record.recorded_at.is_empty());
         let mode = fs::metadata(desktop_backend_path(&home))
