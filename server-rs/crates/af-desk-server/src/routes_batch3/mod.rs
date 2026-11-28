@@ -1,0 +1,127 @@
+pub mod bots_platform;
+pub mod channels_connectors;
+pub mod sessions_inbox_orch;
+pub mod studios_workbench_factory;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use af_desk_db::DeskDb;
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::Value;
+
+use crate::routes_batch1::Batch1Context;
+use crate::routes_batch2::{
+    Batch2Context, Batch2State, parse_json_body, parse_json_body_or_empty_obj,
+};
+use crate::routes_wave0::{HostRuntimeState, json_error_opts};
+
+#[derive(Default)]
+pub struct Batch3State {
+    pub studios: Mutex<BTreeMap<String, Value>>,
+    pub recipes: Mutex<BTreeMap<String, Value>>,
+    pub browser_sessions: Mutex<BTreeMap<String, Value>>,
+    pub browser_approvals: Mutex<BTreeMap<String, Value>>,
+    pub qa_evidence: Mutex<BTreeMap<String, Value>>,
+    pub pairings: Mutex<BTreeMap<String, Value>>,
+    pub voice_models: Mutex<BTreeMap<String, Value>>,
+    pub bot_routines: Mutex<BTreeMap<String, Value>>,
+    pub bot_genui: Mutex<BTreeMap<String, Value>>,
+    pub bot_backups: Mutex<Vec<Value>>,
+    pub global_kill_switch: Mutex<bool>,
+}
+
+pub struct Batch3Context<'a> {
+    pub db: &'a Arc<DeskDb>,
+    pub b2: &'a Arc<Batch2State>,
+    pub state: &'a Arc<Batch3State>,
+    pub data_dir: &'a Path,
+    pub host_state: &'a HostRuntimeState,
+    pub install_token: &'a str,
+    pub version: &'a str,
+    pub port: u16,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub raw_query: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+impl<'a> Batch3Context<'a> {
+    pub fn as_batch2(&self) -> Batch2Context<'a> {
+        Batch2Context {
+            db: self.db,
+            state: self.b2,
+            data_dir: self.data_dir,
+            host_state: self.host_state,
+            install_token: self.install_token,
+            version: self.version,
+            port: self.port,
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+            raw_query: self.raw_query,
+            body: self.body,
+        }
+    }
+
+    pub fn as_batch1(&self) -> Batch1Context<'a> {
+        self.as_batch2().as_batch1()
+    }
+
+    pub fn parse_json(&self) -> Result<Value, Box<Response<Full<Bytes>>>> {
+        parse_json_body(self.body, &self.as_batch2())
+    }
+
+    pub fn parse_json_or_empty(&self) -> Result<Value, Box<Response<Full<Bytes>>>> {
+        parse_json_body_or_empty_obj(self.body, &self.as_batch2())
+    }
+
+    pub fn err(&self, status: StatusCode, code: &str, msg: &str) -> Response<Full<Bytes>> {
+        json_error_opts(status, code, msg, self.csp_host, self.skip_csp)
+    }
+}
+
+pub fn check_opt_ssrf_url(body: &Value, keys: &[&str]) -> Result<(), String> {
+    for key in keys {
+        if let Some(url_str) = body.get(*key).and_then(Value::as_str)
+            && !url_str.trim().is_empty()
+        {
+            crate::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url(url_str)?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn try_handle_batch3(
+    method: &Method,
+    decoded_path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let trimmed = decoded_path.strip_prefix("/api")?;
+
+    if (trimmed == "/sessions"
+        || trimmed.starts_with("/sessions/")
+        || trimmed == "/inbox"
+        || trimmed.starts_with("/inbox/")
+        || trimmed.starts_with("/orchestration")
+        || trimmed == "/conflicts"
+        || trimmed.starts_with("/conflicts/"))
+        && let Some(resp) = sessions_inbox_orch::handle(method, trimmed, ctx).await
+    {
+        return Some(resp);
+    }
+    if trimmed == "/bots" || trimmed.starts_with("/bots/") {
+        return bots_platform::handle(method, trimmed, ctx).await;
+    }
+    if trimmed.starts_with("/channels")
+        || trimmed.starts_with("/webhooks")
+        || trimmed == "/connectors"
+        || trimmed.starts_with("/connectors/")
+    {
+        return channels_connectors::handle(method, trimmed, ctx).await;
+    }
+    studios_workbench_factory::handle(method, trimmed, ctx).await
+}

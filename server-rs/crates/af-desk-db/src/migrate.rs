@@ -29,6 +29,8 @@ pub enum DbError {
     InvalidInput { code: &'static str, message: String },
     #[error("conflict: {code}: {message}")]
     Conflict { code: &'static str, message: String },
+    #[error("forbidden: {code}: {message}")]
+    Forbidden { code: &'static str, message: String },
     #[error("database mutex poisoned")]
     Poisoned,
 }

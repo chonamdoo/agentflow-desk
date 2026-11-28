@@ -87,7 +87,7 @@ pub fn sha256_lower_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn with_write_tx<T>(
+pub(crate) fn with_write_tx<T>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, DbError>,
 ) -> Result<T, DbError> {

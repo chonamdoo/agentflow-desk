@@ -40,6 +40,7 @@ use crate::proxy::{
 };
 use crate::routes_batch1::{Batch1Context, try_handle_batch1};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
+use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
     try_handle_wave0,
@@ -65,6 +66,7 @@ pub struct ServerState {
     pub data_dir: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
     pub batch2_state: Arc<Batch2State>,
+    pub batch3_state: Arc<Batch3State>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -125,6 +127,7 @@ impl ServerState {
             data_dir,
             web_dir,
             batch2_state: Arc::new(Batch2State::default()),
+            batch3_state: Arc::new(Batch3State::default()),
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -1703,6 +1706,26 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
+        let batch3_ctx = Batch3Context {
+            db,
+            b2: &state.batch2_state,
+            state: &state.batch3_state,
+            data_dir,
+            host_state: &state.host_state,
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: csp_host_ref,
+            skip_csp,
+            raw_query: parts.uri.query(),
+            body: &body_bytes,
+        };
+        if let Some(resp) = try_handle_batch3(&parts.method, &decoded_path, &batch3_ctx).await {
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,
