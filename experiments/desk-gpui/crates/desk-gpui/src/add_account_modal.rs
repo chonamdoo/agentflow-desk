@@ -756,7 +756,7 @@ impl Render for AddAccountModal {
                                 .bg(if self.state.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                                     palette.tint_bg(palette.done)
                                 } else {
-                                    rgba((palette.s2 << 8) | 0xff)
+                                    rgb(palette.s2)
                                 })
                                 .border_1()
                                 .border_color(rgba(palette.line2))
@@ -785,7 +785,7 @@ impl Render for AddAccountModal {
                                 .bg(if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
                                     palette.tint_bg(palette.done)
                                 } else {
-                                    rgba((palette.s2 << 8) | 0xff)
+                                    rgb(palette.s2)
                                 })
                                 .border_1()
                                 .border_color(rgba(palette.line2))
@@ -795,7 +795,7 @@ impl Render for AddAccountModal {
                                     this.state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
                                     cx.notify();
                                 }))
-                                .child("API 키 (금고 저장)"),
+                                .child("API 키 (시크릿 저장)"),
                         )
                     }),
             );
@@ -811,7 +811,7 @@ impl Render for AddAccountModal {
                     .border_color(rgba(palette.line))
                     .text_xs()
                     .text_color(rgb(palette.fg3))
-                    .child("클라우드 서버에서는 API 키 방식을 권장합니다. 격리된 금고에 암호화되어 저장됩니다."),
+                    .child("클라우드 서버에서는 API 키 방식을 권장합니다. 격리된 시크릿 저장소에 암호화되어 저장됩니다."),
             );
         }
 

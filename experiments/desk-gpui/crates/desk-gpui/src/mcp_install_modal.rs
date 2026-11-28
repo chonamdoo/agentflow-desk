@@ -1552,19 +1552,16 @@ impl Render for McpInstallModal {
                     .text_color(rgb(palette.fg2))
                     .child(entry.summary_ko),
             )
-            .child(
+            .child(crate::ui_components::render_block_scroll_viewport(
+                "mcp-install-body-scroll",
+                &self.body_scroll,
                 div()
-                    .id("mcp-install-body-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.body_scroll)
-                    .pb(px(24.0))
+                    .w_full()
+                    .py(px(8.0))
                     .flex()
                     .flex_col()
-                    .child(body.flex_shrink_0())
-                    .child(div().h(px(24.0)).w_full().flex_shrink_0()),
-            );
+                    .child(body.flex_shrink_0()),
+            ));
 
         if let Some(err) = &self.state.error_message {
             modal = modal.child(

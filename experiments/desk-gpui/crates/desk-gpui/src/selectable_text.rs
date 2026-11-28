@@ -10,7 +10,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size,
 };
 
-use crate::theme::{ThemeMode, ThemePalette, radius};
+use crate::theme::{ThemeMode, ThemePalette, radius, transparent};
 
 pub type SharedChatTextSelection = Rc<RefCell<ChatTextSelection>>;
 
@@ -371,10 +371,7 @@ pub fn make_block_id(card_ix: usize, section: u8, block_ix: usize) -> u64 {
 }
 
 pub fn selection_highlight_color(mode: ThemeMode) -> Rgba {
-    match mode {
-        ThemeMode::Dark => rgba(0x9aa4b848),
-        ThemeMode::Light => rgba(0x4b7bf538),
-    }
+    rgba(ThemePalette::for_mode(mode).text_selection_bg)
 }
 
 #[derive(Debug, Clone)]
@@ -725,14 +722,14 @@ pub fn render_copy_chip(
         .bg(if copied {
             palette.tint_bg(palette.done)
         } else {
-            rgba(0x00000000)
+            transparent()
         })
         .hover(|s| s.bg(rgb(palette.s2)))
         .border_1()
         .border_color(if copied {
             palette.tint_border(palette.done)
         } else {
-            rgba(0x00000000)
+            transparent()
         })
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)

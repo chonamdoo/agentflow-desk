@@ -2,9 +2,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, Corner, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Styled, Window, anchored, deferred, div, prelude::*, px,
-    rgb, rgba,
+    AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, anchored, deferred, div,
+    prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -734,6 +734,50 @@ pub fn render_user_message_with_mentions(
     container.into_any_element()
 }
 
+pub fn render_modal_scrim(palette: &'static ThemePalette, child: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .p(px(24.0))
+        .bg(rgba(palette.scrim))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(child)
+}
+
+pub fn render_composer_hint_chip(palette: &'static ThemePalette, label: &'static str) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg3))
+        .whitespace_nowrap()
+        .child(label)
+}
+
+pub fn render_block_scroll_viewport(
+    id: impl Into<gpui::ElementId>,
+    scroll_handle: &ScrollHandle,
+    body: impl IntoElement,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .block()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .child(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +944,41 @@ mod tests {
                 MentionSegment::Mention("@코딩".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn shared_scroll_viewport_and_modal_scrim_enforce_geometry_contract() {
+        let handle = ScrollHandle::new();
+        let mut viewport = render_block_scroll_viewport(
+            "test-scroll-viewport",
+            &handle,
+            div().w_full().py(px(18.0)).child("항목"),
+        );
+        let scroll_style = viewport.style();
+        assert_eq!(scroll_style.display, Some(gpui::Display::Block));
+        assert_eq!(
+            scroll_style.overflow.y,
+            Some(gpui::Overflow::Scroll)
+        );
+        assert_eq!(scroll_style.flex_grow, Some(1.0));
+        assert_eq!(scroll_style.size.width, Some(gpui::relative(1.0).into()));
+
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let mut scrim = render_modal_scrim(palette, div().w(px(400.0)).h(px(300.0)));
+            let scrim_style = scrim.style();
+            assert_eq!(scrim_style.position, Some(gpui::Position::Absolute));
+            assert_eq!(scrim_style.display, Some(gpui::Display::Flex));
+            assert_eq!(scrim_style.align_items, Some(gpui::AlignItems::Center));
+            assert_eq!(scrim_style.justify_content, Some(gpui::JustifyContent::Center));
+            assert_eq!(scrim_style.padding.top, Some(px(24.0).into()));
+            assert_eq!(scrim_style.padding.bottom, Some(px(24.0).into()));
+
+            let mut chip = render_composer_hint_chip(palette, "@ 멘션");
+            let chip_style = chip.style();
+            assert_eq!(chip_style.padding.top, Some(px(3.0).into()));
+            assert_eq!(chip_style.padding.top, chip_style.padding.bottom);
+            assert!(chip_style.background.is_some());
+        }
     }
 }

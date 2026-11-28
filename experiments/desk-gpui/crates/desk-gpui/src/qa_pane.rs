@@ -15,7 +15,7 @@ use crate::qa_state::{
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
+    status_pill, transparent,
 };
 
 #[derive(Clone)]
@@ -213,7 +213,7 @@ impl QaPane {
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(radius::LG))
-                .bg(rgba(0x00000000))
+                .bg(transparent())
                 .border_1()
                 .border_color(rgba(palette.line2))
                 .text_size(px(11.5))
@@ -265,7 +265,7 @@ impl QaPane {
             .p(px(16.0))
             .rounded(px(radius::XL))
             .bg(if is_unknown {
-                rgba(0x00000000)
+                transparent()
             } else {
                 rgb(palette.s1)
             })
@@ -642,15 +642,9 @@ impl Render for QaPane {
             );
 
         let mut content = div()
-            .id("qa-pane-scroll")
-            .flex_1()
-            .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
             .px(px(18.0))
-            .pt(px(18.0))
-            .pb(px(40.0))
+            .py(px(18.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -891,9 +885,13 @@ impl Render for QaPane {
             );
         }
 
-        content = content
-            .child(manual_card)
-            .child(div().h(px(32.0)).w_full().flex_shrink_0());
+        content = content.child(manual_card);
+
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "qa-pane-scroll",
+            &self.scroll_handle,
+            content,
+        );
 
         div()
             .flex_1()
@@ -903,7 +901,7 @@ impl Render for QaPane {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(palette.bg))
-            .child(content)
+            .child(scroll)
     }
 }
 

@@ -276,18 +276,15 @@ pub fn render_gallery_tab(
 
     let filtered = import_state.filtered_templates();
     let total_count = import_state.templates.len();
-    let mut grid = div()
-        .id("gallery-template-list")
-        .min_h_0()
-        .max_h(px(230.0))
-        .pb(px(24.0))
+    let mut grid_body = div()
+        .w_full()
+        .py(px(8.0))
         .flex()
         .flex_col()
-        .gap_1p5()
-        .overflow_y_scroll();
+        .gap_1p5();
 
     if import_state.loading_templates && total_count == 0 {
-        grid = grid.child(
+        grid_body = grid_body.child(
             div()
                 .px_3()
                 .py_4()
@@ -300,7 +297,7 @@ pub fn render_gallery_tab(
                 .child("추천 봇 팩 목록을 불러오는 중입니다…"),
         );
     } else if filtered.is_empty() {
-        grid = grid.child(
+        grid_body = grid_body.child(
             div()
                 .px_3()
                 .py_4()
@@ -356,7 +353,7 @@ pub fn render_gallery_tab(
                     .child(setup_badge),
             );
 
-            grid = grid.child(
+            grid_body = grid_body.child(
                 div()
                     .id(gpui::SharedString::from(format!("tpl-card-{}", tpl.template_id)))
                     .relative()
@@ -405,7 +402,14 @@ pub fn render_gallery_tab(
             );
         }
     }
-    grid = grid.child(div().h(px(24.0)).w_full().flex_shrink_0());
+    let grid = div()
+        .id("gallery-template-list")
+        .block()
+        .min_h_0()
+        .max_h(px(230.0))
+        .w_full()
+        .overflow_y_scroll()
+        .child(grid_body);
 
     let mut body = div()
         .flex()

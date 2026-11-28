@@ -1129,12 +1129,8 @@ impl Render for RoutineModal {
             );
 
         let mut form_scroll = div()
-            .id("routine-modal-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .pb(px(24.0))
+            .w_full()
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap_3();
@@ -1451,9 +1447,14 @@ impl Render for RoutineModal {
             );
         }
 
-        form_scroll = form_scroll.child(div().h(px(24.0)).w_full().flex_shrink_0());
+        let scroll_view = crate::ui_components::render_block_scroll_viewport(
+            "routine-modal-scroll",
+            &self.body_scroll,
+            form_scroll,
+        );
 
-        card.child(form_scroll).child(
+        card.child(scroll_view)
+        .child(
             div()
                 .flex_shrink_0()
                 .flex()

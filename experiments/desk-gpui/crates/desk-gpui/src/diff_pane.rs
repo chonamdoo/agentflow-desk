@@ -1480,7 +1480,7 @@ impl Render for DiffPane {
                     .bg(if self.active_tab == InspectorTab::Files {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x00000000)
+                        crate::theme::transparent()
                     })
                     .text_color(if self.active_tab == InspectorTab::Files {
                         rgb(palette.fg)
@@ -1519,7 +1519,7 @@ impl Render for DiffPane {
                     .bg(if self.active_tab == InspectorTab::Changes {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x00000000)
+                        crate::theme::transparent()
                     })
                     .text_color(if self.active_tab == InspectorTab::Changes {
                         rgb(palette.fg)
@@ -1929,7 +1929,7 @@ impl DiffPane {
                     .bg(if is_highlighted {
                         palette.tint_bg(palette.needs)
                     } else {
-                        rgba(0x00000000)
+                        crate::theme::transparent()
                     })
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2135,7 +2135,7 @@ impl DiffPane {
                             .bg(if self.md_preview {
                                 rgb(palette.s2)
                             } else {
-                                rgba(0x00000000)
+                                crate::theme::transparent()
                             })
                             .text_color(if self.md_preview {
                                 rgb(palette.fg)
@@ -2159,7 +2159,7 @@ impl DiffPane {
                             .bg(if !self.md_preview {
                                 rgb(palette.s2)
                             } else {
-                                rgba(0x00000000)
+                                crate::theme::transparent()
                             })
                             .text_color(if !self.md_preview {
                                 rgb(palette.fg)
@@ -2332,7 +2332,7 @@ impl DiffPane {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .bg(if active { active_bg } else { rgba(0x00000000) })
+                .bg(if active { active_bg } else { crate::theme::transparent() })
                 .text_color(if active { active_fg } else { rgb(palette.fg3) })
                 .hover(|s| {
                     if active {
@@ -2604,7 +2604,7 @@ fn render_tree_row(
         .bg(if is_highlighted {
             palette.tint_bg(palette.needs)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(rgb(palette.s2)))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2954,7 +2954,7 @@ fn render_file_row(
                 .bg(if is_sel {
                     rgb(palette.s2)
                 } else {
-                    rgba(0x00000000)
+                    crate::theme::transparent()
                 })
                 .hover(|s| s.bg(rgb(palette.s2)))
                 .active(|s| s.bg(rgb(palette.s3)))

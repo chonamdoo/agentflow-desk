@@ -262,12 +262,10 @@ pub mod motion {
         cubic_bezier_sample(y1, y2, t)
     }
 
-    /// `--e-spring: cubic-bezier(.22, 1, .36, 1)`
     pub fn spring_ease_out(delta: f32) -> f32 {
         cubic_bezier_solve(0.22, 1.0, 0.36, 1.0, delta)
     }
 
-    /// `--e-out: cubic-bezier(.2, 0, 0, 1)`
     pub fn ease_out(delta: f32) -> f32 {
         cubic_bezier_solve(0.2, 0.0, 0.0, 1.0, delta)
     }
@@ -398,7 +396,10 @@ pub struct ThemePalette {
     pub diff_del_bg: u32,
     pub diff_hunk_bg: u32,
     pub ime_bg: u32,
+    pub text_selection_bg: u32,
+    pub on_danger_fg: u32,
     pub term_cursor: u32,
+    pub ansi_16: [u32; 16],
     pub agents: [u32; 7],
 }
 
@@ -457,7 +458,13 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     diff_del_bg: 0xfe67651f,
     diff_hunk_bg: 0x3cb2f91a,
     ime_bg: 0x3cb2f92e,
+    text_selection_bg: 0x9aa4b848,
+    on_danger_fg: 0xffffff,
     term_cursor: 0x3cb2f9,
+    ansi_16: [
+        0x151920, 0xfd595f, 0x43cc87, 0xfbad35, 0x3cb2f9, 0xbd96f6, 0x00c0de, 0xbabec5,
+        0x656971, 0xff8a8e, 0x74dfa9, 0xffc76e, 0x78cbff, 0xd3b9fb, 0x5bd9ee, 0xf1f2f5,
+    ],
     agents: [
         0x9ab7f5, 0x68c7dd, 0xdaa1d4, 0xc0aaec, 0xee9f9e, 0x91c892, 0xd3b36e,
     ],
@@ -518,7 +525,13 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     diff_del_bg: 0xc2263016,
     diff_hunk_bg: 0x006dbd14,
     ime_bg: 0x006dbd24,
+    text_selection_bg: 0x4b7bf538,
+    on_danger_fg: 0xffffff,
     term_cursor: 0x006dbd,
+    ansi_16: [
+        0x12151b, 0xd01d21, 0x007f43, 0xb26200, 0x006dbd, 0x7444b4, 0x00779a, 0x636870,
+        0x70757d, 0xe03b3f, 0x19995a, 0xda7000, 0x1b84d4, 0x8b5ad0, 0x0b91b5, 0x3d4149,
+    ],
     agents: [
         0x4f6eb7, 0x00829d, 0x985593, 0x7d5fad, 0xac5154, 0x3e8343, 0x916a00,
     ],
@@ -662,6 +675,10 @@ impl ThemePalette {
         rgba(self.hl2)
     }
 
+    pub fn danger_solid_colors(&self) -> (Rgba, Rgba) {
+        (rgb(self.on_danger_fg), rgb(self.failed))
+    }
+
     pub fn selection_bg(&self) -> Rgba {
         rgba((self.ember << 8) | 0x4d)
     }
@@ -710,6 +727,14 @@ impl ThemePalette {
             spread_radius: px(-16.0),
         }]
     }
+}
+
+pub fn transparent() -> Rgba {
+    rgba(0x00000000)
+}
+
+pub fn with_alpha(hex: u32, alpha: u8) -> Rgba {
+    rgba((hex << 8) | u32::from(alpha))
 }
 
 pub fn top_highlight_hairline(_palette: &ThemePalette, _strong: bool) -> Div {
@@ -1284,5 +1309,39 @@ mod tests {
         assert!(is_primary_shortcut_modifier_for_os(false, &cmd_only));
         assert!(!is_primary_shortcut_modifier_for_os(false, &alt_only));
         assert!(!is_primary_shortcut_modifier_for_os(false, &none));
+    }
+
+    #[test]
+    fn ssot_palette_tokens_and_source_modules_have_no_hardcoded_hex_colors() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = ThemePalette::for_mode(mode);
+            let (on_danger_fg, danger_bg) = p.danger_solid_colors();
+            assert_ne!(on_danger_fg, danger_bg);
+            assert_eq!(p.ansi_16.len(), 16);
+            assert_ne!(p.text_selection_bg, 0);
+        }
+        assert_eq!(transparent().a, 0.0);
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(file_name, "theme.rs" | "server_host.rs") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path).expect("read source file");
+            for (line_no, line) in contents.lines().enumerate() {
+                assert!(
+                    !line.contains("rgb(0x") && !line.contains("rgba(0x"),
+                    "raw hex color literal outside theme.rs in {}:{}: {}",
+                    file_name,
+                    line_no + 1,
+                    line.trim()
+                );
+            }
+        }
     }
 }

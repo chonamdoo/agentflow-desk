@@ -2624,32 +2624,14 @@ impl Render for ThreadPane {
                                     });
                                 },
                             ))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg3))
-                                    .child("@ 멘션"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg3))
-                                    .child("/ 스킬"),
-                            ),
+                            .child(crate::ui_components::render_composer_hint_chip(
+                                palette,
+                                "@ 멘션",
+                            ))
+                            .child(crate::ui_components::render_composer_hint_chip(
+                                palette,
+                                "/ 스킬",
+                            )),
                     )
                     .child(
                         div()
@@ -2742,15 +2724,7 @@ impl Render for ThreadPane {
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
-                let mut pending_scroll = div()
-                    .id("thread-pending-approvals-scroll")
-                    .track_scroll(&self.approvals_scroll_handle)
-                    .w_full()
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0));
+                let mut pending_col = div().w_full().flex().flex_col().gap(px(8.0));
                 for (ix, item) in self.pending_approvals.iter().enumerate() {
                     let approve_item = item.clone();
                     let reject_item = item.clone();
@@ -2880,8 +2854,16 @@ impl Render for ThreadPane {
                                     .child("승인"),
                             ),
                     );
-                    pending_scroll = pending_scroll.child(card);
+                    pending_col = pending_col.child(card);
                 }
+                let pending_scroll = div()
+                    .id("thread-pending-approvals-scroll")
+                    .block()
+                    .track_scroll(&self.approvals_scroll_handle)
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .child(pending_col);
                 approvals_col = approvals_col.child(pending_scroll);
             }
             root = root.child(

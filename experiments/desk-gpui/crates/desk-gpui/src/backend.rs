@@ -4784,7 +4784,6 @@ Idle: 2
         assert_eq!(calls_503.load(Ordering::SeqCst), 3);
         task_503.abort();
 
-        // Superseded generation exits without emitting StateError.
         let (url_sup, calls_sup, task_sup) = spawn_snapshot_retry_mock(vec![503, 200]).await;
         let client_sup =
             DeskClient::new(DeskConfig::new(&url_sup, "t".repeat(32)).unwrap()).unwrap();

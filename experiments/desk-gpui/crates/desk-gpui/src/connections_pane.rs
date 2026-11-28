@@ -558,16 +558,10 @@ impl Render for ConnectionsPane {
                     ),
             );
 
-        let mut scroll = div()
-            .id("connections-pane-scroll")
-            .flex_1()
-            .min_h_0()
+        let mut body_col = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .px(px(24.0))
-            .pt(px(22.0))
-            .pb(px(40.0))
+            .py(px(22.0))
             .flex()
             .flex_col()
             .items_center()
@@ -575,12 +569,12 @@ impl Render for ConnectionsPane {
             .child(header);
 
         if let Some(banner) = self.render_gate_banner(palette) {
-            scroll = scroll.child(banner);
+            body_col = body_col.child(banner);
         }
 
         if let Some(err) = self.error_message.as_deref() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .max_w(px(860.0))
@@ -597,7 +591,7 @@ impl Render for ConnectionsPane {
         }
 
         if let Some(msg) = self.status_banner.as_deref() {
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .max_w(px(860.0))
@@ -613,7 +607,7 @@ impl Render for ConnectionsPane {
             );
         }
 
-        scroll = scroll
+        body_col = body_col
             .child(self.render_section(
                 "메신저 채널",
                 "인바운드 포트 없이 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",
@@ -657,7 +651,7 @@ impl Render for ConnectionsPane {
                     .py(px(12.0))
                     .text_size(px(12.0))
                     .text_color(rgb(palette.fg3))
-                    .child("봇별 MCP 커넥터가 아직 연결되지 않았습니다. 비밀 헤더는 금고에 암호화되어 보관됩니다."),
+                    .child("봇별 MCP 커넥터가 아직 연결되지 않았습니다. 비밀 헤더는 시크릿에 암호화되어 보관됩니다."),
             );
         } else {
             for mcp in &self.mcp_connectors {
@@ -696,17 +690,21 @@ impl Render for ConnectionsPane {
                                         .child(format!(
                                             "봇 {} · {}",
                                             mcp.bot_id,
-                                            if mcp.has_vault_ref { "금고 키 연결됨" } else { "헤더 없음" }
+                                            if mcp.has_vault_ref { "시크릿 키 연결됨" } else { "헤더 없음" }
                                         )),
                                 ),
                         )
-                        .child(status_pill(palette, "🔒", "금고 보호됨", StatusTone::Done)),
+                        .child(status_pill(palette, "🔒", "시크릿 보호됨", StatusTone::Done)),
                 );
             }
         }
-        scroll = scroll
-            .child(mcp_box)
-            .child(div().h(px(36.0)).w_full().flex_shrink_0());
+        body_col = body_col.child(mcp_box);
+
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "connections-pane-scroll",
+            &self.scroll,
+            body_col,
+        );
 
         div()
             .id("connections-pane-root")

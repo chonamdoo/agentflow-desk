@@ -430,14 +430,20 @@ impl McpMarketplacePane {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -457,8 +463,10 @@ impl McpMarketplacePane {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .child(
                                 div()
@@ -608,16 +616,20 @@ impl McpMarketplacePane {
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .flex_1()
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
@@ -625,6 +637,7 @@ impl McpMarketplacePane {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(radius::PILL))
@@ -637,16 +650,20 @@ impl McpMarketplacePane {
                                             .child(card.transport_label),
                                     ),
                             )
-                            .child(status_pill(
-                                palette,
-                                card.badge_icon,
-                                card.badge_label,
-                                card.badge_tone,
-                            )),
+                            .child(
+                                status_pill(
+                                    palette,
+                                    card.badge_icon,
+                                    card.badge_label,
+                                    card.badge_tone,
+                                )
+                                .flex_shrink_0(),
+                            ),
                     )
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg2))
                             .child(card.summary_ko),
@@ -1463,14 +1480,21 @@ impl Render for McpMarketplacePane {
                     }),
             );
         } else if cols >= 2 {
-            let mut grid = div()
-                .w_full()
-                .flex_shrink_0()
-                .grid()
-                .grid_cols(2)
-                .gap(px(10.0));
-            for item in rendered_cards {
-                grid = grid.child(item.w_full().min_w_0());
+            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
+            let mut iter = rendered_cards.into_iter();
+            while let Some(left) = iter.next() {
+                let mut row = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(left.flex_1().min_w_0());
+                if let Some(right) = iter.next() {
+                    row = row.child(right.flex_1().min_w_0());
+                } else {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
             }
             card = card.child(grid);
         } else {

@@ -911,7 +911,6 @@ mod tests {
         assert_eq!(sub.provider.as_deref(), Some("claude"));
         assert!(sub.create_worktree);
         assert_eq!(sub.text, "하\n테스트");
-        // Draft stays preserved across failed/409 attempts until clear_after_submit().
         assert_eq!(state.composer.text(), "하\n테스트");
         state.sync_options(
             vec![

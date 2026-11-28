@@ -13,6 +13,7 @@ use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, radius, type_scale,
+    with_alpha,
 };
 
 pub const WORKING_CARD_MAX_WIDTH_PX: f32 = 620.0;
@@ -50,10 +51,6 @@ pub const ADR0005_FORBIDDEN_WORKING_TOKENS: [&str; 22] = [
     "당신",
     "%",
 ];
-
-pub fn with_alpha(hex: u32, alpha: u8) -> Rgba {
-    rgba((hex << 8) | u32::from(alpha))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkingStage {

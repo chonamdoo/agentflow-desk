@@ -9,6 +9,7 @@ use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
 use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
 use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
+    transparent,
 };
 
 /// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
@@ -362,7 +363,7 @@ pub fn render_abort_request_banner(
     let (fg, bg, border) = if is_unknown_unfilled {
         (
             Hsla::from(rgb(palette.fg2)),
-            rgba(0x00000000),
+            transparent(),
             rgba(palette.line2),
         )
     } else {
@@ -726,7 +727,7 @@ pub fn render_remote_attach_card(
     )
 }
 
-/// Renders the remote VM runtime notice bar for Bots, PM, and Orchestrator views.
+/// Renders the remote VM runtime notice bar for Bots, PM, and Home views.
 pub fn render_vm_runtime_notice(
     surface_name: &str,
     destination: &str,

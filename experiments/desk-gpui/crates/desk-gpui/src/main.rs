@@ -119,12 +119,15 @@ use crate::task_pane::{
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
     danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
+    transparent,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
     ThreadSelectAll, can_interrupt_session,
 };
-use crate::ui_components::{BotChatToolEventPayload, BotMentionCandidate};
+use crate::ui_components::{
+    BotChatToolEventPayload, BotMentionCandidate, render_block_scroll_viewport, render_modal_scrim,
+};
 use crate::workflow_modal::{WorkflowModal, WorkflowModalPaste, WorkflowSavePayload};
 
 actions!(
@@ -1769,118 +1772,110 @@ impl DeskApp {
             ..Default::default()
         };
 
-        div()
-            .id("delete-confirm-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .p(px(24.0))
-            .bg(rgba(0x00000088))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.pending_delete_confirm = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("delete-confirm-dialog")
-                    .track_focus(&self.delete_confirm_focus_handle)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" && this.pending_delete_confirm.is_some()
-                        {
-                            this.pending_delete_confirm = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.delete_confirm_focus_handle.focus(window);
-                        }),
-                    )
-                    .w(px(400.0))
-                    .max_w(px(420.0))
-                    .p(px(22.0))
-                    .rounded(px(14.0))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .shadow(palette.lift_2())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(copy.title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(21.0))
-                            .text_color(rgb(palette.fg2))
-                            .child(
-                                StyledText::new(copy.body)
-                                    .with_highlights([(copy.highlight_range, highlight_style)]),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .id("delete-confirm-cancel")
-                                    .px(px(16.0))
-                                    .py(px(8.0))
-                                    .rounded(px(9.0))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pending_delete_confirm = None;
-                                        cx.notify();
-                                    }))
-                                    .child("취소"),
-                            )
-                            .child(
-                                div()
-                                    .id("delete-confirm-submit")
-                                    .px(px(16.0))
-                                    .py(px(8.0))
-                                    .rounded(px(9.0))
-                                    .bg(rgb(palette.failed))
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .shadow(palette.lift_1())
-                                    .hover(|s| s.shadow(palette.lift_2()))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_pending_delete(cx);
-                                    }))
-                                    .child(copy.confirm_label),
-                            ),
-                    ),
-            )
+        let (on_danger_fg, danger_bg) = palette.danger_solid_colors();
+        render_modal_scrim(
+            palette,
+            div()
+                .id("delete-confirm-dialog")
+                .track_focus(&self.delete_confirm_focus_handle)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" && this.pending_delete_confirm.is_some() {
+                        this.pending_delete_confirm = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.delete_confirm_focus_handle.focus(window);
+                    }),
+                )
+                .w(px(400.0))
+                .max_w(px(420.0))
+                .p(px(22.0))
+                .rounded(px(14.0))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .shadow(palette.lift_2())
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(copy.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(21.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(
+                            StyledText::new(copy.body)
+                                .with_highlights([(copy.highlight_range, highlight_style)]),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("delete-confirm-cancel")
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_delete_confirm = None;
+                                    cx.notify();
+                                }))
+                                .child("취소"),
+                        )
+                        .child(
+                            div()
+                                .id("delete-confirm-submit")
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(danger_bg)
+                                .text_size(px(13.0))
+                                .text_color(on_danger_fg)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .shadow(palette.lift_1())
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_pending_delete(cx);
+                                }))
+                                .child(copy.confirm_label),
+                        ),
+                ),
+        )
+        .id("delete-confirm-scrim")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.pending_delete_confirm = None;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
     }
 
     fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
@@ -5330,18 +5325,16 @@ impl DeskApp {
             )
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
-                    .whitespace_nowrap()
                     .child(context_label),
             )
-            .child(status_pill(
-                palette,
-                status_glyph,
-                status_label,
-                status_tone,
-            ));
+            .child(
+                status_pill(palette, status_glyph, status_label, status_tone).flex_shrink_0(),
+            );
 
         if in_home {
             left = left.child(
@@ -6488,7 +6481,7 @@ impl DeskApp {
                                 .bg(if is_selected {
                                     rgb(palette.s2)
                                 } else {
-                                    rgba(0x00000000)
+                                    transparent()
                                 })
                                 .hover(|s| s.bg(rgb(palette.s2)))
                                 .active(|s| s.bg(rgb(palette.s3)))
@@ -6551,22 +6544,21 @@ impl DeskApp {
                         }
                     }
 
-                    let list = div()
-                        .id("project-tasks-scroll")
-                        .flex_1()
-                        .min_h_0()
+                    let body_col = div()
                         .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.project_tasks_scroll)
                         .px(px(18.0))
-                        .pt(px(18.0))
-                        .pb(px(36.0))
+                        .py(px(18.0))
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
                         .when_some(workflows_strip, |d, strip| d.child(strip))
-                        .child(grouped)
-                        .child(div().h(px(36.0)).w_full().flex_shrink_0());
+                        .child(grouped);
+
+                    let list = render_block_scroll_viewport(
+                        "project-tasks-scroll",
+                        &self.project_tasks_scroll,
+                        body_col,
+                    );
 
                     div()
                         .flex_1()
@@ -6649,7 +6641,7 @@ impl DeskApp {
             .border_color(if enabled {
                 rgba(palette.border_strong)
             } else {
-                rgba(0x00000000)
+                transparent()
             })
             .shadow(palette.lift_1())
             .text_size(px(11.5))
@@ -7134,6 +7126,8 @@ impl DeskApp {
                         .gap(px(12.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -7292,9 +7286,9 @@ impl DeskApp {
         };
 
         let mut settings_column = div()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .max_w(px(760.0))
-            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -7320,6 +7314,8 @@ impl DeskApp {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -7380,6 +7376,8 @@ impl DeskApp {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
@@ -7464,18 +7462,16 @@ impl DeskApp {
 
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
 
-        let scroll = div()
-            .id("settings-body-scroll")
-            .flex_1()
-            .min_h_0()
+        let body_col = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_scroll)
             .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(36.0))
-            .child(settings_column)
-            .child(div().h(px(36.0)).w_full());
+            .py(px(24.0))
+            .flex()
+            .justify_center()
+            .child(settings_column);
+
+        let scroll =
+            render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
         div()
             .flex_1()
@@ -8247,144 +8243,34 @@ impl Render for DeskApp {
             .child(self.render_status_bar(palette, confirm_count, cx));
 
         if self.show_new_session_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.new_session_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.new_session_modal.clone()));
         }
         if self.show_add_bot_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.add_bot_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.add_bot_modal.clone()));
         }
         if self.show_add_project_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.add_project_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.add_project_modal.clone()));
         }
         if self.show_mcp_install_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.mcp_install_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.mcp_install_modal.clone()));
         }
         if self.show_routine_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.routine_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.routine_modal.clone()));
         }
         if self.show_workflow_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.workflow_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.workflow_modal.clone()));
         }
         if self.show_af_workflow_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.af_workflow_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.af_workflow_modal.clone()));
         }
         if self.show_af_start_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.af_start_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.af_start_modal.clone()));
         }
         if self.show_connect_wizard {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.connect_wizard_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.connect_wizard_modal.clone()));
         }
         if self.show_add_account_modal {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.add_account_modal.clone()),
-            );
+            root = root.child(render_modal_scrim(palette, self.add_account_modal.clone()));
         }
         if let Some(confirm) = self.pending_delete_confirm.clone() {
             root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
@@ -8414,20 +8300,12 @@ impl Render for DeskApp {
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .p(px(24.0))
-                    .bg(rgba(palette.scrim))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_remote_attach_card(progress, palette, move || {
-                        let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                    })),
-            );
+            root = root.child(render_modal_scrim(
+                palette,
+                render_remote_attach_card(progress, palette, move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                }),
+            ));
         }
 
         root
