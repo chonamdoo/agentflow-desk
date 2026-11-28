@@ -1,12 +1,12 @@
 ---
 status: accepted
 date: 2026-11-21
-scope: agentflow-desk, agentflow-core
+scope: agentflow-desk, desk-gpui, agentflow-core
 ---
 
 # ADR-0001: 기본 점검 기준 및 8가지 설계·작성 원칙
 
-Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문서)와 `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙 및 주석 금지(`no-comments`) 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
+Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문서), `desk-gpui`(Rust/GPUI), `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙, 주석 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
 
 ## 기본 점검 기준
 
@@ -54,8 +54,20 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문�
   5. 코드로 표현 불가능한 제약을 연결하는 이슈·RFC·SPEC 링크
 - **제약 주석의 승격(Encoding)**: `do not remove`, `IMPORTANT`, `too risky`, `fine for now` 같은 제약·우회 주석은 실제 호출 경로를 검증한 뒤 가능한 가장 저렴한 타입·런타임 검사·테스트·린트로 승격하고 주석을 삭제한다.
 
+## UI 레이아웃 실측 검증 원칙 (Measured Layout Verification)
+
+- **추측 금지·실측 필수**: UI 레이아웃·여백·패딩·오버플로·잘림·스크롤·열 전환을 새로 구현하거나 버그를 수정할 때는 스타일 코드만 읽고 추측해 완료 선언하지 않는다. 반드시 실제 렌더링 엔진(`desk-gpui`는 GPUI + CoreText + Taffy, 웹 UI는 실제 브라우저 DOM/bounding box)에서 요소 바운딩 박스를 직접 측정해 근본 원인을 확인하고 수정한다.
+- **수정 전·후 실측 의무 (Before / After)**:
+  - **수정 전(Before)**: 문제가 재현되는 조건에서 바깥 배경 컨테이너·헤더·목록/그리드·마지막 자식 카드의 실제 `top`, `bottom`, `width`, `height`, 상·하단 패딩 오차를 측정해 원인을 수치로 확정한다.
+  - **수정 후(After)**: 동일 조건에서 재측정해 오차 해소를 수치로 검증하고, 측정에만 쓴 임시 프로브·환경 변수 분기는 커밋 전 깔끔히 제거한다(단위·통합 테스트로 승격할 수 있는 검증은 테스트로 남긴다).
+- **동적 목록 증가·반응형 경계 조건 검증**:
+  - 고정 샘플 1건만 보지 않고 목록 항목 수 증가(예: 빈 상태 `0`, 소·중·대규모 `6` / `14` / `18` / `24+`), 창 너비 전환(1열 ↔ 2열, `max_w` 클램프 전·후), 한국어 다중 줄바꿈(`CoreText` 2줄 이상), 동적 상단/설치 섹션 유무까지 함께 측정한다.
+  - 배경 컨테이너가 마지막 카드보다 짧아 잘리거나(음수 패딩) 불필요한 하단 빈 여백이 생기지 않아야 하며, 대칭 패딩 컨테이너는 `|top_padding - bottom_padding| <= 1.5px`를 만족하고 하드코딩된 고정 높이 없이 목록 증감에 따라 동적으로 늘고 줄어들어야 한다.
+- **GPUI/Taffy 스크롤·중첩 레이아웃 주의**: `overflow_y_scroll()`에 `.flex().flex_col()` + 내부 `.w_full().max_w(...)` + 다중 줄바꿈 카드를 중첩하면 Taffy 1차 측정(`SizingMode::ContentSize`)과 최종 배치 간 높이 불일치가 발생할 수 있으므로, 스크롤 컨테이너 `Display::Block`·`.grid().grid_cols(...)` 등을 우선 검토하고 반드시 실측으로 확인한다.
+- **보고 기준**: UI 레이아웃 수정 완료 보고에는 ① 실제 측정으로 확인한 원인, ② 목록 수·창 너비별 수정 전/후 실측 수치 비교 표를 반드시 포함한다.
+
 ## 적용 및 확인 기준 (Consequences)
 
-- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙을 점검한다.
+- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙을 점검한다.
 - 본 ADR은 `design/SPEC/CONTRACTS.md`·`design/model/*.py`·`AGENTS.md` 절대 규칙을 대체하지 않으며, 요청 범위를 벗어난 리팩터링("작업 범위")과 회귀 유발("회귀 방지")을 금지한다.
 - `agentflow-core`에도 동일 파일(`docs/adr/0001-coding-and-design-principles.md`)을 동기화해 두 저장소의 개발·리뷰 기준을 일치시킨다.
