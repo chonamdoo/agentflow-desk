@@ -333,6 +333,15 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
     }
 }
 
+fn resolve_canonical_bot_id(db: &af_desk_db::DeskDb, bot_id: &str) -> Result<String, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    Ok(bot
+        .get("botId")
+        .and_then(Value::as_str)
+        .unwrap_or(bot_id)
+        .to_string())
+}
+
 fn require_bot_id(args: &Value) -> Result<String, DbError> {
     args.get("botId")
         .and_then(Value::as_str)
@@ -521,7 +530,8 @@ async fn handle_tool_call(
             ) {
                 (Ok(bot_id), Ok(token_cap)) => {
                     run_db(ctx.db, move |db| {
-                        db.build_bot_memory_pack(&bot_id, None, token_cap)
+                        let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
+                        db.build_bot_memory_pack(&canonical_bot_id, None, token_cap)
                     })
                     .await
                 }
@@ -530,12 +540,7 @@ async fn handle_tool_call(
             "desk.bots.skills.list" => match require_bot_id(&args) {
                 Ok(bot_id) => {
                     run_db(ctx.db, move |db| {
-                        let bot = db.get_bot(&bot_id)?;
-                        let canonical_bot_id = bot
-                            .get("botId")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&bot_id)
-                            .to_string();
+                        let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
                         let skills = db.list_bot_skills(&canonical_bot_id)?;
                         Ok(json!({ "botId": canonical_bot_id, "skills": skills }))
                     })

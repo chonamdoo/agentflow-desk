@@ -341,6 +341,24 @@ async fn runner_hub_hardened_bot_event_dedup_gap_stale_and_secret_rejection() {
     assert_eq!(rej_secret["streamEpoch"], 1);
     assert_eq!(rej_secret["seq"], 2);
 
+    let resend_after_rej = send_and_recv(
+        &mut ws,
+        json!({
+            "type": "tool.observed",
+            "streamEpoch": 1,
+            "seq": 3,
+            "botId": "bot-runner-1",
+            "bindingGeneration": 1,
+            "policyEpoch": 1,
+            "payload": { "callId": "c2", "outcome": "succeeded" }
+        }),
+    )
+    .await;
+    assert_eq!(resend_after_rej["type"], "resend_request");
+    assert_eq!(resend_after_rej["streamEpoch"], 1);
+    assert_eq!(resend_after_rej["fromSeq"], 2);
+    assert_eq!(resend_after_rej["toSeq"], 2);
+
     let ev2_clean = json!({
         "type": "tool.observed",
         "streamEpoch": 1,
@@ -425,6 +443,59 @@ async fn runner_hub_hardened_bot_event_dedup_gap_stale_and_secret_rejection() {
 
     let _ = ws.close(None).await;
 
+    let mut ws_reconnect = connect_ws(&format!("ws://127.0.0.1:{port}/runner"), token).await;
+    let w_ack_2 = send_and_recv(
+        &mut ws_reconnect,
+        json!({
+            "type": "welcome",
+            "id": "home",
+            "runnerId": "r-4axis",
+            "backend": "local",
+            "isHome": true,
+            "version": "0.2.0"
+        }),
+    )
+    .await;
+    assert_eq!(w_ack_2["type"], "welcome_ack");
+
+    let reconnect_dup = send_and_recv(
+        &mut ws_reconnect,
+        json!({
+            "type": "tool.proposed",
+            "streamEpoch": 1,
+            "seq": 1,
+            "botId": "bot-runner-1",
+            "bindingGeneration": 1,
+            "policyEpoch": 1,
+            "payload": { "tool": "list_bots", "args": { "a": 1, "b": 2 } }
+        }),
+    )
+    .await;
+    assert_eq!(reconnect_dup["type"], "event_ack");
+    assert_eq!(reconnect_dup["streamEpoch"], 1);
+    assert_eq!(reconnect_dup["seq"], 1);
+    assert_eq!(reconnect_dup["duplicate"], true);
+
+    let reconnect_conflict = send_and_recv(
+        &mut ws_reconnect,
+        json!({
+            "type": "tool.proposed",
+            "streamEpoch": 1,
+            "seq": 1,
+            "botId": "bot-runner-1",
+            "bindingGeneration": 1,
+            "policyEpoch": 1,
+            "payload": { "tool": "different_tool", "args": {} }
+        }),
+    )
+    .await;
+    assert_eq!(reconnect_conflict["type"], "event_rejected");
+    assert_eq!(reconnect_conflict["code"], "runner_seq_payload_conflict");
+    assert_eq!(reconnect_conflict["streamEpoch"], 1);
+    assert_eq!(reconnect_conflict["seq"], 1);
+
+    let _ = ws_reconnect.close(None).await;
+
     let verify_db =
         DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("reopen db");
     let events = verify_db.list_events_after(0, 100).expect("events");
@@ -483,7 +554,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
         "/api/bots",
         Some(json!({
             "botId": "bot-mcp-1",
-            "slug": "bot-mcp-1",
+            "slug": "bot-mcp-slug-1",
             "displayName": "MCP Bot",
             "kind": "specialist",
             "role": "ops"
@@ -581,6 +652,35 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             .as_str()
             .unwrap()
             .contains("Always verify checksum before deploy")
+    );
+
+    let (st, pack_by_slug) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.bots.memory.pack",
+                "arguments": { "botId": "bot-mcp-slug-1", "tokenCap": 500 }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        pack_by_slug["result"]["structuredContent"]["botId"],
+        "bot-mcp-1"
+    );
+    assert_eq!(
+        pack_by_slug["result"]["structuredContent"]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 
     let (st, skills_resp) = http_req(
