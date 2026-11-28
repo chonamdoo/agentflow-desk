@@ -1706,15 +1706,24 @@ impl DeskDb {
                             |r| r.get(0),
                         )
                         .optional()?;
-                    let step_exists: bool = tx
+                    let matched_step_id: Option<String> = tx
                         .query_row(
-                            "SELECT 1 FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
+                            "SELECT step_id FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
                             [bound_action_id],
-                            |r| r.get::<_, i64>(0),
+                            |r| r.get(0),
                         )
                         .optional()?
-                        .is_some();
-                    if step_exists || !is_side_effect_action_class(cls) {
+                        .or_else(|| {
+                            tx.query_row(
+                                "SELECT step_id FROM bot_run_steps WHERE run_id = ?1 AND input_sha256 = ?2 ORDER BY seq DESC LIMIT 1",
+                                params![bound_run_id, row_payload_sha],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        });
+                    if matched_step_id.is_some() || !is_side_effect_action_class(cls) {
                         let tool_name = pending_tool.unwrap_or_else(|| row_action_id.clone());
                         let schema_sha = sha256_lower_hex(tool_name.as_bytes());
                         let turn_key = format!("apr:{aid}");
@@ -1725,7 +1734,7 @@ impl DeskDb {
                                 bot_id: &row_bot_id,
                                 turn_key: &turn_key,
                                 slot: 0,
-                                step_id: if step_exists { Some(bound_action_id) } else { None },
+                                step_id: matched_step_id.as_deref(),
                                 tool_name: &tool_name,
                                 action_class: cls,
                                 route: ToolRoute::Host,
@@ -1806,6 +1815,10 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        inspect_text_clean(&conv_id)?;
+        inspect_opt_text_clean(client_msg_id.as_deref())?;
+        inspect_text_clean(&content)?;
+        inspect_opt_text_clean(body.get("title").and_then(Value::as_str))?;
         let now = now_millis();
 
         self.with_conn(|conn| {
@@ -2158,7 +2171,6 @@ impl DeskDb {
             "claude-code"
                 | "codex"
                 | "agy"
-                | "opencode"
                 | "gemini"
                 | "grok"
                 | "ollama"
@@ -4370,7 +4382,7 @@ impl DeskDb {
                                 approval_id,
                                 bid,
                                 run_id,
-                                step_id,
+                                action_id,
                                 eff_class.as_str(),
                                 i64::from(eff_reversible),
                                 i64::from(input.tainted),
@@ -4419,7 +4431,7 @@ impl DeskDb {
                                 "approvalId": approval_id,
                                 "botId": bid,
                                 "runId": run_id,
-                                "actionId": step_id,
+                                "actionId": action_id,
                                 "actionClass": eff_class.as_str()
                             }),
                         )?;
@@ -4431,7 +4443,7 @@ impl DeskDb {
                             "approvalId": approval_id,
                             "runId": run_id,
                             "stepId": step_id,
-                            "actionId": step_id,
+                            "actionId": action_id,
                             "schemaSha256": schema_sha,
                             "payloadSha256": payload_sha,
                             "policyEpoch": policy_epoch,

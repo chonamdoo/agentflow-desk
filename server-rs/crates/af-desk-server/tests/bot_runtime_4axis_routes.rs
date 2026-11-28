@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch2::af_cli::{
-    AfCallKind, AfInvokeOptions, default_af_timeout, invoke_af_with_options, resolve_af_executable,
+    AfCallKind, AfInvokeOptions, default_af_timeout, invoke_af_with_env, invoke_af_with_options,
+    resolve_af_executable, resolve_af_executable_with_env,
 };
 use af_desk_server::server::spawn_server;
 use http_body_util::{BodyExt, Full};
@@ -115,16 +116,18 @@ async fn bot_runtime_4axis_http_routes_enforced() {
     let srv = spawn_server(config, None).await.expect("spawn server");
     let base = srv.port();
 
-    let (st, bad_bind) = http_req(
-        base,
-        token,
-        Method::PUT,
-        "/api/bots/provider-bindings/b-omp",
-        Some(json!({ "harness": "omp", "model": "x", "authMode": "none" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_bind["error"]["code"], "unsupported_harness");
+    for bad_harness in ["omp", "pi", "opencode"] {
+        let (st, bad_bind) = http_req(
+            base,
+            token,
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/b-{bad_harness}"),
+            Some(json!({ "harness": bad_harness, "model": "x", "authMode": "none" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_bind["error"]["code"], "unsupported_harness");
+    }
 
     let (st, _) = http_req(
         base,
@@ -141,7 +144,7 @@ async fn bot_runtime_4axis_http_routes_enforced() {
         token,
         Method::PUT,
         "/api/bots/provider-bindings/b-2",
-        Some(json!({ "harness": "opencode", "model": "sonnet", "authMode": "host_cli_login" })),
+        Some(json!({ "harness": "claude-code", "model": "sonnet", "authMode": "host_cli_login" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -480,6 +483,152 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     .await
     .expect("timed out call returns timed_out=true");
     assert!(to_res.timed_out);
+
+    let rel_state_err = resolve_af_executable_with_env(&home, None, None, Some("relative/state"))
+        .expect_err("relative AGENT_FLOW_STATE_ROOT must fail closed");
+    assert_eq!(rel_state_err.code, "state_root_resolution_failed");
+
+    let empty_state_err = resolve_af_executable_with_env(&home, None, None, Some("  "))
+        .expect_err("empty AGENT_FLOW_STATE_ROOT must fail closed");
+    assert_eq!(empty_state_err.code, "state_root_resolution_failed");
+
+    let rel_override_err = invoke_af_with_options(AfInvokeOptions {
+        home_dir: &home,
+        cwd: &cwd,
+        argv: &["board".to_string()],
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: Some(Path::new("relative/override")),
+    })
+    .await
+    .expect_err("relative state_root_override must fail closed");
+    assert_eq!(rel_override_err.code, "state_root_resolution_failed");
+
+    let empty_home = temp.join("home-empty");
+    let root_with_lock = temp.join("root-with-lock");
+    fs::create_dir_all(&empty_home).expect("empty_home");
+    fs::create_dir_all(&root_with_lock).expect("root_with_lock");
+    let probed_af = temp.join("bin/af-probed");
+    write_executable_script(
+        &probed_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               echo '{{\"resolved\":\"{}\"}}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"STATE_ROOT=$AGENT_FLOW_STATE_ROOT\"\n",
+            root_with_lock.display()
+        ),
+    );
+    fs::write(
+        root_with_lock.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": probed_af.display().to_string() } }).to_string(),
+    )
+    .expect("write state root tools.lock.json");
+
+    let root_resolved = resolve_af_executable_with_env(
+        &empty_home,
+        None,
+        None,
+        Some(root_with_lock.to_str().unwrap()),
+    )
+    .expect("resolve tools.lock.json from AGENT_FLOW_STATE_ROOT");
+    assert_eq!(root_resolved, probed_af);
+
+    let af_bin_rel_err =
+        resolve_af_executable_with_env(&empty_home, None, Some("relative/af"), None)
+            .expect_err("relative AF_BIN must fail closed");
+    assert_eq!(af_bin_rel_err.code, "tools_lock_invalid");
+
+    let af_bin_sym_err =
+        resolve_af_executable_with_env(&empty_home, None, Some(symlink_af.to_str().unwrap()), None)
+            .expect_err("symlink AF_BIN must fail closed");
+    assert_eq!(af_bin_sym_err.code, "tools_lock_invalid");
+
+    let af_bin_mismatch_err = resolve_af_executable_with_env(
+        &empty_home,
+        Some(&root_with_lock),
+        Some(real_af.to_str().unwrap()),
+        None,
+    )
+    .expect_err("AF_BIN mismatching state root tools.lock.json must fail closed");
+    assert_eq!(af_bin_mismatch_err.code, "tools_lock_invalid");
+
+    let other_af = temp.join("bin/af-other-probe");
+    write_executable_script(
+        &other_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               echo '{{\"resolved\":\"{}\"}}'\n\
+               exit 0\n\
+             fi\n",
+            root_with_lock.display()
+        ),
+    );
+    let probed_mismatch_err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &["board".to_string()],
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        },
+        Some(other_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("probed state_root tools.lock.json mismatching AF_BIN must fail closed");
+    assert_eq!(probed_mismatch_err.code, "tools_lock_invalid");
+
+    let probed_match = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &["board".to_string()],
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        },
+        Some(probed_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect("probed state_root tools.lock.json matching AF_BIN succeeds");
+    assert!(
+        probed_match
+            .stdout
+            .contains(&format!("STATE_ROOT={}", root_with_lock.display()))
+    );
+
+    let broken_audit_home = temp.join("broken-audit-home");
+    fs::create_dir_all(broken_audit_home.join("af-calls.jsonl")).expect("create dir blocking log");
+    fs::write(
+        broken_audit_home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": real_af.display().to_string() } }).to_string(),
+    )
+    .expect("write lockfile for audit err test");
+    let audit_err = invoke_af_with_options(AfInvokeOptions {
+        home_dir: &broken_audit_home,
+        cwd: &cwd,
+        argv: &["board".to_string()],
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: Some(&state_root),
+    })
+    .await
+    .expect_err("af-calls.jsonl write failure must propagate");
+    assert_eq!(audit_err.code, "af_audit_log_failed");
 
     let _ = fs::remove_dir_all(&temp);
 }

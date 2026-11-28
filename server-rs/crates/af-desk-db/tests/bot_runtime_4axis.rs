@@ -37,13 +37,13 @@ fn migrations_dir() -> PathBuf {
 fn model_swap_preserves_identity_and_enforces_binding_generation_cas_and_harness_checks() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
 
-    for bad_harness in ["omp", "pi", "unknown-harness"] {
+    for bad_harness in ["omp", "pi", "opencode", "unknown-harness"] {
         let err = db
             .upsert_provider_binding(
                 "b-bad",
                 &json!({ "harness": bad_harness, "model": "x", "authMode": "none" }),
             )
-            .expect_err("omp/pi/unknown must be rejected");
+            .expect_err("omp/pi/opencode/unknown must be rejected");
         assert!(matches!(
             err,
             DbError::InvalidInput {
@@ -106,15 +106,15 @@ fn model_swap_preserves_identity_and_enforces_binding_generation_cas_and_harness
         .upsert_provider_binding(
             "bind-b",
             &json!({
-                "harness": "opencode",
-                "model": "opencode-sonnet",
+                "harness": "grok",
+                "model": "grok-3",
                 "authMode": "vault_ref",
-                "vaultRef": "vault:provider.opencode.apiKey"
+                "vaultRef": "vault:provider.grok.apiKey"
             }),
         )
-        .expect("create opencode binding B");
-    assert_eq!(bind_b["harness"], "opencode");
-    assert_eq!(bind_b["vaultRef"], "vault:provider.opencode.apiKey");
+        .expect("create grok binding B");
+    assert_eq!(bind_b["harness"], "grok");
+    assert_eq!(bind_b["vaultRef"], "vault:provider.grok.apiKey");
 
     let bot = db
         .create_bot(&json!({
@@ -492,6 +492,36 @@ fn memory_cas_secret_gate_and_tombstone_precedence() {
         }
     ));
 
+    let clean_turn = db
+        .upsert_bot_chat_turn(
+            "bot-mem",
+            &json!({
+                "conversationId": "conv-chat-gate",
+                "clientMessageId": "cm-clean",
+                "content": "Safe hello world"
+            }),
+        )
+        .expect("clean chat turn persists");
+    assert_eq!(clean_turn["ok"], true);
+
+    let secret_turn_err = db
+        .upsert_bot_chat_turn(
+            "bot-mem",
+            &json!({
+                "conversationId": "conv-chat-gate",
+                "clientMessageId": "cm-secret",
+                "content": "Use token sk-proj-canarysecret1234567890"
+            }),
+        )
+        .expect_err("secret canary in chat turn must fail closed");
+    assert!(matches!(
+        secret_turn_err,
+        DbError::InvalidInput {
+            code: "secret_detected",
+            ..
+        }
+    ));
+
     db.close().expect("close");
     let raw_bytes = fs::read(&db_path).expect("read db bytes");
     let raw_lossy = String::from_utf8_lossy(&raw_bytes);
@@ -739,6 +769,23 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
     let apr_id = ask_fin["approvalId"].as_str().unwrap().to_string();
     let run_id = ask_fin["runId"].as_str().unwrap().to_string();
     let step_id = ask_fin["stepId"].as_str().unwrap().to_string();
+    let action_id = ask_fin["actionId"].as_str().unwrap().to_string();
+    assert_ne!(action_id, step_id);
+    let (apr_action_id, pend_action_id): (String, String) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT a.action_id, p.action_id \
+                 FROM bot_approvals a \
+                 INNER JOIN bot_pending_actions p ON p.approval_id = a.approval_id \
+                 WHERE a.approval_id = ?1 LIMIT 1",
+                [&apr_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("read paired action_id");
+    assert_eq!(apr_action_id, action_id);
+    assert_eq!(pend_action_id, action_id);
     let payload_sha = ask_fin["payloadSha256"].as_str().unwrap().to_string();
     let epoch = ask_fin["policyEpoch"].as_i64().unwrap();
     let binding_gen = ask_fin["bindingGeneration"].as_i64().unwrap();
@@ -750,7 +797,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
                 approval_id: &apr_id,
                 decision: "approve",
                 run_id: Some(&run_id),
-                step_id: Some(&step_id),
+                step_id: Some(&action_id),
                 expected_payload_sha256: Some(&payload_sha),
                 expected_policy_epoch: Some(epoch),
                 channel: Some("desktop"),
@@ -787,7 +834,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
                 approval_id: &apr_id,
                 decision: "approve",
                 run_id: Some(&run_id),
-                step_id: Some(&step_id),
+                step_id: Some(&action_id),
                 expected_payload_sha256: Some(&payload_sha),
                 expected_policy_epoch: Some(epoch),
                 channel: Some("desktop"),
