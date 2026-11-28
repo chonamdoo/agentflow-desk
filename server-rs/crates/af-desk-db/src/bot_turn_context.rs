@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ pub struct NativeSessionCacheKey {
     pub model: String,
     pub account_id: Option<String>,
     pub endpoint: Option<String>,
+    pub adapter: Option<String>,
     pub toolset_sha256: String,
     pub skillset_sha256: String,
     pub policy_epoch: i64,
@@ -504,12 +505,6 @@ fn compute_toolset_sha256(
         });
     }
 
-    if tools_val.is_none()
-        && let Some(sha) = explicit_sha
-    {
-        return Ok((sha.to_string(), 0));
-    }
-
     let mut capabilities = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -520,7 +515,11 @@ fn compute_toolset_sha256(
         })?;
         for row in rows {
             let (cap, scope_raw) = row?;
-            let scope_parsed = serde_json::from_str::<Value>(&scope_raw).unwrap_or(Value::Null);
+            let scope_parsed: Value =
+                serde_json::from_str(&scope_raw).map_err(|err| DbError::InvalidInput {
+                    code: "invalid_capability_scope_json",
+                    message: format!("Invalid scope_json for capability {cap}: {err}"),
+                })?;
             capabilities.push(json!({
                 "capability": cap,
                 "scope": scope_parsed
@@ -637,91 +636,78 @@ fn extract_allowed_scopes(input: &Value) -> Result<Option<HashSet<String>>, DbEr
     }
 }
 
-fn apply_scope_filter_to_memory_pack(
+fn compare_utf16_code_units(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn build_scoped_memory_pack_on_conn(
     conn: &Connection,
     bot_id: &str,
-    pack: &Value,
+    now: i64,
     allowed_scopes: Option<&HashSet<String>>,
     effective_cap: Option<i64>,
 ) -> Result<ScopedMemorySummary, DbError> {
-    let notes_arr = pack
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let Some(allowed) = allowed_scopes else {
-        let note_ids = notes_arr
-            .iter()
-            .filter_map(|n| {
-                n.get("noteId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            })
-            .collect();
-        return Ok(ScopedMemorySummary {
-            memory_pack_sha256: pack
-                .get("memoryPackSha256")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            rendered_sha256: pack
-                .get("renderedSha256")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            rendered_text: pack
-                .get("renderedText")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            note_ids,
-            estimated_tokens: pack
-                .get("estimatedTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-        });
-    };
-
-    let mut scope_by_note: HashMap<String, Option<String>> = HashMap::new();
-    {
-        let mut stmt =
-            conn.prepare("SELECT note_id, scope_ref FROM p4_bot_memory_notes WHERE bot_id = ?1")?;
-        let rows = stmt.query_map([bot_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (nid, sref) = row?;
-            scope_by_note.insert(nid, sref);
-        }
+    struct MemoryCandidate {
+        note_id: String,
+        title: String,
+        body: String,
+        body_sha256: String,
+        provenance: String,
+        pinned: bool,
+        priority: i64,
+        updated_at: i64,
+        scope_ref: Option<String>,
     }
 
-    let mut filtered_notes = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT n.note_id, n.title, n.body, n.body_sha256, n.provenance, n.pinned, \
+         n.priority, n.updated_at, n.scope_ref \
+         FROM p4_bot_memory_notes n \
+         LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
+         WHERE n.bot_id = ?1 AND t.note_id IS NULL \
+         AND n.status = 'active' AND n.provenance IN ('owner', 'verified') \
+         AND (n.expires_at IS NULL OR n.expires_at > ?2)",
+    )?;
+    let mut candidates: Vec<MemoryCandidate> = stmt
+        .query_map(params![bot_id, now], |r| {
+            Ok(MemoryCandidate {
+                note_id: r.get(0)?,
+                title: r.get(1)?,
+                body: r.get(2)?,
+                body_sha256: r.get(3)?,
+                provenance: r.get(4)?,
+                pinned: r.get::<_, i64>(5)? != 0,
+                priority: r.get(6)?,
+                updated_at: r.get(7)?,
+                scope_ref: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if let Some(allowed) = allowed_scopes {
+        candidates.retain(|c| c.scope_ref.as_ref().is_none_or(|s| allowed.contains(s)));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| (b.provenance == "owner").cmp(&(a.provenance == "owner")))
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| compare_utf16_code_units(&a.note_id, &b.note_id))
+    });
+
     let mut rendered = String::new();
     let mut pack_seeds = Vec::new();
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
 
-    for note in notes_arr {
-        let Some(nid) = note.get("noteId").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(Some(scope)) = scope_by_note.get(nid)
-            && !allowed.contains(scope)
-        {
-            continue;
+    for cand in candidates {
+        if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
+            break;
         }
-        if filtered_notes.len() >= MEMORY_INJECT_MAX_NOTES {
-            continue;
-        }
-        let provenance = note
-            .get("provenance")
-            .and_then(Value::as_str)
-            .unwrap_or("owner");
-        let title = note.get("title").and_then(Value::as_str).unwrap_or("");
-        let body = note.get("body").and_then(Value::as_str).unwrap_or("");
-        let body_sha = note.get("bodySha256").and_then(Value::as_str).unwrap_or("");
-        let entry = format_memory_pack_entry(nid, provenance, title, body);
+        let entry =
+            format_memory_pack_entry(&cand.note_id, &cand.provenance, &cand.title, &cand.body);
         let entry_bytes = entry.len();
         if total_bytes + entry_bytes > MEMORY_INJECT_MAX_BYTES {
             continue;
@@ -735,9 +721,8 @@ fn apply_scope_filter_to_memory_pack(
         }
         total_bytes = next_total;
         rendered.push_str(&entry);
-        pack_seeds.push(format!("{nid}:{body_sha}"));
-        note_ids.push(nid.to_string());
-        filtered_notes.push(note);
+        pack_seeds.push(format!("{}:{}", cand.note_id, cand.body_sha256));
+        note_ids.push(cand.note_id);
     }
 
     Ok(ScopedMemorySummary {
@@ -830,6 +815,9 @@ fn evaluate_cache_match(
     }
     if cached.account_id != current.account_id || cached.endpoint != current.endpoint {
         return Ok((false, Some("account_or_endpoint_changed".to_string())));
+    }
+    if cached.adapter != current.adapter {
+        return Ok((false, Some("adapter_changed".to_string())));
     }
     if cached.toolset_sha256 != current.toolset_sha256 {
         return Ok((false, Some("toolset_changed".to_string())));
@@ -972,8 +960,13 @@ impl DeskDb {
             None => format!("conv-{canonical_bot_id}"),
         };
 
-        let memory_pack_val =
-            self.build_bot_memory_pack(&canonical_bot_id, now_override, token_cap_override)?;
+        let now = now_override.unwrap_or_else(now_millis);
+        if now < 0 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_timestamp",
+                message: "Timestamp must be non-negative".to_string(),
+            });
+        }
 
         let prepared = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1009,10 +1002,10 @@ impl DeskDb {
 
                 let binding = load_binding_snapshot(tx, &meta)?;
                 let effective_cap = token_cap_override.or(meta.memory_token_cap);
-                let memory_summary = apply_scope_filter_to_memory_pack(
+                let memory_summary = build_scoped_memory_pack_on_conn(
                     tx,
                     &meta.bot_id,
-                    &memory_pack_val,
+                    now,
                     allowed_scopes.as_ref(),
                     effective_cap,
                 )?;
@@ -1036,6 +1029,7 @@ impl DeskDb {
                     model: binding.model.clone(),
                     account_id: binding.account_id.clone(),
                     endpoint: binding.endpoint.clone(),
+                    adapter: binding.adapter.clone(),
                     toolset_sha256: toolset_sha256.clone(),
                     skillset_sha256: skillset_sha256.clone(),
                     policy_epoch: meta.policy_epoch,
