@@ -17,10 +17,11 @@ pub async fn serve_socket(
     upgraded: Upgraded,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
+    server_version: String,
 ) {
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
-        "/ws" => run_main_ws(&mut ws, db, realtime).await,
+        "/ws" => run_main_ws(&mut ws, db, realtime, server_version).await,
         "/ws/pty" => run_pty_ws(&mut ws).await,
         "/ws/browser" => run_browser_relay_ws(&mut ws, realtime, false).await,
         "/ws/browser-host" => run_browser_relay_ws(&mut ws, realtime, true).await,
@@ -34,12 +35,14 @@ async fn run_main_ws(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
+    server_version: String,
 ) {
     let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
     let welcome = json!({
-        "type": "welcome",
-        "seq": head_seq,
-        "protocol": "af-desk-ws-v1"
+        "type": "hello",
+        "protocolVersion": 1,
+        "serverVersion": server_version,
+        "seq": head_seq
     });
     if ws
         .send(Message::Text(welcome.to_string().into()))
@@ -58,7 +61,8 @@ async fn run_main_ws(
                         let parsed = serde_json::from_str::<Value>(&txt).unwrap_or(Value::Null);
                         let msg_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
                         if msg_type == "ping" {
-                            let pong = json!({ "type": "pong", "seq": head_seq });
+                            let ping_id = parsed.get("id").and_then(Value::as_str).unwrap_or("");
+                            let pong = json!({ "type": "pong", "id": ping_id, "seq": head_seq });
                             if ws.send(Message::Text(pong.to_string().into())).await.is_err() {
                                 break;
                             }
@@ -84,12 +88,15 @@ async fn run_main_ws(
                 match ev {
                     Ok(event) => {
                         let frame = json!({
-                            "type": "event",
-                            "seq": event.seq,
-                            "eventType": event.event_type,
-                            "botId": event.bot_id,
-                            "sessionId": event.session_id,
-                            "payload": event.payload
+                            "type": "events",
+                            "events": [{
+                                "seq": event.seq,
+                                "type": event.event_type,
+                                "ts": chrono::Utc::now().to_rfc3339(),
+                                "payload": event.payload,
+                                "botId": event.bot_id,
+                                "sessionId": event.session_id
+                            }]
                         });
                         if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
                             break;

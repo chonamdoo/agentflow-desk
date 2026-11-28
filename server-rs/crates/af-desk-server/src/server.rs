@@ -1631,6 +1631,7 @@ async fn handle_http_request(
                 skip_csp,
                 db,
                 realtime: &state.batch4_state,
+                server_version: &state.config.version,
                 on_upgrade,
             })
         {

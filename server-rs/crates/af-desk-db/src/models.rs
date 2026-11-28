@@ -268,6 +268,7 @@ pub struct ArtifactRecord {
 pub struct RunnerRecord {
     pub id: String,
     pub backend: String,
+    #[serde(rename = "home")]
     pub is_home: bool,
     pub runner_id: Option<String>,
     pub sandbox_ref: Option<String>,

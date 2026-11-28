@@ -130,6 +130,7 @@ pub struct Batch4WsParams<'a> {
     pub skip_csp: bool,
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
+    pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
 }
 
@@ -191,6 +192,7 @@ pub fn try_handle_batch4_ws(
     let path = params.decoded_path.to_string();
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
+    let server_version = params.server_version.to_string();
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
@@ -198,7 +200,7 @@ pub fn try_handle_batch4_ws(
         if path == "/runner" {
             runner_hub::serve_runner_ws(upgraded, db, realtime).await;
         } else {
-            ws_hub::serve_socket(path, upgraded, db, realtime).await;
+            ws_hub::serve_socket(path, upgraded, db, realtime, server_version).await;
         }
     });
     Some((resp, Some(fut)))
