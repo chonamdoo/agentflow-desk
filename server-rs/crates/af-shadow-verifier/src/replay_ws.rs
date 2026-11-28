@@ -1215,7 +1215,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = stream.read(&mut buf).await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     let _ = stream.shutdown().await;
                 });
             }
@@ -1244,14 +1244,18 @@ mod tests {
             ..Default::default()
         };
         let start = std::time::Instant::now();
+        let hs_err = run_ws_session_with_limits(&slow_hs_target, &case, None, &short_limits)
+            .await
+            .err()
+            .expect("slow handshake must hit session_timeout");
+        let elapsed = start.elapsed();
         assert!(
-            run_ws_session_with_limits(&slow_hs_target, &case, None, &short_limits)
-                .await
-                .is_err()
+            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
+            "handshake ignored overall session_timeout: elapsed={elapsed:?}, err={hs_err}"
         );
         assert!(
-            start.elapsed() < Duration::from_millis(400),
-            "handshake ignored overall session_timeout"
+            hs_err.to_string().contains("timed out"),
+            "expected timeout error, got: {hs_err}"
         );
 
         let rej_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1347,13 +1351,18 @@ mod tests {
         };
         let msg_cap_limits = WsReplayLimits {
             max_message_bytes: 128,
-            max_frame_bytes: 128,
+            max_frame_bytes: 1024,
             ..Default::default()
         };
-        assert!(
+        let msg_err =
             run_ws_session_with_limits(&big_msg_target, &msg_limit_case, None, &msg_cap_limits)
                 .await
-                .is_err()
+                .err()
+                .expect("message exceeding max_message_bytes must fail");
+        let msg_err_text = msg_err.to_string();
+        assert!(
+            msg_err_text.contains("Message too long") || msg_err_text.contains("200 > 128"),
+            "expected max_message_bytes rejection, got: {msg_err_text}"
         );
         let transcript_cap_limits = WsReplayLimits {
             max_message_bytes: 1024,

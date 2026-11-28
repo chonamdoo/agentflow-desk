@@ -6,6 +6,7 @@ version = 4
 name = "af-desk-server"
 version = "0.1.0"
 dependencies = [
+ "af-redact",
  "bytes",
  "http",
  "http-body-util",
@@ -24,9 +25,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-redact"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "af-shadow-verifier"
 version = "0.1.0"
 dependencies = [
+ "af-redact",
  "bytes",
  "futures-util",
  "http",

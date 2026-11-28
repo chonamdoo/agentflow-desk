@@ -96,13 +96,7 @@ pub enum CassetteError {
 }
 
 pub fn is_sensitive_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("set-cookie")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("x-channel-token")
-        || name.eq_ignore_ascii_case("x-telegram-bot-api-secret-token")
+    af_redact::is_sensitive_header_name(name)
 }
 
 pub fn is_forbidden_volatile_path(path: &str) -> bool {

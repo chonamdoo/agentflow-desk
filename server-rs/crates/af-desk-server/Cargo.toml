@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+af-redact = { path = "../af-redact" }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"

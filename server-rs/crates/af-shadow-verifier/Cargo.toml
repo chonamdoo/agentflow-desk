@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+af-redact = { path = "../af-redact" }
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink", "std"] }
 http = "1"

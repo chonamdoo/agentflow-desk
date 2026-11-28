@@ -137,7 +137,7 @@ pub struct WsUpgradeOpts<'a> {
 impl UpstreamTarget {
     pub fn parse(raw: &str) -> Result<Self, ProxyConfigError> {
         let trimmed = raw.trim();
-        let redacted = || crate::shadow_log::redact_url_value(trimmed);
+        let redacted = || af_redact::redact_url_value(trimmed);
         let uri: Uri = trimmed
             .parse()
             .map_err(|_| ProxyConfigError::InvalidUrl(redacted()))?;
