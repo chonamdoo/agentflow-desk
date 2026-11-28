@@ -271,12 +271,6 @@ pub struct ProviderFailoverEvent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountEnvelope {
-    account: ProviderAccountWithStatus,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct AccountsArrayEnvelope {
     accounts: Vec<ProviderAccountWithStatus>,
 }
@@ -284,7 +278,8 @@ struct AccountsArrayEnvelope {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReorderBody<'a> {
-    account_ids: &'a [String],
+    #[serde(rename = "orderedIds")]
+    ordered_ids: &'a [String],
 }
 
 pub fn parse_provider_failover_event(raw: &RawEventEnvelope) -> Option<ProviderFailoverEvent> {
@@ -335,8 +330,7 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let envelope: AccountEnvelope = decode_json_response(response).await?;
-        Ok(envelope.account)
+        decode_json_response(response).await
     }
 
     pub async fn update_provider_account(
@@ -351,8 +345,7 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let envelope: AccountEnvelope = decode_json_response(response).await?;
-        Ok(envelope.account)
+        decode_json_response(response).await
     }
 
     pub async fn delete_provider_account(&self, account_id: &str) -> Result<(), DeskError> {
@@ -368,12 +361,12 @@ impl DeskClient {
 
     pub async fn reorder_provider_accounts(
         &self,
-        account_ids: &[String],
+        ordered_ids: &[String],
     ) -> Result<Vec<ProviderAccountWithStatus>, DeskError> {
         let url = self.config().http_url("api/provider-accounts/reorder")?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(&ReorderBody { account_ids })
+            .json(&ReorderBody { ordered_ids })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -391,8 +384,7 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let envelope: AccountEnvelope = decode_json_response(response).await?;
-        Ok(envelope.account)
+        decode_json_response(response).await
     }
 
     pub async fn account_login_command(
@@ -507,5 +499,210 @@ mod tests {
         let parsed_ev = parse_provider_failover_event(&raw_event).unwrap();
         assert_eq!(parsed_ev.scope, "bot");
         assert_eq!(parsed_ev.to.unwrap().provider, "codex");
+    }
+
+    fn sample_account_with_status(
+        id: &str,
+        provider_kind: &str,
+        label: &str,
+        enabled: bool,
+        priority: u32,
+    ) -> Value {
+        serde_json::json!({
+            "account": {
+                "id": id,
+                "providerKind": provider_kind,
+                "label": label,
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "profileDir": null,
+                "vaultSecretRef": null,
+                "endpointUrl": null,
+                "enabled": enabled,
+                "priority": priority,
+                "defaultModel": null,
+                "defaultEffort": null,
+                "createdAt": "2026-11-28T00:00:00.000Z",
+                "updatedAt": "2026-11-28T00:00:00.000Z",
+                "archivedAt": null
+            },
+            "status": {
+                "accountId": id,
+                "authState": "ready",
+                "accountEmail": "user@example.com",
+                "loginExpiresAt": null,
+                "quotaSnapshot": {
+                    "windows": [],
+                    "worstRemainingPercent": 90.0,
+                    "status": "ok",
+                    "resetsAt": null
+                },
+                "cooldownUntil": null,
+                "lastCheckedAt": "2026-11-28T00:00:00.000Z",
+                "hostCompatibility": "local_only",
+                "errorMessage": null
+            }
+        })
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[body_start..body_start + content_length]).into_owned();
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn provider_account_mutations_and_probe_round_trip() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let expected = [
+                "POST /api/provider-accounts/default:agy/probe HTTP/1.1",
+                "POST /api/provider-accounts HTTP/1.1",
+                "PATCH /api/provider-accounts/acct_1 HTTP/1.1",
+                "POST /api/provider-accounts/reorder HTTP/1.1",
+            ];
+            for (idx, expected_line) in expected.iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut stream).await;
+                let request_line = headers.lines().next().unwrap_or("");
+                assert_eq!(request_line, *expected_line);
+
+                let (status_line, resp_body) = match idx {
+                    0 => (
+                        "200 OK",
+                        sample_account_with_status("default:agy", "agy", "AGY Default", true, 0)
+                            .to_string(),
+                    ),
+                    1 => {
+                        let req_json: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(req_json["providerKind"], "agy");
+                        assert_eq!(req_json["label"], "AGY Work");
+                        assert_eq!(req_json["authMode"], "subscription_cli");
+                        (
+                            "201 Created",
+                            sample_account_with_status("acct_1", "agy", "AGY Work", true, 1)
+                                .to_string(),
+                        )
+                    }
+                    2 => {
+                        let req_json: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(req_json["label"], "AGY Renamed");
+                        assert_eq!(req_json["enabled"], false);
+                        (
+                            "200 OK",
+                            sample_account_with_status("acct_1", "agy", "AGY Renamed", false, 1)
+                                .to_string(),
+                        )
+                    }
+                    3 => {
+                        let req_json: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(req_json["orderedIds"], json!(["acct_1", "default:agy"]));
+                        assert!(req_json.get("accountIds").is_none());
+                        (
+                            "200 OK",
+                            json!({
+                                "accounts": [
+                                    sample_account_with_status("acct_1", "agy", "AGY Renamed", false, 0),
+                                    sample_account_with_status("default:agy", "agy", "AGY Default", true, 1),
+                                ],
+                                "hostKind": "local_mac",
+                                "isBOff": false
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = crate::DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let probed = client.probe_provider_account("default:agy").await.unwrap();
+        assert_eq!(probed.account.id, "default:agy");
+        assert_eq!(probed.status.account_id, "default:agy");
+        assert_eq!(probed.status.auth_state, AccountAuthState::Ready);
+
+        let created = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "agy".to_string(),
+                label: "AGY Work".to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.account.id, "acct_1");
+        assert_eq!(created.account.label, "AGY Work");
+
+        let updated = client
+            .update_provider_account(
+                "acct_1",
+                &UpdateProviderAccountRequest {
+                    label: Some("AGY Renamed".to_string()),
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.account.id, "acct_1");
+        assert_eq!(updated.account.label, "AGY Renamed");
+        assert!(!updated.account.enabled);
+
+        let reordered = client
+            .reorder_provider_accounts(&["acct_1".to_string(), "default:agy".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(reordered.len(), 2);
+        assert_eq!(reordered[0].account.id, "acct_1");
+        assert_eq!(reordered[1].account.id, "default:agy");
+
+        server.await.unwrap();
     }
 }

@@ -40,6 +40,10 @@ const NODE_EXE_NAME: &str = "node";
 const AF_EXE_NAME: &str = "af.exe";
 #[cfg(not(windows))]
 const AF_EXE_NAME: &str = "af";
+#[cfg(windows)]
+const AFX_EXE_NAME: &str = "afx.exe";
+#[cfg(not(windows))]
+const AFX_EXE_NAME: &str = "afx";
 
 static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -921,12 +925,12 @@ fn sync_bundled_af_with(
     let sha8 = &sha256[..8];
     let state_root = resolve_state_root_for_af(&bundled_af, explicit_state_root)?;
     let version = probe_af_version(&bundled_af);
-    let target_af = state_root
-        .join("install")
-        .join(format!("{version}-{sha8}"))
-        .join(AF_EXE_NAME);
+    let version_dir_name = format!("{version}-{sha8}");
+    let version_dir = state_root.join("install").join(&version_dir_name);
+    let target_af = version_dir.join(AF_EXE_NAME);
 
     if is_tools_lock_current(&state_root, &target_af, &sha256) {
+        ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
         return Ok(());
     }
 
@@ -961,6 +965,70 @@ fn sync_bundled_af_with(
                 format!(": {detail}")
             }
         );
+    }
+    ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
+    Ok(())
+}
+
+fn ensure_bundled_af_symlinks(
+    state_root: &Path,
+    version_dir: &Path,
+    version_dir_name: &str,
+) -> Result<()> {
+    ensure_symlink_atomic(
+        &version_dir.join(AFX_EXE_NAME),
+        Path::new(AF_EXE_NAME),
+        "afx",
+    )?;
+    ensure_symlink_atomic(
+        &state_root.join("install").join("current"),
+        Path::new(version_dir_name),
+        "current",
+    )?;
+    Ok(())
+}
+
+fn ensure_symlink_atomic(link_path: &Path, target: &Path, tmp_prefix: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        if fs::read_link(link_path).ok().as_deref() == Some(target) {
+            return Ok(());
+        }
+        let parent = link_path
+            .parent()
+            .context("symlink path has no parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        if let Ok(meta) = fs::symlink_metadata(link_path) {
+            if meta.is_dir() {
+                fs::remove_dir_all(link_path)
+                    .with_context(|| format!("failed to remove directory {}", link_path.display()))?;
+            }
+        }
+        let seq = BUNDLED_AF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_link = parent.join(format!(".{tmp_prefix}.{}.{}.tmp", std::process::id(), seq));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(target, &tmp_link).with_context(|| {
+            format!(
+                "failed to create temp symlink {} -> {}",
+                tmp_link.display(),
+                target.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(&tmp_link, link_path) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to move symlink {} into {}",
+                    tmp_link.display(),
+                    link_path.display()
+                )
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (link_path, target, tmp_prefix);
     }
     Ok(())
 }
@@ -2756,6 +2824,88 @@ exit 1
         let broken_dir = root.join("broken/bin");
         write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
         sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_bundled_af_updates_current_and_afx_symlinks() {
+        let root = temp_dir("sync-bundled-af-symlinks");
+        let bundled_dir = root.join("Resources/bin");
+        let state_root = root.join("state");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        let calls_log = state_root.join("resolve-calls.log");
+        let expected_sha_file = state_root.join("expected.sha256");
+        let bundled_af = bundled_dir.join("af");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  printf 'af 2.0.0-alpha.6\n'
+  exit 0
+fi
+if [ "$1" = "tools" ] && [ "$2" = "resolve" ] && [ "$3" = "--af" ]; then
+  target="$4"
+  echo "$target" >> "{calls_log}"
+  sha="$(cat "{expected_sha_file}")"
+  cat > "{state_root}/tools.lock.json" <<EOF
+{{"schema":1,"af":{{"path":"$target","sha256":"$sha","version":"2.0.0-alpha.6"}}}}
+EOF
+  exit 0
+fi
+exit 1
+"#,
+            state_root = state_root.display(),
+            calls_log = calls_log.display(),
+            expected_sha_file = expected_sha_file.display(),
+        );
+        write_executable(&bundled_af, &script);
+        let bundled_bytes = fs::read(&bundled_af).unwrap();
+        let bundled_sha = sha256_hex(&bundled_bytes);
+        fs::write(&expected_sha_file, &bundled_sha).unwrap();
+
+        let old_dir_name = "2.0.0-alpha.2-06ffaa40";
+        let old_af = state_root.join("install").join(old_dir_name).join("af");
+        write_executable(&old_af, "#!/bin/sh\nexit 0\n");
+        let current_link = state_root.join("install").join("current");
+        std::os::unix::fs::symlink(old_dir_name, &current_link).unwrap();
+
+        sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("sync should update install/current and afx symlinks");
+
+        let expected_dir_name = format!("2.0.0-alpha.6-{}", &bundled_sha[..8]);
+        let expected_version_dir = state_root.join("install").join(&expected_dir_name);
+        let expected_afx = expected_version_dir.join("afx");
+
+        assert_eq!(
+            fs::read_link(&current_link).unwrap(),
+            PathBuf::from(&expected_dir_name)
+        );
+        assert_eq!(fs::read_link(&expected_afx).unwrap(), PathBuf::from("af"));
+        assert_eq!(
+            fs::canonicalize(current_link.join("afx")).unwrap(),
+            fs::canonicalize(expected_version_dir.join("af")).unwrap()
+        );
+
+        fs::remove_file(&current_link).unwrap();
+        std::os::unix::fs::symlink(old_dir_name, &current_link).unwrap();
+        fs::remove_file(&expected_afx).unwrap();
+
+        sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("sync should repair symlinks even when tools.lock.json is current");
+
+        assert_eq!(
+            fs::read_link(&current_link).unwrap(),
+            PathBuf::from(&expected_dir_name)
+        );
+        assert_eq!(fs::read_link(&expected_afx).unwrap(), PathBuf::from("af"));
+        assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
