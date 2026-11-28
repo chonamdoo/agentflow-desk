@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServerConfig, RunnerCommandOf } from "@codeden/contracts";
-import { oneShotSignal, type ProviderAdapter, ProviderSessionError } from "@codeden/providers";
+import {
+  oneShotSignal,
+  type ProviderAdapter,
+  ProviderSessionError,
+  type UtilityModel,
+} from "@codeden/providers";
 import { buildAccountCallEnv, scrubAccountSecrets } from "./account-env";
 import type { RunnerCore } from "./commands";
 import { CommandError } from "./errors";
@@ -356,6 +361,27 @@ async function runEphemeralSessionOneShot(
   }
 }
 
+async function invokeUtilityOneShot(
+  utility: UtilityModel,
+  command: RunnerCommandOf<"provider.oneShot">,
+  effectivePrompt: string,
+  model: string,
+  signal: AbortSignal,
+  env: Record<string, string> | undefined,
+): Promise<string> {
+  return utility.runOneShot({
+    prompt: effectivePrompt,
+    system: command.system,
+    model,
+    timeoutMs: command.timeoutMs,
+    signal,
+    ...(env ? { env } : {}),
+    ...(command.allowedMcpTools !== undefined
+      ? { allowedMcpTools: [...command.allowedMcpTools] }
+      : {}),
+  });
+}
+
 export async function runAdapterOneShot(
   core: RunnerCore,
   command: RunnerCommandOf<"provider.oneShot">,
@@ -392,28 +418,48 @@ export async function runAdapterOneShot(
     command.secretEnv,
   );
   try {
-    const text =
-      utility && !hasAllowedMcpTools && !wantsStream
-        ? await utility.runOneShot({
-            prompt: effectivePrompt,
-            system: command.system,
-            model,
-            timeoutMs: command.timeoutMs,
-            signal: controller.signal,
-            ...(accountBundle.env ? { env: accountBundle.env } : {}),
-            ...(command.allowedMcpTools !== undefined
-              ? { allowedMcpTools: [...command.allowedMcpTools] }
-              : {}),
-          })
-        : await runEphemeralSessionOneShot(
-            core,
-            adapter,
-            command,
-            model,
-            controller.signal,
-            accountBundle.env,
-            accountBundle.secretValues,
-          );
+    let text: string;
+    if (command.toolMode === "none") {
+      if (hasAllowedMcpTools) {
+        throw new ProviderSessionError(
+          "capability_unavailable",
+          "capability_unavailable: toolMode 'none' cannot be combined with allowedMcpTools",
+        );
+      }
+      if (!utility || adapter.capabilities().textOnlyOneShot !== true) {
+        throw new ProviderSessionError(
+          "capability_unavailable",
+          `capability_unavailable: Provider ${command.providerId} does not support text-only one-shot execution`,
+        );
+      }
+      text = await invokeUtilityOneShot(
+        utility,
+        command,
+        effectivePrompt,
+        model,
+        controller.signal,
+        accountBundle.env,
+      );
+    } else if (utility && !hasAllowedMcpTools && !wantsStream) {
+      text = await invokeUtilityOneShot(
+        utility,
+        command,
+        effectivePrompt,
+        model,
+        controller.signal,
+        accountBundle.env,
+      );
+    } else {
+      text = await runEphemeralSessionOneShot(
+        core,
+        adapter,
+        command,
+        model,
+        controller.signal,
+        accountBundle.env,
+        accountBundle.secretValues,
+      );
+    }
     return { text, model };
   } catch (error) {
     if (error instanceof CommandError) {
