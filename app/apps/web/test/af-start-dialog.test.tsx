@@ -248,4 +248,122 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     fireEvent.click(upgradeBtn);
     await waitFor(() => expect(installCalls).toEqual([{ project: "proj-1" }]));
   });
+
+  it("auto-applies workflow defaults on open and workflow switch, shows badges, and preserves manual overrides", async () => {
+    const customSelector = ".agent-flow/compositions/fast-flow.yaml";
+    const baseSnapshot = await createMockClient().getSnapshot();
+    const snapshot = {
+      ...baseSnapshot,
+      settings: {
+        ...baseSnapshot.settings,
+        af: {
+          ...baseSnapshot.settings.af,
+          workflowDefaults: {
+            "core-stage1": { provider: "claude" as const, model: "opus", effort: "high" as const },
+            "fast-flow": { provider: "codex" as const, model: null, effort: null },
+            refactor: {
+              provider: "claude" as const,
+              model: "custom-model-v2",
+              effort: "medium" as const,
+            },
+          },
+        },
+      },
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse([
+        {
+          id: "fast-flow",
+          selector: customSelector,
+          source: "custom",
+          readOnly: false,
+          cloneable: true,
+          label: "fast-flow",
+          summary: "3단계 사용자 정의 작업 흐름 (PR 완료)",
+          disposition: "pr",
+          relPath: customSelector,
+          yaml: "id: fast-flow\nversion: 1\nkind: graph\nentry: work\nnodes: {}\nroutes: {}\n",
+          sha256: "b".repeat(64),
+          valid: true,
+          errors: [],
+          hasActiveRun: false,
+        },
+      ]),
+    );
+    const executeAf = vi.fn(async () => true);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      client,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("opus");
+    });
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("claude");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("high");
+    expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
+      "흐름 기본값 적용됨",
+    );
+    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe("Claude · Opus");
+    expect(screen.getByTestId("af-start-flow-badge-fast-flow").textContent).toBe("Codex");
+
+    fireEvent.change(screen.getByTestId("af-task-model-select"), {
+      target: { value: "sonnet" },
+    });
+    expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
+      "이 실행에서 직접 변경됨",
+    );
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-fast-flow"));
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").disabled).toBe(true);
+    expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
+      "흐름 기본값 적용됨",
+    );
+
+    fireEvent.change(screen.getByTestId("af-task-title-input"), {
+      target: { value: "Provider only workflow" },
+    });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Run codex without worker model" },
+    });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        {
+          project: "proj-1",
+          card: undefined,
+          title: "Provider only workflow",
+          task: "Run codex without worker model",
+          provider: "codex",
+          composition: customSelector,
+        },
+        "작업을 시작했습니다.",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-refactor"));
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe(
+      "custom-model-v2",
+    );
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("medium");
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("claude");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("");
+    expect(screen.queryByTestId("af-start-model-source-badge")).toBeNull();
+  });
 });

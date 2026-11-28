@@ -104,6 +104,23 @@ export const AfProgressSettings = z.object({
 });
 export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
 
+export const AfWorkflowModelDefault = z
+  .object({
+    provider: z.enum(["claude", "codex"]).nullable().default(null),
+    model: z.string().trim().min(1).nullable().default(null),
+    effort: ReasoningEffort.nullable().default(null),
+  })
+  .transform((value) => (value.model === null ? { ...value, effort: null } : value));
+export type AfWorkflowModelDefault = z.infer<typeof AfWorkflowModelDefault>;
+
+export function normalizeWorkflowDefaultKey(selectorOrId: string): string {
+  return selectorOrId
+    .trim()
+    .replace(/^(?:\.\/)?\.agent-flow\/compositions\//, "")
+    .replace(/\.yaml$/i, "")
+    .trim();
+}
+
 /** UI display language for AgentFlow Desk. */
 export const UiLanguage = z.enum(["en", "ko"]);
 export type UiLanguage = z.infer<typeof UiLanguage>;
@@ -408,6 +425,7 @@ export const Settings = z.object({
     .object({
       attach: AfAttachBackoffSettings.prefault({}),
       progress: AfProgressSettings.prefault({}),
+      workflowDefaults: z.record(z.string(), AfWorkflowModelDefault).default({}),
     })
     .prefault({}),
   mcp: z

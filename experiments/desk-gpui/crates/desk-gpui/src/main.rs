@@ -391,6 +391,7 @@ struct DeskApp {
     settings_providers: serde_json::Value,
     sessions_meta: HashMap<String, SessionModelMeta>,
     project_defaults: HashMap<String, ProjectDefaultModel>,
+    af_workflow_defaults: HashMap<String, crate::af_workflow_codec::AfWorkflowModelDefault>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
@@ -1264,6 +1265,7 @@ impl DeskApp {
         let backend_af_wf_save = backend.clone();
         let backend_af_wf_delete = backend.clone();
         let backend_af_wf_kit = backend.clone();
+        let backend_af_wf_model_default = backend.clone();
         let af_wf_close_tx = backend.ui_tx.clone();
         let af_workflow_modal = cx.new(|cx| {
             AfWorkflowModal::new(
@@ -1283,6 +1285,14 @@ impl DeskApp {
                     }),
                     on_install_kit: Arc::new(move |pid| {
                         backend_af_wf_kit.install_project_kit(pid);
+                    }),
+                    on_save_model_default: Arc::new(move |key, default| {
+                        let patch =
+                            crate::af_workflow_codec::build_workflow_default_settings_patch(
+                                &key,
+                                default.as_ref(),
+                            );
+                        backend_af_wf_model_default.patch_provider_settings(patch);
                     }),
                     on_close: Arc::new(move || {
                         let _ = af_wf_close_tx.try_send(BackendMsg::CloseAfWorkflowModal);
@@ -1441,6 +1451,7 @@ impl DeskApp {
             settings_providers: serde_json::Value::Null,
             sessions_meta: HashMap::new(),
             project_defaults: HashMap::new(),
+            af_workflow_defaults: HashMap::new(),
             pending_new_task_project_slot,
             pending_project_task_slot,
             workflow_target_project_slot,
@@ -3967,6 +3978,8 @@ impl DeskApp {
                     .unwrap_or_else(|| project_id.clone());
                 let project_default = self.project_defaults.get(&project_id).cloned();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
+                let picker_providers = self.picker_providers.clone();
+                let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
                 self.af_workflow_modal.update(cx, |modal, cx| {
@@ -3979,6 +3992,8 @@ impl DeskApp {
                     modal.state.default_model = project_default
                         .as_ref()
                         .and_then(|d| d.model.clone());
+                    modal.state.set_picker_providers(picker_providers);
+                    modal.state.sync_workflow_defaults(af_wf_defaults);
                     if let Some(sel) = select_id {
                         modal.state.selected_id = Some(sel);
                     }
@@ -4095,6 +4110,7 @@ impl DeskApp {
                     .unwrap_or_else(|| "claude".to_string());
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
                 let picker_providers = self.picker_providers.clone();
+                let af_wf_defaults = self.af_workflow_defaults.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.af_start_modal.update(cx, |modal, cx| {
@@ -4104,6 +4120,7 @@ impl DeskApp {
                         default_provider,
                     );
                     modal.state.set_picker_providers(picker_providers);
+                    modal.state.sync_workflow_defaults(af_wf_defaults);
                     if let Some(list) = cached {
                         modal.state.apply_compositions(list);
                     }
@@ -4797,6 +4814,8 @@ impl DeskApp {
                 .get("providers")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            self.af_workflow_defaults =
+                crate::af_workflow_codec::parse_workflow_defaults_from_settings(&snap.settings);
             self.provider_accounts_state
                 .sync_from_settings(&snap.settings);
             if let Some(mode) = snap.host_mode {
@@ -5274,8 +5293,17 @@ impl DeskApp {
             pane.set_picker_providers(bot_picker_providers, cx);
         });
         let af_start_picker_providers = self.picker_providers.clone();
+        let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_picker_providers(af_start_picker_providers);
+            modal.state.sync_workflow_defaults(af_start_wf_defaults);
+            cx.notify();
+        });
+        let af_wf_picker_providers = self.picker_providers.clone();
+        let af_wf_defaults = self.af_workflow_defaults.clone();
+        self.af_workflow_modal.update(cx, |modal, cx| {
+            modal.state.set_picker_providers(af_wf_picker_providers);
+            modal.state.sync_workflow_defaults(af_wf_defaults);
             cx.notify();
         });
         self.sync_thread_model_picker(cx);

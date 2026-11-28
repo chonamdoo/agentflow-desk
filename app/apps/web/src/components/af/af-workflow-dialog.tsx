@@ -4,7 +4,12 @@ import {
   type AfCompositionFinding,
   type AfCompositionItem,
   AfCustomCompositionId,
+  type AfWorkflowModelDefault,
   defaultSettings,
+  normalizeWorkflowDefaultKey,
+  type ReasoningEffort,
+  type SettingsPatch,
+  type Snapshot,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -18,6 +23,7 @@ import {
   GitBranch,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldAlert,
   Trash2,
@@ -47,9 +53,16 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiRequestError, useClient } from "@/lib/api";
-import { useSnapshotData } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import {
+  clampAfEffortForModel,
+  EFFORT_LABELS,
+  formatWorkflowDefaultBadge,
+  lookupWorkflowDefault,
+  resolveAfProviderModels,
+} from "./af-start-dialog";
 import {
   AF_OUTCOME_KEY_OPTIONS,
   AF_STAGE_KIND_OPTIONS,
@@ -77,6 +90,8 @@ export interface AfWorkflowDialogProps {
 }
 
 const FALLBACK_SETTINGS = defaultSettings();
+
+const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
 
 const FALLBACK_BUILTINS: readonly AfCompositionItem[] = buildBuiltinCompositionItems();
 
@@ -125,6 +140,14 @@ export function AfWorkflowDialog({
   const queryClient = useQueryClient();
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
+  const workflowDefaults = useSnapshotData(
+    (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
+    EMPTY_WORKFLOW_DEFAULTS,
+  );
+  const projectDefaultProvider = useSnapshotData(
+    (s) => s.projects.find((p) => p.id === projectId)?.defaultProvider,
+    undefined,
+  );
   const presets = useSnapshotData((s) => s.af?.presets, []);
   const projectDisplayName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
@@ -152,6 +175,13 @@ export function AfWorkflowDialog({
   const [conflictSha, setConflictSha] = useState<string | null | undefined>(undefined);
   const [tabLockError, setTabLockError] = useState<string | null>(null);
   const [trackedContext, setTrackedContext] = useState<string>("");
+  const [defaultProviderChoice, setDefaultProviderChoice] = useState<"follow" | "claude" | "codex">(
+    "follow",
+  );
+  const [defaultModelId, setDefaultModelId] = useState<string>("");
+  const [defaultEffort, setDefaultEffort] = useState<string>("");
+  const [modelDefaultDirty, setModelDefaultDirty] = useState<boolean>(false);
+  const [trackedModelFlowKey, setTrackedModelFlowKey] = useState<string>("");
 
   const contextKey = `${projectId}:${open ? "open" : "closed"}:${initialCompositionId ?? ""}`;
   if (trackedContext !== contextKey) {
@@ -161,6 +191,8 @@ export function AfWorkflowDialog({
     setConflictSha(undefined);
     setTabLockError(null);
     setActiveTab("stages");
+    setModelDefaultDirty(false);
+    setTrackedModelFlowKey("");
   }
 
   useEffect(() => {
@@ -218,6 +250,101 @@ export function AfWorkflowDialog({
       setNewRouteKey(firstMissing);
     }
   }, [selectedStage]);
+
+  const selectedFlowKey = draft
+    ? normalizeWorkflowDefaultKey(draft.isNew ? draft.id : draft.selector || draft.id)
+    : "";
+
+  const savedFlowDefault = useMemo(
+    () => (selectedFlowKey ? lookupWorkflowDefault(workflowDefaults, selectedFlowKey) : undefined),
+    [workflowDefaults, selectedFlowKey],
+  );
+
+  useEffect(() => {
+    if (!selectedFlowKey) return;
+    if (trackedModelFlowKey !== selectedFlowKey) {
+      setTrackedModelFlowKey(selectedFlowKey);
+      setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
+      setDefaultModelId(savedFlowDefault?.model ?? "");
+      setDefaultEffort(savedFlowDefault?.model ? (savedFlowDefault.effort ?? "") : "");
+      setModelDefaultDirty(false);
+      return;
+    }
+    if (!modelDefaultDirty) {
+      setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
+      setDefaultModelId(savedFlowDefault?.model ?? "");
+      setDefaultEffort(savedFlowDefault?.model ? (savedFlowDefault.effort ?? "") : "");
+    }
+  }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
+
+  const effectiveDefaultProviderId = useMemo<"claude" | "codex">(() => {
+    if (defaultProviderChoice === "codex") return "codex";
+    if (defaultProviderChoice === "claude") return "claude";
+    return projectDefaultProvider === "codex" ? "codex" : "claude";
+  }, [defaultProviderChoice, projectDefaultProvider]);
+
+  const defaultModelOptions = useMemo(
+    () => resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId),
+    [runnerProviders, effectiveDefaultProviderId],
+  );
+
+  const hasCustomDefaultModel = useMemo(
+    () =>
+      Boolean(
+        defaultModelId &&
+          !defaultModelOptions.some(
+            (m) => m.id === defaultModelId || m.resolvedId === defaultModelId,
+          ),
+      ),
+    [defaultModelOptions, defaultModelId],
+  );
+
+  const defaultEffortOptions = useMemo(() => {
+    if (!defaultModelId) return [] as readonly ReasoningEffort[];
+    const matched = defaultModelOptions.find(
+      (m) => m.id === defaultModelId || m.resolvedId === defaultModelId,
+    );
+    if (matched) return matched.efforts;
+    return ["low", "medium", "high", "xhigh", "max"] as const;
+  }, [defaultModelOptions, defaultModelId]);
+
+  const modelDefaultMutation = useMutation({
+    mutationFn: async (opts: { key: string; value: AfWorkflowModelDefault | null }) => {
+      const patch = {
+        af: {
+          workflowDefaults: {
+            [opts.key]: opts.value,
+          },
+        },
+      } as unknown as SettingsPatch;
+      return client.updateSettings(patch);
+    },
+    onSuccess: (updatedSettings, vars) => {
+      let hadSnapshot = false;
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+        if (!s) return s;
+        hadSnapshot = true;
+        return { ...s, settings: updatedSettings };
+      });
+      if (!hadSnapshot) {
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      }
+      setModelDefaultDirty(false);
+      if (vars.value === null) {
+        setDefaultProviderChoice("follow");
+        setDefaultModelId("");
+        setDefaultEffort("");
+        toast.success("이 흐름의 기본 모델을 초기화했습니다.");
+      } else {
+        toast.success("이 흐름의 기본 모델을 저장했습니다.");
+      }
+    },
+    onError: (err) => {
+      toast.error("기본 모델 저장 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
 
   const installMutation = useAfKitUpgrade(projectId);
 
@@ -488,7 +615,8 @@ export function AfWorkflowDialog({
     installMutation.isPending ||
     checkMutation.isPending ||
     saveMutation.isPending ||
-    deleteMutation.isPending;
+    deleteMutation.isPending ||
+    modelDefaultMutation.isPending;
 
   const formattedFindings = useMemo(
     () =>
@@ -604,6 +732,9 @@ export function AfWorkflowDialog({
               <div className="space-y-1" data-testid="af-workflow-builtins-list">
                 {builtins.map((item) => {
                   const selected = draft?.id === item.id && !draft.isNew;
+                  const modelBadge = formatWorkflowDefaultBadge(
+                    lookupWorkflowDefault(workflowDefaults, item.selector),
+                  );
                   return (
                     <button
                       key={item.id}
@@ -618,7 +749,14 @@ export function AfWorkflowDialog({
                       )}
                     >
                       <span className="truncate">{item.label}</span>
-                      <span className="chip t-3xs py-0 text-[var(--fg4)]">읽기 전용</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {modelBadge && (
+                          <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
+                            {modelBadge}
+                          </Badge>
+                        )}
+                        <span className="chip t-3xs py-0 text-[var(--fg4)]">읽기 전용</span>
+                      </span>
                     </button>
                   );
                 })}
@@ -635,6 +773,9 @@ export function AfWorkflowDialog({
                 ) : (
                   customs.map((item) => {
                     const selected = draft?.id === item.id && !draft.isNew;
+                    const modelBadge = formatWorkflowDefaultBadge(
+                      lookupWorkflowDefault(workflowDefaults, item.selector),
+                    );
                     return (
                       <button
                         key={item.id}
@@ -649,9 +790,16 @@ export function AfWorkflowDialog({
                         )}
                       >
                         <span className="truncate font-mono">{item.id}</span>
-                        <Badge tone={item.valid ? "done" : "failed"}>
-                          {item.valid ? "유효" : "오류"}
-                        </Badge>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {modelBadge && (
+                            <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
+                              {modelBadge}
+                            </Badge>
+                          )}
+                          <Badge tone={item.valid ? "done" : "failed"}>
+                            {item.valid ? "유효" : "오류"}
+                          </Badge>
+                        </span>
                       </button>
                     );
                   })
@@ -1275,38 +1423,221 @@ export function AfWorkflowDialog({
 
                     <div
                       data-testid="af-workflow-model-summary"
-                      className="space-y-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3"
+                      className="space-y-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-[var(--fg)]">
-                          모델·프로바이더 적용 요약 (읽기 전용)
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[var(--fg)]">
+                            이 흐름의 기본 모델
+                          </span>
+                          {formatWorkflowDefaultBadge(savedFlowDefault) ? (
+                            <Badge tone="done" data-testid="af-wf-default-active-badge">
+                              {formatWorkflowDefaultBadge(savedFlowDefault)}
+                            </Badge>
+                          ) : (
+                            <Badge tone="idle" data-testid="af-wf-default-active-badge">
+                              기본값 따름
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={!selectedFlowKey || modelDefaultMutation.isPending}
+                            data-testid="af-wf-default-reset"
+                            className="h-7 px-2 text-2xs"
+                            onClick={() => {
+                              if (!selectedFlowKey) return;
+                              modelDefaultMutation.mutate({ key: selectedFlowKey, value: null });
+                            }}
+                          >
+                            <RotateCcw className="mr-1 size-3" />
+                            초기화
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="default"
+                            disabled={!selectedFlowKey || modelDefaultMutation.isPending}
+                            data-testid="af-wf-default-save"
+                            className="h-7 bg-[var(--action)] px-2.5 text-2xs text-[var(--action-ink)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                            onClick={() => {
+                              if (!selectedFlowKey) return;
+                              const provider =
+                                defaultProviderChoice === "follow" ? null : defaultProviderChoice;
+                              const model = defaultModelId.trim() || null;
+                              const effort =
+                                model && defaultEffort ? (defaultEffort as ReasoningEffort) : null;
+                              const payload =
+                                provider === null && model === null
+                                  ? null
+                                  : { provider, model, effort };
+                              modelDefaultMutation.mutate({
+                                key: selectedFlowKey,
+                                value: payload,
+                              });
+                            }}
+                          >
+                            <Save className="mr-1 size-3" />
+                            기본 모델 저장
+                          </Button>
+                        </div>
                       </div>
+
                       <p className="text-[11px] text-[var(--fg3)]">
-                        프로바이더와 모델 정보는 작업 흐름 YAML에 저장되지 않습니다. 작업 시작 시
-                        선택한 모델·추론 강도 또는 프리셋이 프로젝트·전역 기본값보다 우선
-                        적용됩니다.
+                        선택한 모델 설정은 흐름 YAML이 아닌 앱 설정에 저장되며, 이 흐름으로 새
+                        작업을 시작하거나 PM이 실행할 때 기본 모델로 적용됩니다.
                       </p>
-                      <Table>
-                        <TableHeader>
-                          <TableRow>
-                            <TableHead>프로바이더</TableHead>
-                            <TableHead>모델</TableHead>
-                            <TableHead>역할</TableHead>
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {modelSummaryRows.map((row) => (
-                            <TableRow key={`${row.role}:${row.provider}:${row.model}`}>
-                              <TableCell className="text-xs">{row.provider}</TableCell>
-                              <TableCell className="font-mono text-xs">{row.model}</TableCell>
-                              <TableCell className="text-xs text-[var(--fg2)]">
-                                {row.role}
-                              </TableCell>
-                            </TableRow>
-                          ))}
-                        </TableBody>
-                      </Table>
+
+                      <div className="space-y-2">
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-medium text-[var(--fg2)]">
+                            프로바이더
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(
+                              [
+                                { id: "follow", label: "기본값 따름" },
+                                { id: "claude", label: "Claude" },
+                                { id: "codex", label: "Codex" },
+                              ] as const
+                            ).map((opt) => {
+                              const active = defaultProviderChoice === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  data-testid={`af-wf-default-provider-${opt.id}`}
+                                  onClick={() => {
+                                    const nextEffective =
+                                      opt.id === "codex"
+                                        ? "codex"
+                                        : opt.id === "claude"
+                                          ? "claude"
+                                          : projectDefaultProvider === "codex"
+                                            ? "codex"
+                                            : "claude";
+                                    setDefaultProviderChoice(opt.id);
+                                    if (nextEffective !== effectiveDefaultProviderId) {
+                                      setDefaultModelId("");
+                                      setDefaultEffort("");
+                                    }
+                                    setModelDefaultDirty(true);
+                                  }}
+                                  className={cn(
+                                    "rounded-[var(--r-md)] border px-2.5 py-1 text-xs transition-colors",
+                                    active
+                                      ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
+                                      : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="af-wf-default-model"
+                              className="text-[11px] font-medium text-[var(--fg2)]"
+                            >
+                              기본 모델
+                            </label>
+                            <select
+                              id="af-wf-default-model"
+                              data-testid="af-wf-default-model-select"
+                              value={defaultModelId}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setDefaultModelId(next);
+                                setDefaultEffort(
+                                  next
+                                    ? clampAfEffortForModel(
+                                        defaultModelOptions,
+                                        next,
+                                        defaultEffort,
+                                      )
+                                    : "",
+                                );
+                                setModelDefaultDirty(true);
+                              }}
+                              className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                            >
+                              <option value="">기본값 따름</option>
+                              {hasCustomDefaultModel && (
+                                <option value={defaultModelId}>{defaultModelId}</option>
+                              )}
+                              {defaultModelOptions.map((model) => (
+                                <option key={model.id} value={model.id}>
+                                  {model.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="af-wf-default-effort"
+                              className="text-[11px] font-medium text-[var(--fg2)]"
+                            >
+                              추론 강도
+                            </label>
+                            <select
+                              id="af-wf-default-effort"
+                              data-testid="af-wf-default-effort-select"
+                              disabled={!defaultModelId || defaultEffortOptions.length === 0}
+                              value={defaultEffort}
+                              onChange={(e) => {
+                                setDefaultEffort(e.target.value);
+                                setModelDefaultDirty(true);
+                              }}
+                              className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+                            >
+                              <option value="">
+                                {defaultModelId ? "기본값 따름" : "모델 선택 시 지정 가능"}
+                              </option>
+                              {defaultEffortOptions.map((effort) => (
+                                <option key={effort} value={effort}>
+                                  {EFFORT_LABELS[effort] ?? effort}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <details className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 px-2.5 py-2 text-xs">
+                        <summary className="cursor-pointer select-none font-medium text-[var(--fg3)] hover:text-[var(--fg)]">
+                          역할별 폴백 우선순위 요약
+                        </summary>
+                        <div className="mt-2">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead>프로바이더</TableHead>
+                                <TableHead>모델</TableHead>
+                                <TableHead>역할</TableHead>
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {modelSummaryRows.map((row) => (
+                                <TableRow key={`${row.role}:${row.provider}:${row.model}`}>
+                                  <TableCell className="text-xs">{row.provider}</TableCell>
+                                  <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                                  <TableCell className="text-xs text-[var(--fg2)]">
+                                    {row.role}
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      </details>
                     </div>
                   </div>
                 ) : (

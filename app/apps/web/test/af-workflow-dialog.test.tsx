@@ -263,4 +263,120 @@ describe("AfWorkflowDialog and entry points", () => {
     fireEvent.click(settingsEditBtn);
     expect(await screen.findByTestId("af-workflow-dialog")).toBeTruthy();
   });
+
+  it("saves and resets per-workflow default provider/model/effort without overwriting unsaved YAML drafts", async () => {
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: CUSTOM_YAML,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(baseSnapshot);
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+    const updateSpy = vi.spyOn(client, "updateSettings");
+
+    const { queryClient } = renderWithClient(
+      <AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />,
+      client,
+    );
+
+    await screen.findByTestId("af-workflow-model-summary");
+    await waitFor(() => {
+      expect(queryClient.getQueryData(["snapshot"])).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("af-workflow-item-core-stage1"));
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-codex"));
+    fireEvent.change(screen.getByTestId("af-wf-default-model-select"), {
+      target: { value: "gpt-6.1-sol" },
+    });
+    fireEvent.change(screen.getByTestId("af-wf-default-effort-select"), {
+      target: { value: "high" },
+    });
+    fireEvent.click(screen.getByTestId("af-wf-default-save"));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        af: {
+          workflowDefaults: {
+            "core-stage1": {
+              provider: "codex",
+              model: "gpt-6.1-sol",
+              effort: "high",
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("af-workflow-item-model-core-stage1").textContent).toContain(
+        "Codex · gpt-6.1-sol",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("af-workflow-item-team-flow"));
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    const yamlBox = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
+    const unsavedYaml = `${CUSTOM_YAML}\n# unsaved draft line\n`;
+    fireEvent.change(yamlBox, { target: { value: unsavedYaml } });
+    fireEvent.click(screen.getByTestId("af-workflow-tab-stages"));
+
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-claude"));
+    fireEvent.change(screen.getByTestId("af-wf-default-model-select"), {
+      target: { value: "opus" },
+    });
+    fireEvent.click(screen.getByTestId("af-wf-default-save"));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        af: {
+          workflowDefaults: {
+            "team-flow": {
+              provider: "claude",
+              model: "opus",
+              effort: null,
+            },
+          },
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toBe(
+      unsavedYaml,
+    );
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-stages"));
+    fireEvent.click(screen.getByTestId("af-wf-default-reset"));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        af: {
+          workflowDefaults: {
+            "team-flow": null,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("af-workflow-item-model-team-flow")).toBeNull();
+    });
+  });
 });

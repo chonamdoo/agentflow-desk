@@ -1,9 +1,12 @@
-import type {
-  AfCard,
-  AfCompositionItem,
-  AfPresetSummary,
-  AfStartRefusalDiagnostic,
-  ReasoningEffort,
+import {
+  type AfCard,
+  type AfCompositionItem,
+  type AfPresetSummary,
+  type AfStartRefusalDiagnostic,
+  type AfWorkflowModelDefault,
+  normalizeWorkflowDefaultKey,
+  type ProviderInfo,
+  type ReasoningEffort,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -14,8 +17,9 @@ import {
   ShieldAlert,
   ShieldBan,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,6 +32,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
 import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
@@ -49,15 +54,16 @@ export interface AfStartRefusalState {
 
 const FALLBACK_COMPOSITIONS: readonly AfCompositionItem[] = buildBuiltinCompositionItems();
 
+interface AfModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly resolvedId?: string;
+  readonly defaultEffort?: ReasoningEffort;
+  readonly efforts: readonly ReasoningEffort[];
+}
+
 const FALLBACK_MODELS_BY_PROVIDER: Readonly<
-  Record<
-    "claude" | "codex",
-    ReadonlyArray<{
-      readonly id: string;
-      readonly label: string;
-      readonly efforts: readonly ReasoningEffort[];
-    }>
-  >
+  Record<"claude" | "codex", ReadonlyArray<AfModelOption>>
 > = {
   claude: [
     { id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -75,7 +81,7 @@ const FALLBACK_MODELS_BY_PROVIDER: Readonly<
   ],
 };
 
-const EFFORT_LABELS: Readonly<Record<string, string>> = {
+export const EFFORT_LABELS: Readonly<Record<string, string>> = {
   minimal: "최소",
   low: "낮음",
   medium: "보통",
@@ -83,6 +89,79 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
   xhigh: "매우 높음",
   max: "최대",
 };
+
+const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
+
+export function resolveAfProviderModels(
+  runnerProviders: readonly ProviderInfo[],
+  providerId: "claude" | "codex",
+): readonly AfModelOption[] {
+  const fromRunner = runnerProviders.find((p) => p.id === providerId)?.models ?? [];
+  if (fromRunner.length > 0) {
+    return fromRunner.map((m) => ({
+      id: m.id,
+      label: m.label,
+      resolvedId: m.resolvedId,
+      defaultEffort: m.defaultEffort,
+      efforts: m.efforts,
+    }));
+  }
+  return FALLBACK_MODELS_BY_PROVIDER[providerId];
+}
+
+export function clampAfEffortForModel(
+  models: readonly AfModelOption[],
+  modelId: string,
+  requestedEffort: string | null | undefined,
+): string {
+  if (!modelId || !requestedEffort) return "";
+  const matched = models.find((m) => m.id === modelId || m.resolvedId === modelId);
+  if (!matched) return requestedEffort;
+  if (matched.efforts.length === 0) return "";
+  if (matched.efforts.includes(requestedEffort as ReasoningEffort)) {
+    return requestedEffort;
+  }
+  if (matched.defaultEffort && matched.efforts.includes(matched.defaultEffort)) {
+    return matched.defaultEffort;
+  }
+  if (matched.efforts.includes("medium")) {
+    return "medium";
+  }
+  return matched.efforts[0] ?? "";
+}
+
+export function lookupWorkflowDefault(
+  workflowDefaults: Readonly<Record<string, AfWorkflowModelDefault>>,
+  selectorOrId: string,
+): AfWorkflowModelDefault | undefined {
+  const key = normalizeWorkflowDefaultKey(selectorOrId);
+  if (!key) return undefined;
+  if (Object.hasOwn(workflowDefaults, key)) return workflowDefaults[key];
+  for (const [entryKey, entryValue] of Object.entries(workflowDefaults)) {
+    if (normalizeWorkflowDefaultKey(entryKey) === key) return entryValue;
+  }
+  return undefined;
+}
+
+export function formatWorkflowDefaultBadge(
+  entry: AfWorkflowModelDefault | undefined,
+): string | null {
+  if (!entry || (!entry.provider && !entry.model)) return null;
+  const providerLabel =
+    entry.provider === "codex" ? "Codex" : entry.provider === "claude" ? "Claude" : null;
+  const rawModel = entry.model?.trim();
+  const modelLabel = rawModel
+    ? rawModel === "opus"
+      ? "Opus"
+      : rawModel === "sonnet"
+        ? "Sonnet"
+        : rawModel === "haiku"
+          ? "Haiku"
+          : rawModel
+    : null;
+  if (providerLabel && modelLabel) return `${providerLabel} · ${modelLabel}`;
+  return providerLabel ?? modelLabel;
+}
 
 export function AfStartDialog({
   projectId,
@@ -113,6 +192,14 @@ export function AfStartDialog({
 }) {
   const client = useClient();
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
+  const workflowDefaults = useSnapshotData(
+    (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
+    EMPTY_WORKFLOW_DEFAULTS,
+  );
+  const projectDefaultProvider = useSnapshotData(
+    (s) => s.projects.find((p) => p.id === projectId)?.defaultProvider,
+    undefined,
+  );
 
   const compositionsQuery = useQuery({
     queryKey: ["af-compositions", projectId],
@@ -129,16 +216,87 @@ export function AfStartDialog({
     startTargetCard?.title || startTargetCard?.key || "",
   );
   const [startTask, setStartTask] = useState(startTargetCard?.title || startTargetCard?.key || "");
-  const initialProvider = (() => {
+  const initialProvider = useMemo(() => {
     const p = startTargetCard?.provider;
     if (p === "claude" || p === "codex") return p;
     if (p && presets.some((preset) => preset.name === p)) return p;
+    if (projectDefaultProvider === "claude" || projectDefaultProvider === "codex") {
+      return projectDefaultProvider;
+    }
     return "claude";
-  })();
-  const [startProvider, setStartProvider] = useState<string>(initialProvider);
+  }, [startTargetCard?.provider, presets, projectDefaultProvider]);
+
   const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
-  const [selectedModel, setSelectedModel] = useState<string>("");
-  const [selectedEffort, setSelectedEffort] = useState<string>("");
+  const initialDefault = useMemo(() => {
+    const saved = lookupWorkflowDefault(workflowDefaults, "core-stage1");
+    if (!saved || (!saved.provider && !saved.model)) {
+      return {
+        provider: initialProvider,
+        model: "",
+        effort: "",
+        source: "none" as const,
+      };
+    }
+    const providerId: "claude" | "codex" =
+      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
+    const models = resolveAfProviderModels(runnerProviders, providerId);
+    const model = saved.model ?? "";
+    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
+    return {
+      provider: providerId,
+      model,
+      effort,
+      source: "workflow" as const,
+    };
+  }, [workflowDefaults, runnerProviders, initialProvider]);
+
+  const [startProvider, setStartProvider] = useState<string>(initialDefault.provider);
+  const [selectedModel, setSelectedModel] = useState<string>(initialDefault.model);
+  const [selectedEffort, setSelectedEffort] = useState<string>(initialDefault.effort);
+  const [modelSource, setModelSource] = useState<"none" | "workflow" | "manual">(
+    initialDefault.source,
+  );
+
+  const applyWorkflowDefaultForSelector = (selector: string) => {
+    const saved = lookupWorkflowDefault(workflowDefaults, selector);
+    if (!saved || (!saved.provider && !saved.model)) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
+    const providerId: "claude" | "codex" =
+      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
+    const models = resolveAfProviderModels(runnerProviders, providerId);
+    const model = saved.model ?? "";
+    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
+    setStartProvider(providerId);
+    setSelectedModel(model);
+    setSelectedEffort(effort);
+    setModelSource("workflow");
+  };
+
+  useEffect(() => {
+    if (modelSource === "manual") return;
+    const saved = lookupWorkflowDefault(workflowDefaults, selectedComposition);
+    if (!saved || (!saved.provider && !saved.model)) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
+    const providerId: "claude" | "codex" =
+      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
+    const models = resolveAfProviderModels(runnerProviders, providerId);
+    const model = saved.model ?? "";
+    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
+    setStartProvider(providerId);
+    setSelectedModel(model);
+    setSelectedEffort(effort);
+    setModelSource("workflow");
+  }, [modelSource, workflowDefaults, selectedComposition, runnerProviders, initialProvider]);
 
   const activeCompositionItem = useMemo(
     () =>
@@ -155,21 +313,26 @@ export function AfStartDialog({
     return matchedPreset?.provider === "codex" ? "codex" : "claude";
   }, [startProvider, presets]);
 
-  const modelOptions = useMemo(() => {
-    const fromRunner = runnerProviders.find((p) => p.id === resolvedProviderId)?.models ?? [];
-    if (fromRunner.length > 0) {
-      return fromRunner.map((m) => ({
-        id: m.id,
-        label: m.label,
-        efforts: m.efforts,
-      }));
-    }
-    return FALLBACK_MODELS_BY_PROVIDER[resolvedProviderId];
-  }, [runnerProviders, resolvedProviderId]);
+  const modelOptions = useMemo(
+    () => resolveAfProviderModels(runnerProviders, resolvedProviderId),
+    [runnerProviders, resolvedProviderId],
+  );
+
+  const hasCustomSelectedModel = useMemo(
+    () =>
+      Boolean(
+        selectedModel &&
+          !modelOptions.some((m) => m.id === selectedModel || m.resolvedId === selectedModel),
+      ),
+    [modelOptions, selectedModel],
+  );
 
   const effortOptions = useMemo(() => {
-    const matched = modelOptions.find((m) => m.id === selectedModel);
-    if (matched && matched.efforts.length > 0) return matched.efforts;
+    if (!selectedModel) return [] as readonly ReasoningEffort[];
+    const matched = modelOptions.find(
+      (m) => m.id === selectedModel || m.resolvedId === selectedModel,
+    );
+    if (matched) return matched.efforts;
     return ["low", "medium", "high", "xhigh", "max"] as const;
   }, [modelOptions, selectedModel]);
 
@@ -413,7 +576,11 @@ export function AfStartDialog({
               id="af-task-composition"
               data-testid="af-task-composition-select"
               value={activeCompositionItem?.selector ?? selectedComposition}
-              onChange={(e) => setSelectedComposition(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedComposition(next);
+                applyWorkflowDefaultForSelector(next);
+              }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <optgroup label="내장 흐름">
@@ -434,6 +601,39 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
+            <div className="flex flex-wrap gap-1.5" data-testid="af-start-flow-chips">
+              {allCompositions.map((item) => {
+                const active =
+                  (activeCompositionItem?.selector ?? selectedComposition) === item.selector;
+                const badge = formatWorkflowDefaultBadge(
+                  lookupWorkflowDefault(workflowDefaults, item.selector),
+                );
+                return (
+                  <button
+                    key={item.selector}
+                    type="button"
+                    data-testid={`af-start-flow-chip-${item.id}`}
+                    onClick={() => {
+                      setSelectedComposition(item.selector);
+                      applyWorkflowDefaultForSelector(item.selector);
+                    }}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
+                      active
+                        ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
+                        : "border-[var(--line)] bg-[var(--sunk)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
+                    )}
+                  >
+                    <span>{item.label}</span>
+                    {badge && (
+                      <Badge tone="idle" data-testid={`af-start-flow-badge-${item.id}`}>
+                        {badge}
+                      </Badge>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
             {activeCompositionItem && (
               <div
                 data-testid="af-start-composition-preview"
@@ -458,9 +658,21 @@ export function AfStartDialog({
             )}
           </div>
           <div className="space-y-1">
-            <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
-              프로바이더 / 프리셋
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
+                프로바이더 / 프리셋
+              </label>
+              {modelSource === "workflow" && (
+                <Badge tone="done" data-testid="af-start-model-source-badge">
+                  흐름 기본값 적용됨
+                </Badge>
+              )}
+              {modelSource === "manual" && (
+                <Badge tone="needs" data-testid="af-start-model-source-badge">
+                  이 실행에서 직접 변경됨
+                </Badge>
+              )}
+            </div>
             <select
               id="af-task-provider"
               data-testid="af-task-provider-select"
@@ -469,6 +681,7 @@ export function AfStartDialog({
                 setStartProvider(e.target.value);
                 setSelectedModel("");
                 setSelectedEffort("");
+                setModelSource("manual");
               }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
@@ -499,11 +712,15 @@ export function AfStartDialog({
                 onChange={(e) => {
                   const next = e.target.value;
                   setSelectedModel(next);
-                  if (!next) setSelectedEffort("");
+                  setSelectedEffort(
+                    next ? clampAfEffortForModel(modelOptions, next, selectedEffort) : "",
+                  );
+                  setModelSource("manual");
                 }}
                 className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
               >
                 <option value="">기본값 사용</option>
+                {hasCustomSelectedModel && <option value={selectedModel}>{selectedModel}</option>}
                 {modelOptions.map((model) => (
                   <option key={model.id} value={model.id}>
                     {model.label}
@@ -518,9 +735,12 @@ export function AfStartDialog({
               <select
                 id="af-task-effort"
                 data-testid="af-task-effort-select"
-                disabled={!selectedModel}
+                disabled={!selectedModel || effortOptions.length === 0}
                 value={selectedEffort}
-                onChange={(e) => setSelectedEffort(e.target.value)}
+                onChange={(e) => {
+                  setSelectedEffort(e.target.value);
+                  setModelSource("manual");
+                }}
                 className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
               >
                 <option value="">{selectedModel ? "기본값 사용" : "모델 선택 시 지정 가능"}</option>

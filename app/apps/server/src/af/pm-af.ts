@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { AfScope, Project, Session } from "@codeden/contracts";
+import {
+  type AfScope,
+  type AfWorkflowModelDefault,
+  normalizeWorkflowDefaultKey,
+  type Project,
+  type Session,
+  type Settings,
+} from "@codeden/contracts";
 import { badRequest, conflict } from "../services/errors";
+import { SettingsStore } from "../settings-store";
 import { canonicalPath } from "./legacy-guard";
 import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
@@ -295,11 +303,30 @@ function classifyFailureOutcome(result: AfResult): {
   };
 }
 
+function resolvePmWorkflowDefault(
+  composition: string | undefined,
+  homeDir: string,
+  settings?: Pick<Settings, "af">,
+): AfWorkflowModelDefault | undefined {
+  if (!composition) return undefined;
+  const key = normalizeWorkflowDefaultKey(composition);
+  if (!key) return undefined;
+  const map =
+    settings?.af?.workflowDefaults ??
+    SettingsStore.read(join(homeDir, "settings.json")).af.workflowDefaults;
+  if (Object.hasOwn(map, key)) return map[key];
+  for (const [entryKey, entryVal] of Object.entries(map)) {
+    if (normalizeWorkflowDefaultKey(entryKey) === key) return entryVal;
+  }
+  return undefined;
+}
+
 export async function startAfPmCard(opts: {
   projectionDb: ProjectionDb;
   afInvoker: AfInvokerLike;
   afHostId?: () => Promise<string>;
   homeDir: string;
+  settings?: Pick<Settings, "af">;
   canPmStartCard: (sessionId: string | null) => PmStartPermission;
   afProject: ProjectionProjectRecord;
   project: Project;
@@ -355,13 +382,24 @@ export async function startAfPmCard(opts: {
   if (!SAFE_REQUEST_ID_RE.test(requestId)) {
     throw conflict("Invalid AF request_id identifier", "invalid_request_id");
   }
+  const workflowDefault = resolvePmWorkflowDefault(
+    opts.input.composition,
+    opts.homeDir,
+    opts.settings,
+  );
+  const explicitProvider =
+    opts.input.provider && opts.input.provider !== "auto" ? opts.input.provider : undefined;
   const provider =
-    opts.input.provider && opts.input.provider !== "auto"
-      ? opts.input.provider
-      : opts.project.defaultProvider && opts.project.defaultProvider !== "auto"
-        ? opts.project.defaultProvider
-        : "claude";
-  resolveStartProvider(provider, opts.homeDir);
+    explicitProvider ??
+    workflowDefault?.provider ??
+    (opts.project.defaultProvider && opts.project.defaultProvider !== "auto"
+      ? opts.project.defaultProvider
+      : "claude");
+  const resolvedStart = resolveStartProvider(provider, opts.homeDir);
+  const canApplyWorkflowModel =
+    workflowDefault?.model != null &&
+    (!explicitProvider || explicitProvider === "claude" || explicitProvider === "codex") &&
+    (workflowDefault.provider === null || workflowDefault.provider === resolvedStart.provider);
   const getHostId = async () => {
     if (opts.afHostId) return opts.afHostId();
     const hostRes = await invokeAf(opts.afInvoker, {
@@ -384,6 +422,13 @@ export async function startAfPmCard(opts: {
     ...(opts.input.reason ? { reason: opts.input.reason } : {}),
     ...(opts.input.spec ? { spec: opts.input.spec } : {}),
     ...(opts.input.profile ? { profile: opts.input.profile } : {}),
+    ...(canApplyWorkflowModel
+      ? {
+          managed: true,
+          model: `worker=${workflowDefault.model}`,
+          ...(workflowDefault.effort ? { effort: `worker=${workflowDefault.effort}` } : {}),
+        }
+      : {}),
   };
   const call = await AF_PM_ROUTES.start.buildCall(AF_PM_ROUTES.start.schema.parse(startPayload), {
     cwd: opts.afProject.path,

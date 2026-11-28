@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  AfWorkflowModelDefault,
   CustomModel,
   defaultSettings,
   ModelRef,
+  normalizeWorkflowDefaultKey,
   Settings,
   speechExcerpt,
   UiLanguage,
@@ -244,5 +246,50 @@ describe("Settings.af.progress", () => {
     );
     expect(Settings.safeParse({ af: { progress: { maxRetries: -1 } } }).success).toBe(false);
     expect(Settings.safeParse({ af: { progress: { maxRetries: 2.5 } } }).success).toBe(false);
+  });
+});
+
+describe("Settings.af.workflowDefaults", () => {
+  it("defaults to an empty map and normalizes composition keys consistently", () => {
+    expect(defaultSettings().af.workflowDefaults).toEqual({});
+    expect(Settings.parse({ worktrees: { cleanup: false } }).af.workflowDefaults).toEqual({});
+
+    expect(normalizeWorkflowDefaultKey("core-stage1")).toBe("core-stage1");
+    expect(normalizeWorkflowDefaultKey(".agent-flow/compositions/fast-flow.yaml")).toBe(
+      "fast-flow",
+    );
+    expect(normalizeWorkflowDefaultKey("./.agent-flow/compositions/team-flow.YAML")).toBe(
+      "team-flow",
+    );
+    expect(normalizeWorkflowDefaultKey("  custom-flow.yaml  ")).toBe("custom-flow");
+  });
+
+  it("parses workflow defaults, drops effort when model is null, and rejects blank model ids", () => {
+    const empty = AfWorkflowModelDefault.parse({});
+    expect(empty).toEqual({ provider: null, model: null, effort: null });
+
+    const effortWithoutModel = AfWorkflowModelDefault.parse({
+      provider: "claude",
+      model: null,
+      effort: "high",
+    });
+    expect(effortWithoutModel).toEqual({ provider: "claude", model: null, effort: null });
+
+    const full = Settings.parse({
+      af: {
+        workflowDefaults: {
+          "core-stage1": { provider: "claude", model: "  opus  ", effort: "high" },
+          "fast-flow": { provider: "codex", model: null, effort: "max" },
+        },
+      },
+    });
+    expect(full.af.workflowDefaults).toEqual({
+      "core-stage1": { provider: "claude", model: "opus", effort: "high" },
+      "fast-flow": { provider: "codex", model: null, effort: null },
+    });
+    expect(Settings.parse(JSON.parse(JSON.stringify(full)))).toEqual(full);
+
+    expect(AfWorkflowModelDefault.safeParse({ model: "   " }).success).toBe(false);
+    expect(AfWorkflowModelDefault.safeParse({ provider: "other" }).success).toBe(false);
   });
 });
