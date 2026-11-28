@@ -48,6 +48,7 @@ import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
 import { QaArtifactStore, QaNodeLeaseManager, QaService } from "../qa";
+import { createQaSummaryReadPort } from "../qa/service";
 import { QaEvidenceCollector } from "../qa-evidence";
 import {
   type BotRealtimeBroadcaster,
@@ -66,7 +67,7 @@ import { archivedSessionCounts, snapshotSessions } from "../services/sessions/ar
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { createStudioRoutes } from "../studios/studio-routes";
 import { generateToken } from "../token";
-import { afCompositionsRoutes, type AfRouteDeps, afRoutes } from "./af";
+import { type AfRouteDeps, afCompositionsRoutes, afRoutes } from "./af";
 import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { afIncidentsRoutes } from "./af-incidents";
 import { afRetroRoutes } from "./af-retro";
@@ -581,6 +582,8 @@ export function createApi(ctx: ApiContext) {
             store: s.store,
             getProjectionDb,
           }),
+          homeDir: s.paths.home,
+          qaSummaryReadPort: createQaSummaryReadPort(qaService),
           getDoctorScope: ctx.getDoctorScope,
           hostMode: currentHostMode,
           resolveActor: resolveBotRouteActor,
