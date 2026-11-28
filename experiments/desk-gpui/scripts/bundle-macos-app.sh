@@ -8,6 +8,8 @@ MANIFEST="$ROOT_DIR/Cargo.toml"
 SERVER_MANIFEST="$REPO_ROOT/server-rs/Cargo.toml"
 BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
 SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-desk-server"
+SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/release/desk-skills"
+SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skills"
 ICON_SVG="$ROOT_DIR/assets/app-icon-macos.svg"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -37,6 +39,14 @@ cp "$BIN_SRC" "$MACOS_DIR/desk-gpui"
 chmod +x "$MACOS_DIR/desk-gpui"
 cp "$SERVER_BIN_SRC" "$RESOURCES_DIR/bin/af-desk-server"
 chmod +x "$RESOURCES_DIR/bin/af-desk-server"
+if [ -f "$SKILLS_MCP_BIN_SRC" ]; then
+  cp "$SKILLS_MCP_BIN_SRC" "$RESOURCES_DIR/bin/desk-skills"
+  chmod +x "$RESOURCES_DIR/bin/desk-skills"
+fi
+if [ -f "$SKILLS_CLI_BIN_SRC" ]; then
+  cp "$SKILLS_CLI_BIN_SRC" "$RESOURCES_DIR/bin/af-skills"
+  chmod +x "$RESOURCES_DIR/bin/af-skills"
+fi
 
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT

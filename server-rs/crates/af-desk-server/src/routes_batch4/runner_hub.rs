@@ -43,6 +43,8 @@ pub struct TurnOpenFrame<'a> {
     pub run_id: Option<&'a str>,
     pub memory_pack_sha256: Option<&'a str>,
     pub token_budget: Option<i64>,
+    pub tool_mode: Option<&'a str>,
+    pub required_capabilities: &'a [&'a str],
     pub input: &'a Value,
 }
 
@@ -95,6 +97,13 @@ pub fn build_turn_open_frame(frame: &TurnOpenFrame<'_>) -> Value {
     insert_optional_str(&mut map, "memoryPackSha256", frame.memory_pack_sha256);
     if let Some(budget) = frame.token_budget {
         map.insert("tokenBudget".to_string(), json!(budget));
+    }
+    insert_optional_str(&mut map, "toolMode", frame.tool_mode);
+    if !frame.required_capabilities.is_empty() {
+        map.insert(
+            "requiredCapabilities".to_string(),
+            json!(frame.required_capabilities),
+        );
     }
     map.insert("input".to_string(), frame.input.clone());
     Value::Object(map)

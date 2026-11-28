@@ -1,15 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   BotOneShotTimeoutMs,
@@ -35,16 +26,10 @@ import {
   ProviderBindingSchema,
   type RegisteredTool,
   Sha256HexSchema,
-  SkillIdSchema,
   VaultRefSchema,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import { scopeTierForProvider } from "@codeden/providers";
-import {
-  buildSkillManifestFromBuffers,
-  getReviewedRelease,
-  validateDeskSkillDocument,
-} from "@codeden/skill-bundle";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type { ProjectionDb } from "../af/projection-db";
@@ -132,10 +117,6 @@ import {
 import { createHttpTextBotModelExecutor } from "../bots/runtime/http-text-executor";
 import { applyUiLocaleInstructions } from "../bots/runtime/locale-instructions";
 import type { ProjectCatalogPort } from "../bots/runtime/project-discovery";
-import {
-  type SkillReleaseBinding,
-  verifyDeskReleaseBinding,
-} from "../bots/runtime/qa-summary-tool";
 import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
@@ -171,7 +152,6 @@ import { ScenarioStore } from "../bots/scenarios/scenario-store";
 import {
   type BotSkillCatalogRecord,
   SkillCatalogStore,
-  SkillPinConflictError,
 } from "../bots/scenarios/skill-catalog-store";
 import { parseSkillMarkdown } from "../bots/scenarios/skill-frontmatter";
 import { createFsSkillTreeReader } from "../bots/scenarios/skill-tree-verify";
@@ -183,7 +163,6 @@ import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-st
 import { ConnectorStore } from "../channels/connector-store";
 import { isHostModeAutoTriggerBlocked } from "../host/host-mode";
 import type { McpTokenStore } from "../mcp/tokens";
-import type { QaSummaryReadPort } from "../qa/service";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { PinnedHttpTransport } from "../security/pinned-https-stream";
 import type { SsrfPolicyOptions } from "../security/ssrf-policy";
@@ -234,8 +213,6 @@ export interface BotsRoutesDeps {
   readonly resolveAccountEnv?: CreateRunnerBotModelExecutorOptions["resolveAccountEnv"];
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
   readonly projectCatalog?: ProjectCatalogPort;
-  readonly qaSummaryReadPort?: QaSummaryReadPort;
-  readonly getReviewedSkillRelease?: typeof getReviewedRelease;
   readonly actionExecutor?: BotActionExecutor;
   readonly registeredTools?: readonly RegisteredTool[];
   readonly homeDir?: string;
@@ -1558,57 +1535,12 @@ const ExecutePendingApprovalBodySchema = z
   })
   .default({});
 
-const InstallSkillReleaseBodySchema = z
-  .object({
-    id: SkillIdSchema,
-    version: z.string().trim().min(1).max(64),
-    expectedTreeSha256: Sha256HexSchema,
-  })
-  .strict();
-
 const PatchRoutineBodySchema = PatchBotRoutineRequestSchema;
 
 interface ResolvedPinnedSkillRun {
   readonly catalog: BotSkillCatalogRecord;
   readonly instructionsMd: string;
   readonly instructionsBytes: number;
-  readonly releaseBinding: SkillReleaseBinding | null;
-}
-
-function parseSkillInvocation(input: {
-  readonly prompt: string;
-  readonly skillName?: string;
-  readonly defaultPromptPrefix: string;
-}):
-  | {
-      readonly ok: true;
-      readonly prompt: string;
-      readonly skillName: string | undefined;
-    }
-  | {
-      readonly ok: false;
-      readonly status: 400;
-      readonly code: "skill_mismatch";
-      readonly message: string;
-    } {
-  let workingPrompt = input.prompt.trim();
-  let requestedSkillName = input.skillName?.trim() || undefined;
-  const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
-  if (skillSlashMatch) {
-    const slashSkill = skillSlashMatch[1]?.trim() ?? "";
-    if (requestedSkillName && requestedSkillName !== slashSkill) {
-      return {
-        ok: false,
-        status: 400,
-        code: "skill_mismatch",
-        message: `Requested skillName '${requestedSkillName}' does not match '/skill:${slashSkill}'`,
-      };
-    }
-    requestedSkillName = slashSkill;
-    workingPrompt =
-      (skillSlashMatch[2] ?? "").trim() || `${input.defaultPromptPrefix} '${slashSkill}'`;
-  }
-  return { ok: true, prompt: workingPrompt, skillName: requestedSkillName };
 }
 
 function normalizeSkillLookupKey(raw: string): string {
@@ -1664,7 +1596,6 @@ function tryResolveBuiltinSkillFallback(query: string): ResolvedPinnedSkillRun |
     },
     instructionsMd: parsed.instructionsMd,
     instructionsBytes: parsed.instructionsBytes,
-    releaseBinding: null,
   };
 }
 
@@ -1676,7 +1607,6 @@ function resolvePinnedBotSkillForRun(opts: {
   readonly hostMode?: () => HostMode;
   readonly headlessHost?: boolean;
   readonly skillTreeFs?: ReturnType<typeof createFsSkillTreeReader>;
-  readonly getReviewedSkillRelease?: typeof getReviewedRelease;
 }):
   | { readonly ok: true; readonly skill: ResolvedPinnedSkillRun }
   | {
@@ -1850,24 +1780,12 @@ function resolvePinnedBotSkillForRun(opts: {
       message: `Pinned skill '${catalog.skillId}' contains blocked secret content`,
     };
   }
-  const releaseBinding = verifyDeskReleaseBinding(
-    {
-      skillId: catalog.skillId,
-      version: catalog.version,
-      treeSha256: catalog.treeSha256,
-      skillMdBytes,
-      instructionsMd: parsedMd.instructionsMd,
-      allowedTools: catalog.allowedTools,
-    },
-    opts.getReviewedSkillRelease ? { getRelease: opts.getReviewedSkillRelease } : undefined,
-  );
   return {
     ok: true,
     skill: {
       catalog,
       instructionsMd: parsedMd.instructionsMd,
       instructionsBytes: parsedMd.instructionsBytes,
-      releaseBinding,
     },
   };
 }
@@ -3549,297 +3467,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         .all(botId);
       return c.json({ skills });
     })
-    .post("/:botId/skills/install-release", async (c) => {
-      const actor = requireDesktopOwner(c);
-      if (actor instanceof Response) return actor;
-      if (!deps.db) {
-        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
-      }
-      const rawBody = (await c.req.json().catch(() => null)) as unknown;
-      const parsed = InstallSkillReleaseBodySchema.safeParse(rawBody);
-      if (!parsed.success) {
-        return c.json(
-          {
-            error: {
-              code: "invalid_install_release",
-              message: parsed.error.issues[0]?.message ?? "Invalid install-release payload",
-            },
-          },
-          400,
-        );
-      }
-
-      const botId = c.req.param("botId");
-      const nowMs = Date.now();
-      const db = deps.db;
-      if (isBotEstopFlagActive(db)) {
-        return c.json(
-          {
-            error: {
-              code: "E_ESTOP",
-              message: "Skill release installation blocked while estop is active",
-            },
-          },
-          409,
-        );
-      }
-      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
-      const bot = botStore.getBot(botId);
-      if (!bot) {
-        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
-      }
-      if (bot.state === "archived") {
-        return c.json(
-          { error: { code: "bot_archived", message: "Archived bots cannot install skills" } },
-          409,
-        );
-      }
-
-      const lookupRelease = deps.getReviewedSkillRelease ?? getReviewedRelease;
-      const candidate = lookupRelease(parsed.data.id, parsed.data.version, {
-        includeRevoked: true,
-      });
-      if (!candidate) {
-        return c.json(
-          {
-            error: {
-              code: "skill_release_not_found",
-              message: `Reviewed skill release '${parsed.data.id}@${parsed.data.version}' was not found`,
-            },
-          },
-          404,
-        );
-      }
-      if (candidate.revoked) {
-        return c.json(
-          {
-            error: {
-              code: "skill_release_revoked",
-              message: `Reviewed skill release '${parsed.data.id}@${parsed.data.version}' has been revoked`,
-            },
-          },
-          409,
-        );
-      }
-      if (candidate.tier !== "desk" || candidate.tree.algo !== "desk-tree-v1") {
-        return c.json(
-          {
-            error: {
-              code: "invalid_skill_release",
-              message: `Release '${parsed.data.id}@${parsed.data.version}' is not a valid desk release`,
-            },
-          },
-          409,
-        );
-      }
-      if (candidate.tree.sha256 !== parsed.data.expectedTreeSha256) {
-        return c.json(
-          {
-            error: {
-              code: "skill_tree_sha256_mismatch",
-              message: "expectedTreeSha256 does not match the reviewed release tree",
-            },
-          },
-          409,
-        );
-      }
-
-      const skillMdEntry =
-        candidate.files.length === 1 && candidate.files[0]?.relPath === "SKILL.md"
-          ? candidate.files[0]
-          : null;
-      if (!skillMdEntry) {
-        return c.json(
-          {
-            error: {
-              code: "invalid_skill_release",
-              message: "Desk skill release must contain exactly one SKILL.md file",
-            },
-          },
-          409,
-        );
-      }
-
-      const skillMdBytes = candidate.rawBytes;
-      const actualFileSha = sha256Hex(skillMdBytes);
-      const built = buildSkillManifestFromBuffers([{ relPath: "SKILL.md", bytes: skillMdBytes }]);
-      if (
-        actualFileSha !== skillMdEntry.sha256 ||
-        skillMdBytes.byteLength !== skillMdEntry.bytes ||
-        built.treeSha256 !== candidate.tree.sha256
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "skill_pin_mismatch",
-              message: "Reviewed release bytes failed integrity verification",
-            },
-          },
-          409,
-        );
-      }
-
-      let validatedDoc: ReturnType<typeof validateDeskSkillDocument>;
-      try {
-        validatedDoc = validateDeskSkillDocument(skillMdBytes, candidate.id, candidate.version);
-        parseSkillMarkdown(skillMdBytes);
-      } catch (err) {
-        return c.json(
-          {
-            error: {
-              code: "invalid_skill_markdown",
-              message: err instanceof Error ? err.message : "Invalid desk skill document",
-            },
-          },
-          409,
-        );
-      }
-
-      if (
-        validatedDoc.body.algo !== candidate.body.algo ||
-        validatedDoc.body.sha256 !== candidate.body.sha256 ||
-        validatedDoc.body.bytes !== candidate.body.bytes
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "skill_pin_mismatch",
-              message: "Reviewed release body digest failed verification",
-            },
-          },
-          409,
-        );
-      }
-
-      if (
-        !defaultP45SecretScanner.scan(validatedDoc.instructionsMd).clean ||
-        !defaultP45SecretScanner.scan(
-          `${validatedDoc.metadata.name}\n${validatedDoc.metadata.description}`,
-        ).clean
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "skill_secret_detected",
-              message: "Reviewed release contains blocked secret material",
-            },
-          },
-          409,
-        );
-      }
-
-      const catalogStore = new SkillCatalogStore(db);
-      let existingPin: BotSkillCatalogRecord | null = null;
-      try {
-        existingPin = catalogStore.getSkill(botId, candidate.id);
-      } catch (err) {
-        if (err instanceof SkillPinConflictError) {
-          return c.json(
-            {
-              error: {
-                code: "skill_id_conflict",
-                message: `Existing pin conflict for '${candidate.id}' on bot '${botId}'`,
-              },
-            },
-            409,
-          );
-        }
-        throw err;
-      }
-
-      if (existingPin) {
-        const existingReviewed = existingPin.version
-          ? lookupRelease(existingPin.skillId, existingPin.version, { includeRevoked: true })
-          : null;
-        if (!existingReviewed || existingReviewed.tree.sha256 !== existingPin.treeSha256) {
-          return c.json(
-            {
-              error: {
-                code: "skill_id_conflict",
-                message: `Bot '${botId}' already has a non-reviewed skill pinned as '${candidate.id}'`,
-              },
-            },
-            409,
-          );
-        }
-      }
-
-      const fsReader =
-        deps.botPlatform?.ports.skillTreeFs ??
-        (deps.homeDir ? createFsSkillTreeReader(join(deps.homeDir, "bots")) : undefined);
-      const skillRoot = fsReader?.resolveSkillRoot(botId, candidate.id) ?? null;
-      if (!skillRoot) {
-        return c.json(
-          {
-            error: {
-              code: "skill_fs_unconfigured",
-              message: "Bot skill filesystem root is unavailable on this host",
-            },
-          },
-          503,
-        );
-      }
-
-      const skillsParentDir = dirname(skillRoot);
-      mkdirSync(skillsParentDir, { recursive: true });
-      if (existsSync(skillRoot)) {
-        const existingStat = lstatSync(skillRoot);
-        if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
-          return c.json(
-            {
-              error: {
-                code: "skill_pin_mismatch",
-                message: "Existing bot skill path is not a regular directory",
-              },
-            },
-            409,
-          );
-        }
-      }
-
-      const stageDir = mkdtempSync(join(skillsParentDir, `.install-${candidate.id}-`));
-      let pinnedRecord: BotSkillCatalogRecord;
-      try {
-        writeFileSync(join(stageDir, "SKILL.md"), skillMdBytes);
-        pinnedRecord = catalogStore.pinSkillMetadata({
-          botId,
-          skillId: candidate.id,
-          gitCommit: candidate.source.baseCommit,
-          treeSha256: candidate.tree.sha256,
-          name: validatedDoc.metadata.name,
-          description: validatedDoc.metadata.description,
-          triggers: [],
-          allowedTools: candidate.toolPolicy,
-          version: candidate.version,
-          manifest: built.manifest,
-          instructionsBytes: validatedDoc.instructionsBytes,
-          origin: "owner",
-          pinnedAt: nowMs,
-        });
-
-        if (existsSync(skillRoot)) {
-          const backupDir = join(
-            skillsParentDir,
-            `.backup-${candidate.id}-${randomUUID().slice(0, 8)}`,
-          );
-          renameSync(skillRoot, backupDir);
-          try {
-            renameSync(stageDir, skillRoot);
-          } catch (swapErr) {
-            renameSync(backupDir, skillRoot);
-            throw swapErr;
-          }
-          rmSync(backupDir, { recursive: true, force: true });
-        } else {
-          renameSync(stageDir, skillRoot);
-        }
-      } catch (err) {
-        rmSync(stageDir, { recursive: true, force: true });
-        throw err;
-      }
-
-      return c.json({ ok: true, skill: pinnedRecord }, 200);
-    })
     .get("/:botId/playbooks", (c) => {
       const actor = requireReadActor(c);
       if (actor instanceof Response) return actor;
@@ -3911,19 +3538,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const botId = c.req.param("botId");
-      const skillParsed = parseSkillInvocation({
-        prompt: parsed.data.prompt ?? parsed.data.content ?? "",
-        skillName: parsed.data.skillName,
-        defaultPromptPrefix: "Execute skill",
-      });
-      if (!skillParsed.ok) {
-        return c.json(
-          { error: { code: skillParsed.code, message: skillParsed.message } },
-          skillParsed.status,
-        );
+      let workingPrompt = (parsed.data.prompt ?? parsed.data.content ?? "").trim();
+      let requestedSkillName = parsed.data.skillName?.trim() || undefined;
+      const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (skillSlashMatch) {
+        const slashSkill = skillSlashMatch[1]?.trim() ?? "";
+        requestedSkillName = slashSkill;
+        workingPrompt = (skillSlashMatch[2] ?? "").trim() || `Execute skill '${slashSkill}'`;
       }
-      const workingPrompt = skillParsed.prompt;
-      const requestedSkillName = skillParsed.skillName;
       let resolvedSkill: ResolvedPinnedSkillRun | undefined;
       if (requestedSkillName) {
         const skillRes = resolvePinnedBotSkillForRun({
@@ -3932,7 +3554,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           skillQuery: requestedSkillName,
           homeDir: deps.homeDir,
           skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
-          getReviewedSkillRelease: deps.getReviewedSkillRelease,
         });
         if (!skillRes.ok) {
           return c.json(
@@ -3975,16 +3596,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         projectId: parsed.data.projectId,
         ...(combinedInstructionsMd !== undefined ? { instructionsMd: combinedInstructionsMd } : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
-        ...(resolvedSkill?.releaseBinding
-          ? {
-              skillReleaseBinding: resolvedSkill.releaseBinding,
-              verifiedSkillInstructionsMd: resolvedSkill.instructionsMd,
-              qaSummaryReadPort: deps.qaSummaryReadPort,
-              homeDir: deps.homeDir,
-              skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
-              getReviewedSkillRelease: deps.getReviewedSkillRelease,
-            }
-          : {}),
         language: deps.settings?.get().appearance?.language,
         modelExecutor,
         projectCatalog: deps.projectCatalog,
@@ -4033,7 +3644,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
       }
-      const botId = c.req.param("botId");
       const approvalId = c.req.param("approvalId");
       const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
       const parsed = ExecutePendingApprovalBodySchema.safeParse(rawBody);
@@ -4055,7 +3665,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           approvalId,
           actorId: actor.id,
           channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
-          expectedBotId: botId,
           paired: true,
           biometricVerified: false,
           expectedPayloadSha256: parsed.data.expectedPayloadSha256,
@@ -4136,19 +3745,24 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const skillParsed = parseSkillInvocation({
-        prompt: workingPrompt,
-        skillName: parsed.data.skillName,
-        defaultPromptPrefix: "Execute pinned skill",
-      });
-      if (!skillParsed.ok) {
-        return c.json(
-          { error: { code: skillParsed.code, message: skillParsed.message } },
-          skillParsed.status,
-        );
+      let requestedSkillName = parsed.data.skillName?.trim() || undefined;
+      const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (skillSlashMatch) {
+        const slashSkill = skillSlashMatch[1]?.trim() ?? "";
+        if (requestedSkillName && requestedSkillName !== slashSkill) {
+          return c.json(
+            {
+              error: {
+                code: "skill_mismatch",
+                message: `Requested skillName '${requestedSkillName}' does not match '/skill:${slashSkill}'`,
+              },
+            },
+            400,
+          );
+        }
+        requestedSkillName = slashSkill;
+        workingPrompt = (skillSlashMatch[2] ?? "").trim() || `Execute pinned skill '${slashSkill}'`;
       }
-      workingPrompt = skillParsed.prompt;
-      const requestedSkillName = skillParsed.skillName;
 
       let resolvedSkill: ResolvedPinnedSkillRun | undefined;
       if (requestedSkillName) {
@@ -4158,7 +3772,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           skillQuery: requestedSkillName,
           homeDir: deps.homeDir,
           skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
-          getReviewedSkillRelease: deps.getReviewedSkillRelease,
         });
         if (!skillRes.ok) {
           return c.json(
@@ -4167,19 +3780,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           );
         }
         resolvedSkill = skillRes.skill;
-      }
-
-      const isChatMode = parsed.data.mode === "chat" && !isDryRun && !parsed.data.codingDelegation;
-      if (resolvedSkill?.releaseBinding && !isChatMode) {
-        return c.json(
-          {
-            error: {
-              code: "skill_requires_chat_mode",
-              message: `Skill '${resolvedSkill.catalog.skillId}' requires chat mode`,
-            },
-          },
-          409,
-        );
       }
 
       if (isDryRun) {
@@ -4204,9 +3804,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           hostResolution.status,
         );
       }
-      const modelExecutor =
-        (isChatMode ? deps.ownerInputExecutor : undefined) ??
-        buildCompositeModelExecutor(deps.db, hostResolution.runner);
+      const modelExecutor = buildCompositeModelExecutor(deps.db, hostResolution.runner);
       if (isDryRun && !modelExecutor) {
         return c.json(
           {
@@ -4240,7 +3838,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             ? undefined
             : resolvedSkill.catalog.allowedTools
           : undefined;
-      if (isChatMode) {
+      if (parsed.data.mode === "chat" && !isDryRun && !parsed.data.codingDelegation) {
         const chatResult = await executeBotChatTurn({
           db: deps.db,
           botId,
@@ -4253,16 +3851,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             ? { instructionsMd: combinedInstructionsMd }
             : {}),
           ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
-          ...(resolvedSkill?.releaseBinding
-            ? {
-                skillReleaseBinding: resolvedSkill.releaseBinding,
-                verifiedSkillInstructionsMd: resolvedSkill.instructionsMd,
-                qaSummaryReadPort: deps.qaSummaryReadPort,
-                homeDir: deps.homeDir,
-                skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
-                getReviewedSkillRelease: deps.getReviewedSkillRelease,
-              }
-            : {}),
           language: deps.settings?.get().appearance?.language,
           modelExecutor,
           projectCatalog: deps.projectCatalog,
@@ -7479,12 +7067,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         delegationApprovedRun === null &&
         getBotPendingActionByApprovalId(deps.db, targetApprovalId) !== null
       ) {
-        const pendingActionRes = await consumeAndExecutePendingAction({
+        await consumeAndExecutePendingAction({
           db: deps.db,
           approvalId: targetApprovalId,
           actorId: actor.id,
           channel,
-          expectedBotId: targetBotId,
           paired: true,
           biometricVerified: biometricAttested,
           projectCatalog: deps.projectCatalog,
@@ -7492,12 +7079,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           broadcaster: deps.broadcaster,
           vault: deps.botPlatform?.ports.vault,
         });
-        if (!pendingActionRes.ok && pendingActionRes.code === "reserved_tool_not_parkable") {
-          return c.json(
-            { error: { code: pendingActionRes.code, message: pendingActionRes.message } },
-            pendingActionRes.status,
-          );
-        }
       }
       if (mediaApprovedRun !== null && deps.db) {
         const host = resolveBotExecRunner(deps.db, mediaApprovedRun.botId, deps);

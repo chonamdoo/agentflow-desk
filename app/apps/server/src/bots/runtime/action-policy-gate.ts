@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { type BotChatToolEventPayload, GetQaRequestInputSchema } from "@codeden/contracts";
+import type { BotChatToolEventPayload } from "@codeden/contracts";
 import {
   type ActionAmount,
   type ActionClass,
@@ -9,13 +8,10 @@ import {
   type ActionTarget,
   type ApprovalChannel,
   type BotRecord,
-  P45_SKILL_LIMITS,
   type PolicySnapshot,
   type RegisteredTool,
   stableStringify,
 } from "@codeden/contracts/bots";
-import { getReviewedRelease } from "@codeden/skill-bundle";
-import type { QaSummaryReadPort } from "../../qa/service";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import {
   approveRequestRecord,
@@ -35,10 +31,6 @@ import { BotStoreError, isEstopFlagActive } from "../core/bot-validation";
 import { readActiveVitestFaults } from "../core/vitest-fault-harness";
 import { classifyAction, decide as evaluateBotPolicy } from "../policy/policy-engine";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
-import type { SkillTreeFsPort } from "../scenarios/scenario-ports";
-import { type BotSkillCatalogRecord, SkillCatalogStore } from "../scenarios/skill-catalog-store";
-import { parseSkillMarkdown } from "../scenarios/skill-frontmatter";
-import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
 import {
   type BotCallMode,
   type ExecuteBotChatTurnRunner,
@@ -61,14 +53,6 @@ import {
   PROJECT_DISCOVERY_REGISTERED_TOOLS,
   type ProjectCatalogPort,
 } from "./project-discovery";
-import {
-  executeGetQaRequest,
-  getHostReservedTool,
-  haveSameToolSet,
-  isHostReservedTool,
-  type SkillReleaseBinding,
-  verifyDeskReleaseBinding,
-} from "./qa-summary-tool";
 import { runInSavepointTx } from "./run-fsm";
 
 const BOT_COLLABORATION_REGISTERED_TOOLS: readonly RegisteredTool[] = Object.freeze([
@@ -251,8 +235,6 @@ function buildBotPolicySnapshotFromDb(
   db: DatabaseSync,
   bot: BotRecord,
   extraRegisteredTools: readonly RegisteredTool[] = [],
-  skillReleaseBinding?: SkillReleaseBinding,
-  reservedToolOverride?: RegisteredTool,
 ): PolicySnapshot {
   const capabilities = hasSqliteTable(db, "bot_capabilities")
     ? loadBotCapabilities(db, bot.botId)
@@ -276,42 +258,21 @@ function buildBotPolicySnapshotFromDb(
   }
 
   const registeredToolsMap = new Map<string, RegisteredTool>();
-  const allowedByBinding = skillReleaseBinding ? new Set(skillReleaseBinding.toolPolicy) : null;
   for (const tool of PROJECT_DISCOVERY_REGISTERED_TOOLS) {
-    if (!allowedByBinding || allowedByBinding.has(tool.tool)) {
-      registeredToolsMap.set(tool.tool, tool);
-    }
+    registeredToolsMap.set(tool.tool, tool);
   }
   for (const tool of BOT_COLLABORATION_REGISTERED_TOOLS) {
-    if (!allowedByBinding || allowedByBinding.has(tool.tool)) {
-      registeredToolsMap.set(tool.tool, tool);
-    }
+    registeredToolsMap.set(tool.tool, tool);
   }
-  if (!skillReleaseBinding) {
-    for (const tool of extraRegisteredTools) {
-      if (!isHostReservedTool(tool.tool)) {
-        registeredToolsMap.set(tool.tool, tool);
-      }
-    }
+  for (const tool of extraRegisteredTools) {
+    registeredToolsMap.set(tool.tool, tool);
   }
-  if (reservedToolOverride) {
-    registeredToolsMap.set(reservedToolOverride.tool, reservedToolOverride);
-  }
-
-  const liveBotRow = hasSqliteTable(db, "bots")
-    ? (db.prepare("SELECT state, policy_epoch FROM bots WHERE bot_id = ?").get(bot.botId) as
-        | { readonly state?: string; readonly policy_epoch?: number }
-        | undefined)
-    : undefined;
-  const liveState = (liveBotRow?.state as BotRecord["state"] | undefined) ?? bot.state;
-  const livePolicyEpoch =
-    typeof liveBotRow?.policy_epoch === "number" ? liveBotRow.policy_epoch : bot.policyEpoch;
 
   return {
     botId: bot.botId,
-    botState: liveState,
+    botState: bot.state,
     autonomyLevel: bot.autonomyLevel,
-    policyEpoch: livePolicyEpoch,
+    policyEpoch: bot.policyEpoch,
     estop: isEstopFlagActive(db),
     chainAuthorityCeiling: bot.autonomyLevel,
     capabilities,
@@ -348,11 +309,6 @@ async function runHostOrCustomAction(input: {
   readonly actionClass: ActionClass;
   readonly target: ActionTarget;
   readonly args: Readonly<Record<string, unknown>>;
-  readonly skillReleaseBinding?: SkillReleaseBinding;
-  readonly qaSummaryReadPort?: QaSummaryReadPort;
-  readonly homeDir?: string;
-  readonly skillTreeFs?: SkillTreeFsPort;
-  readonly getReviewedSkillRelease?: typeof getReviewedRelease;
   readonly projectId?: string;
   readonly language?: string;
   readonly modelExecutor?: BotModelExecutor;
@@ -363,189 +319,6 @@ async function runHostOrCustomAction(input: {
   readonly timeoutMs?: number;
   readonly executeChatTurn?: ExecuteBotChatTurnRunner;
 }): Promise<ActionExecutionResult> {
-  const reservedSpec = getHostReservedTool(input.tool);
-  if (reservedSpec !== null) {
-    if (
-      !input.skillReleaseBinding ||
-      input.skillReleaseBinding.releaseId !== reservedSpec.requiresBinding
-    ) {
-      return {
-        ok: false,
-        errorCode: "tool_requires_skill_binding",
-        errorMessage: `'${input.tool}' requires a verified skill release binding`,
-      };
-    }
-    if (!input.qaSummaryReadPort) {
-      return {
-        ok: false,
-        errorCode: "qa_read_port_unavailable",
-        errorMessage: "QA summary read port is unavailable on this host",
-      };
-    }
-    if (!input.projectCatalog) {
-      return {
-        ok: false,
-        errorCode: "project_catalog_unavailable",
-        errorMessage: "Project catalog is unavailable on this host",
-      };
-    }
-    if (isEstopFlagActive(input.db)) {
-      return {
-        ok: false,
-        errorCode: "estop_active",
-        errorMessage: "Execution blocked while global E-Stop is active",
-      };
-    }
-    const botStore = new BotStore(input.db, { skipSchemaInit: true });
-    const liveBot = botStore.getBot(input.botId);
-    if (liveBot?.state !== "active") {
-      return {
-        ok: false,
-        errorCode: "bot_not_active",
-        errorMessage: "Bot is not active",
-      };
-    }
-    if (!hasSqliteTable(input.db, "bot_skill_catalog")) {
-      return {
-        ok: false,
-        errorCode: "skill_pin_mismatch",
-        errorMessage: "Skill catalog is unavailable",
-      };
-    }
-    const expectedSkillId = input.skillReleaseBinding.releaseId.startsWith("desk/")
-      ? input.skillReleaseBinding.releaseId.slice("desk/".length)
-      : input.skillReleaseBinding.releaseId;
-    const catalogStore = new SkillCatalogStore(input.db, { skipSchemaInit: true });
-    let pinned: BotSkillCatalogRecord | null = null;
-    try {
-      pinned = catalogStore.getSkill(input.botId, expectedSkillId);
-    } catch {
-      pinned = null;
-    }
-    if (
-      !pinned ||
-      pinned.version !== input.skillReleaseBinding.version ||
-      pinned.treeSha256 !== input.skillReleaseBinding.treeSha256 ||
-      !haveSameToolSet(pinned.allowedTools, input.skillReleaseBinding.toolPolicy)
-    ) {
-      return {
-        ok: false,
-        errorCode: "skill_pin_mismatch",
-        errorMessage: "Current bot skill pin does not match verified release binding",
-      };
-    }
-
-    const fsReader =
-      input.skillTreeFs ??
-      (input.homeDir ? createFsSkillTreeReader(join(input.homeDir, "bots")) : undefined);
-    if (fsReader) {
-      const skillRoot = fsReader.resolveSkillRoot(input.botId, pinned.skillId);
-      if (!skillRoot) {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: "Pinned skill directory could not be resolved",
-        };
-      }
-      const treeCheck = fsReader.verifyTree(skillRoot, pinned.treeSha256, pinned.manifest);
-      if (!treeCheck.ok) {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: `Pinned skill failed tree verification (${treeCheck.reason})`,
-        };
-      }
-      const readRes = fsReader.readFileNoFollow(
-        skillRoot,
-        "SKILL.md",
-        P45_SKILL_LIMITS.maxFrontmatterBytes + P45_SKILL_LIMITS.maxInstructionsBytes + 1024,
-      );
-      if (!readRes.ok) {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: "Pinned SKILL.md could not be read cleanly",
-        };
-      }
-      let parsedMd: ReturnType<typeof parseSkillMarkdown>;
-      try {
-        parsedMd = parseSkillMarkdown(readRes.bytes);
-      } catch {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: "Pinned SKILL.md failed frontmatter parsing",
-        };
-      }
-      const verified = verifyDeskReleaseBinding(
-        {
-          skillId: pinned.skillId,
-          version: pinned.version,
-          treeSha256: pinned.treeSha256,
-          skillMdBytes: readRes.bytes,
-          instructionsMd: parsedMd.instructionsMd,
-          allowedTools: pinned.allowedTools,
-        },
-        input.getReviewedSkillRelease ? { getRelease: input.getReviewedSkillRelease } : undefined,
-      );
-      if (
-        !verified ||
-        verified.releaseId !== input.skillReleaseBinding.releaseId ||
-        verified.version !== input.skillReleaseBinding.version ||
-        verified.treeSha256 !== input.skillReleaseBinding.treeSha256
-      ) {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: "Pinned skill failed release binding re-verification",
-        };
-      }
-    } else {
-      const lookupRelease = input.getReviewedSkillRelease ?? getReviewedRelease;
-      const release = pinned.version ? lookupRelease(pinned.skillId, pinned.version) : null;
-      if (
-        !release ||
-        release.revoked ||
-        release.tree.sha256 !== input.skillReleaseBinding.treeSha256 ||
-        !haveSameToolSet(release.toolPolicy, input.skillReleaseBinding.toolPolicy)
-      ) {
-        return {
-          ok: false,
-          errorCode: "skill_pin_mismatch",
-          errorMessage: "Skill release is missing, revoked, or mismatched",
-        };
-      }
-    }
-
-    if (input.tool === "get_qa_request") {
-      const qaRes = executeGetQaRequest({
-        db: input.db,
-        qaReadPort: input.qaSummaryReadPort,
-        projectCatalog: input.projectCatalog,
-        botId: input.botId,
-        args: input.args,
-      });
-      if (!qaRes.ok) {
-        return {
-          ok: false,
-          errorCode: qaRes.code,
-          errorMessage: qaRes.message,
-          output: qaRes,
-        };
-      }
-      return {
-        ok: true,
-        output: qaRes.summary,
-        summary: `qa-summary@${input.skillReleaseBinding.version} (${input.skillReleaseBinding.treeSha256.slice(0, 12)})`,
-      };
-    }
-
-    return {
-      ok: false,
-      errorCode: "reserved_tool_unhandled",
-      errorMessage: `No host handler registered for reserved tool '${input.tool}'`,
-    };
-  }
   if (input.tool === "list_bots") {
     const bots = listLoadedBots(input.db).map((b) => ({
       botId: b.botId,
@@ -724,11 +497,6 @@ export async function evaluateAndGateBotToolCall(input: {
   readonly conversationId?: string;
   readonly proposed: BotProposedToolCall;
   readonly extraRegisteredTools?: readonly RegisteredTool[];
-  readonly skillReleaseBinding?: SkillReleaseBinding;
-  readonly qaSummaryReadPort?: QaSummaryReadPort;
-  readonly homeDir?: string;
-  readonly skillTreeFs?: SkillTreeFsPort;
-  readonly getReviewedSkillRelease?: typeof getReviewedRelease;
   readonly projectId?: string;
   readonly language?: string;
   readonly modelExecutor?: BotModelExecutor;
@@ -741,97 +509,25 @@ export async function evaluateAndGateBotToolCall(input: {
   readonly nowMs?: number;
 }): Promise<GatedActionOutcome> {
   const nowMs = input.nowMs ?? Date.now();
-  const reservedSpec = getHostReservedTool(input.proposed.tool);
-
-  if (
-    input.skillReleaseBinding &&
-    !input.skillReleaseBinding.toolPolicy.includes(input.proposed.tool)
-  ) {
-    return {
-      kind: "denied",
-      statusCode: "action_denied",
-      reasonCode: "skill_tool_scope_denied",
-      actionClass: "destructive",
-      reversible: false,
-      summary: `스킬 도구 정책에 의해 '${input.proposed.tool}' 실행이 거절되었습니다.`,
-    };
-  }
-
-  if (reservedSpec !== null) {
-    if (
-      !input.skillReleaseBinding ||
-      input.skillReleaseBinding.releaseId !== reservedSpec.requiresBinding
-    ) {
-      return {
-        kind: "denied",
-        statusCode: "action_denied",
-        reasonCode: "tool_requires_skill_binding",
-        actionClass: reservedSpec.class,
-        reversible: reservedSpec.reversible,
-        summary: `'${input.proposed.tool}' 도구는 검증된 스킬 릴리스 바인딩이 필요합니다.`,
-      };
-    }
-    if (input.proposed.tool === "get_qa_request") {
-      const parsedQaArgs = GetQaRequestInputSchema.safeParse(input.proposed.args);
-      if (!parsedQaArgs.success) {
-        return {
-          kind: "denied",
-          statusCode: "action_denied",
-          reasonCode: "invalid_args",
-          actionClass: reservedSpec.class,
-          reversible: reservedSpec.reversible,
-          summary: "get_qa_request requires exactly { requestId }",
-        };
-      }
-    }
-  }
-
-  const extraTools: readonly RegisteredTool[] = input.skillReleaseBinding
-    ? []
-    : [...(input.extraRegisteredTools ?? [])];
-  const reservedToolOverride: RegisteredTool | undefined =
-    reservedSpec !== null
-      ? {
-          tool: input.proposed.tool,
-          class: reservedSpec.class,
-          reversible: reservedSpec.reversible,
-        }
-      : undefined;
-
+  const extraTools: readonly RegisteredTool[] = [...(input.extraRegisteredTools ?? [])];
   const runId = `run_${randomUUID().replaceAll("-", "")}`;
   const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
   const stepId = `step_${randomUUID().replaceAll("-", "")}`;
   const actionId = `act_${randomUUID().replaceAll("-", "")}`;
   const approvalId = `apr_${randomUUID().replaceAll("-", "")}`;
 
-  const snapshot = buildBotPolicySnapshotFromDb(
-    input.db,
-    input.bot,
-    extraTools,
-    input.skillReleaseBinding,
-    reservedToolOverride,
-  );
-  const registeredTool =
-    reservedToolOverride ?? snapshot.registeredTools.find((t) => t.tool === input.proposed.tool);
+  const snapshot = buildBotPolicySnapshotFromDb(input.db, input.bot, extraTools);
+  const registeredTool = snapshot.registeredTools.find((t) => t.tool === input.proposed.tool);
   const schemaDrifted =
-    reservedSpec === null &&
-    (input.proposed.schemaDrifted === true ||
-      (registeredTool !== undefined &&
-        BUILTIN_HOST_REGISTERED_TOOLS.some((t) => t.tool === registeredTool.tool) &&
-        !validateHostRegisteredToolArgs(registeredTool.tool, input.proposed.args)));
+    input.proposed.schemaDrifted === true ||
+    (registeredTool !== undefined &&
+      BUILTIN_HOST_REGISTERED_TOOLS.some((t) => t.tool === registeredTool.tool) &&
+      !validateHostRegisteredToolArgs(registeredTool.tool, input.proposed.args));
 
   const hostResolvedClass: ActionClass =
-    reservedSpec !== null
-      ? reservedSpec.class
-      : registeredTool && !schemaDrifted
-        ? registeredTool.class
-        : "destructive";
+    registeredTool && !schemaDrifted ? registeredTool.class : "destructive";
   const hostResolvedReversible: boolean =
-    reservedSpec !== null
-      ? reservedSpec.reversible
-      : registeredTool && !schemaDrifted
-        ? registeredTool.reversible
-        : false;
+    registeredTool && !schemaDrifted ? registeredTool.reversible : false;
 
   const initialPayloadSha256 = computeProposedActionPayloadSha256({
     tool: input.proposed.tool,
@@ -853,29 +549,21 @@ export async function evaluateAndGateBotToolCall(input: {
     payloadSha256: initialPayloadSha256,
     policyEpoch: input.bot.policyEpoch,
     ...(input.proposed.amount ? { amount: input.proposed.amount } : {}),
-    ...(reservedSpec === null && input.proposed.toolManifestSha256
+    ...(input.proposed.toolManifestSha256
       ? { toolManifestSha256: input.proposed.toolManifestSha256 }
       : {}),
-    ...(reservedSpec === null && input.proposed.credentialId
-      ? { credentialId: input.proposed.credentialId }
-      : {}),
+    ...(input.proposed.credentialId ? { credentialId: input.proposed.credentialId } : {}),
   };
 
   const classified = classifyAction(initialDescriptor, snapshot);
   const effectiveActionClass: ActionClass =
-    reservedSpec !== null
-      ? reservedSpec.class
-      : !registeredTool || schemaDrifted
-        ? "destructive"
-        : classified.effectiveClass;
+    !registeredTool || schemaDrifted ? "destructive" : classified.effectiveClass;
   const effectiveReversible: boolean =
-    reservedSpec !== null
-      ? reservedSpec.reversible
-      : !registeredTool ||
-          schemaDrifted ||
-          (effectiveActionClass === "destructive" && hostResolvedClass !== "destructive")
-        ? false
-        : hostResolvedReversible;
+    !registeredTool ||
+    schemaDrifted ||
+    (effectiveActionClass === "destructive" && hostResolvedClass !== "destructive")
+      ? false
+      : hostResolvedReversible;
 
   const payloadSha256 = computeProposedActionPayloadSha256({
     tool: input.proposed.tool,
@@ -918,11 +606,6 @@ export async function evaluateAndGateBotToolCall(input: {
       actionClass: effectiveActionClass,
       target: input.proposed.target,
       args: input.proposed.args,
-      skillReleaseBinding: input.skillReleaseBinding,
-      qaSummaryReadPort: input.qaSummaryReadPort,
-      homeDir: input.homeDir,
-      skillTreeFs: input.skillTreeFs,
-      getReviewedSkillRelease: input.getReviewedSkillRelease,
       projectId: input.projectId,
       language: input.language,
       modelExecutor: input.modelExecutor,
@@ -940,17 +623,6 @@ export async function evaluateAndGateBotToolCall(input: {
       actionClass: effectiveActionClass,
       reversible: effectiveReversible,
       result,
-    };
-  }
-
-  if (reservedSpec !== null && !reservedSpec.parkable) {
-    return {
-      kind: "denied",
-      statusCode: "action_denied",
-      reasonCode: "qa_lookup_not_permitted",
-      actionClass: effectiveActionClass,
-      reversible: effectiveReversible,
-      summary: `정책상 '${input.proposed.tool}' 실행이 허용되지 않아 거절되었습니다.`,
     };
   }
 
@@ -1067,7 +739,6 @@ export async function consumeAndExecutePendingAction(input: {
   readonly approvalId: string;
   readonly actorId: string;
   readonly channel: ApprovalChannel;
-  readonly expectedBotId?: string;
   readonly paired?: boolean;
   readonly biometricVerified?: boolean;
   readonly expectedPayloadSha256?: string;
@@ -1089,38 +760,6 @@ export async function consumeAndExecutePendingAction(input: {
       status: 404,
       code: "pending_action_not_found",
       message: `No pending action found for approval '${input.approvalId}'`,
-    };
-  }
-  if (input.expectedBotId !== undefined && pending.botId !== input.expectedBotId) {
-    return {
-      ok: false,
-      status: 404,
-      code: "approval_not_found",
-      message: `Approval '${input.approvalId}' not found for bot '${input.expectedBotId}'`,
-    };
-  }
-  if (isHostReservedTool(pending.toolName)) {
-    runInSavepointTx(input.db, () => {
-      updateBotPendingActionStatus(
-        input.db,
-        pending.actionId,
-        "denied",
-        JSON.stringify({ ok: false, code: "reserved_tool_not_parkable" }),
-        nowMs,
-      );
-      if (hasSqliteTable(input.db, "bot_approvals")) {
-        input.db
-          .prepare(
-            "UPDATE bot_approvals SET status = 'denied' WHERE approval_id = ? AND status IN ('pending', 'approved', 'consumed')",
-          )
-          .run(input.approvalId);
-      }
-    });
-    return {
-      ok: false,
-      status: 409,
-      code: "reserved_tool_not_parkable",
-      message: `Reserved host tool '${pending.toolName}' cannot be parked or executed via approvals`,
     };
   }
   if (pending.status !== "waiting") {

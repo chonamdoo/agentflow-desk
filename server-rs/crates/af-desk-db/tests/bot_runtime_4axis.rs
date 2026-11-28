@@ -575,6 +575,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
             credential_grants: &[],
             chain_authority_ceiling: None,
             channel: Some("desktop"),
+            skill_binding: None,
         })
         .expect("evaluate unregistered tool");
     assert_eq!(unreg["effect"], "ask");
@@ -643,6 +644,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
             credential_grants: &[],
             chain_authority_ceiling: None,
             channel: Some("desktop"),
+            skill_binding: None,
         })
         .expect("evaluate drifted tool");
     assert_eq!(drifted["effect"], "ask");
@@ -679,6 +681,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
             credential_grants: &[],
             chain_authority_ceiling: None,
             channel: None,
+            skill_binding: None,
         })
         .expect("host registered read_local allows even if caller claimed destructive");
     assert_eq!(allowed_read["effect"], "allow");
@@ -726,6 +729,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
             credential_grants: &[],
             chain_authority_ceiling: None,
             channel: None,
+            skill_binding: None,
         })
         .expect("send guard deny");
     assert_eq!(denied_send["effect"], "deny");
@@ -761,6 +765,7 @@ fn rust_decide_12_classes_atomic_approval_cas_and_tool_idempotency() {
             credential_grants: &[],
             chain_authority_ceiling: None,
             channel: Some("desktop"),
+            skill_binding: None,
         })
         .expect("financial always ask");
     assert_eq!(ask_fin["effect"], "ask");

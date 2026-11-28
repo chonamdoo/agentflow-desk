@@ -567,21 +567,6 @@ export class SkillStagingService {
     };
 
     const initial = runInSavepointTx(this.db, () => {
-      const existingSameTree = this.db
-        .prepare(
-          `SELECT * FROM bot_skill_staging
-           WHERE bot_id = ? AND server_id = ? AND skill_uri = ? AND tree_sha256 = ?`,
-        )
-        .get(input.botId, input.serverId, skill.uri, treeSha256) as unknown as
-        | RawStagingRow
-        | undefined;
-      if (existingSameTree?.status === "promoted") {
-        return {
-          alreadyPromoted: true as const,
-          staged: mapStagingRow(existingSameTree),
-        };
-      }
-
       if (isDynamic) {
         const priorRows = this.db
           .prepare(
@@ -630,7 +615,7 @@ export class SkillStagingService {
             run_id = excluded.run_id,
             approval_id = COALESCE(excluded.approval_id, bot_skill_staging.approval_id),
             files_json = excluded.files_json,
-            status = CASE WHEN bot_skill_staging.status = 'promoted' THEN 'promoted' ELSE 'staged' END,
+            status = 'staged',
             updated_at = excluded.updated_at`,
         )
         .run(
@@ -655,36 +640,10 @@ export class SkillStagingService {
            WHERE bot_id = ? AND server_id = ? AND skill_uri = ? AND tree_sha256 = ?`,
         )
         .get(input.botId, input.serverId, skill.uri, treeSha256) as unknown as RawStagingRow;
-      return {
-        alreadyPromoted: false as const,
-        staged: mapStagingRow(row),
-      };
+      return mapStagingRow(row);
     });
 
-    if (initial.alreadyPromoted) {
-      const expectedEntries =
-        skill.resources === "dynamic"
-          ? initial.staged.files.map((f) => ({
-              uri: f.uri,
-              digest: `sha256:${f.sha256}`,
-              size: f.bytes,
-            }))
-          : skill.resources;
-      const verifyRes = verifyManifestWithNativeOrTs({
-        files: initial.staged.files,
-        expectedEntries,
-      });
-      if (!verifyRes.ok) {
-        return { ok: false, code: verifyRes.code, staged: initial.staged };
-      }
-      return {
-        ok: true,
-        staged: initial.staged,
-        verification: verifyRes.output,
-      };
-    }
-
-    return this.verifyStagedSkill(initial.staged.stagingId, skill);
+    return this.verifyStagedSkill(initial.stagingId, skill);
   }
 
   verifyStagedSkill(stagingId: string, manifest: McpSkillManifestWire): StageAndVerifyResult {
@@ -821,7 +780,6 @@ export class SkillStagingService {
         description: parsedMd.metadata.description,
         triggers: parsedMd.metadata.triggers,
         allowedTools: parsedMd.metadata.allowedTools,
-        ...(parsedMd.metadata.version !== undefined ? { version: parsedMd.metadata.version } : {}),
         manifest: staged.files.map((f) => ({
           relPath: f.relPath,
           role: f.role,

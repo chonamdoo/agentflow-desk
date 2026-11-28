@@ -379,9 +379,6 @@ function removeUnexpectedTempFile(tmpPath: string): void {
   }
 }
 
-const SUPPORTED_HTTP_TEXT_CAPABILITIES = new Set<string>(["textOnlyOneShot"]);
-const TOOL_DECLARATION_KEYS = ["tools", "tool_choice", "functions", "function_call"] as const;
-
 function validateRequestGuards(req: HttpTextExecutionRequest): {
   readonly harness: SupportedHttpTextHarness;
   readonly model: string;
@@ -395,15 +392,11 @@ function validateRequestGuards(req: HttpTextExecutionRequest): {
       "HTTP text executor does not support MCP tools",
     );
   }
-  if (req.requiredCapabilities && req.requiredCapabilities.length > 0) {
-    for (const cap of req.requiredCapabilities) {
-      if (!SUPPORTED_HTTP_TEXT_CAPABILITIES.has(cap)) {
-        throw new HttpTextExecutionError(
-          "capability_unavailable",
-          `HTTP text executor does not support required capability '${cap}'`,
-        );
-      }
-    }
+  if (req.requiredCapabilities?.includes("mcp")) {
+    throw new HttpTextExecutionError(
+      "capability_unavailable",
+      "HTTP text executor does not support required capability 'mcp'",
+    );
   }
   if (!req.binding) {
     throw new HttpTextExecutionError(
@@ -522,17 +515,7 @@ export function createHttpTextBotModelExecutor(
     messages.push({ role: "user", content: userContent });
 
     const allowedHosts = deps.settings().providers?.httpEndpointHosts ?? [];
-    const requestBody: Record<string, unknown> = { model, messages };
-    if (
-      (req.requiredCapabilities?.includes("textOnlyOneShot") || req.toolMode === "none") &&
-      TOOL_DECLARATION_KEYS.some((key) => Object.hasOwn(requestBody, key))
-    ) {
-      throw new HttpTextExecutionError(
-        "capability_unavailable",
-        "HTTP text executor cannot send tool declarations in text-only mode",
-      );
-    }
-    const payload = JSON.stringify(requestBody);
+    const payload = JSON.stringify({ model, messages });
 
     try {
       const response = await pinnedHttpsRequest(endpoint.url, {
