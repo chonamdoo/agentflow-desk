@@ -5,6 +5,7 @@ import {
   AfCheckCompositionRequest,
   AfCheckCompositionResponse,
   AfCompositionDetailResponse,
+  AfCompositionExpandedNode,
   AfCompositionIdParam,
   AfCompositionItem,
   AfCompositionListResponse,
@@ -197,5 +198,21 @@ describe("af-compositions contracts", () => {
       relPath: ".agent-flow/compositions/two-phase.yaml",
     });
     expect(delRes.deleted).toBe(true);
+  });
+
+  it("caps numeric roundsMax at 3 while preserving string policy keys", () => {
+    const baseNode = {
+      name: "work",
+      kind: "agent_step",
+      collector: true,
+    };
+    expect(AfCompositionExpandedNode.safeParse({ ...baseNode, roundsMax: 1 }).success).toBe(true);
+    expect(AfCompositionExpandedNode.safeParse({ ...baseNode, roundsMax: 3 }).success).toBe(true);
+    expect(
+      AfCompositionExpandedNode.safeParse({ ...baseNode, roundsMax: "policy.review_rounds_max" })
+        .success,
+    ).toBe(true);
+    expect(AfCompositionExpandedNode.safeParse({ ...baseNode, roundsMax: 0 }).success).toBe(false);
+    expect(AfCompositionExpandedNode.safeParse({ ...baseNode, roundsMax: 4 }).success).toBe(false);
   });
 });

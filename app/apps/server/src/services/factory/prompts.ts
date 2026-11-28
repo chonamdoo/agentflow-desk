@@ -1,6 +1,8 @@
 import {
   type FactoryItem,
   LESSONS_PER_VERDICT,
+  MAX_FACTORY_FIX_ATTEMPTS,
+  MAX_REVIEW_ROUNDS,
   type MergeCheck,
   REVIEW_SUMMARY_MAX,
   type ReviewVerdict,
@@ -282,6 +284,15 @@ const SUBMIT_REVIEW_RETRY =
 export const BLOCKING_VS_FOLLOW_UPS =
   "`security.concerns` blocks the merge: list only what must be fixed in this pull request (and then don't approve). Put anything that can wait in `followUps` (a short title each, optionally a severity and an area): they never hold up the merge or go back to the author, and are tracked as issues once it merges. An `approve` with `security.concerns` is refused.";
 
+export const REVIEW_CONVERGENCE_RULE = [
+  `Code review convergence (max ${MAX_REVIEW_ROUNDS} review rounds total):`,
+  "- Start your summary with severity counts (`BLOCKING: N | MAJOR: N | MINOR: N`) and cite concrete `file:line` evidence for each finding.",
+  "- Flag the class of bug: when a defect pattern appears in multiple places, call out the entire class so every instance is fixed together.",
+  "- Drop pure style or nit noise, put non-blocking items in `followUps`, and never repeat prior findings across rounds.",
+  "- Tag untouched pre-existing issues separately as `Pre-existing` rather than blocking on them unless this change causes a regression.",
+  `- At review round ${MAX_REVIEW_ROUNDS} of ${MAX_REVIEW_ROUNDS}, if substantive issues remain, stop requesting incremental patch loops and instruct the author to step back and reconsider the approach (escalate to a human).`,
+].join("\n");
+
 /** The independent reviewer of one pull request. */
 export function reviewerPrompt(
   item: FactoryItem,
@@ -320,6 +331,7 @@ export function reviewerPrompt(
     CODEDEN_HOME_RULE,
     "",
     BLOCKING_VS_FOLLOW_UPS,
+    REVIEW_CONVERGENCE_RULE,
     `Then submit one verdict with \`factory_submit_review\`: \`approve\` only when everything holds, \`request_changes\` for fixable problems (they go back to the author), \`reject\` when the change should not exist. Be specific in the summary (up to ${REVIEW_SUMMARY_MAX.toLocaleString("en-US")} characters are stored). ${SUBMIT_REVIEW_RETRY}`,
     lessons.learn ? LESSONS_ASK : "",
   ]
@@ -334,12 +346,16 @@ export function fixPrompt(
   /** The base branch, when the PR also has merge conflicts with it. */
   conflictsWith: string | null = null,
 ): string {
+  const finalRevise = (item.attempts ?? 0) + 1 >= MAX_FACTORY_FIX_ATTEMPTS;
   return [
     `**Revise**: the checks for your pull request${item.pr ? ` #${item.pr.number}` : ""} failed:`,
     ...failed.map((c) => `- ${c.name}: ${c.detail ?? "failed"}`),
     item.review && item.review.verdict !== "approve" ? `Reviewer: ${item.review.summary}` : "",
     conflictsWith
       ? `It also has merge conflicts with \`${conflictsWith}\`: rebase onto the latest \`origin/${conflictsWith}\` first and resolve them, keeping both sides' intent.`
+      : "",
+    finalRevise
+      ? `This is your final revise round before the ${MAX_REVIEW_ROUNDS}rd (final) code review: fix the entire class of bug cleanly rather than patching one symptom.`
       : "",
     "",
     "Fix these in the same branch, run the tests, commit and push (call `create_pull_request` again to update the PR), attach fresh test output with `attach_evidence`, then call `finish`.",
@@ -404,7 +420,16 @@ export function tooLargePrompt(item: FactoryItem, detail: string, failed: MergeC
 
 /** Ask a reviewer to look again after a revision. */
 export function reReviewPrompt(item: FactoryItem): string {
-  return `The author pushed a revision to pull request #${item.pr?.number ?? "?"}. Review the updated change again against the same criteria and submit one fresh verdict with \`factory_submit_review\`. CI on its new head is still the authority for the full test suite, and your local environment is never a reason to request changes. ${SUBMIT_REVIEW_RETRY}`;
+  const round = Math.min((item.attempts ?? 0) + 1, MAX_REVIEW_ROUNDS);
+  const diffRule =
+    round >= 2
+      ? " Perform a diff-only re-review of the new commits since the last reviewed head: verify the requested fixes and check for new regressions only; do not re-mine untouched pre-existing code or repeat old findings."
+      : "";
+  const capRule =
+    round >= MAX_REVIEW_ROUNDS
+      ? ` This is review round ${MAX_REVIEW_ROUNDS} of ${MAX_REVIEW_ROUNDS} (final cap). If substantive blocking or major issues remain, do NOT request another incremental patch loop: explicitly ask the author to step back and reconsider the approach and escalate to a human.`
+      : "";
+  return `The author pushed a revision to pull request #${item.pr?.number ?? "?"} (review round ${round} of ${MAX_REVIEW_ROUNDS}).${diffRule}${capRule} Review the updated change against the same criteria and submit one fresh verdict with \`factory_submit_review\`. CI on its new head is still the authority for the full test suite, and your local environment is never a reason to request changes. ${SUBMIT_REVIEW_RETRY}`;
 }
 
 export const BUILDER_NUDGE =

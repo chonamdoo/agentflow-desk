@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_FACTORY_FIX_ATTEMPTS } from "./checks";
 import type { FactoryItemStage } from "./factory-api";
 import type { FactoryFailureKind } from "./factory-prs";
 
@@ -186,6 +187,9 @@ export function factoryNeedLabel(
     case "merge":
       return `Review and merge ${pr}`;
     case "retry":
+      if (item.attempts >= MAX_FACTORY_FIX_ATTEMPTS) {
+        return `Retry: stopped after ${item.attempts} revise rounds; step back and reconsider the approach`;
+      }
       return item.attempts > 0
         ? `Retry: stopped after ${item.attempts} review round${item.attempts === 1 ? "" : "s"}`
         : `Retry: stopped with ${pr} open`;

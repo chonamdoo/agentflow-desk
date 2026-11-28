@@ -17,3 +17,4 @@
    - `CONTRACTS.md`와 다르게 구현해야 할 것 같으면 멈추고 묻는다.
 4. **멈추고 묻는 조건**은 IMPLEMENTER-GUIDE §5를 따른다. 묻는 글에는 세 가지를 쓴다: 하려던 것, 막는 것(명령과 출력), 고를 수 있는 길과 각각의 영향.
 5. 중단 절차를 바꿔야 할 것 같으면 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 다시 돌려(`cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`) 반례가 없는 것을 본다.
+6. **코드 리뷰 수렴 상한 (`REVIEW.md`, `MAX_REVIEW_ROUNDS = 3`)**: 자체 개발(self-dev), PR, 스웜(swarm)의 모든 리뷰 루프는 `REVIEW.md`를 따르며 최대 3라운드(초기 리뷰 1회 + 재리뷰 2회)를 넘길 수 없다. 2라운드 이후 재리뷰는 새 diff만 점검하고, 3라운드에서도 차단·주요 결함이 남으면 4라운드를 열지 않고 패치 루프를 중단한 뒤 **step back and reconsider the approach**(접근 방식을 다시 검토하고 사람에게 에스컬레이션)하도록 지시한다.

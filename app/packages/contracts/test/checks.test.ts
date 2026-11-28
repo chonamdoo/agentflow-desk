@@ -5,6 +5,8 @@ import {
   checksOf,
   checkTimeoutMs,
   Item,
+  MAX_FACTORY_FIX_ATTEMPTS,
+  MAX_REVIEW_ROUNDS,
   ProjectChecksResponse,
   ProjectConfigFile,
   RunnerCommand,
@@ -146,5 +148,10 @@ describe("project checks contracts", () => {
   it("lists a project's checks for the new-session view", () => {
     const body = { checks: [{ command: "pnpm lint" }] };
     expect(roundTrip(ProjectChecksResponse, body)).toEqual(body);
+  });
+
+  it("caps code review convergence at 3 total rounds (2 factory revise attempts)", () => {
+    expect(MAX_REVIEW_ROUNDS).toBe(3);
+    expect(MAX_FACTORY_FIX_ATTEMPTS).toBe(2);
   });
 });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_FACTORY_FIX_ATTEMPTS } from "./checks";
 import { GitHubIssueRef, GitHubPrRef, Id, ProviderId, Timestamp } from "./common";
 import { AutonomyMode, FactoryLimits, FactoryLoopState, MergePath } from "./factory";
 import { FactoryItemCost } from "./factory-cost";
@@ -349,7 +350,7 @@ export const FactoryTuning = z.object({
   /** Security/dependency scan run in the builder's worktree (e.g. `pnpm audit --prod`). */
   auditCommand: z.string().min(1).nullable().default(null),
   /** Revise rounds (failed review or merge checks) before an item fails. */
-  maxFixAttempts: z.int().nonnegative().default(2),
+  maxFixAttempts: z.int().min(0).max(MAX_FACTORY_FIX_ATTEMPTS).default(MAX_FACTORY_FIX_ATTEMPTS),
   /**
    * The work-in-progress limit: most open, unmerged factory pull requests (being built on,
    * checked, reviewed, revised or rebased, rebuilt, or waiting to be merged) before the factory
@@ -603,8 +604,6 @@ export const FactoryDecisionRequest = z.object({
 });
 export type FactoryDecisionRequest = z.infer<typeof FactoryDecisionRequest>;
 
-// ---------------------------------------------------------------- vision
-
 /** Protected areas parsed from the vision: path globs and topics that always need a human. */
 export const ProtectedAreas = z.object({
   globs: z.array(z.string()),
@@ -641,8 +640,6 @@ export type VisionResponse = z.infer<typeof VisionResponse>;
 /** `PUT /api/projects/:id/vision`. */
 export const PutVisionRequest = z.object({ contents: z.string().min(1).max(200_000) });
 export type PutVisionRequest = z.infer<typeof PutVisionRequest>;
-
-// ---------------------------------------------------------------- HTTP shapes
 
 /**
  * `PUT /api/projects/:id/autonomy`. Switching to the software or dark factory requires a GitHub
@@ -971,8 +968,6 @@ export const FactoryAllowLargeChangeRequest = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 export type FactoryAllowLargeChangeRequest = z.infer<typeof FactoryAllowLargeChangeRequest>;
-
-// ---------------------------------------------------------------- events
 
 /** Payloads of the factory's persisted events (projected into `factory_*` tables). */
 export const FACTORY_EVENT_PAYLOADS = {

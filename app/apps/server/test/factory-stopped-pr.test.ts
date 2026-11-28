@@ -71,13 +71,18 @@ describe("failed items with an open PR", () => {
     expect(env.starts.length).toBe(starts);
   });
 
-  it("gives the builder one more revise round when the re-review asks for changes", async () => {
+  it("gives the builder one more revise round within the cap when maxFixAttempts < 2, and stops at the 3-round cap", async () => {
     env = createFactoryEnv();
-    await enable("dark_factory");
+    await enable("dark_factory", { tuning: { maxFixAttempts: 1 } });
+    env.factory.setMode(env.project.id, {
+      mode: "dark_factory",
+      limits: { ...env.project.factoryLimits, autoMerge: true },
+      tuning: { maxFixAttempts: 1 },
+    });
     const { id, pr, builder } = await verifying();
     review(id, CHANGES);
-    // Both revise rounds used, then it stopped.
-    env.factory.data.updateItem(id, (i) => ({ ...i, attempts: 2 }));
+    // Its 1 configured revise round used, then it stopped (still under the 2-revise / 3-review cap).
+    env.factory.data.updateItem(id, (i) => ({ ...i, attempts: 1 }));
     failed(id);
     await env.setStatus(item(id).reviewerSessionId as string, "idle");
     env.gh.rebase(pr, "fixed-after-review");
@@ -86,8 +91,17 @@ describe("failed items with an open PR", () => {
     await tick();
     review(id, CHANGES);
     await tick();
-    expect(item(id)).toMatchObject({ stage: "building", attempts: 3 });
+    expect(item(id)).toMatchObject({ stage: "building", attempts: 2 });
     expect(lastMessageTo(builder)).toMatch(/\*\*Revise\*\*/);
+
+    // At attempts === 2 (3 review rounds used), an automatic re-review never grants a 3rd revise round.
+    env.gh.rebase(pr, "fixed-after-cap");
+    await env.setStatus(builder, "idle");
+    await tick();
+    await tick();
+    review(id, CHANGES);
+    await tick();
+    expect(item(id)).toMatchObject({ stage: "failed", attempts: 2 });
   });
 
   it("waits for CI on the new head before it re-reviews", async () => {

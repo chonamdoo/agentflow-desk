@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { ProjectCheck } from "./project-config";
 
+/** Hard cap on total code-review rounds before stepping back to reconsider the approach. */
+export const MAX_REVIEW_ROUNDS = 3;
+/** Maximum factory revise rounds after the initial review (1 initial + 2 re-reviews = 3 rounds). */
+export const MAX_FACTORY_FIX_ATTEMPTS = MAX_REVIEW_ROUNDS - 1;
 /** Most automatic rounds a session may keep going for. */
 export const MAX_CHECK_ROUNDS = 10;
 /** Automatic rounds when none is chosen. */

@@ -298,7 +298,7 @@ const RAW_BUILTIN_PACKS: readonly ScenarioPackV1[] = [
     domain: "custom",
     executionProfile: "af_delegate_only",
     instructionsMd:
-      "저장소를 읽기 전용으로 점검하고 작업 요약과 완료 기준을 정리한 뒤, 소유자 승인 후 코딩 작업을 맡기고 검증된 완료 결과만 반영합니다.",
+      "저장소를 읽기 전용으로 점검하고 작업 요약과 완료 기준을 정리한 뒤, 소유자 승인 후 코딩 작업을 맡기고 검증된 완료 결과만 반영합니다. 코드 리뷰·수정 루프는 최대 3라운드(초기 리뷰 1회 + 재리뷰 2회)로 제한하며, 2라운드 이후 재리뷰는 새 변경분(diff)만 확인하고 동일 지적을 반복하지 않습니다. 3라운드에서도 차단 사유가 남으면 4라운드를 시작하지 말고 루프를 멈춘 뒤, 접근 방식을 다시 검토하도록 정리해 사용자에게 판단을 요청합니다.",
     setupNoteMd: "사용 전에 작업을 맡길 저장소와 안전 규칙을 허용해 주세요.",
     sampleOutputMd: "작업 요청 요약과 검증된 완료 결과를 정리했습니다.",
     skills: [loadPinnedBuiltinSkill("coding-af-delegate")],

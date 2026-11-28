@@ -58,7 +58,11 @@ describe("factory settings in the autonomy dialog", () => {
     fireEvent.blur(backlog);
     expect(backlog.value).toBe("0");
     expect(screen.getByText("The least is 0.")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Revise rounds"), { target: { value: "4" } });
+    const fixes = screen.getByLabelText("Revise rounds") as HTMLInputElement;
+    fireEvent.change(fixes, { target: { value: "4" } });
+    fireEvent.blur(fixes);
+    expect(fixes.value).toBe("2");
+    expect(screen.getByText("The most is 2.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Watch main CI (minutes)"), { target: { value: "45" } });
     fireEvent.change(screen.getByLabelText("When the reviewer's provider is unavailable"), {
       target: { value: "wait" },
@@ -69,7 +73,7 @@ describe("factory settings in the autonomy dialog", () => {
     const tuning = setMode.mock.calls[0]?.[1].tuning;
     expect(tuning).toMatchObject({
       minBacklog: 0,
-      maxFixAttempts: 4,
+      maxFixAttempts: 2,
       watchTimeoutMin: 45,
       // Unchanged knobs keep their saved values.
       discoveryIntervalMin: 360,

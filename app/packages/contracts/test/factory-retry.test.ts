@@ -26,7 +26,8 @@ describe("retrying stopped factory work (#259)", () => {
     expect(stoppedRetry(failed)).toEqual({
       mode: "rereview",
       pr,
-      label: "Stopped after 2 revise rounds; needs a re-review (Retry)",
+      label:
+        "Stopped after 2 revise rounds; step back and reconsider the approach before retrying (Retry)",
     });
     expect(stoppedRetry({ ...failed, attempts: 1 })?.label).toMatch(/after 1 revise round;/);
     expect(stoppedRetry({ ...failed, pr: { ...pr, state: "draft" } })?.mode).toBe("rereview");

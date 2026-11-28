@@ -1,4 +1,10 @@
-import type { FactoryItem, FactoryLoop, Project } from "@codeden/contracts";
+import {
+  type FactoryItem,
+  type FactoryLoop,
+  MAX_FACTORY_FIX_ATTEMPTS,
+  MAX_REVIEW_ROUNDS,
+  type Project,
+} from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import { failedChecks, notAuthorFixable } from "./checks";
 import { type FactoryContext, factoryNotice } from "./context";
@@ -112,13 +118,23 @@ export async function handleFailure(
     const why = `its merge checks failed (${reason})`;
     return revertBlocked(ctx, project, loop, item, why);
   }
+  const exhaustedRounds =
+    failed.some((c) => !notAuthorFixable(c)) &&
+    item.review?.verdict !== "reject" &&
+    item.attempts >= reviseRoundsAllowed(item, loop.tuning.maxFixAttempts) &&
+    (item.attempts >= MAX_FACTORY_FIX_ATTEMPTS ||
+      item.attempts > 0 ||
+      failed.some((c) => c.name === "review"));
   const next = failItem(ctx, loop, item, reason);
   if (item.pr) {
+    const roundsNote = exhaustedRounds
+      ? `\n\nThe ${MAX_REVIEW_ROUNDS}-round code review cap was reached (${item.attempts} revise round${item.attempts === 1 ? "" : "s"} used). Stop incremental patch loops and ask the author and reviewer to step back and reconsider the approach before retrying.`
+      : "";
     await ctx.github
       .comment(
         project.id,
         item.pr.number,
-        `The AgentFlow factory's checks failed, so this PR is left for a human:\n\n${failed.map((c) => `- **${c.name}**: ${c.detail ?? "failed"}`).join("\n")}\n\nThe factory keeps it free of merge conflicts until it is merged or closed.`,
+        `The AgentFlow factory's checks failed, so this PR is left for a human:\n\n${failed.map((c) => `- **${c.name}**: ${c.detail ?? "failed"}`).join("\n")}${roundsNote}\n\nThe factory keeps it free of merge conflicts until it is merged or closed.`,
       )
       .catch((error: unknown) => ctx.log?.(`factory: comment: ${errorMessage(error)}`));
   }

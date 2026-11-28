@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AfCompositionFinding } from "./af-diagnostics";
+import { MAX_REVIEW_ROUNDS } from "./checks";
 import { utf8ByteLength } from "./tool-output";
 
 /** Maximum UTF-8 byte length accepted for a custom v2 YAML composition file. */
@@ -81,7 +82,10 @@ export const AfCompositionExpandedNode = z.object({
   phase: z.string().nullable().optional(),
   scope: z.string().nullable().optional(),
   collector: z.boolean(),
-  roundsMax: z.union([z.number().int().positive(), z.string().min(1)]).nullable().optional(),
+  roundsMax: z
+    .union([z.number().int().min(1).max(MAX_REVIEW_ROUNDS), z.string().min(1)])
+    .nullable()
+    .optional(),
   params: z.record(z.string(), z.unknown()).default({}),
 });
 export type AfCompositionExpandedNode = z.infer<typeof AfCompositionExpandedNode>;

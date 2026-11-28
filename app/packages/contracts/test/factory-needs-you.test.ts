@@ -58,8 +58,11 @@ describe("what factory work needs from a person (#265)", () => {
     expect(factoryNeedLabel("merge", { attempts: 0, prNumber: 12 })).toBe(
       "Review and merge PR #12",
     );
-    expect(factoryNeedLabel("retry", { attempts: 3, prNumber: 12 })).toBe(
-      "Retry: stopped after 3 review rounds",
+    expect(factoryNeedLabel("retry", { attempts: 2, prNumber: 12 })).toBe(
+      "Retry: stopped after 2 revise rounds; step back and reconsider the approach",
+    );
+    expect(factoryNeedLabel("retry", { attempts: 1, prNumber: 12 })).toBe(
+      "Retry: stopped after 1 review round",
     );
     expect(factoryNeedLabel("retry", { attempts: 0, prNumber: 12 })).toBe(
       "Retry: stopped with PR #12 open",

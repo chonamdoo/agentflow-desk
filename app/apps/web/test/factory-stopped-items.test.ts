@@ -52,7 +52,12 @@ describe("stopped items (#264)", () => {
         stoppedAction(item, pr),
       ]),
     ).toEqual([
-      ["rounds", "retry", "Stopped after 2 revise rounds; needs a re-review", "retry"],
+      [
+        "rounds",
+        "retry",
+        "Stopped after 2 revise rounds; step back and reconsider the approach before retrying",
+        "retry",
+      ],
       ["rebuilt", "stuck", "Rebuilt once and still conflicting", "retry"],
       ["no-ci", "stuck", "CI can't run on this repository", "retry"],
       ["no-pr", "retry", "Stopped without a pull request", "retry"],

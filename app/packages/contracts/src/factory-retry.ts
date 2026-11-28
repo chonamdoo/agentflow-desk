@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_FACTORY_FIX_ATTEMPTS } from "./checks";
 import { type GitHubPrRef, Id } from "./common";
 import type { FactoryItemStage } from "./factory-api";
 import type { FactoryFailureKind } from "./factory-prs";
@@ -77,11 +78,14 @@ export function stoppedRetry(item: StoppedItem): StoppedRetry | null {
     item.failureKind !== "stuck" &&
     !SIZE_FAILURE.test(item.reason ?? "");
   const n = item.attempts;
+  const label = !needsReview
+    ? null
+    : n >= MAX_FACTORY_FIX_ATTEMPTS
+      ? `Stopped after ${n} revise rounds; step back and reconsider the approach before retrying (Retry)`
+      : `Stopped after ${n} revise round${n === 1 ? "" : "s"}; needs a re-review (Retry)`;
   return {
     mode: pr ? "rereview" : "rebuild",
     pr,
-    label: needsReview
-      ? `Stopped after ${n} revise round${n === 1 ? "" : "s"}; needs a re-review (Retry)`
-      : null,
+    label,
   };
 }

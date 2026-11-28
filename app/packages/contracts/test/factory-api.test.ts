@@ -843,4 +843,17 @@ describe("factory API contracts (§10.1)", () => {
     });
     expect(notice.type === "factory.update" && notice.data.itemIds).toEqual([]);
   });
+
+  it("caps FactoryTuning.maxFixAttempts at MAX_FACTORY_FIX_ATTEMPTS (2)", () => {
+    expect(FactoryTuning.parse({}).maxFixAttempts).toBe(2);
+    expect(FactoryTuning.safeParse({ maxFixAttempts: 0 }).success).toBe(true);
+    expect(FactoryTuning.safeParse({ maxFixAttempts: 2 }).success).toBe(true);
+    expect(FactoryTuning.safeParse({ maxFixAttempts: 3 }).success).toBe(false);
+    expect(FactoryTuning.safeParse({ maxFixAttempts: -1 }).success).toBe(false);
+    expect(FactoryTuningPatch.safeParse({ maxFixAttempts: 3 }).success).toBe(false);
+    expect(
+      SetAutonomyModeRequest.safeParse({ mode: "dark_factory", tuning: { maxFixAttempts: 3 } })
+        .success,
+    ).toBe(false);
+  });
 });

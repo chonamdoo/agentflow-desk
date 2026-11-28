@@ -1,4 +1,9 @@
-import { type FactoryItem, type GitHubPrRef, stoppedRetry } from "@codeden/contracts";
+import {
+  type FactoryItem,
+  type GitHubPrRef,
+  MAX_FACTORY_FIX_ATTEMPTS,
+  stoppedRetry,
+} from "@codeden/contracts";
 import { isVerdictRecord, verdictHead } from "./approval";
 import type { FactoryContext } from "./context";
 import type { FactoryPr } from "./github-port";
@@ -30,9 +35,9 @@ export function autoReReviews(item: Pick<FactoryItem, "nudges">): number {
   return Object.keys(item.nudges).filter((k) => k.startsWith(AUTO)).length;
 }
 
-/** Revise rounds the item may use: the tuning's, plus one per automatic re-review. */
+/** Revise rounds the item may use: the tuning's plus auto re-reviews, capped at `MAX_FACTORY_FIX_ATTEMPTS`. */
 export function reviseRoundsAllowed(item: FactoryItem, maxFixAttempts: number): number {
-  return maxFixAttempts + autoReReviews(item);
+  return Math.min(Math.max(0, maxFixAttempts) + autoReReviews(item), MAX_FACTORY_FIX_ATTEMPTS);
 }
 
 /** Whether a nudge belongs to these records (kept when the item starts afresh, `recover.ts`). */
