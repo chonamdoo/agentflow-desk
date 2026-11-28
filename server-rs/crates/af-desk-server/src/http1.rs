@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::proxy::{PinnedUpstreamConn, parse_connection_headers};
 use crate::routes_wave0::json_error_opts;
 
-pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 2000;
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -89,6 +89,14 @@ pub async fn read_http1_head<S: AsyncRead + AsyncWrite + Unpin>(
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(buf) {
             Ok(httparse::Status::Complete(len)) => {
+                if len > MAX_HEADER_BYTES {
+                    return Err(head_err(
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        "bad_request",
+                        "HTTP headers exceed maximum size",
+                        false,
+                    ));
+                }
                 let Some(method) = req.method else {
                     return Err(head_err(
                         StatusCode::BAD_REQUEST,
@@ -221,23 +229,24 @@ pub async fn read_http1_head<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let is_ws = crate::proxy::is_websocket_upgrade(&header_map);
-    if minor_version >= 1 && !is_ws && !header_map.contains_key(HOST) {
+    let is_upgrade = crate::proxy::is_http_upgrade(&header_map);
+    if is_upgrade && !is_ws {
+        return Ok(None);
+    }
+    if minor_version >= 1 && !is_upgrade && !header_map.contains_key(HOST) {
         return Err(hono_empty_err(StatusCode::BAD_REQUEST));
     }
-    if minor_version >= 1 && !is_ws && header_map.contains_key(EXPECT) {
+    if minor_version >= 1 && !is_upgrade && header_map.contains_key(EXPECT) {
         let mut joined = String::new();
-        let mut non_utf8 = false;
         for val in header_map.get_all(EXPECT) {
-            let Ok(raw) = val.to_str() else {
-                non_utf8 = true;
-                break;
-            };
             if !joined.is_empty() {
                 joined.push_str(", ");
             }
-            joined.push_str(raw);
+            for &b in val.as_bytes() {
+                joined.push(b as char);
+            }
         }
-        if non_utf8 || !matches_node_100_continue(&joined) {
+        if !matches_node_100_continue(&joined) {
             return Err(hono_empty_err(StatusCode::EXPECTATION_FAILED));
         }
         if stream
@@ -445,45 +454,12 @@ fn parse_whatwg_ipv4(stripped: &str) -> Option<std::net::Ipv4Addr> {
     u32::try_from(ipv4_val).ok().map(std::net::Ipv4Addr::from)
 }
 
-fn is_valid_whatwg_host_char(b: u8) -> bool {
-    b > 0x20
-        && b != 0x7f
-        && !matches!(
-            b,
-            b'#' | b'/' | b':' | b'<' | b'>' | b'?' | b'@' | b'[' | b'\\' | b']' | b'^' | b'|'
-        )
-}
-
-fn decode_percent_whatwg_host(name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = crate::auth::hex_val(*bytes.get(i + 1)?)?;
-            let lo = crate::auth::hex_val(*bytes.get(i + 2)?)?;
-            decoded.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    if decoded
-        .iter()
-        .any(|&b| !is_valid_whatwg_host_char(b) || b == b'%')
-    {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
-}
-
 fn validate_whatwg_host_name(name: &str) -> HostBuildResult {
-    if name.is_empty() || !name.bytes().all(is_valid_whatwg_host_char) {
+    if name.is_empty() || name.chars().any(crate::idna::is_uts46_disallowed_char) {
         return HostBuildResult::UrlTypeError;
     }
     if name.contains('%') {
-        let Some(decoded) = decode_percent_whatwg_host(name) else {
+        let Some(decoded) = crate::idna::normalize_uts46_host(name) else {
             return HostBuildResult::UrlTypeError;
         };
         let stripped = decoded.strip_suffix('.').unwrap_or(&decoded);
@@ -492,6 +468,11 @@ fn validate_whatwg_host_name(name: &str) -> HostBuildResult {
             return HostBuildResult::UrlTypeError;
         }
         return HostBuildResult::RequestError400;
+    }
+    if name.to_ascii_lowercase().split('.').any(|label| {
+        label.starts_with("xn--") && crate::idna::punycode_decode_label(label).is_none()
+    }) {
+        return HostBuildResult::UrlTypeError;
     }
     let stripped = name.strip_suffix('.').unwrap_or(name);
     let last_label = stripped.rsplit('.').next().unwrap_or("");
@@ -599,128 +580,8 @@ fn matches_node_100_continue(joined: &str) -> bool {
     false
 }
 
-fn is_forbidden_whatwg_host_char(c: char) -> bool {
-    c <= '\u{0020}'
-        || c == '\u{007F}'
-        || matches!(
-            c,
-            '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
-        )
-}
-
-fn punycode_encode_digit(d: u32) -> Option<char> {
-    match d {
-        0..=25 => Some((b'a' + d as u8) as char),
-        26..=35 => Some((b'0' + (d - 26) as u8) as char),
-        _ => None,
-    }
-}
-
-fn punycode_adapt(mut delta: u32, numpoints: u32, firsttime: bool) -> u32 {
-    delta = if firsttime { delta / 700 } else { delta / 2 };
-    delta += delta / numpoints;
-    let mut k = 0u32;
-    while delta > ((36 - 1) * 26) / 2 {
-        delta /= 36 - 1;
-        k += 36;
-    }
-    k + (36 * delta) / (delta + 38)
-}
-
-fn punycode_encode_label(label: &str) -> Option<String> {
-    let codepoints: Vec<u32> = label.chars().map(|c| c as u32).collect();
-    if codepoints.iter().all(|&c| c < 0x80) {
-        return Some(label.to_string());
-    }
-    let mut out = String::from("xn--");
-    let mut basic_count = 0usize;
-    for &cp in &codepoints {
-        if cp < 0x80 {
-            out.push(char::from_u32(cp)?);
-            basic_count += 1;
-        }
-    }
-    let mut h = basic_count;
-    if basic_count > 0 {
-        out.push('-');
-    }
-    let mut n = 128u32;
-    let mut delta = 0u32;
-    let mut bias = 72u32;
-    let total = codepoints.len();
-    while h < total {
-        let m = codepoints.iter().copied().filter(|&c| c >= n).min()?;
-        let diff = m.checked_sub(n)?;
-        let h1 = u32::try_from(h + 1).ok()?;
-        delta = delta.checked_add(diff.checked_mul(h1)?)?;
-        n = m;
-        for &c in &codepoints {
-            if c < n {
-                delta = delta.checked_add(1)?;
-            } else if c == n {
-                let mut q = delta;
-                let mut k = 36u32;
-                loop {
-                    let t = if k <= bias {
-                        1
-                    } else if k >= bias + 26 {
-                        26
-                    } else {
-                        k - bias
-                    };
-                    if q < t {
-                        break;
-                    }
-                    let digit = t + (q - t) % (36 - t);
-                    out.push(punycode_encode_digit(digit)?);
-                    q = (q - t) / (36 - t);
-                    k += 36;
-                }
-                out.push(punycode_encode_digit(q)?);
-                bias = punycode_adapt(delta, h1, h == basic_count);
-                delta = 0;
-                h += 1;
-            }
-        }
-        delta = delta.checked_add(1)?;
-        n = n.checked_add(1)?;
-    }
-    Some(out)
-}
-
 fn percent_decode_utf8_host(host_raw: &str) -> Option<String> {
-    let bytes = host_raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = crate::auth::hex_val(*bytes.get(i + 1)?)?;
-            let lo = crate::auth::hex_val(*bytes.get(i + 2)?)?;
-            let b = (hi << 4) | lo;
-            if b == b'%' {
-                return None;
-            }
-            decoded.push(b);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let decoded_str = String::from_utf8(decoded).ok()?;
-    if decoded_str.chars().any(is_forbidden_whatwg_host_char) {
-        return None;
-    }
-    let lowered: String = decoded_str.chars().flat_map(|c| c.to_lowercase()).collect();
-    let mut encoded_labels = Vec::new();
-    for label in lowered.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}']) {
-        encoded_labels.push(punycode_encode_label(label)?);
-    }
-    let ascii_host = encoded_labels.join(".");
-    if !ascii_host.is_ascii() || ascii_host.bytes().any(|b| !is_valid_whatwg_host_char(b)) {
-        return None;
-    }
-    Some(ascii_host)
+    crate::idna::normalize_uts46_host(host_raw)
 }
 
 fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
@@ -767,10 +628,16 @@ fn normalize_abs_form_url(uri_str: &str) -> Option<String> {
             }
             None => (host_port, None),
         };
-        if host_raw.is_empty() || !host_raw.bytes().all(is_valid_whatwg_host_char) {
+        if host_raw.is_empty() || host_raw.chars().any(crate::idna::is_uts46_disallowed_char) {
             return None;
         }
-        let host_ascii = if host_raw.contains('%') || !host_raw.is_ascii() {
+        let host_ascii = if host_raw.contains('%')
+            || !host_raw.is_ascii()
+            || host_raw
+                .to_ascii_lowercase()
+                .split('.')
+                .any(|label| label.starts_with("xn--"))
+        {
             percent_decode_utf8_host(host_raw)?
         } else {
             host_raw.to_ascii_lowercase()
@@ -799,10 +666,6 @@ fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
     let non_slash_target = !uri_str.is_empty() && !uri_str.starts_with('/');
     if is_hono_fast_valid_host(host) {
         if non_slash_target {
-            let name = host.split_once(':').map_or(host, |(n, _)| n);
-            if validate_whatwg_host_name(name) == HostBuildResult::UrlTypeError {
-                return HostBuildResult::UrlTypeError;
-            }
             return HostBuildResult::RequestError400;
         }
         if is_hono_fast_valid_request_url(uri_str) && !has_hono_dot_segment(uri_str) {
@@ -814,9 +677,21 @@ fn validate_hono_build_url_host(host: &str, uri_str: &str) -> HostBuildResult {
         }
         return HostBuildResult::Ok;
     }
+    if non_slash_target {
+        let target_auth = uri_str.split(['?', '#']).next().unwrap_or(uri_str);
+        if !target_auth.is_empty() {
+            let combined = format!("{host}{target_auth}");
+            return match validate_hono_build_url_host_non_fast(&combined) {
+                HostBuildResult::UrlTypeError => HostBuildResult::UrlTypeError,
+                HostBuildResult::RequestError400 | HostBuildResult::Ok => {
+                    HostBuildResult::RequestError400
+                }
+            };
+        }
+    }
     let res = validate_hono_build_url_host_non_fast(host);
     if res == HostBuildResult::Ok && non_slash_target {
-        return HostBuildResult::UrlTypeError;
+        return HostBuildResult::RequestError400;
     }
     res
 }
@@ -1041,17 +916,48 @@ fn is_rfc7230_field_value_byte(b: u8) -> bool {
     b == b'\t' || (b >= 0x20 && b != 0x7f)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyDrainState {
+    Done,
+    Discarded,
+    PendingContentLength(usize),
+    PendingChunked(usize),
+}
+
+enum ImmediateChunkOutcome {
+    Complete,
+    InvalidOrEof,
+    Incomplete,
+}
+
+fn parse_strict_chunk_size(buf: &[u8]) -> Result<httparse::Status<(usize, u64)>, ()> {
+    if buf.is_empty() {
+        return Ok(httparse::Status::Partial);
+    }
+    if !buf[0].is_ascii_hexdigit() {
+        return Err(());
+    }
+    httparse::parse_chunk_size(buf).map_err(|_| ())
+}
+
 fn scan_chunk_trailers(slice: &[u8]) -> TrailerScan {
     let mut t_pos = 0usize;
     loop {
-        if t_pos >= MAX_HEADER_BYTES {
-            return TrailerScan::TooLarge;
-        }
         if slice[t_pos..].starts_with(b"\r\n") {
+            if t_pos + 2 > MAX_HEADER_BYTES {
+                return TrailerScan::TooLarge;
+            }
             return TrailerScan::Complete(t_pos + 2);
         }
         if slice[t_pos..].starts_with(b"\r") && slice.len() - t_pos == 1 {
-            return TrailerScan::Incomplete;
+            return if t_pos + 2 > MAX_HEADER_BYTES {
+                TrailerScan::TooLarge
+            } else {
+                TrailerScan::Incomplete
+            };
+        }
+        if t_pos + 2 > MAX_HEADER_BYTES {
+            return TrailerScan::TooLarge;
         }
         let Some(rel_end) = slice[t_pos..].windows(2).position(|w| w == b"\r\n") else {
             return if slice.len() >= MAX_HEADER_BYTES {
@@ -1084,7 +990,7 @@ fn scan_chunk_trailers(slice: &[u8]) -> TrailerScan {
 fn scan_buffered_chunked(buf: &mut Vec<u8>) -> BufferedChunkedScan {
     let mut pos = 0usize;
     loop {
-        match httparse::parse_chunk_size(&buf[pos..]) {
+        match parse_strict_chunk_size(&buf[pos..]) {
             Ok(httparse::Status::Complete((idx, size))) => {
                 pos += idx;
                 if size == 0 {
@@ -1115,7 +1021,7 @@ fn scan_buffered_chunked(buf: &mut Vec<u8>) -> BufferedChunkedScan {
                 pos = next_pos;
             }
             Ok(httparse::Status::Partial) => return BufferedChunkedScan::Incomplete,
-            Err(_) => return BufferedChunkedScan::Invalid,
+            Err(()) => return BufferedChunkedScan::Invalid,
         }
     }
 }
@@ -1123,25 +1029,22 @@ fn scan_buffered_chunked(buf: &mut Vec<u8>) -> BufferedChunkedScan {
 async fn consume_immediate_chunked_get_head<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
-) -> bool {
+) -> ImmediateChunkOutcome {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
     loop {
         match scan_buffered_chunked(buf) {
-            BufferedChunkedScan::Complete => return false,
-            BufferedChunkedScan::Invalid => return true,
+            BufferedChunkedScan::Complete => return ImmediateChunkOutcome::Complete,
+            BufferedChunkedScan::Invalid => return ImmediateChunkOutcome::InvalidOrEof,
             BufferedChunkedScan::Incomplete => {
-                if buf.len() >= MAX_HEADER_BYTES + 4096 {
-                    return true;
+                if buf.len() >= 64 * 1024 + 4096 {
+                    return ImmediateChunkOutcome::Incomplete;
                 }
                 let mut tmp = [0u8; 4096];
-                let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await
-                else {
-                    return true;
-                };
-                if n == 0 {
-                    return true;
+                match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => return ImmediateChunkOutcome::InvalidOrEof,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => return ImmediateChunkOutcome::Incomplete,
                 }
-                buf.extend_from_slice(&tmp[..n]);
             }
         }
     }
@@ -1186,16 +1089,40 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
     framing: BodyFraming,
     max_body_bytes: usize,
     ctx: BodyReadCtx<'_>,
-) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
+) -> Result<(Bytes, BodyDrainState), Response<Full<Bytes>>> {
     let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
         && !crate::proxy::is_websocket_upgrade(&parts.headers);
     if ignore_get_head_body_limit {
-        if let BodyFraming::ContentLength(len) = framing {
-            return Ok((Bytes::new(), len > 0));
-        }
-        if framing == BodyFraming::Chunked && ctx.immediate_chunked_get_head {
-            let discarded = consume_immediate_chunked_get_head(stream, buf).await;
-            return Ok((Bytes::new(), discarded));
+        match framing {
+            BodyFraming::Empty | BodyFraming::ContentLength(0) => {
+                return Ok((Bytes::new(), BodyDrainState::Done));
+            }
+            BodyFraming::ContentLength(len) => {
+                if len > max_body_bytes {
+                    return Ok((Bytes::new(), BodyDrainState::Discarded));
+                }
+                if buf.len() >= len {
+                    buf.drain(..len);
+                    return Ok((Bytes::new(), BodyDrainState::Done));
+                }
+                let remaining = len - buf.len();
+                buf.clear();
+                return Ok((
+                    Bytes::new(),
+                    BodyDrainState::PendingContentLength(remaining),
+                ));
+            }
+            BodyFraming::Chunked if ctx.immediate_chunked_get_head => {
+                let state = match consume_immediate_chunked_get_head(stream, buf).await {
+                    ImmediateChunkOutcome::Complete => BodyDrainState::Done,
+                    ImmediateChunkOutcome::InvalidOrEof => BodyDrainState::Discarded,
+                    ImmediateChunkOutcome::Incomplete => {
+                        BodyDrainState::PendingChunked(max_body_bytes)
+                    }
+                };
+                return Ok((Bytes::new(), state));
+            }
+            BodyFraming::Chunked => {}
         }
     }
 
@@ -1233,7 +1160,7 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
         Ok(res) => res,
         Err(_) => {
             if is_proxied_chunked_get {
-                Ok((Bytes::new(), true))
+                Ok((Bytes::new(), BodyDrainState::PendingChunked(max_body_bytes)))
             } else {
                 Err(json_error_opts(
                     StatusCode::REQUEST_TIMEOUT,
@@ -1247,6 +1174,153 @@ pub(crate) async fn read_http1_body_with_discard<S: AsyncRead + AsyncWrite + Unp
     }
 }
 
+async fn read_with_deadline<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    dst: &mut [u8],
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<usize> {
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let res = tokio::select! {
+        _ = shutdown_rx.changed() => return None,
+        res = tokio::time::timeout_at(deadline, stream.read(dst)) => res,
+    };
+    match res {
+        Ok(Ok(n)) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+pub(crate) async fn drain_pending_get_head_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    state: BodyDrainState,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT;
+    match state {
+        BodyDrainState::Done => true,
+        BodyDrainState::Discarded => false,
+        BodyDrainState::PendingContentLength(mut remaining) => {
+            if !buf.is_empty() {
+                let take = buf.len().min(remaining);
+                buf.drain(..take);
+                remaining -= take;
+            }
+            let mut tmp = [0u8; 4096];
+            while remaining > 0 {
+                let Some(n) = read_with_deadline(stream, &mut tmp, deadline, shutdown_rx).await
+                else {
+                    return false;
+                };
+                if n <= remaining {
+                    remaining -= n;
+                } else {
+                    buf.extend_from_slice(&tmp[remaining..n]);
+                    remaining = 0;
+                }
+            }
+            true
+        }
+        BodyDrainState::PendingChunked(max_drain_bytes) => {
+            drain_chunked_stream_to_end(stream, buf, max_drain_bytes, deadline, shutdown_rx).await
+        }
+    }
+}
+
+async fn drain_chunked_stream_to_end<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    max_drain_bytes: usize,
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let mut total_drained = 0usize;
+    let mut tmp = [0u8; 4096];
+    loop {
+        let (consumed, chunk_size) = loop {
+            match parse_strict_chunk_size(buf) {
+                Ok(httparse::Status::Complete((idx, size))) => {
+                    let Ok(sz) = usize::try_from(size) else {
+                        return false;
+                    };
+                    break (idx, sz);
+                }
+                Ok(httparse::Status::Partial) => {
+                    if buf.len() >= MAX_HEADER_BYTES {
+                        return false;
+                    }
+                    let Some(n) = read_with_deadline(stream, &mut tmp, deadline, shutdown_rx).await
+                    else {
+                        return false;
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(()) => return false,
+            }
+        };
+        buf.drain(..consumed);
+
+        if chunk_size == 0 {
+            loop {
+                match scan_chunk_trailers(buf) {
+                    TrailerScan::Complete(t_len) => {
+                        buf.drain(..t_len);
+                        return true;
+                    }
+                    TrailerScan::TooLarge | TrailerScan::Invalid => return false,
+                    TrailerScan::Incomplete => {
+                        let Some(n) =
+                            read_with_deadline(stream, &mut tmp, deadline, shutdown_rx).await
+                        else {
+                            return false;
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
+        }
+
+        let Some(next_total) = total_drained.checked_add(chunk_size) else {
+            return false;
+        };
+        if next_total > max_drain_bytes {
+            return false;
+        }
+        total_drained = next_total;
+
+        let mut remaining_data = chunk_size;
+        if !buf.is_empty() {
+            let take = buf.len().min(remaining_data);
+            buf.drain(..take);
+            remaining_data -= take;
+        }
+        while remaining_data > 0 {
+            let Some(n) = read_with_deadline(stream, &mut tmp, deadline, shutdown_rx).await else {
+                return false;
+            };
+            if n <= remaining_data {
+                remaining_data -= n;
+            } else {
+                buf.extend_from_slice(&tmp[remaining_data..n]);
+                remaining_data = 0;
+            }
+        }
+        while buf.len() < 2 {
+            let Some(n) = read_with_deadline(stream, &mut tmp, deadline, shutdown_rx).await else {
+                return false;
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[..2] != b"\r\n" {
+            return false;
+        }
+        buf.drain(..2);
+    }
+}
+
 async fn read_body_inner<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
@@ -1255,9 +1329,9 @@ async fn read_body_inner<S: AsyncRead + Unpin>(
     ignore_get_head_body_limit: bool,
     csp_host: Option<&str>,
     skip_csp: bool,
-) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
+) -> Result<(Bytes, BodyDrainState), Response<Full<Bytes>>> {
     match framing {
-        BodyFraming::Empty => Ok((Bytes::new(), false)),
+        BodyFraming::Empty => Ok((Bytes::new(), BodyDrainState::Done)),
         BodyFraming::ContentLength(len) => {
             while buf.len() < len {
                 let mut chunk = [0u8; 4096];
@@ -1282,7 +1356,7 @@ async fn read_body_inner<S: AsyncRead + Unpin>(
                 buf.extend_from_slice(&chunk[..n]);
             }
             let body: Vec<u8> = buf.drain(..len).collect();
-            Ok((Bytes::from(body), false))
+            Ok((Bytes::from(body), BodyDrainState::Done))
         }
         BodyFraming::Chunked => {
             read_chunked_body(
@@ -1305,17 +1379,17 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     ignore_get_head_body_limit: bool,
     csp_host: Option<&str>,
     skip_csp: bool,
-) -> Result<(Bytes, bool), Response<Full<Bytes>>> {
+) -> Result<(Bytes, BodyDrainState), Response<Full<Bytes>>> {
     let mut out = Vec::new();
     loop {
         let (consumed, chunk_size) = loop {
-            match httparse::parse_chunk_size(buf) {
+            match parse_strict_chunk_size(buf) {
                 Ok(httparse::Status::Complete((idx, size))) => {
                     let size_usize = match usize::try_from(size) {
                         Ok(s) => s,
                         Err(_) => {
                             if ignore_get_head_body_limit {
-                                return Ok((Bytes::new(), true));
+                                return Ok((Bytes::new(), BodyDrainState::Discarded));
                             }
                             return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
                         }
@@ -1353,7 +1427,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                Err(_) => {
+                Err(()) => {
                     return Err(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
@@ -1373,7 +1447,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
 
         if out.len().saturating_add(chunk_size) > max_body_bytes {
             if ignore_get_head_body_limit {
-                return Ok((Bytes::new(), true));
+                return Ok((Bytes::new(), BodyDrainState::Discarded));
             }
             return Err(payload_too_large(max_body_bytes, csp_host, skip_csp));
         }
@@ -1413,7 +1487,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
         }
         buf.drain(..need);
     }
-    Ok((Bytes::from(out), false))
+    Ok((Bytes::from(out), BodyDrainState::Done))
 }
 
 async fn drain_chunk_trailers<S: AsyncRead + Unpin>(

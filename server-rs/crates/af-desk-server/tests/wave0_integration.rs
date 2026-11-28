@@ -34,7 +34,10 @@ use af_desk_server::config::{
     resolve_lock_home, resolve_lock_home_for_mode, resolve_lock_home_with_home_resolution,
     resolve_os_home_without_env, resolve_startup_host_mode, suffixes_equal_with_case_fold,
 };
-use af_desk_server::http1::{read_http1_body, read_http1_head, write_buffered_response};
+use af_desk_server::http1::{
+    MAX_HEADER_BYTES, read_http1_body, read_http1_head, write_buffered_response,
+};
+use af_desk_server::idna::{nfc, normalize_uts46_host, punycode_decode_label};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
 use af_desk_server::proxy::{
     UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
@@ -43,7 +46,10 @@ use af_desk_server::proxy::{
 #[cfg(unix)]
 use af_desk_server::routes_wave0::command_resume_handler_with_budgets;
 use af_desk_server::routes_wave0::{HostResumeResponse, ResumeHandler};
-use af_desk_server::server::{ServerState, handle_connection, spawn_server};
+use af_desk_server::server::{
+    MAX_CONCURRENT_CONNECTIONS, ServerState, handle_connection, serve_with_shutdown_limit,
+    spawn_server,
+};
 use af_desk_server::shadow_log::{redact_headers, redact_uri_path};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -3917,7 +3923,7 @@ async fn proxy_preserves_explicit_csp_with_upgrade_and_translates_session_cookie
         Method::GET,
         "/api/no-csp",
         &[
-            ("connection", "Upgrade"),
+            ("connection", "x-hop-test"),
             ("upgrade", "h2c"),
             (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
         ],
@@ -7274,4 +7280,550 @@ async fn round51_shadow_union_node_expect_connect_ws_star_punycode_and_split_tra
     );
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk_and_limits() {
+    for raw_path in [
+        "/api/remote-image/grant-a/other/grant%09-a",
+        "/api/remote-image/grant%09-a/other/grant-a",
+        "/api/remote-image%2Fgrant-a/other/grant%0A-a",
+        "/api/remote-image%2Fgrant-a/other/grant%0D-a",
+        "/api/remote-image/grant-a/other/grant-a%3Ffoo",
+        "/api/remote-image/grant-a/other/grant-a%23bar",
+        "/api/remote-image%2Fgrant-a/other/grant%2509-a%3Fnext%3D1",
+    ] {
+        let uri: http::Uri = raw_path.parse().expect("parse round52 grant uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(
+            !redacted.contains("grant-a") && redacted.contains("[REDACTED sha256:"),
+            "leaked grant in {raw_path} -> {redacted}"
+        );
+    }
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        REFERER,
+        HeaderValue::from_static("https://alice:s3cr3t@example.com"),
+    );
+    hdrs.insert(
+        LOCATION,
+        HeaderValue::from_static("//bob:p4ssw0rd@example.com"),
+    );
+    let redacted_hdrs = redact_headers(&hdrs);
+    assert_eq!(
+        redacted_hdrs.get("referer").map(String::as_str),
+        Some("https://[REDACTED]@example.com")
+    );
+    assert_eq!(
+        redacted_hdrs.get("location").map(String::as_str),
+        Some("//[REDACTED]@example.com")
+    );
+
+    for (raw_url, forbidden_tokens) in [
+        (
+            "https://alice:s3cr3t@example.com/api/remote-image/grant-u1",
+            vec!["alice", "s3cr3t", "grant-u1"],
+        ),
+        (
+            "//bob:p4ssw0rd@example.com/api/remote-image/grant-u2",
+            vec!["bob", "p4ssw0rd", "grant-u2"],
+        ),
+        (
+            "https://carol:pw%40123@example.com",
+            vec!["carol", "pw%40123"],
+        ),
+        ("https://carol%3Apw%40example.com/a", vec!["carol", "pw"]),
+        (
+            "https://example.com/?next=https://dave:pw99@other.example",
+            vec!["dave", "pw99"],
+        ),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(REFERER, HeaderValue::from_str(raw_url).expect("hdr val"));
+        let out = redact_headers(&h);
+        let got = out.get("referer").expect("referer entry");
+        assert!(
+            got.contains("[REDACTED]@"),
+            "expected [REDACTED]@ in {raw_url} -> {got}"
+        );
+        for tok in forbidden_tokens {
+            assert!(!got.contains(tok), "leaked {tok} in {raw_url} -> {got}");
+        }
+    }
+
+    assert_eq!(nfc("e\u{0301}"), "\u{00E9}");
+    assert_eq!(nfc("\u{1100}\u{1161}"), "\u{AC00}");
+    assert_eq!(
+        normalize_uts46_host("e%CC%81.example"),
+        Some("xn--9ca.example".to_string())
+    );
+    assert_eq!(
+        normalize_uts46_host("%C3%A9.example"),
+        Some("xn--9ca.example".to_string())
+    );
+    assert_eq!(
+        normalize_uts46_host("XN--BCHER-KVA.example"),
+        Some("xn--bcher-kva.example".to_string())
+    );
+    assert!(punycode_decode_label("xn--a").is_none());
+    assert!(punycode_decode_label("xn--cafe-dma").is_none());
+    assert!(punycode_decode_label("xn--1ug").is_none());
+    for bad_host in [
+        "a%E2%80%8Db.example",
+        "%E2%80%8B.example",
+        "%EF%BB%BF.example",
+        "xn--a.example",
+        "%C2%A0a.example",
+        "%EF%BF%BD.example",
+        "%C2%85a.example",
+    ] {
+        assert!(
+            normalize_uts46_host(bad_host).is_none(),
+            "expected normalize_uts46_host to reject {bad_host}"
+        );
+    }
+
+    assert_eq!(MAX_HEADER_BYTES, 16 * 1024);
+    const {
+        assert!(MAX_CONCURRENT_CONNECTIONS <= 1024);
+    }
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn round52 server");
+    let port = server.port();
+
+    for req_bytes in [
+        [
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue")
+                .as_bytes(),
+            &[0xff],
+            b"\r\nConnection: close\r\n\r\n",
+        ]
+        .concat(),
+        [
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: ").as_bytes(),
+            &[0xff],
+            b"\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        ]
+        .concat(),
+    ] {
+        let resp = send_raw_http(port, &req_bytes).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"),
+            "expected 100 Continue + 200 for Latin-1 Expect, got: {resp}"
+        );
+    }
+    let bad_expect_resp = send_raw_http(
+        port,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continuea\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        bad_expect_resp.starts_with("HTTP/1.1 417"),
+        "expected 417 on Expect: 100-continuea, got: {bad_expect_resp}"
+    );
+
+    for (host, expected_ws) in [
+        ("1.2.3.999", "HTTP/1.1 400"),
+        ("999.999", "HTTP/1.1 400"),
+        ("Localhost", "HTTP/1.1 400"),
+        ("[::1]:4318", "HTTP/1.1 500"),
+        ("127.0.0.1:65000", "HTTP/1.1 500"),
+    ] {
+        let ws_raw = send_raw_http(
+            port,
+            format!(
+                "GET * HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            ws_raw.starts_with(expected_ws),
+            "WS * Host {host}: expected {expected_ws}, got: {ws_raw}"
+        );
+        let http_raw = send_raw_http(
+            port,
+            format!("GET * HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(
+            http_raw.starts_with("HTTP/1.1 400"),
+            "HTTP * Host {host}: expected 400, got: {http_raw}"
+        );
+    }
+
+    for good_abs_host in ["e%CC%81.example", "%C3%A9.example", "xn--9ca.example"] {
+        let ok = send_raw_http(
+            port,
+            format!(
+                "GET http:///{good_abs_host}/api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            ok.starts_with("HTTP/1.1 200"),
+            "expected 200 for {good_abs_host}, got: {ok}"
+        );
+    }
+    for bad_abs_host in [
+        "a%E2%80%8Db.example",
+        "%E2%80%8B.example",
+        "%EF%BB%BF.example",
+        "xn--a.example",
+        "%C2%A0a.example",
+        "%EF%BF%BD.example",
+    ] {
+        let http_err = send_raw_http(
+            port,
+            format!(
+                "GET http:///{bad_abs_host}/api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            http_err.starts_with("HTTP/1.1 400"),
+            "expected 400 on HTTP abs-form {bad_abs_host}, got: {http_err}"
+        );
+        let ws_err = send_raw_http(
+            port,
+            format!(
+                "GET http:///{bad_abs_host}/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            ws_err.starts_with("HTTP/1.1 500"),
+            "expected 500 on WS abs-form {bad_abs_host}, got: {ws_err}"
+        );
+    }
+
+    for h2c_req in [
+        b"GET /api/health HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nExpect: foo\r\n\r\n"
+            .as_slice(),
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+        )
+        .into_bytes()
+        .as_slice(),
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n\r\n"
+        )
+        .into_bytes()
+        .as_slice(),
+    ] {
+        let h2c_resp = send_raw_http(port, h2c_req).await;
+        assert!(
+            h2c_resp.is_empty(),
+            "expected empty response for non-ws upgrade {}, got: {h2c_resp:?}",
+            String::from_utf8_lossy(h2c_req)
+        );
+    }
+
+    let cl_pipe_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\nhelloGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let cl_pipe_resp = send_raw_http(port, cl_pipe_req.as_bytes()).await;
+    assert_eq!(
+        cl_pipe_resp.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs for CL:5 pipelined GET, got:\n{cl_pipe_resp}"
+    );
+
+    let mut delayed_cl_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect delayed CL get");
+    delayed_cl_stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed CL head");
+    delayed_cl_stream
+        .flush()
+        .await
+        .expect("flush delayed CL head");
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    delayed_cl_stream
+        .write_all(
+            format!(
+                "helloGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed CL body + pipe");
+    delayed_cl_stream
+        .flush()
+        .await
+        .expect("flush delayed CL body");
+    let mut delayed_cl_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        delayed_cl_stream.read_to_end(&mut delayed_cl_out),
+    )
+    .await
+    .expect("read delayed CL timeout")
+    .expect("read delayed CL err");
+    let delayed_cl_text = String::from_utf8_lossy(&delayed_cl_out);
+    assert_eq!(
+        delayed_cl_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs for delayed CL:5 GET + pipelined GET, got:\n{delayed_cl_text}"
+    );
+
+    let mut delayed_chunk_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect delayed chunked get");
+    delayed_chunk_stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed chunk part1");
+    delayed_chunk_stream
+        .flush()
+        .await
+        .expect("flush delayed chunk part1");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    delayed_chunk_stream
+        .write_all(
+            format!(
+                "0\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed chunk part2");
+    delayed_chunk_stream
+        .flush()
+        .await
+        .expect("flush delayed chunk part2");
+    let mut delayed_chunk_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        delayed_chunk_stream.read_to_end(&mut delayed_chunk_out),
+    )
+    .await
+    .expect("read delayed chunk timeout")
+    .expect("read delayed chunk err");
+    let delayed_chunk_text = String::from_utf8_lossy(&delayed_chunk_out);
+    assert_eq!(
+        delayed_chunk_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs for >20ms delayed chunked GET + pipelined GET, got:\n{delayed_chunk_text}"
+    );
+
+    let trailer_prefix = "X-Pad: ";
+    let ok_val_len = MAX_HEADER_BYTES - trailer_prefix.len() - 4;
+    let ok_trailer = format!("{trailer_prefix}{}\r\n", "a".repeat(ok_val_len));
+    let exact_trailer_req = format!(
+        "POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n{ok_trailer}\r\n"
+    );
+    let exact_tr_resp = send_raw_http(port, exact_trailer_req.as_bytes()).await;
+    assert!(
+        exact_tr_resp.starts_with("HTTP/1.1 404") || exact_tr_resp.starts_with("HTTP/1.1 200"),
+        "expected exact 16384-byte trailer (incl final CRLF) to pass, got: {exact_tr_resp}"
+    );
+    let over_trailer = format!("{trailer_prefix}{}\r\n", "a".repeat(ok_val_len + 1));
+    let over_trailer_req = format!(
+        "POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n{over_trailer}\r\n"
+    );
+    let over_tr_resp = send_raw_http(port, over_trailer_req.as_bytes()).await;
+    assert!(
+        over_tr_resp.starts_with("HTTP/1.1 431"),
+        "expected 431 for 16385-byte trailer (16383 + final CRLF), got: {over_tr_resp}"
+    );
+
+    for bad_chunk in ["\r\n", ";ext=1\r\n"] {
+        let post_bad_chunk = send_raw_http(
+            port,
+            format!(
+                "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{bad_chunk}"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            post_bad_chunk.starts_with("HTTP/1.1 400"),
+            "expected 400 on POST chunk-size {bad_chunk:?}, got: {post_bad_chunk}"
+        );
+        let get_bad_chunk = send_raw_http(
+            port,
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n{bad_chunk}GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            get_bad_chunk.matches("HTTP/1.1 200 OK").count(),
+            1,
+            "expected malformed chunk-size {bad_chunk:?} to close keep-alive, got:\n{get_bad_chunk}"
+        );
+
+        let mut delayed_bad_stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect delayed bad chunk");
+        delayed_bad_stream
+            .write_all(
+                format!(
+                    "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write delayed bad chunk part1");
+        delayed_bad_stream.flush().await.expect("flush delayed bad");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = delayed_bad_stream
+            .write_all(
+                format!(
+                    "{bad_chunk}GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+        let _ = delayed_bad_stream.flush().await;
+        let mut delayed_bad_out = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            delayed_bad_stream.read_to_end(&mut delayed_bad_out),
+        )
+        .await;
+        let delayed_bad_text = String::from_utf8_lossy(&delayed_bad_out);
+        assert_eq!(
+            delayed_bad_text.matches("HTTP/1.1 200 OK").count(),
+            1,
+            "expected delayed malformed chunk-size {bad_chunk:?} to drop 2nd pipelined req, got:\n{delayed_bad_text}"
+        );
+    }
+
+    let hdr_base = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: ");
+    let hdr_20k = format!("{hdr_base}{}\r\n\r\n", "b".repeat(20 * 1024));
+    let hdr_20k_resp = send_raw_http(port, hdr_20k.as_bytes()).await;
+    assert!(
+        hdr_20k_resp.starts_with("HTTP/1.1 431"),
+        "expected 431 on single-write 20KiB header, got: {hdr_20k_resp}"
+    );
+    let mut split_hdr_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect split 20k header");
+    let first_part = format!("{hdr_base}{}", "b".repeat(16 * 1024 - hdr_base.len() - 10));
+    split_hdr_stream
+        .write_all(first_part.as_bytes())
+        .await
+        .expect("write split 16k-10");
+    split_hdr_stream.flush().await.expect("flush split 16k-10");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second_part = format!("{}\r\n\r\n", "b".repeat(4096));
+    let _ = split_hdr_stream.write_all(second_part.as_bytes()).await;
+    let _ = split_hdr_stream.flush().await;
+    let mut split_hdr_out = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        split_hdr_stream.read_to_end(&mut split_hdr_out),
+    )
+    .await;
+    let split_hdr_text = String::from_utf8_lossy(&split_hdr_out);
+    assert!(
+        split_hdr_text.starts_with("HTTP/1.1 431"),
+        "expected 431 on Complete >16384 split header, got: {split_hdr_text}"
+    );
+
+    server.shutdown().await;
+
+    let (non_loop_client, non_loop_server) = tokio::io::duplex(1024);
+    let state = Arc::new(
+        ServerState::from_config(test_config(0, HostMode::Normal), 4317, None)
+            .await
+            .expect("state for non-loopback check"),
+    );
+    let (_sh_tx, sh_rx) = tokio::sync::watch::channel(false);
+    let nl_task = tokio::spawn(handle_connection(
+        non_loop_server,
+        "203.0.113.5".parse().expect("parse non-loopback ip"),
+        state,
+        sh_rx,
+    ));
+    let mut nl_out = Vec::new();
+    let mut nl_client = non_loop_client;
+    tokio::time::timeout(Duration::from_secs(2), nl_client.read_to_end(&mut nl_out))
+        .await
+        .expect("non-loopback immediate 403 timeout")
+        .expect("non-loopback read");
+    let nl_text = String::from_utf8_lossy(&nl_out);
+    assert!(
+        nl_text.starts_with("HTTP/1.1 403") && nl_text.contains("Network access is off"),
+        "expected immediate 403 before reading headers on non-loopback peer, got: {nl_text}"
+    );
+    let _ = nl_task.await;
+
+    let lim_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind limited listener");
+    let lim_port = lim_listener.local_addr().expect("lim addr").port();
+    let lim_state = Arc::new(
+        ServerState::from_config(test_config(0, HostMode::Normal), lim_port, None)
+            .await
+            .expect("lim state"),
+    );
+    let (lim_tx, lim_rx) = oneshot::channel::<()>();
+    let lim_task = tokio::spawn(async move {
+        let _ = serve_with_shutdown_limit(lim_listener, lim_state, 2, async {
+            let _ = lim_rx.await;
+        })
+        .await;
+    });
+
+    let idle1 = TcpStream::connect(("127.0.0.1", lim_port))
+        .await
+        .expect("idle1");
+    let idle2 = TcpStream::connect(("127.0.0.1", lim_port))
+        .await
+        .expect("idle2");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let rejected_3rd = send_raw_http(
+        lim_port,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{lim_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        rejected_3rd.is_empty(),
+        "expected 3rd concurrent connection above limit=2 to be shed, got: {rejected_3rd:?}"
+    );
+    drop(idle1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let ok_after_release = send_raw_http(
+        lim_port,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{lim_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        ok_after_release.starts_with("HTTP/1.1 200"),
+        "expected 200 once slot freed, got: {ok_after_release}"
+    );
+    drop(idle2);
+    let _ = lim_tx.send(());
+    let _ = lim_task.await;
 }

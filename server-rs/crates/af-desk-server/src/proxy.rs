@@ -190,18 +190,37 @@ impl UpstreamTarget {
     }
 }
 
+fn has_upgrade_connection(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|val| {
+        val.as_bytes()
+            .split(|&b| b == b',')
+            .any(|tok| crate::auth::trim_http_header_bytes(tok).eq_ignore_ascii_case(b"upgrade"))
+    })
+}
+
+pub fn is_http_upgrade(headers: &HeaderMap) -> bool {
+    has_upgrade_connection(headers)
+        && crate::auth::has_upgrade_header_values(
+            headers.get_all(UPGRADE).iter().map(HeaderValue::as_bytes),
+        )
+}
+
 pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    let has_upgrade_conn = headers.get_all(CONNECTION).iter().any(|val| {
-        val.to_str().is_ok_and(|raw| {
-            raw.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-        })
-    });
-    let has_ws_upgrade = headers
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
-    has_upgrade_conn && has_ws_upgrade
+    if !has_upgrade_connection(headers) {
+        return false;
+    }
+    let mut joined = String::new();
+    let mut any = false;
+    for val in headers.get_all(UPGRADE) {
+        if any {
+            joined.push_str(", ");
+        }
+        any = true;
+        for &b in crate::auth::trim_http_header_bytes(val.as_bytes()) {
+            joined.push(b as char);
+        }
+    }
+    any && joined.eq_ignore_ascii_case("websocket")
 }
 
 pub async fn forward_request(

@@ -14,15 +14,15 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, authorize_request, decode_hono_path, has_upgrade_header,
-    with_csp_header,
+    AuthConfig, AuthDecision, authorize_request, decode_hono_path, forbidden_network_response,
+    has_upgrade_header, is_loopback_ip, with_csp_header,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, finish_early_response,
-    read_http1_body_with_discard, read_http1_head, write_buffered_response,
+    BodyDrainState, BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, drain_pending_get_head_body,
+    finish_early_response, read_http1_body_with_discard, read_http1_head, write_buffered_response,
     write_streamed_response,
 };
 use crate::lock::DeskServerLock;
@@ -38,6 +38,7 @@ use crate::shadow_log::ShadowLogger;
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 
 pub struct ServerState {
     pub config: Config,
@@ -235,10 +236,23 @@ async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_with_shutdown_limit(listener, state, MAX_CONCURRENT_CONNECTIONS, shutdown).await
+}
+
+pub async fn serve_with_shutdown_limit<F>(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    max_connections: usize,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()>,
+{
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let mut resume_deadline_rx = state.resume_deadline_tx.subscribe();
     let mut resume_deadline = *resume_deadline_rx.borrow();
     let mut join_set = JoinSet::new();
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
     tokio::pin!(shutdown);
     loop {
         if *shutdown_rx.borrow() {
@@ -274,10 +288,20 @@ where
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
+                let peer_ip = peer_addr.ip();
+                if !is_loopback_ip(peer_ip) {
+                    drop(stream);
+                    continue;
+                }
+                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let conn_state = Arc::clone(&state);
                 let conn_shutdown = state.shutdown_tx.subscribe();
                 join_set.spawn(async move {
-                    handle_connection(stream, peer_addr.ip(), conn_state, conn_shutdown).await;
+                    let _permit = permit;
+                    handle_connection(stream, peer_ip, conn_state, conn_shutdown).await;
                 });
             }
         }
@@ -308,6 +332,17 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if !is_loopback_ip(peer_ip) {
+        let _ = write_buffered_response(
+            &mut stream,
+            forbidden_network_response(),
+            false,
+            false,
+            Version::HTTP_11,
+        )
+        .await;
+        return;
+    }
     let mut buf = Vec::with_capacity(4096);
     let mut is_keepalive_reuse = false;
     loop {
@@ -447,7 +482,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let immediate_chunked_get_head = state.upstream.is_none()
             || (!auth_parts.proxy_only
                 && is_native_wave0_path(&head.parts.method, &auth_parts.decoded_path));
-        let (body_bytes, body_discarded) = match read_http1_body_with_discard(
+        let (body_bytes, drain_state) = match read_http1_body_with_discard(
             &mut stream,
             &mut buf,
             &head.parts,
@@ -578,6 +613,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             });
         }
+        let body_discarded = matches!(drain_state, BodyDrainState::Discarded);
         let conn_keep_alive = head.keep_alive && !shutdown_triggered && !body_discarded;
 
         let write_outcome = match outcome {
@@ -613,10 +649,20 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let Ok(keep_alive) = write_outcome else {
             break;
         };
-        if body_discarded {
+        if body_discarded
+            || (!keep_alive
+                && matches!(
+                    drain_state,
+                    BodyDrainState::PendingContentLength(_) | BodyDrainState::PendingChunked(_)
+                ))
+        {
             finish_early_response(&mut stream).await;
         }
         if !keep_alive {
+            break;
+        }
+        if !drain_pending_get_head_body(&mut stream, &mut buf, drain_state, &mut shutdown_rx).await
+        {
             break;
         }
         is_keepalive_reuse = true;

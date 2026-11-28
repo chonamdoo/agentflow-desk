@@ -227,6 +227,52 @@ fn strip_whatwg_url_ascii_tabs_newlines(raw: &str) -> std::borrow::Cow<'_, str> 
     }
 }
 
+fn redact_authority_and_path(scheme_prefix: &str, after_scheme: &str, orig: &str) -> String {
+    let leading_slashes_len = after_scheme
+        .bytes()
+        .take_while(|&b| b == b'/' || b == b'\\')
+        .count();
+    let (extra_slashes, effective_rest) = if leading_slashes_len > 0 {
+        let trimmed = &after_scheme[leading_slashes_len..];
+        let trimmed_auth = trimmed
+            .find(['/', '\\'])
+            .map_or(trimmed, |idx| &trimmed[..idx]);
+        if trimmed_auth.contains('@') {
+            (&after_scheme[..leading_slashes_len], trimmed)
+        } else {
+            ("", after_scheme)
+        }
+    } else {
+        ("", after_scheme)
+    };
+    let (authority, path_opt) = match effective_rest.find(['/', '\\']) {
+        Some(slash_idx) => (
+            &effective_rest[..slash_idx],
+            Some(&effective_rest[slash_idx..]),
+        ),
+        None => (effective_rest, None),
+    };
+    let (redacted_auth, auth_changed) = match authority.rsplit_once('@') {
+        Some((userinfo, host_part)) if !userinfo.is_empty() && userinfo != "[REDACTED]" => {
+            (format!("[REDACTED]@{host_part}"), true)
+        }
+        _ => (authority.to_string(), false),
+    };
+    let (redacted_path, path_changed) = match path_opt {
+        Some(path_part) => {
+            let r = redact_path_segments(path_part);
+            let changed = r != path_part;
+            (r, changed)
+        }
+        None => (String::new(), false),
+    };
+    if auth_changed || path_changed {
+        format!("{scheme_prefix}{extra_slashes}{redacted_auth}{redacted_path}")
+    } else {
+        orig.to_string()
+    }
+}
+
 fn redact_url_path_portion(base: &str) -> String {
     let cleaned = strip_whatwg_url_ascii_tabs_newlines(base);
     let target = cleaned.as_ref();
@@ -236,15 +282,7 @@ fn redact_url_path_portion(base: &str) -> String {
         .or_else(|| target.strip_prefix("/\\"))
         .or_else(|| target.strip_prefix("\\/"))
     {
-        if let Some(slash_idx) = after.find(['/', '\\']) {
-            let prefix = &target[..2 + slash_idx];
-            let path_part = &after[slash_idx..];
-            let redacted_path = redact_path_segments(path_part);
-            if redacted_path != path_part {
-                return format!("{prefix}{redacted_path}");
-            }
-        }
-        return base.to_string();
+        return redact_authority_and_path(&target[..2], after, base);
     }
     if !target.starts_with(['/', '\\'])
         && let Some(colon_idx) = target.find(':')
@@ -256,16 +294,11 @@ fn redact_url_path_portion(base: &str) -> String {
             || rest_after_colon.starts_with("/\\")
             || rest_after_colon.starts_with("\\/")
         {
-            let after_scheme = &rest_after_colon[2..];
-            if let Some(slash_idx) = after_scheme.find(['/', '\\']) {
-                let prefix = &target[..colon_idx + 3 + slash_idx];
-                let path_part = &after_scheme[slash_idx..];
-                let redacted_path = redact_path_segments(path_part);
-                if redacted_path != path_part {
-                    return format!("{prefix}{redacted_path}");
-                }
-            }
-            return base.to_string();
+            return redact_authority_and_path(
+                &target[..colon_idx + 3],
+                &rest_after_colon[2..],
+                base,
+            );
         }
     }
     let redacted = redact_path_segments(target);
@@ -658,16 +691,17 @@ fn run_path_pass(
 }
 
 fn seg_matches_grants(seg: &str, grants: &[String]) -> bool {
-    let mut cur = seg.to_string();
+    let mut cur = strip_whatwg_url_ascii_tabs_newlines(seg).into_owned();
     for _ in 0..=MAX_QUERY_REDACT_DEPTH {
         if grants.iter().any(|g| g == &cur)
             || cur
-                .split(['/', '\\'])
+                .split(['/', '\\', '?', '#'])
                 .any(|sub| !sub.is_empty() && grants.iter().any(|g| g == sub))
         {
             return true;
         }
-        let next = crate::auth::percent_decode_strict(&cur);
+        let next = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::percent_decode_strict(&cur))
+            .into_owned();
         if next == cur {
             break;
         }

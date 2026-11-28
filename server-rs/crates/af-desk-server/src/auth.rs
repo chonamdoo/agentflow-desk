@@ -483,7 +483,7 @@ enum BearerHeader {
     Present(Option<String>),
 }
 
-fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
+pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
         .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -895,6 +895,10 @@ pub fn tokens_equal(candidate: &str, expected: &str) -> bool {
         return false;
     }
     bool::from(a.ct_eq(b))
+}
+
+pub fn forbidden_network_response() -> Response<Full<Bytes>> {
+    text_response(StatusCode::FORBIDDEN, "Network access is off", None, false)
 }
 
 fn text_response(
