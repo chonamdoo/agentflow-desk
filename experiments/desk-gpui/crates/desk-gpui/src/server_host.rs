@@ -999,11 +999,11 @@ fn ensure_symlink_atomic(link_path: &Path, target: &Path, tmp_prefix: &str) -> R
             .context("symlink path has no parent directory")?;
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
-        if let Ok(meta) = fs::symlink_metadata(link_path) {
-            if meta.is_dir() {
-                fs::remove_dir_all(link_path)
-                    .with_context(|| format!("failed to remove directory {}", link_path.display()))?;
-            }
+        if let Ok(meta) = fs::symlink_metadata(link_path)
+            && meta.is_dir()
+        {
+            fs::remove_dir_all(link_path)
+                .with_context(|| format!("failed to remove directory {}", link_path.display()))?;
         }
         let seq = BUNDLED_AF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_link = parent.join(format!(".{tmp_prefix}.{}.{}.tmp", std::process::id(), seq));
