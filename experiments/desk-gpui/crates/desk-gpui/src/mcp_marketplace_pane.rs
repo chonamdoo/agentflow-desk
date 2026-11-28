@@ -970,9 +970,16 @@ impl gpui::Element for MarketplaceWidthProbe {
     ) {
         let width_px = f32::from(bounds.size.width);
         if width_px > 10.0 {
-            self.pane.update(cx, |p, _| {
-                p.container_width_px = width_px;
-            });
+            let changed = (self.pane.read(cx).container_width_px - width_px).abs() > 1.0;
+            if changed {
+                let pane = self.pane.clone();
+                pane.update(cx, |p, _| {
+                    p.container_width_px = width_px;
+                });
+                cx.defer(move |cx| {
+                    pane.update(cx, |_, cx| cx.notify());
+                });
+            }
         }
     }
 
@@ -1456,21 +1463,14 @@ impl Render for McpMarketplacePane {
                     }),
             );
         } else if cols >= 2 {
-            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
-            let mut iter = rendered_cards.into_iter();
-            while let Some(first) = iter.next() {
-                let mut row = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .gap(px(10.0))
-                    .child(first.flex_1().min_w_0());
-                if let Some(second) = iter.next() {
-                    row = row.child(second.flex_1().min_w_0());
-                } else {
-                    row = row.child(div().flex_1().min_w_0());
-                }
-                grid = grid.child(row);
+            let mut grid = div()
+                .w_full()
+                .flex_shrink_0()
+                .grid()
+                .grid_cols(2)
+                .gap(px(10.0));
+            for item in rendered_cards {
+                grid = grid.child(item.w_full().min_w_0());
             }
             card = card.child(grid);
         } else {

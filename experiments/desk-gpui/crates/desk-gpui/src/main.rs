@@ -7781,11 +7781,8 @@ impl DeskApp {
             .px(px(24.0))
             .pt(px(24.0))
             .pb(px(36.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
             .child(settings_column)
-            .child(div().h(px(36.0)).w_full().flex_shrink_0());
+            .child(div().h(px(36.0)).w_full());
 
         div()
             .flex_1()
