@@ -451,12 +451,22 @@ fn is_pct_url_token_boundary(ch: char) -> bool {
         )
 }
 
-fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle) -> String {
+fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle, depth: usize) -> String {
     if !tok.contains('%') {
         return tok.to_string();
     }
+    if depth >= MAX_REDACT_DEPTH {
+        let decoded = percent_decode_preserving_plus(tok);
+        if decoded != tok
+            && (decoded.contains('%')
+                || redact_url_userinfo_with_options(&decoded, style, true) != decoded)
+        {
+            return style.format(tok);
+        }
+        return tok.to_string();
+    }
     let mut cur = Cow::Borrowed(tok);
-    for _ in 0..MAX_REDACT_DEPTH {
+    for _ in depth..MAX_REDACT_DEPTH {
         if !cur.contains('%') {
             break;
         }
@@ -466,16 +476,25 @@ fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle) -> String {
         }
         let redacted = redact_url_userinfo_with_options(&decoded, style, true);
         if redacted != decoded {
-            let after_query =
-                redact_embedded_queries_with_depth(&redacted, is_plain_query_boundary, style, 1);
-            return redact_remote_image_paths_with_depth(&after_query, 1);
+            let after_query = redact_embedded_queries_with_depth(
+                &redacted,
+                is_plain_query_boundary,
+                style,
+                depth + 1,
+            );
+            return redact_remote_image_paths_with_style(&after_query, style, depth + 1);
         }
         cur = Cow::Owned(decoded);
     }
     tok.to_string()
 }
 
-fn redact_url_userinfo_deep(text: &str, style: MarkerStyle, allow_multiline_space: bool) -> String {
+fn redact_url_userinfo_deep(
+    text: &str,
+    style: MarkerStyle,
+    allow_multiline_space: bool,
+    depth: usize,
+) -> String {
     let first = redact_url_userinfo_with_options(text, style, allow_multiline_space);
     if !first.contains('%') {
         return first;
@@ -513,7 +532,7 @@ fn redact_url_userinfo_deep(text: &str, style: MarkerStyle, allow_multiline_spac
             i += cur_ch.len_utf8();
         }
         let tok = &first[start..i];
-        let rep = redact_percent_encoded_url_token(tok, style);
+        let rep = redact_percent_encoded_url_token(tok, style, depth);
         if rep != tok {
             changed = true;
         }
@@ -523,7 +542,7 @@ fn redact_url_userinfo_deep(text: &str, style: MarkerStyle, allow_multiline_spac
 }
 
 pub fn redact_url_userinfo(text: &str) -> String {
-    redact_url_userinfo_deep(text, MarkerStyle::Sha256, false)
+    redact_url_userinfo_deep(text, MarkerStyle::Sha256, false, 0)
 }
 
 fn is_key_token_byte(b: u8) -> bool {
@@ -531,27 +550,49 @@ fn is_key_token_byte(b: u8) -> bool {
 }
 
 fn token_matches_sensitive_query(token: &str) -> bool {
-    let lower = token.trim().to_ascii_lowercase();
-    !lower.is_empty()
-        && (matches!(
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.ends_with("Key")
+        || trimmed.ends_with("Code")
+        || matches!(
             lower.as_str(),
             "hub.verify_token"
-                | "token"
-                | "ticket"
                 | "key"
-                | "secret"
-                | "password"
-                | "authorization"
-                | "api_key"
-                | "access_token"
                 | "code"
-        ) || lower.ends_with("_key")
-            || lower.ends_with("_code")
-            || lower.contains("token")
-            || lower.contains("secret")
-            || lower.contains("password")
-            || lower.contains("ticket")
-            || lower.contains("authorization"))
+                | "apikey"
+                | "accesskey"
+                | "privatekey"
+                | "secretkey"
+                | "signingkey"
+                | "authkey"
+                | "authcode"
+                | "devicecode"
+                | "passcode"
+                | "clientkey"
+                | "masterkey"
+                | "sessionkey"
+                | "verifycode"
+        )
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || lower.ends_with(".key")
+        || lower.ends_with("_code")
+        || lower.ends_with("-code")
+        || lower.ends_with(".code")
+        || lower.contains("_key_")
+        || lower.contains("-key-")
+        || lower.contains(".key.")
+        || lower.contains("_code_")
+        || lower.contains("-code-")
+        || lower.contains(".code.")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("ticket")
+        || lower.contains("authorization")
 }
 
 fn is_sensitive_query_param(decoded_k: &str) -> bool {
@@ -688,7 +729,7 @@ fn redact_subsegment(
     if style == MarkerStyle::Static {
         redact_path_portion_fail_closed(seg, style, depth + 1)
     } else if seg.contains('%') {
-        redact_percent_encoded_url_token(seg, style)
+        redact_percent_encoded_url_token(seg, style, depth + 1)
     } else {
         seg.to_string()
     }
@@ -1269,7 +1310,7 @@ fn redact_remote_image_token_with_style(raw: &str, style: MarkerStyle, depth: us
         return raw.to_string();
     };
     let masked = mask_segments_matching_grants(&out, &all_grants);
-    redact_url_userinfo_deep(&masked, style, true)
+    redact_url_userinfo_deep(&masked, style, true, depth + 1)
 }
 
 fn is_remote_image_token_boundary(ch: char) -> bool {
@@ -1341,7 +1382,7 @@ fn redact_path_portion_fail_closed(raw: &str, style: MarkerStyle, depth: usize) 
     if raw.contains('#') {
         return redact_url_value_with_depth(raw, style, depth + 1);
     }
-    let userinfo_redacted = redact_url_userinfo_deep(raw, style, true);
+    let userinfo_redacted = redact_url_userinfo_deep(raw, style, true, depth);
     let mut cur = redact_remote_image_token_with_style(&userinfo_redacted, style, depth);
     let mut any_changed = cur != raw;
     if !cur.contains('%') {
@@ -1361,8 +1402,8 @@ fn redact_path_portion_fail_closed(raw: &str, style: MarkerStyle, depth: usize) 
         let next = if decoded.contains('#') || decoded.contains('?') {
             redact_url_value_with_depth(&decoded, style, depth + 1)
         } else {
-            let u = redact_url_userinfo_deep(&decoded, style, true);
-            redact_remote_image_token_with_style(&u, style, depth)
+            let u = redact_url_userinfo_deep(&decoded, style, true, depth + 1);
+            redact_remote_image_token_with_style(&u, style, depth + 1)
         };
         if next != decoded {
             any_changed = true;
@@ -1436,8 +1477,29 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
                 "[REDACTED]".to_string()
             } else if trim_json_prefix(raw).starts_with(['{', '[']) {
                 redact_json_like_fail_closed_with_style(raw, MarkerStyle::Static, 0)
+            } else if let Some(json_start) = find_prefixed_json_start(raw) {
+                let json_slice = trim_json_both(&raw[json_start..]);
+                if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+                    let u =
+                        redact_url_userinfo_deep(&raw[..json_start], MarkerStyle::Static, true, 1);
+                    let q = redact_embedded_queries_with_depth(
+                        &u,
+                        is_plain_query_boundary,
+                        MarkerStyle::Static,
+                        1,
+                    );
+                    let prefix_redacted =
+                        redact_remote_image_paths_with_style(&q, MarkerStyle::Static, 1);
+                    let redacted_val = redact_json_value_with_style(val, MarkerStyle::Static, 1);
+                    match serde_json::to_string(&redacted_val) {
+                        Ok(serialized) => format!("{prefix_redacted}{serialized}"),
+                        Err(_) => "[REDACTED]".to_string(),
+                    }
+                } else {
+                    "[REDACTED]".to_string()
+                }
             } else {
-                let u = redact_url_userinfo_deep(raw, MarkerStyle::Static, true);
+                let u = redact_url_userinfo_deep(raw, MarkerStyle::Static, true, 0);
                 let q = redact_embedded_queries_with_depth(
                     &u,
                     is_plain_query_boundary,
@@ -1911,7 +1973,7 @@ fn redact_plain_segments_with_style(
     depth: usize,
 ) -> String {
     let quoted_redacted = redact_plain_text_quoted_secrets(text, style);
-    let userinfo_redacted = redact_url_userinfo_deep(&quoted_redacted, style, false);
+    let userinfo_redacted = redact_url_userinfo_deep(&quoted_redacted, style, false, depth);
     let query_redacted =
         redact_embedded_queries_with_depth(&userinfo_redacted, is_boundary, style, depth);
     redact_remote_image_paths_with_style(&query_redacted, style, depth)
@@ -1941,7 +2003,7 @@ pub fn redact_location_preview(raw: &str) -> String {
     } else {
         let quoted_redacted = redact_plain_text_quoted_secrets(&cleaned, MarkerStyle::Sha256);
         let userinfo_redacted =
-            redact_url_userinfo_deep(&quoted_redacted, MarkerStyle::Sha256, true);
+            redact_url_userinfo_deep(&quoted_redacted, MarkerStyle::Sha256, true, 0);
         let query_redacted = redact_embedded_queries_with_depth(
             &userinfo_redacted,
             is_plain_query_boundary,
@@ -3151,5 +3213,110 @@ mod tests {
         ] {
             assert_eq!(redact_sensitive_text(safe_url), safe_url);
         }
+    }
+
+    #[test]
+    fn redacts_compound_key_code_queries_and_preserves_monkey() {
+        for param in [
+            "apiKey",
+            "api-key",
+            "x-api-key",
+            "accessKey",
+            "access-key",
+            "private-key",
+            "secretKey",
+            "signingKey",
+            "deviceCode",
+            "authcode",
+            "auth_code",
+        ] {
+            let secret = "S3CR3T_VAL_99";
+            let url = format!("https://example.test/auth?{param}={secret}&ok=1");
+            let uri_path: http::Uri = format!("/auth?{param}={secret}&ok=1")
+                .parse()
+                .expect("uri path");
+
+            let text_out = redact_sensitive_text(&url);
+            let hdr_preview_out = redact_header_preview("x-origin-url", &url);
+            let url_out = redact_url_value(&url);
+            let uri_out = redact_uri_path(&uri_path);
+
+            for out in [&text_out, &hdr_preview_out, &url_out, &uri_out] {
+                assert!(!out.contains(secret), "leaked secret for {param} in {out}");
+                assert!(out.contains("ok=1"), "lost safe param for {param} in {out}");
+                assert!(
+                    out.contains("[REDACTED"),
+                    "missing redaction marker for {param} in {out}"
+                );
+            }
+
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                "x-origin-url",
+                HeaderValue::from_str(&url).expect("header value"),
+            );
+            let hdrs_out = redact_headers(&hdrs);
+            let hdr_val = hdrs_out.get("x-origin-url").expect("hdr entry");
+            assert!(
+                !hdr_val.contains(secret),
+                "leaked secret in redact_headers for {param}: {hdr_val}"
+            );
+            assert!(hdr_val.contains("[REDACTED]"));
+        }
+
+        let safe_url = "https://example.test/?monkey=VISIBLE&ok=1";
+        assert_eq!(redact_sensitive_text(safe_url), safe_url);
+        assert_eq!(redact_url_value(safe_url), safe_url);
+        assert_eq!(redact_header_preview("referer", safe_url), safe_url);
+    }
+
+    #[test]
+    fn bounds_alternating_percent_and_grant_recursion_depth() {
+        let mut payload = "secret-grant-token".to_string();
+        for layer in 0..10 {
+            if layer % 2 == 0 {
+                payload = format!("https://cdn.example.com/remote-image?grant={payload}");
+            } else {
+                payload = payload
+                    .replace('%', "%25")
+                    .replace(':', "%3A")
+                    .replace('/', "%2F")
+                    .replace('?', "%3F")
+                    .replace('=', "%3D");
+                payload = format!("https://proxy.example.com/?next={payload}");
+            }
+        }
+        let out = redact_url_value(&payload);
+        assert!(
+            !out.contains("secret-grant-token"),
+            "leaked deep grant: {out}"
+        );
+        assert!(
+            out.contains("[REDACTED"),
+            "missing fail-closed marker: {out}"
+        );
+    }
+
+    #[test]
+    fn redacts_prefixed_json_in_headers_and_fails_closed() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-event",
+            HeaderValue::from_static(r#"data: {"token":"S3CRET","ok":1}"#),
+        );
+        hdrs.insert(
+            "x-event-broken",
+            HeaderValue::from_static(r#"data: {"token":"S3CRET""#),
+        );
+        let out = redact_headers(&hdrs);
+        let valid = out.get("x-event").expect("x-event");
+        assert!(!valid.contains("S3CRET"), "leaked token in header: {valid}");
+        assert!(valid.contains(r#""ok":1"#), "lost safe field: {valid}");
+        assert!(valid.contains("[REDACTED]"), "missing marker: {valid}");
+
+        assert_eq!(
+            out.get("x-event-broken").map(String::as_str),
+            Some("[REDACTED]")
+        );
     }
 }
