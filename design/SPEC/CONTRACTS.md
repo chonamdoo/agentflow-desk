@@ -591,7 +591,7 @@ af --remote <별칭> <동사> [인자…]
 
 ### 7.1 호출기
 
-포크에서 `af`를 실행하는 코드는 한 파일(`apps/server/src/af/invoke.ts`)이다.
+호스트에서 `af`를 실행하는 단일 spawner는 Wave 4 레거시 TS 서버 은퇴와 함께 `server-rs`(`af-desk-server`)로 일원화한다(`docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`). 아래 §7.1 요건(`tools.lock.json`의 `af.path`, `AGENT_FLOW_STATE_ROOT` 해석, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl` 기록, 기한 및 `publish` 자격 경계)이 `server-rs`에 배선 완료되면 `server-rs`(`af-desk-server`)만이 유일한 `af` spawner가 되며, TypeScript `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 전까지 레거시 Strangler 폴백 전용으로만 유지한다(어느 모드에서도 두 spawner가 동시에 승인된 쓰기 경로가 될 수 없다).
 
 ```ts
 export interface AfCall { argv: string[]; cwd: string; kind: "read" | "write"; timeoutMs?: number;
@@ -1217,9 +1217,9 @@ gates:
 
 ### 26.1 단일 코어 경계와 완료 진실 분리 (`F-01`)
 
-- **코딩 실행 완료 단일성(`AGENTS.md` §3).** 저장소와 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, `commit.gate`)을 바꾸는 것은 `af` 동사뿐이며, 코딩 run의 유일한 완료 진실은 `af` run 원장의 `run.done`이다(§2.1, §2.4, §8). Desk에서 `af` 프로세스를 띄우는 유일한 파일은 `apps/server/src/af/invoke.ts`(§7.1)이며, `apps/server/src/af/control-bridge.ts`는 `invoke.ts`를 주입받아 호출할 뿐 별도 spawner를 두지 않는다. Desk TypeScript 코드는 `.agent-flow/*/ledger.jsonl`을 직접 파싱하지 않고 오직 `invoke.ts`가 실행한 `af` CLI 읽기 출력만 소비한다. P4.5 비코딩 워크플로우(`p45-workflows.ts` / `WorkflowRunner`)는 코딩 커스텀 YAML 조합을 실행·대체하지 않으며, 모든 코딩 위임은 계속 `af_delegate` → `af start` 경로만 사용한다(ADR-0007).
+- **코딩 실행 완료 단일성(`AGENTS.md` §3).** 저장소와 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, `commit.gate`)을 바꾸는 것은 `af` 동사뿐이며, 코딩 run의 유일한 완료 진실은 `af` run 원장의 `run.done`이다(§2.1, §2.4, §8). `docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`에 따른 Wave 4 이관 완료 후 §7.1 요건(`tools.lock.json` `af.path`, `AGENT_FLOW_STATE_ROOT`, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl`, 기한)이 배선된 `server-rs`(`af-desk-server`)가 Desk의 유일한 `af` spawner이며, TypeScript `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 기간 동안 레거시 전용으로만 유지한다(`apps/server/src/af/control-bridge.ts`는 `invoke.ts`를 주입받아 호출할 뿐 별도 spawner를 두지 않는다). Desk 호스트 코드는 `.agent-flow/*/ledger.jsonl`을 직접 파싱하지 않고 오직 단일 `af` spawner가 실행한 `af` CLI 읽기 출력만 소비한다. P4.5 비코딩 워크플로우(`p45-workflows.ts` / `WorkflowRunner`)는 코딩 커스텀 YAML 조합을 실행·대체하지 않으며, 모든 코딩 위임은 계속 `af_delegate` → `af start` 경로만 사용한다(ADR-0007).
 - **샌드박스·저장소 비접촉 경계.** Desk 봇 런타임과 봇 샌드박스(Tier 1/2)는 `.agent-flow/`에 쓰기 파일 디스크립터를 열지 않으며, `af`가 관리하는 저장소 작업 트리를 봇 워크스페이스(`<home>/bots/<bot_id>/workspace`)에 쓰기 가능으로 마운트하지 않는다. 봇 샌드박스 안에서는 `af`/`afx` 실행 파일 호출을 금지한다.
-- **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events.type`은 `<home>/desk.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며 `af` 원장 `run.*`과 섞이지 않는다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
+- **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/agentflow.db`, 레거시 명칭 `desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events`의 신규 정본 기록은 `<home>/agentflow.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며(`af` 원장 `run.*`과 섞이지 않음), 해시 체인의 정본 계산식은 5-튜플 `SHA-256(UTF-8(JSON.stringify([prevSha256, seq, type, payloadJson, at])))`다. 컷오버 이전 과거 행인 TS `run.state_changed`(TS 5-튜플 해시)와 Rust `run.started`(`server-rs` `write_bots.rs`가 기록한 `seq=1`·`prev_sha256=GENESIS_EVENT_SHA256` payload-only `SHA-256(UTF-8(payloadJson))` 해시)는 기존 행을 재작성하지 않고 **읽기 전용 하위 호환**으로 검증·조회한다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
 - **비교차 투영 금지.** `deliverable.sealed` / `SEALED` 및 `bot_runs.state = 'DONE'`은 비코딩 Desk 도메인 전용 영수증이며, 결코 `af` 게이트 입력·`af` 원장 레코드·코딩 카드의 `DONE`/`READY_TO_MERGE`로 투영될 수 없다.
 - **지속 대화 메시지·L0 행동 단위 게이팅·다중 프로젝트 봇 경계 (`ADR-0005` `DC1`–`DC3`).**
   - **대화 vs 산출물(`DC1`):** 평문 응답은 `<home>/agentflow.db`의 지속 대화 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 기존 세션 기록은 참조로 재사용하고 코딩 상태·승인 답·완료의 사본을 두지 않는다.
@@ -1276,7 +1276,7 @@ gates:
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
 
-- **원격 HTTP 프로바이더 바인딩 및 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema`)에 원격 HTTP 프로바이더 `openai-compat`과 `http-media`를 추가한다. 두 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 워커(`claude | codex`, `C-2`)와 `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
+- **원격 HTTP 및 비코딩 봇 하네스 바인딩(`opencode` 포함)과 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema` 및 `provider_bindings_harness_chk`)에 `opencode`와 원격 HTTP 프로바이더 `openai-compat`·`http-media`를 포함한다(`omp`·`pi`는 Phase 1에서 명시적으로 제외한다). 해당 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 위임 `--provider`는 계속 `claude | codex`로 제한하고(`C-2`) `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
   - `openai-compat`·`http-media`는 비어 있지 않은 `endpoint`가 필수이며 `authMode: "host_cli_login"`을 금지한다.
   - `adapter`(`^[a-z0-9][a-z0-9-]{0,62}$`)는 `harness === "http-media"`일 때만 필수이며 그 외 모든 하네스에서는 금지한다.
 - **소유자 허용 호스트 및 OS 키체인 시크릿 결속.** 원격 `endpoint`는 **loopback(`127.0.0.1`, `::1`, `localhost`) 또는 소유자가 `settings.providers.httpEndpointHosts`에 등록한 정확한 소문자 DNS 호스트명(스킴·포트·경로·와일드카드 금지)의 공인 `https://`**만 허용한다. LAN·사설 IP·mDNS(`.local`)·Tailscale(`*.ts.net`)은 허용 목록에 넣어도 제외한다. 비-loopback `openai-compat`·`http-media` 바인딩은 `authMode: "vault_ref"`와 OS 키체인 프로바이더 시크릿을 가리키는 `vault:provider.<slug>.apiKey`(`^vault:provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$`)를 필수로 요구한다. 기존 `SecretKey` enum은 유지하고 `ProviderSecretKey`(`provider.<slug>.apiKey`)·`AnySecretKey` 및 선택 필드 `SecretsStatus.providerKeys`로 확장한다.
@@ -1351,6 +1351,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-11-28, 설계 결정 (4축 봇 런타임 Phase 1 계약 정합 — Spawner·이벤트 해시·`opencode` 바인딩·DDL)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.1`·`§26.1`에 `server-rs`(`af-desk-server`)를 `§7.1` 요건(`tools.lock.json` `af.path`, `AGENT_FLOW_STATE_ROOT`, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl`, 기한) 배선 후 단일 `af` spawner로 지정하고 TS `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 기간 레거시 전용으로 한정했다 | `ADR-0006`의 단일 기록자·Wave 4 단독 이관과 단일 코어 `af` 호출기 불변식을 정합하고 이중 spawner 공존을 방지하기 위함 | `server-rs`, Desk `apps/server/src/af/invoke.ts` |
+| 2 | `§26.1`과 `P4-BOT-PLATFORM.md` §2.1에 신규 `bot_run_events` 해시 정본을 5-튜플 `JSON.stringify([prevSha256, seq, type, payloadJson, at])` + `bot.*`/`deliverable.*` 이름 공간으로 고정하고, 컷오버 이전 `run.state_changed`(TS 5-튜플)·`run.started`(Rust payload-only) 행의 비재작성 읽기 전용 하위 호환을 명시했다 | 명세(4-튜플)와 TS/Rust 실구현 간 바이트 해시 불일치를 해소하면서 기존 DB 체인 검증을 깨지 않기 위함 | `packages/contracts`, `apps/server/src/bots/runtime/`, `server-rs/crates/af-desk-db/` |
+| 3 | `§26.6`과 `P4-BOT-PLATFORM.md` §1.1, `HarnessIdSchema`, `provider_bindings_harness_chk`에 `opencode`를 추가하고, `omp`·`pi` Phase 1 제외 및 코딩 위임 `--provider claude\|codex` 제한을 명시했다 | 어댑터·Rust 하네스 테이블에 존재하는 `opencode` 바인딩 공백을 닫되 Phase 1 미검증 하네스(`omp`·`pi`)와 코딩 워커 경계를 분리 유지하기 위함 | `packages/contracts/src/bots/schemas.ts`, `apps/server/src/db/schema-p4.ts`, Drizzle migration |
 
 ### 2026-11-27, 설계 변경 #166 (ADR-0007: v2 커스텀 워크플로우 phase 조합 선행 계약 — `afdesk/5`)
 

@@ -10,6 +10,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import { botSkillStaging } from "./schema-p5";
 import { providerAccounts } from "./schema-provider-accounts";
 
 const GENESIS_EVENT_SHA256 = "0".repeat(64);
@@ -29,7 +30,7 @@ export const providerBindings = sqliteTable(
   (t) => [
     check(
       "provider_bindings_harness_chk",
-      sql`${t.harness} IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')`,
+      sql`${t.harness} IN ('claude-code','codex','agy','opencode','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')`,
     ),
     check(
       "provider_bindings_auth_mode_chk",
@@ -89,6 +90,9 @@ export const bots = sqliteTable(
     execHostId: text("exec_host_id"),
     originTemplateId: text("origin_template_id"),
     avatarSeed: text("avatar_seed"),
+    bindingGeneration: integer("binding_generation").notNull().default(1),
+    memoryGeneration: integer("memory_generation").notNull().default(1),
+    memoryTokenCap: integer("memory_token_cap"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -104,6 +108,12 @@ export const bots = sqliteTable(
     check("bots_autonomy_chk", sql`${t.autonomyLevel} BETWEEN 0 AND 3`),
     check("bots_exec_tier_chk", sql`${t.execTier} IN (1, 2)`),
     check("bots_policy_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check("bots_binding_gen_chk", sql`${t.bindingGeneration} >= 1`),
+    check("bots_memory_gen_chk", sql`${t.memoryGeneration} >= 1`),
+    check(
+      "bots_memory_token_cap_chk",
+      sql`${t.memoryTokenCap} IS NULL OR ${t.memoryTokenCap} >= 0`,
+    ),
     check("bots_state_chk", sql`${t.state} IN ('active','paused','estopped','archived')`),
     check(
       "bots_ephemeral_chk",
@@ -578,8 +588,11 @@ export const p4RoomMeta = sqliteTable("p4_room_meta", {
 export const p4BotMemoryNotes = sqliteTable(
   "p4_bot_memory_notes",
   {
-    botId: text("bot_id").notNull(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
     noteId: text("note_id").notNull(),
+    rev: integer("rev").notNull().default(1),
     title: text("title").notNull(),
     body: text("body").notNull(),
     bodySha256: text("body_sha256").notNull(),
@@ -588,6 +601,7 @@ export const p4BotMemoryNotes = sqliteTable(
     sourceRunId: text("source_run_id"),
     sourceTaint: integer("source_taint").notNull(),
     sourceRef: text("source_ref"),
+    scopeRef: text("scope_ref"),
     pinned: integer("pinned").notNull(),
     priority: integer("priority").notNull(),
     expiresAt: integer("expires_at"),
@@ -597,6 +611,16 @@ export const p4BotMemoryNotes = sqliteTable(
   },
   (t) => [
     primaryKey({ columns: [t.botId, t.noteId] }),
+    index("p4_mem_notes_pack_idx").on(t.botId, t.status, t.provenance),
+    index("p4_mem_notes_expiry_idx")
+      .on(t.expiresAt, t.botId)
+      .where(sql`${t.status} = 'active' AND ${t.expiresAt} IS NOT NULL`),
+    check("p4_mem_notes_rev_chk", sql`${t.rev} >= 1`),
+    check("p4_mem_notes_source_taint_chk", sql`${t.sourceTaint} IN (0, 1)`),
+    check(
+      "p4_mem_notes_quarantined_ref_chk",
+      sql`${t.status} != 'quarantined' OR ${t.sourceRef} IS NOT NULL`,
+    ),
     check(
       "p4_mem_notes_bot_proposed_active_chk",
       sql`NOT (${t.provenance} = 'bot_proposed' AND ${t.status} = 'active')`,
@@ -606,6 +630,154 @@ export const p4BotMemoryNotes = sqliteTable(
       sql`${t.provenance} != 'verified' OR ${t.expiresAt} IS NOT NULL`,
     ),
   ],
+);
+
+export const botMemoryTombstones = sqliteTable(
+  "bot_memory_tombstones",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    noteId: text("note_id").notNull(),
+    rev: integer("rev").notNull(),
+    forgottenAt: integer("forgotten_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.noteId] }),
+    check("bot_memory_tombstones_rev_chk", sql`${t.rev} >= 1`),
+    check("bot_memory_tombstones_forgotten_at_chk", sql`${t.forgottenAt} >= 0`),
+  ],
+);
+
+export const botToolIntents = sqliteTable(
+  "bot_tool_intents",
+  {
+    callId: text("call_id").primaryKey().notNull(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    turnKey: text("turn_key").notNull(),
+    slot: integer("slot").notNull(),
+    stepId: text("step_id")
+      .unique()
+      .references(() => botRunSteps.stepId),
+    toolName: text("tool_name").notNull(),
+    actionClass: text("action_class").notNull(),
+    route: text("route").notNull(),
+    schemaSha256: text("schema_sha256").notNull(),
+    payloadSha256: text("payload_sha256").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    bindingGeneration: integer("binding_generation").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    unique("bot_tool_intents_bot_turn_slot_uniq").on(t.botId, t.turnKey, t.slot),
+    check("bot_tool_intents_slot_chk", sql`${t.slot} >= 0`),
+    check(
+      "bot_tool_intents_action_class_chk",
+      sql`${t.actionClass} IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate')`,
+    ),
+    check(
+      "bot_tool_intents_route_chk",
+      sql`${t.route} IN ('host','mcp_native','local_shim','af_delegate')`,
+    ),
+    check(
+      "bot_tool_intents_schema_sha_chk",
+      sql`length(${t.schemaSha256}) = 64 AND ${t.schemaSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_tool_intents_payload_sha_chk",
+      sql`length(${t.payloadSha256}) = 64 AND ${t.payloadSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_tool_intents_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check("bot_tool_intents_binding_gen_chk", sql`${t.bindingGeneration} >= 1`),
+    check(
+      "bot_tool_intents_side_effect_step_chk",
+      sql`${t.actionClass} NOT IN ('write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate') OR ${t.stepId} IS NOT NULL`,
+    ),
+    check("bot_tool_intents_created_at_chk", sql`${t.createdAt} >= 0`),
+  ],
+);
+
+export const botToolReceipts = sqliteTable(
+  "bot_tool_receipts",
+  {
+    callId: text("call_id")
+      .primaryKey()
+      .notNull()
+      .references(() => botToolIntents.callId),
+    outcome: text("outcome").notNull(),
+    resultSha256: text("result_sha256").notNull(),
+    resultRef: text("result_ref"),
+    externalEffectRef: text("external_effect_ref"),
+    recordedAt: integer("recorded_at").notNull(),
+  },
+  (t) => [
+    check("bot_tool_receipts_outcome_chk", sql`${t.outcome} IN ('succeeded','denied','failed')`),
+    check(
+      "bot_tool_receipts_result_sha_chk",
+      sql`length(${t.resultSha256}) = 64 AND ${t.resultSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_tool_receipts_recorded_at_chk", sql`${t.recordedAt} >= 0`),
+  ],
+);
+
+export const botTurnContexts = sqliteTable(
+  "bot_turn_contexts",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    turnKey: text("turn_key").notNull(),
+    attempt: integer("attempt").notNull(),
+    bindingGeneration: integer("binding_generation").notNull(),
+    memoryGeneration: integer("memory_generation").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    memoryPackSha256: text("memory_pack_sha256").notNull(),
+    renderedSha256: text("rendered_sha256").notNull(),
+    toolsetSha256: text("toolset_sha256").notNull(),
+    skillsetSha256: text("skillset_sha256").notNull(),
+    counterRevision: integer("counter_revision").notNull(),
+    inputTokenBound: integer("input_token_bound").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.turnKey, t.attempt] }),
+    check("bot_turn_contexts_attempt_chk", sql`${t.attempt} >= 1`),
+    check("bot_turn_contexts_binding_gen_chk", sql`${t.bindingGeneration} >= 1`),
+    check("bot_turn_contexts_memory_gen_chk", sql`${t.memoryGeneration} >= 1`),
+    check("bot_turn_contexts_policy_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check(
+      "bot_turn_contexts_memory_pack_sha_chk",
+      sql`length(${t.memoryPackSha256}) = 64 AND ${t.memoryPackSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_turn_contexts_rendered_sha_chk",
+      sql`length(${t.renderedSha256}) = 64 AND ${t.renderedSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_turn_contexts_toolset_sha_chk",
+      sql`length(${t.toolsetSha256}) = 64 AND ${t.toolsetSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_turn_contexts_skillset_sha_chk",
+      sql`length(${t.skillsetSha256}) = 64 AND ${t.skillsetSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_turn_contexts_counter_rev_chk", sql`${t.counterRevision} >= 0`),
+    check("bot_turn_contexts_token_bound_chk", sql`${t.inputTokenBound} >= 0`),
+  ],
+);
+
+export const botSkillPromotionSources = sqliteTable(
+  "bot_skill_promotion_sources",
+  {
+    stagingId: text("staging_id")
+      .notNull()
+      .references(() => botSkillStaging.stagingId),
+    stepId: text("step_id")
+      .notNull()
+      .references(() => botRunSteps.stepId),
+  },
+  (t) => [primaryKey({ columns: [t.stagingId, t.stepId] })],
 );
 
 export const p4BotMemoryRunProposals = sqliteTable("p4_bot_memory_run_proposals", {
