@@ -265,13 +265,16 @@ fi
 
 AF_SRC=""
 for candidate_af in \
+  "${AF_BIN:-}" \
+  "$REPO_ROOT/vendor/af/$ARCH_KEY/af" \
+  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/vendor/af/$ARCH_KEY/af}" \
+  "$REPO_ROOT/../agentFlow/target/release/af" \
+  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/../agentFlow/target/release/af}" \
   "$REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af" \
   "$REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af" \
   "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af}" \
   "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af}" \
-  "/Applications/AgentFlow.app/Contents/Resources/bin/af" \
-  "$REPO_ROOT/vendor/af/$ARCH_KEY/af" \
-  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/vendor/af/$ARCH_KEY/af}"
+  "/Applications/AgentFlow.app/Contents/Resources/bin/af"
 do
   if [ -n "$candidate_af" ] && [ -f "$candidate_af" ] && [ -x "$candidate_af" ]; then
     AF_SRC="$candidate_af"
