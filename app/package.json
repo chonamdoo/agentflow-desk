@@ -25,10 +25,9 @@
     "test:watch": "vitest",
     "test:slow": "vitest run --mode slow",
     "e2e": "pnpm build && pnpm --filter @codeden/web e2e",
-    "desktop:dev": "pnpm --filter @codeden/web build && pnpm --filter @codeden/desktop build && pnpm --filter @codeden/desktop dev",
-    "desktop:build": "node apps/desktop/scripts/build-variant.mjs --dir",
-    "desktop:dist": "pnpm build && pnpm --filter @codeden/desktop package",
-    "e2e:desktop": "pnpm desktop:build && pnpm --filter @codeden/desktop e2e",
+    "desktop:dev": "sh ../experiments/desk-gpui/scripts/launch-real-desk.sh",
+    "desktop:build": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
+    "desktop:dist": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
     "db:generate": "pnpm --filter @codeden/server run db:generate",
     "changelog:preview": "node scripts/release/bump-version.mjs patch --dry-run"
   },

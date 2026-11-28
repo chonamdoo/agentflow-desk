@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Bumps the CodeDen release version everywhere it is written, for the Release workflow's
 // "patch / minor / major" choice:
-//   apps/cli/package.json, apps/desktop/package.json, packages/contracts/src/version.ts
-//   (SOURCE_VERSION), and CHANGELOG.md (the fragments in changes/ become the new version's
-//   section; see changes/README.md). The fragments it used are deleted, and their removal is
-//   staged in git so the release commit includes it.
+//   apps/cli/package.json, packages/contracts/src/version.ts (SOURCE_VERSION), and
+//   CHANGELOG.md (the fragments in changes/ become the new version's section; see
+//   changes/README.md). The fragments it used are deleted, and their removal is staged in git
+//   so the release commit includes it.
 //
 // Usage: node scripts/release/bump-version.mjs <patch|minor|major> [repo root] [--dry-run]
 // Prints the new version (e.g. 0.4.1) on stdout. With --dry-run it prints the version and the
@@ -67,11 +67,11 @@ export function today() {
 }
 
 /**
- * Applies a bump to the repository at `root`: the three versions, and the changes/ fragments
- * assembled into CHANGELOG.md and deleted. Everything is computed before anything is written.
- * With `options.dryRun` nothing is written. `date` (YYYY-MM-DD) is checked first, so a call that
- * passes something else in its place fails before it can change a file. Returns the new
- * version, its date, the notes and the fragment paths.
+ * Applies a bump to the repository at `root`: the package and source versions, and the changes/
+ * fragments assembled into CHANGELOG.md and deleted. Everything is computed before anything is
+ * written. With `options.dryRun` nothing is written. `date` (YYYY-MM-DD) is checked first, so a
+ * call that passes something else in its place fails before it can change a file. Returns the
+ * new version, its date, the notes and the fragment paths.
  */
 export function bumpRepository(root, bump, date = today(), options = {}) {
   if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -81,23 +81,17 @@ export function bumpRepository(root, bump, date = today(), options = {}) {
   }
   const { dryRun = false } = options;
   const cliPath = join(root, "apps/cli/package.json");
-  const desktopPath = join(root, "apps/desktop/package.json");
   const sourcePath = join(root, "packages/contracts/src/version.ts");
   const changelogPath = join(root, "CHANGELOG.md");
   const changesDir = join(root, "changes");
 
   const current = JSON.parse(readFileSync(cliPath, "utf8")).version;
-  const desktop = JSON.parse(readFileSync(desktopPath, "utf8")).version;
-  if (desktop !== current) {
-    throw new Error(`apps/desktop is ${desktop} but apps/cli is ${current}; fix that first`);
-  }
   const version = nextVersion(current, bump);
   const fragments = readFragments(changesDir);
   const notes = assembleSection(fragments);
 
   const writes = [
     [cliPath, setPackageVersion(readFileSync(cliPath, "utf8"), version)],
-    [desktopPath, setPackageVersion(readFileSync(desktopPath, "utf8"), version)],
     [sourcePath, setSourceVersion(readFileSync(sourcePath, "utf8"), version)],
     [changelogPath, releaseChangelog(readFileSync(changelogPath, "utf8"), version, date, notes)],
   ];

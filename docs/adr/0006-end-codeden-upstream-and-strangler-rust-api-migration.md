@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-11-27
-scope: agentflow-desk, server-rs, docs/adr
+scope: agentflow-desk, server-rs, desk-gpui, docs/adr
 ---
 
 # ADR-0006: CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관
@@ -58,6 +58,12 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
    - **Wave 0 vs Wave 1 인그레스·재개·프록시 경계:** Wave 0은 **루프백 인그레스(`127.0.0.1`)**를 대상으로 하며 비루프백 피어는 fail-closed(`403 Network access is off`)로 차단한다(`cds_` 모바일 Bearer 요청은 레거시 TS로 프록시한다). Wave 0 Strangler 모드(`--legacy-upstream`)에서 Rust는 루프백 `Host`(`127.0.0.1`, `localhost`, `[::1]`, `10.0.2.2`)와 `Origin` 포트를 `<rust_port>`에서 `<upstream_port>`로 치환(포트 `80` 리스너의 포트 생략 bare 루프백 `Host`/`Origin`도 `<upstream_port>`로 정규화)해 TS(`app/apps/server/src/` 무변경)에 전달함으로써 새로 페어링된 TS 루프백 `cds_` 세션과 WS 티켓이 그대로 일치하도록 하며, 응답의 루프백 `Access-Control-Allow-Origin` 포트도 `<upstream_port>`에서 `<rust_port>`로 복원한다. 단, `Host`는 4개 루프백 별칭(`127.0.0.1`, `localhost`, `[::1]`, `10.0.2.2`)을 모두 허용하는 반면, Rust(`auth.rs:50`)와 TS(`security.ts:189`)의 기본 `Origin` 허용 목록은 **`127.0.0.1`, `localhost`, `[::1]`만 포함**하므로 `Origin: http://10.0.2.2:<port>`는 Rust(`--allowed-origin http://10.0.2.2:<rust_port>`)와 TS(`startServer({ allowedOrigins: ["http://10.0.2.2:<upstream_port>"] })`, `server.ts:937` — 기본 TS CLI `app/apps/cli/src/commands.ts:128`은 `allowedOrigins`를 전달하지 않음) 양쪽에 명시적으로 허용하지 않는 한 기본 `403`을 반환한다. 또한 Wave 0은 `app/apps/server/src/`를 변경하지 않고 JSON 응답 본문을 그대로 전달하므로, **루프백 전용 페어링**(`GET`/`POST /api/network/mobile-pair`에서 TS가 루프백 `local` 후보를 선택할 때: `network.ts:166,325,344`, `tailscale.ts:553,579,607,622`)의 `recommendedBaseUrl`/`pairUri`에는 `<upstream_port>`가 담긴다. Wave 0에서는 페어링 JSON 본문을 재작성하지 않으므로 새로 페어링된 루프백 `cds_` 토큰을 Wave 0 Rust 프록시로 쓰는 클라이언트는 공개 Rust 루프백 URL `http://<loopback>:<rust_port>`를 유지해야 한다. 반대로 TS가 Tailscale 또는 LAN 후보(`resolvePairingBoundHost`)를 우선 선택하면 `cds_` 토큰이 해당 Tailscale/LAN 호스트에 결속되므로 URL을 공개 Rust 루프백으로 바꿔도 동작하지 않는다(전체 원격 인그레스 및 `network.ts` 페어링 이관은 Wave 1–2 대상). 컷오버 이전 옛 공개 포트에 결속된 루프백 `cds_` 토큰은 `<upstream_port>`로 프록시될 때 `401`로 거부되어 Wave 0 컷오버 시 1회 재페어링이 필요하며, `ProxyOnly` `cds_` 요청 본문이 Rust의 `64 MiB`(`ATTACHMENT_API_BODY_LIMIT_BYTES`) 안전 상한을 초과하면 업스트림 전달 전 `413`을 반환한다. 프록시된 `POST /api/shutdown`이 업스트림에서 `200 OK`를 반환하면 Rust도 정상 종료(exit `0`)를 예약한다(단, `host_state`는 변경하지 않음). `POST /api/host/resume`은 **Strangler 프록시 모드(`--legacy-upstream`)**에서 레거시 TS 업스트림으로 투명 프록시되어 TS가 `afdesk-hostctl` 실행·SQLite `host.mode_changed` 영속 기록·`currentHostMode` 전환 후 exit `0`을 수행하고, 업스트림 `200 OK` 수신 시 Rust도 `host_state`를 `normal`로 전환한 뒤 exit `0`한다(기동 시 `--resume-cmd`와 `--legacy-upstream` 동시 지정은 fail-fast 거부). 반면 **단독 모드(`--legacy-upstream` 미지정)**에서는 Rust가 `--resume-cmd`를 직접 실행(`200`/`502`, 미지정 시 `500 host_resume_unavailable`)하고 `200` 시 systemd 재시작을 위해 exit `0`한다. **Tailscale, SSH-attach 및 `remoteGate` 원격 인그레스**는 **Wave 1** 범위로 명시적으로 이관한다(Wave 0에서는 fail-closed `403`).
 4. **코드 품질 및 제품 용어 불변식 보존:**
    - `ADR-0001`(`no-comments`·8원칙·10점검), `ADR-0003`, `ADR-0005` 부록의 확정 한글 UI 용어 정본(서버는 `statusCode`/`reasonCode`와 구조화 근거를 반환하고, 기본 UI에 내부 프로토콜 식별자를 노출하지 않음)을 보존한다.
+
+### 1.4 Electron 데스크톱 셸(`app/apps/desktop`) 제거 및 `desk-gpui` 단독 Rust 서버 기동
+
+- **Electron 셸 제거:** `app/apps/desktop` 패키지와 Electron 빌드/E2E 의존 설정(`app/vitest.config.ts`, `app/pnpm-workspace.yaml`, `app/biome.json`, `app/scripts/release/bump-version.mjs`, `app/packages/contracts/src/version.ts` 등)을 제거하고, `app/package.json`의 `desktop:dev`·`desktop:build`·`desktop:dist` 스크립트를 `experiments/desk-gpui/scripts/`(`launch-real-desk.sh`, `bundle-macos-app.sh`)로 전환한다. `app/scripts/lint-electron-boundaries.mjs`는 `app/apps/desktop` 부재 상태에서도 `apps/web/src`의 브라우저 안전/백엔드 비참조 경계를 계속 검사한다.
+- **GPUI 네이티브 데스크톱 및 단독 `af-desk-server` 기동:** 데스크톱 클라이언트는 Rust/GPUI 기반 `experiments/desk-gpui`로 일원화하며, 내장/로컬 서버 기동 경로는 `server-rs`의 단독 Rust 서버(`af-desk-server`)를 직접 실행·연결하는 구조로 전환한다.
+- **`@codeden/server` 보존 경계:** `app/apps/cli`와 Wave 0 Vitest(`rust-api-shadow-wave0.test.ts`)가 여전히 `@codeden/server`를 참조하므로 `app/apps/server` 패키지는 Wave 4 레거시 서버 은퇴 및 CLI 전환이 끝날 때까지 유지한다.
 
 ---
 

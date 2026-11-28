@@ -6,7 +6,7 @@ scope: agentflow-desk, desk-gpui, agentflow-core
 
 # ADR-0001: 기본 점검 기준 및 8가지 설계·작성 원칙
 
-Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문서), `desk-gpui`(Rust/GPUI), `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙, 주석 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
+Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React 웹·CLI·서버/문서; 데스크톱 앱은 Electron `app/apps/desktop` 제거 후 `desk-gpui`로 전환), `desk-gpui`(Rust/GPUI), `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙, 주석 금지(`no-comments`) 원칙, UI 레이아웃 실측 검증 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
 
 ## 기본 점검 기준
 
