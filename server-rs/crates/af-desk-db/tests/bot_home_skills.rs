@@ -491,6 +491,242 @@ fn staging_to_one_time_approval_cas_to_bot_skills_pin() {
         )
         .expect_err("1-time approval replay must fail");
     assert!(matches!(replay_err, DbError::Conflict { .. }));
+
+    db.create_bot(&json!({
+        "botId": "bot-pin-sec",
+        "slug": "bot-pin-sec",
+        "displayName": "Pin Sec Bot",
+        "kind": "specialist",
+        "role": "ops"
+    }))
+    .expect("create bot-pin-sec");
+    for idx in 1..=3 {
+        let rid = format!("psrun-{idx}");
+        let sid = format!("psstep-{idx}");
+        seed_run_step(&db, "bot-pin-sec", &rid, &sid, 1);
+        record_tool_success(
+            &db,
+            ToolCallSpec {
+                bot_id: "bot-pin-sec",
+                turn_key: &format!("psturn-{idx}"),
+                slot: 0,
+                step_id: &sid,
+                tool_name: "sync_report",
+                route: ToolRoute::Host,
+                schema_sha: &schema_a,
+                payload_sha: &sha256_lower_hex(format!("psarg-{idx}").as_bytes()),
+            },
+        );
+    }
+    let sec_cands = db
+        .detect_skill_promotion_candidates("bot-pin-sec", 3)
+        .expect("detect sec cands");
+    let sec_stg_id = sec_cands[0]["stagingId"].as_str().expect("stagingId");
+    let sec_manifest_sha = sec_cands[0]["manifestSha256"]
+        .as_str()
+        .expect("manifestSha256");
+    let sec_tree_sha = sec_cands[0]["treeSha256"].as_str().expect("treeSha256");
+    let sec_skill_id = "sync-sec-skill";
+    let sec_bind_sha = compute_skill_promote_binding_sha256(
+        "bot-pin-sec",
+        sec_skill_id,
+        sec_manifest_sha,
+        sec_tree_sha,
+        git_commit,
+        1,
+    );
+    let sec_apr = db
+        .create_bot_approval_bound(CreateBotApprovalBoundInput {
+            bot_id: "bot-pin-sec",
+            run_id: "psrun-3",
+            action_id: sec_skill_id,
+            action_class: "write_scoped",
+            reversible: false,
+            tainted: false,
+            payload_sha256: &sec_bind_sha,
+            ttl_sec: 300,
+            channel: Some("desktop"),
+        })
+        .expect("create approval");
+    let sec_apr_id = sec_apr["approvalId"].as_str().expect("approvalId");
+
+    let bad_triggers_type = db
+        .promote_staged_bot_skill(
+            "bot-pin-sec",
+            &json!({
+                "stagingId": sec_stg_id,
+                "skillId": sec_skill_id,
+                "gitCommit": git_commit,
+                "treeSha256": sec_tree_sha,
+                "manifestSha256": sec_manifest_sha,
+                "approvalId": sec_apr_id,
+                "expectedPolicyEpoch": 1,
+                "triggers": "not-an-array"
+            }),
+        )
+        .expect_err("non-array triggers must be rejected");
+    assert!(matches!(
+        bad_triggers_type,
+        DbError::InvalidInput {
+            code: "invalid_skill_metadata",
+            ..
+        }
+    ));
+
+    let secret_trigger = db
+        .promote_staged_bot_skill(
+            "bot-pin-sec",
+            &json!({
+                "stagingId": sec_stg_id,
+                "skillId": sec_skill_id,
+                "gitCommit": git_commit,
+                "treeSha256": sec_tree_sha,
+                "manifestSha256": sec_manifest_sha,
+                "approvalId": sec_apr_id,
+                "expectedPolicyEpoch": 1,
+                "triggers": ["sk-proj-canarysecret1234567890"]
+            }),
+        )
+        .expect_err("secret in triggers must fail closed");
+    assert!(matches!(
+        secret_trigger,
+        DbError::InvalidInput {
+            code: "secret_detected",
+            ..
+        }
+    ));
+
+    let secret_tool = db
+        .promote_staged_bot_skill(
+            "bot-pin-sec",
+            &json!({
+                "stagingId": sec_stg_id,
+                "skillId": sec_skill_id,
+                "gitCommit": git_commit,
+                "treeSha256": sec_tree_sha,
+                "manifestSha256": sec_manifest_sha,
+                "approvalId": sec_apr_id,
+                "expectedPolicyEpoch": 1,
+                "allowedTools": ["Bearer super_secret_token_999"]
+            }),
+        )
+        .expect_err("secret in allowedTools must fail closed");
+    assert!(matches!(
+        secret_tool,
+        DbError::InvalidInput {
+            code: "secret_detected",
+            ..
+        }
+    ));
+
+    let secret_manifest = db
+        .promote_staged_bot_skill(
+            "bot-pin-sec",
+            &json!({
+                "stagingId": sec_stg_id,
+                "skillId": sec_skill_id,
+                "gitCommit": git_commit,
+                "treeSha256": sec_tree_sha,
+                "manifestSha256": sec_manifest_sha,
+                "approvalId": sec_apr_id,
+                "expectedPolicyEpoch": 1,
+                "manifest": [{ "relPath": "SKILL.md", "note": "ghp_1234567890abcdef1234567890abcdef" }]
+            }),
+        )
+        .expect_err("secret in manifest must fail closed");
+    assert!(matches!(
+        secret_manifest,
+        DbError::InvalidInput {
+            code: "secret_detected",
+            ..
+        }
+    ));
+
+    let sec_aprs = db
+        .list_bot_approvals(Some("bot-pin-sec"))
+        .expect("list sec approvals");
+    assert_eq!(sec_aprs[0]["status"], "pending");
+    assert!(
+        db.list_bot_skills("bot-pin-sec")
+            .expect("list sec skills")
+            .is_empty()
+    );
+}
+
+#[test]
+fn detect_preserves_multi_turn_created_at_turn_key_slot_order() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-mt",
+        "slug": "bot-mt",
+        "displayName": "MultiTurn Bot",
+        "kind": "specialist",
+        "role": "ops"
+    }))
+    .expect("create bot");
+
+    let schema_a = sha256_lower_hex(b"mt-a");
+    let schema_b = sha256_lower_hex(b"mt-b");
+    let schema_c = sha256_lower_hex(b"mt-c");
+    let res_sha = sha256_lower_hex(b"ok");
+
+    for idx in 1..=3i64 {
+        let rid = format!("mtrun-{idx}");
+        let s1 = format!("mt-{idx}-1");
+        let s2 = format!("mt-{idx}-2");
+        let s3 = format!("mt-{idx}-3");
+        seed_run_step(&db, "bot-mt", &rid, &s1, 1);
+        seed_run_step(&db, "bot-mt", &rid, &s2, 2);
+        seed_run_step(&db, "bot-mt", &rid, &s3, 3);
+        let t1 = format!("turn-{idx}-01");
+        let t2 = format!("turn-{idx}-02");
+        let base_ts = idx * 1000;
+        let p1 = sha256_lower_hex(format!("p1-{idx}").as_bytes());
+        let p2 = sha256_lower_hex(format!("p2-{idx}").as_bytes());
+        let p3 = sha256_lower_hex(format!("p3-{idx}").as_bytes());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_tool_intents \
+                 (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route, \
+                  schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at) \
+                 VALUES (?1, 'bot-mt', ?2, 0, ?3, 'step_a', 'write_scoped', 'host', ?4, ?5, 1, 1, ?6)",
+                params![format!("c-{idx}-1"), t1, s1, schema_a, p1, base_ts + 10],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_tool_intents \
+                 (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route, \
+                  schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at) \
+                 VALUES (?1, 'bot-mt', ?2, 1, ?3, 'step_b', 'write_scoped', 'host', ?4, ?5, 1, 1, ?6)",
+                params![format!("c-{idx}-2"), t1, s2, schema_b, p2, base_ts + 20],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_tool_intents \
+                 (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route, \
+                  schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at) \
+                 VALUES (?1, 'bot-mt', ?2, 0, ?3, 'step_c', 'write_scoped', 'host', ?4, ?5, 1, 1, ?6)",
+                params![format!("c-{idx}-3"), t2, s3, schema_c, p3, base_ts + 30],
+            )?;
+            for c_idx in 1..=3 {
+                conn.execute(
+                    "INSERT INTO bot_tool_receipts (call_id, outcome, result_sha256, recorded_at) \
+                     VALUES (?1, 'succeeded', ?2, ?3)",
+                    params![format!("c-{idx}-{c_idx}"), res_sha, base_ts + 40],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed multi-turn run");
+    }
+
+    let cands = db
+        .detect_skill_promotion_candidates("bot-mt", 3)
+        .expect("detect multi-turn candidates");
+    assert_eq!(cands.len(), 1);
+    let proc_steps = cands[0]["procedure"].as_array().expect("procedure");
+    assert_eq!(proc_steps.len(), 3);
+    assert_eq!(proc_steps[0]["toolName"], "step_a");
+    assert_eq!(proc_steps[1]["toolName"], "step_b");
+    assert_eq!(proc_steps[2]["toolName"], "step_c");
 }
 
 #[test]
