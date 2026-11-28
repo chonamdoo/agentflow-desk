@@ -1,0 +1,395 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectExecution {
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub slug: String,
+    pub path: String,
+    pub is_git_repo: bool,
+    pub default_branch: Option<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub autonomy: Option<String>,
+    pub autonomy_mode: String,
+    pub vision_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory_limits: Option<Value>,
+    pub kill_switch: bool,
+    pub timezone: Option<String>,
+    pub agent_ci_env: bool,
+    pub execution: ProjectExecution,
+    pub pinned: bool,
+    pub sort_order: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_warning: Option<Value>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub role: String,
+    pub parent_session_id: Option<String>,
+    pub started_by: Value,
+    pub purpose: String,
+    pub work_key: String,
+    pub scope: Value,
+    pub progress: Option<Value>,
+    pub title: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub autonomy: String,
+    pub plan_mode: bool,
+    pub checks: Option<Value>,
+    pub status: String,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub issue: Option<Value>,
+    pub pr: Option<Value>,
+    pub resume_token: Option<String>,
+    pub runner_id: Option<String>,
+    pub automation_run_id: Option<String>,
+    pub root_thread_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub ended_at: Option<String>,
+    pub archived_at: Option<String>,
+    pub worktree_removed_at: Option<String>,
+    pub forked_from: Option<Value>,
+    pub af_run: Option<String>,
+    pub af_task: Option<String>,
+    pub af_attempt: Option<i64>,
+    pub result: Option<Value>,
+    pub start_error: Option<Value>,
+    pub mcp_servers: Option<Value>,
+    #[serde(rename = "af_run", skip_serializing_if = "Option::is_none")]
+    pub af_run_compat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub af_scope: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lens: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRecord {
+    pub session_id: String,
+    pub id: String,
+    pub parent_thread_id: Option<String>,
+    pub parent_item_id: Option<String>,
+    pub title: Option<String>,
+    pub agent_type: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRecord {
+    pub session_id: String,
+    pub id: String,
+    pub thread_id: String,
+    pub status: String,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+    pub error: Option<Value>,
+    pub fork_point: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRecord {
+    pub session_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub position: i64,
+    pub item: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshotResponse {
+    pub seq: i64,
+    pub session: SessionRecord,
+    pub threads: Vec<ThreadRecord>,
+    pub turns: Vec<TurnRecord>,
+    pub items: Vec<ItemRecord>,
+    pub earlier_turns: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more_turns: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadItemsPage {
+    pub items: Vec<ItemRecord>,
+    pub total: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSessionsPage {
+    pub sessions: Vec<SessionRecord>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessageRecord {
+    pub id: String,
+    pub session_id: String,
+    pub input: Value,
+    pub sender: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItemRecord {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub priority: String,
+    pub notify: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub item_id: Option<String>,
+    pub request_id: Option<String>,
+    pub issue: Option<Value>,
+    pub pr: Option<Value>,
+    pub automation_run_id: Option<String>,
+    pub attempts: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub resolved_at: Option<String>,
+    pub resolution: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCounts {
+    pub open: i64,
+    pub needs_you: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRecord {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub source: String,
+    pub template_id: Option<String>,
+    pub trigger: Value,
+    pub action: Value,
+    pub target: Value,
+    pub guards: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_autonomy: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunRecord {
+    pub id: String,
+    pub automation_id: String,
+    pub project_id: Option<String>,
+    pub status: String,
+    pub triggered_by: String,
+    pub started_by: Value,
+    pub purpose: String,
+    pub work_key: String,
+    pub scope: Value,
+    pub progress: Option<Value>,
+    pub skip_reason: Option<String>,
+    pub session_id: Option<String>,
+    pub issue_number: Option<i64>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub media_type: String,
+    pub path: String,
+    pub size_bytes: i64,
+    pub sha256: Option<String>,
+    pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub item_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerRecord {
+    pub id: String,
+    pub backend: String,
+    pub is_home: bool,
+    pub runner_id: Option<String>,
+    pub sandbox_ref: Option<String>,
+    pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub state: String,
+    pub version: Option<String>,
+    pub image_version: Option<String>,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivitySummary {
+    pub active: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub inbox: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSearchHit {
+    pub session_id: String,
+    pub thread_id: String,
+    pub item_id: String,
+    pub anchor_item_id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_kind: Option<String>,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSearchResponse {
+    pub query: String,
+    pub hits: Vec<TranscriptSearchHit>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCountsSummary {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub turns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucket {
+    pub key: String,
+    pub label: String,
+    pub totals: TokenCountsSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReportResponse {
+    pub from: String,
+    pub to: String,
+    pub totals: TokenCountsSummary,
+    pub by_day: Vec<UsageBucket>,
+    pub by_provider: Vec<UsageBucket>,
+    pub by_model: Vec<UsageBucket>,
+    pub by_project: Vec<UsageBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSessionSummary {
+    pub session_id: String,
+    pub totals: TokenCountsSummary,
+    pub turns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageProjectSummary {
+    pub project_id: String,
+    pub totals: TokenCountsSummary,
+    pub turns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindowRecord {
+    pub account_id: String,
+    pub provider: String,
+    pub window_id: String,
+    pub status: String,
+    pub used_percent: Option<f64>,
+    pub used_percent_at: Option<String>,
+    pub resets_at: Option<String>,
+    pub observed_at: String,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsResponse {
+    pub windows: Vec<RateLimitWindowRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBudgetsResponse {
+    pub budgets: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSettingsResponse {
+    pub settings: Value,
+    pub bundled_prices: Vec<Value>,
+}
