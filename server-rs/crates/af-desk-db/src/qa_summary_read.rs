@@ -326,4 +326,19 @@ impl DeskDb {
         let (summary, _) = self.get_scoped_qa_request_summary_with_stats(bot_id, request_id)?;
         Ok(summary)
     }
+
+    /// Reads the bot's active bound provider harness without creating turn context rows.
+    pub fn get_active_bot_binding_harness(&self, bot_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT pb.harness FROM bots b \
+                 INNER JOIN provider_bindings pb ON pb.binding_id = b.binding_id \
+                 WHERE b.bot_id = ?1 OR b.slug = ?1 LIMIT 1",
+                [bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
 }

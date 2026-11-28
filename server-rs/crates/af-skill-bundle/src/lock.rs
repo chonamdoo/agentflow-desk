@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::SkillBundleError;
-use crate::fs_no_follow::read_single_desk_skill_dir_no_follow;
-use crate::skill_md::parse_desk_skill_md;
+use crate::fs_no_follow::read_single_desk_skill_subpath_no_follow;
+use crate::skill_md::{is_valid_skill_name, parse_desk_skill_md};
 use crate::tree::{compute_desk_tree_v1, sha256_lower_hex};
 
 /// Root lockfile structure matching `skills/skills.lock.json`.
@@ -103,6 +103,16 @@ pub fn read_skill_lock_file(path: &Path) -> Result<SkillLock, SkillBundleError> 
     parse_skill_lock_str(&raw)
 }
 
+fn is_safe_single_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+        && !value.contains("..")
+}
+
 fn validate_lock_structure(lock: &SkillLock) -> Result<(), SkillBundleError> {
     if lock.schema != 1 {
         return Err(SkillBundleError::rejected(
@@ -112,10 +122,13 @@ fn validate_lock_structure(lock: &SkillLock) -> Result<(), SkillBundleError> {
     }
     let mut seen_ids = BTreeSet::new();
     for entry in &lock.skills {
-        if entry.id.trim().is_empty() {
+        if !is_valid_skill_name(&entry.id) {
             return Err(SkillBundleError::rejected(
                 "invalid_lock_entry",
-                "Skill entry id must not be empty",
+                format!(
+                    "Skill entry id '{}' must match ^[a-z0-9][a-z0-9-]*$ within 64 bytes",
+                    entry.id
+                ),
             ));
         }
         if !seen_ids.insert(entry.id.as_str()) {
@@ -132,6 +145,15 @@ fn validate_lock_structure(lock: &SkillLock) -> Result<(), SkillBundleError> {
         }
         let mut seen_versions = BTreeSet::new();
         for release in &entry.releases {
+            if !is_safe_single_segment(&release.version) {
+                return Err(SkillBundleError::rejected(
+                    "invalid_release_version",
+                    format!(
+                        "Release {} has invalid version '{}'",
+                        entry.id, release.version
+                    ),
+                ));
+            }
             if !seen_versions.insert(release.version.as_str()) {
                 return Err(SkillBundleError::rejected(
                     "duplicate_release_version",
@@ -151,6 +173,18 @@ pub(crate) fn validate_release_metadata(
     skill_id: &str,
     release: &SkillRelease,
 ) -> Result<(), SkillBundleError> {
+    if !is_valid_skill_name(skill_id) {
+        return Err(SkillBundleError::rejected(
+            "invalid_skill_name",
+            format!("Invalid skill id '{skill_id}'"),
+        ));
+    }
+    if !is_safe_single_segment(&release.version) {
+        return Err(SkillBundleError::rejected(
+            "invalid_release_version",
+            format!("Invalid release version '{}'", release.version),
+        ));
+    }
     let expected_path = format!("skills/desk/{skill_id}/{}", release.version);
     if release.source.path != expected_path {
         return Err(SkillBundleError::rejected(
@@ -337,8 +371,8 @@ pub fn verify_lock_against_repo(
     }
     for entry in &lock.skills {
         for release in &entry.releases {
-            let dir = repo_root.join(&release.source.path);
-            let raw_bytes = read_single_desk_skill_dir_no_follow(&dir)?;
+            let raw_bytes =
+                read_single_desk_skill_subpath_no_follow(repo_root, &release.source.path)?;
             let _ = verify_release_bytes(&entry.id, release, &raw_bytes)?;
         }
     }

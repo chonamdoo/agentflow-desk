@@ -3,8 +3,11 @@ use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use af_skill_bundle::lock::parse_skill_lock_str;
-use af_skill_bundle::registry::{ReviewedRelease, build_reviewed_registry_with, reviewed_releases};
+use af_skill_bundle::lock::{
+    SkillLock, SkillLockEntry, SkillRelease, SkillReleaseBody, SkillReleaseFile,
+    SkillReleaseProvenance, SkillReleaseSource, SkillReleaseTree, parse_skill_lock_str,
+};
+use af_skill_bundle::registry::{build_reviewed_registry_with, reviewed_releases};
 use af_skill_bundle::tree::sha256_lower_hex;
 use af_skills_mcp::publish::parse_cli_args;
 use af_skills_mcp::transport::serve_stdio;
@@ -174,28 +177,100 @@ fn s3_through_s8_s11_protocol_contract_and_error_codes() {
 
 #[test]
 fn s5_pagination_cursor_iterates_all_published_skills() {
+    let second_bytes: &'static [u8] = b"---\nname: qa-audit\ndescription: Second read-only QA audit skill.\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\n# QA Audit\n";
+    let second_sha = sha256_lower_hex(second_bytes);
+    let second_parsed =
+        af_skill_bundle::skill_md::parse_desk_skill_md(second_bytes).expect("parse second");
+    let second_tree = af_skill_bundle::tree::compute_desk_tree_v1(&[(
+        "SKILL.md".to_string(),
+        second_bytes.len() as u64,
+        second_sha.clone(),
+    )]);
     let base = &reviewed_releases().expect("base")[0];
-    let second = ReviewedRelease {
-        id: "qa-summary".to_string(),
-        tier: "desk".to_string(),
-        release: {
-            let mut r = base.release.clone();
-            r.version = "1.0.1".to_string();
-            r
+    let second_release = SkillRelease {
+        version: "1.0.0".to_string(),
+        source: SkillReleaseSource {
+            path: "skills/desk/qa-audit/1.0.0".to_string(),
+            base_commit: base.release.source.base_commit.clone(),
         },
-        raw_skill_md: base.raw_skill_md,
-        parsed: base.parsed.clone(),
+        files: vec![SkillReleaseFile {
+            rel_path: "SKILL.md".to_string(),
+            sha256: second_sha,
+            bytes: second_bytes.len() as u64,
+        }],
+        tree: SkillReleaseTree {
+            algo: "desk-tree-v1".to_string(),
+            sha256: second_tree,
+        },
+        body: SkillReleaseBody {
+            algo: "desk-body-v1".to_string(),
+            sha256: second_parsed.body_sha256.clone(),
+            bytes: second_parsed.body_bytes as u64,
+        },
+        tool_policy: vec![],
+        license: "MIT".to_string(),
+        provenance: SkillReleaseProvenance {
+            origin: "agentflow-desk".to_string(),
+            upstream: None,
+        },
+        revoked: false,
     };
+    let synth_lock = SkillLock {
+        schema: 1,
+        skills: vec![
+            SkillLockEntry {
+                id: base.id.clone(),
+                tier: "desk".to_string(),
+                releases: vec![base.release.clone()],
+            },
+            SkillLockEntry {
+                id: "qa-audit".to_string(),
+                tier: "desk".to_string(),
+                releases: vec![second_release],
+            },
+        ],
+    };
+    let releases = build_reviewed_registry_with(&synth_lock, |id, _| match id {
+        "qa-summary" => Some(base.raw_skill_md),
+        "qa-audit" => Some(second_bytes),
+        _ => None,
+    })
+    .expect("two releases");
+
     let wire = SkillsWireState::from_releases(
-        &[base.clone(), second],
+        &releases,
         &[
             ("qa-summary".to_string(), "1.0.0".to_string()),
-            ("qa-summary".to_string(), "1.0.1".to_string()),
+            ("qa-audit".to_string(), "1.0.0".to_string()),
         ],
         None,
         1,
-    );
-    assert!(wire.is_err());
+    )
+    .expect("wire");
+
+    let p1 = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}))
+        .expect("page 1");
+    assert_eq!(p1["result"]["skills"].as_array().expect("s1").len(), 1);
+    assert_eq!(p1["result"]["skills"][0]["name"], "qa-summary");
+    let cursor = p1["result"]["nextCursor"]
+        .as_str()
+        .expect("nextCursor")
+        .to_string();
+
+    let p2 = wire
+        .dispatch_request(
+            &json!({"jsonrpc":"2.0","id":2,"method":"skills/list","params":{"cursor":cursor}}),
+        )
+        .expect("page 2");
+    assert_eq!(p2["result"]["skills"].as_array().expect("s2").len(), 1);
+    assert_eq!(p2["result"]["skills"][0]["name"], "qa-audit");
+    assert!(p2["result"].get("nextCursor").is_none());
+
+    let null_id_resp = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":null,"method":"ping"}))
+        .expect("null id must return error, not be dropped as notification");
+    assert_eq!(null_id_resp["error"]["code"], -32600);
 }
 
 #[test]

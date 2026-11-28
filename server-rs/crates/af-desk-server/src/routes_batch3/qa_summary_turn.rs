@@ -122,8 +122,7 @@ pub fn is_non_chat_mode(is_runs_route: bool, body: &Value, content: &str) -> boo
     let coding_flag = body
         .get("codingDelegation")
         .or_else(|| body.get("coding_delegation"))
-        .and_then(Value::as_bool)
-        == Some(true);
+        .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
     let non_chat_run_mode =
         is_runs_route && body.get("mode").and_then(Value::as_str) != Some("chat");
 
@@ -142,24 +141,17 @@ pub fn provider_capabilities_for_harness(harness: &str) -> ProviderTextOnlyCapab
     }
 }
 
-/// Loads primary/failover provider targets from the bot's configured binding.
+/// Loads primary/failover provider targets from the bot's configured binding using read-only SQL.
 pub fn resolve_bot_text_only_targets(db: &DeskDb, bot_id: &str) -> Vec<TextOnlyProviderTarget> {
-    let Ok(ctx_res) = db.prepare_bot_turn_context(bot_id, &json!({})) else {
-        return vec![TextOnlyProviderTarget {
-            provider_id: "unconfigured".to_string(),
-            capabilities: ProviderTextOnlyCapabilities {
-                text_only_one_shot: false,
-            },
-        }];
-    };
-    let harness = ctx_res
-        .get("binding")
-        .and_then(|b| b.get("harness"))
-        .and_then(Value::as_str)
-        .unwrap_or("unconfigured");
+    let harness = db
+        .get_active_bot_binding_harness(bot_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unconfigured".to_string());
+    let caps = provider_capabilities_for_harness(&harness);
     vec![TextOnlyProviderTarget {
-        provider_id: harness.to_string(),
-        capabilities: provider_capabilities_for_harness(harness),
+        provider_id: harness,
+        capabilities: caps,
     }]
 }
 

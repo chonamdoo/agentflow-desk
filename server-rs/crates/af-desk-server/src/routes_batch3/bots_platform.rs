@@ -1090,7 +1090,8 @@ async fn handle_bot_subroute(
                         ),
                     });
                 }
-            } else if let Some(call) = parse_proposed_action(&body) {
+            }
+            if let Some(call) = parse_proposed_action(&body) {
                 let bid = bot_id.clone();
                 let ch = body
                     .get("channel")

@@ -134,7 +134,16 @@ impl SkillsWireState {
             let id = obj.get("id").cloned().unwrap_or(Value::Null);
             return Some(rpc_error(id, -32600, "Invalid Request: missing method"));
         };
-        let id = obj.get("id").filter(|v| !v.is_null())?.clone();
+        if !obj.contains_key("id") {
+            return None;
+        }
+        let Some(id) = obj.get("id").filter(|v| !v.is_null()).cloned() else {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must not be null",
+            ));
+        };
         let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
         let result = match method {
             "server/discover" | "initialize" => Ok(discover_payload()),

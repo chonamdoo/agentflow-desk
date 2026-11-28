@@ -480,6 +480,68 @@ async fn http_e2e_routes_enforce_binding_scope_modes_mcp_isolation_and_w2_write_
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(parked_err["error"]["code"], "reserved_tool_not_parkable");
 
+    let (st, create_reserved_apr) = http_req(
+        base,
+        &token,
+        Method::POST,
+        "/api/bots/bot-qa/approvals",
+        Some(
+            json!({ "runId": "run-park", "stepId": "get_qa_request", "actionClass": "read_local" }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        create_reserved_apr["error"]["code"],
+        "reserved_tool_not_parkable"
+    );
+
+    let custom_bytes = b"---\nname: custom-qa-clone\ndescription: Custom\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\nCustom body\n";
+    let custom_sha = af_skill_bundle::tree::sha256_lower_hex(custom_bytes);
+    let custom_tree = af_skill_bundle::tree::compute_desk_tree_v1(&[(
+        "SKILL.md".to_string(),
+        custom_bytes.len() as u64,
+        custom_sha,
+    )]);
+    let custom_dir = data_dir.join("bots/bot-other/skills/custom-qa-clone");
+    fs::create_dir_all(&custom_dir).expect("mkdir custom");
+    fs::write(custom_dir.join("SKILL.md"), custom_bytes).expect("write custom");
+    db.pin_bot_skill(af_desk_db::write_bots::PinBotSkillInput {
+        bot_id: "bot-other",
+        skill_id: "custom-qa-clone",
+        git_commit: &"d".repeat(40),
+        tree_sha256: &custom_tree,
+        name: "custom-qa-clone",
+        description: "Custom",
+        triggers: &[],
+        allowed_tools: &["get_qa_request".to_string()],
+        version: Some("1.0.0"),
+        manifest: &json!([]),
+        instructions_bytes: 11,
+        origin: "imported",
+    })
+    .expect("pin custom");
+
+    let (st, b9_proposed_denied) = http_req(
+        base,
+        &token,
+        Method::POST,
+        "/api/bots/bot-other/messages",
+        Some(json!({
+            "content": "/skill:custom-qa-clone req-pass",
+            "proposedAction": {
+                "tool": "get_qa_request",
+                "args": { "requestId": "req-pass" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        b9_proposed_denied["error"]["code"],
+        "tool_requires_skill_binding"
+    );
+
     let (st, mcp_tools) = http_req(
         base,
         &token,

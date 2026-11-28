@@ -74,6 +74,63 @@ pub fn read_regular_file_no_follow(
     read_opened_regular_no_follow(&cur, max_bytes)
 }
 
+/// Walks `rel_dir` under `repo_root` checking every component for symlinks and reads the single `SKILL.md`.
+pub fn read_single_desk_skill_subpath_no_follow(
+    repo_root: &Path,
+    rel_dir: &str,
+) -> Result<Vec<u8>, SkillBundleError> {
+    if rel_dir.is_empty()
+        || rel_dir.starts_with('/')
+        || rel_dir.contains('\\')
+        || rel_dir.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative skill directory: {rel_dir}"),
+        ));
+    }
+    let root_meta = fs::symlink_metadata(repo_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!(
+                "Repository root is invalid or a symlink: {}",
+                repo_root.display()
+            ),
+        ));
+    }
+    let mut cur = repo_root.to_path_buf();
+    for seg in rel_dir.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || FORBIDDEN_PATH_SEGMENTS
+                .iter()
+                .any(|f| seg.eq_ignore_ascii_case(f))
+        {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                format!("Forbidden path segment '{seg}' in {rel_dir}"),
+            ));
+        }
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected at path segment: {}", cur.display()),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(SkillBundleError::rejected(
+                "not_a_directory",
+                format!("Skill path segment is not a directory: {}", cur.display()),
+            ));
+        }
+    }
+    read_single_desk_skill_dir_no_follow(&cur)
+}
+
 /// Verifies a `desk` skill directory contains no symlinks and strictly a single `SKILL.md` regular file.
 pub fn read_single_desk_skill_dir_no_follow(dir: &Path) -> Result<Vec<u8>, SkillBundleError> {
     let dir_meta = fs::symlink_metadata(dir)?;

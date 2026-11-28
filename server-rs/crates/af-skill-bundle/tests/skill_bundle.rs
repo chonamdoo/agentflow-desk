@@ -131,6 +131,35 @@ fn verify_rejects_symlinks_and_extra_files_and_bad_frontmatter() {
     let err_extra = verify_lock_against_repo(&extra_dir, &lock, None).unwrap_err();
     assert_eq!(err_extra.code(), "unexpected_skill_files");
 
+    let sym_parent = temp_dir("symlink-intermediate");
+    fs::create_dir_all(sym_parent.join("skills/desk")).expect("mkdir");
+    fs::create_dir_all(sym_parent.join("outside/1.0.0")).expect("outside");
+    fs::copy(
+        root.join("skills/desk/qa-summary/1.0.0/SKILL.md"),
+        sym_parent.join("outside/1.0.0/SKILL.md"),
+    )
+    .expect("copy skill");
+    std::os::unix::fs::symlink(
+        sym_parent.join("outside"),
+        sym_parent.join("skills/desk/qa-summary"),
+    )
+    .expect("symlink intermediate");
+    let err_sym_parent = verify_lock_against_repo(&sym_parent, &lock, None).unwrap_err();
+    assert_eq!(err_sym_parent.code(), "symlink_rejected");
+
+    let mut traversal_lock = lock.clone();
+    traversal_lock.skills[0].releases[0].version = "../outside".to_string();
+    traversal_lock.skills[0].releases[0].source.path =
+        "skills/desk/qa-summary/../outside".to_string();
+    assert_eq!(
+        verify_lock_against_repo(&root, &traversal_lock, None)
+            .unwrap_err()
+            .code(),
+        "invalid_release_version"
+    );
+
+    let _ = fs::remove_dir_all(&sym_parent);
+
     let with_allowed_tools = "---\nname: qa-summary\ndescription: test\nlicense: MIT\nallowed-tools: Bash\nmetadata:\n  version: \"1.0.0\"\n---\n\nbody\n";
     assert_eq!(
         parse_desk_skill_md(with_allowed_tools.as_bytes())

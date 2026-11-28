@@ -39,7 +39,8 @@ fn contains_forbidden_unicode(text: &str) -> bool {
     })
 }
 
-fn is_valid_skill_name(name: &str) -> bool {
+/// Returns true when `name` matches canonical `^[a-z0-9][a-z0-9-]*$` within 64 bytes.
+pub fn is_valid_skill_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SKILL_NAME_BYTES {
         return false;

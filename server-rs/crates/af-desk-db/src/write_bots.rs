@@ -1339,6 +1339,12 @@ impl DeskDb {
                 message: "Email approval channel is forbidden".to_string(),
             });
         }
+        if lookup_reserved_host_tool(input.action_id).is_some() {
+            return Err(DbError::Conflict {
+                code: "reserved_tool_not_parkable",
+                message: "Reserved host tools cannot be parked via approvals".to_string(),
+            });
+        }
         if !matches!(
             input.action_class,
             "read_local"
