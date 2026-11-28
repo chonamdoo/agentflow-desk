@@ -1,0 +1,408 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
+use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
+use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub async fn handle(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+
+    if path == "/projects" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let res = run_db(ctx.db, move |db| db.create_project(&body)).await;
+        return Some(match res {
+            Ok((project, created)) => json_response_opts(
+                StatusCode::CREATED,
+                &json!({ "project": project, "created": created }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if path == "/projects/clone" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(url) = body
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Clone url is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let target_dir = body
+            .get("targetDir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ctx.data_dir.join("clones").join(new_uuid()));
+        if !target_dir.exists() {
+            if let Some(parent) = target_dir.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let out = Command::new("git")
+                .args(["clone", "--", url, &target_dir.display().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await;
+            match out {
+                Ok(res) if res.status.success() => {}
+                Ok(res) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_GATEWAY,
+                        "git_clone_failed",
+                        &String::from_utf8_lossy(&res.stderr),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                Err(err) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_GATEWAY,
+                        "git_clone_failed",
+                        &err.to_string(),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            }
+        }
+        return Some(json_response_opts(
+            StatusCode::CREATED,
+            &json!({ "path": target_dir.display().to_string() }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/projects/order" && *method == Method::PUT {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let ids: Vec<String> = body
+            .get("projectIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let res = run_db(ctx.db, move |db| db.reorder_projects(&ids)).await;
+        return Some(match res {
+            Ok(projects) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "projects": projects }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(rest) = path.strip_prefix("/projects/") {
+        let mut parts = rest.splitn(2, '/');
+        let id = parts.next().unwrap_or_default().to_string();
+        if !id.is_empty() {
+            match (method, parts.next()) {
+                (&Method::PATCH, None) => {
+                    let body = match parse_json_body(ctx.body, ctx) {
+                        Ok(v) => v,
+                        Err(r) => return Some(*r),
+                    };
+                    let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
+                    return Some(match res {
+                        Ok(proj) => {
+                            json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    });
+                }
+                (&Method::POST, Some("refresh")) => {
+                    let res = run_db(ctx.db, move |db| db.refresh_project_git(&id)).await;
+                    return Some(match res {
+                        Ok(proj) => {
+                            json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    });
+                }
+                (&Method::POST, Some("disconnect-github")) => {
+                    let res = run_db(ctx.db, move |db| db.disconnect_project_github(&id)).await;
+                    return Some(match res {
+                        Ok(proj) => {
+                            json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    });
+                }
+                (&Method::DELETE, None) => {
+                    let res = run_db(ctx.db, move |db| db.archive_project(&id)).await;
+                    return Some(match res {
+                        Ok(()) => json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "ok": true }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                        Err(err) => db_error_response(err, &b1),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if path == "/settings" && *method == Method::PATCH {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        if !body.is_object() {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected a JSON object",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let data_dir = ctx.data_dir.to_path_buf();
+        let res = run_db(ctx.db, move |db| db.patch_settings_json(&data_dir, &body)).await;
+        return Some(match res {
+            Ok(settings) => {
+                json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if path == "/shutdown" && *method == Method::POST {
+        let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/files" && *method == Method::PUT {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        return Some(write_config_file(&body, ctx).await);
+    }
+
+    if path == "/files/walkthrough" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let numstat = body.get("numstat").and_then(Value::as_str).unwrap_or("");
+        let mut files = Vec::new();
+        for line in numstat.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 3 {
+                files.push(json!({
+                    "path": cols[2],
+                    "added": cols[0].parse::<i64>().unwrap_or(0),
+                    "removed": cols[1].parse::<i64>().unwrap_or(0),
+                }));
+            }
+        }
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "files": files, "totalFiles": files.len() }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    None
+}
+
+async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let b1 = ctx.as_batch1();
+    let Some(root_kind) = body.get("root").and_then(Value::as_str) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing root field",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(rel_path) = body
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing path field",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(content) = body.get("content").and_then(Value::as_str) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing content field",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+
+    let (base_dir, blocked): (PathBuf, &[&str]) = match root_kind {
+        "claude" => (PathBuf::from(home).join(".claude"), &[".credentials.json"]),
+        "codex" => (PathBuf::from(home).join(".codex"), &["auth.json"]),
+        "project" => {
+            let Some(pid) = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Missing projectId field",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+                Ok(p) => p,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            (PathBuf::from(proj.path), &[])
+        }
+        _ => {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid root field",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+
+    let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
+    let file_name = Path::new(&normalized_rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if blocked.contains(&file_name) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Writing credential files is not allowed",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let resolved = match resolve_contained_path(&base_dir, &normalized_rel) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let status = if code == "invalid_path" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
+        }
+    };
+
+    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str)
+        && let Ok(existing) = fs::read(&resolved)
+    {
+        let cur_sha = sha256_lower_hex(&existing);
+        if cur_sha != expected_sha {
+            return json_error_opts(
+                StatusCode::CONFLICT,
+                "file_conflict",
+                "File changed since it was read",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    }
+
+    if let Some(parent) = resolved.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            "Cannot create parent folder",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let tmp = resolved.with_extension(format!("{}.tmp", new_uuid()));
+    if fs::write(&tmp, content.as_bytes()).is_err() || fs::rename(&tmp, &resolved).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            "Cannot write file",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let sha = sha256_lower_hex(content.as_bytes());
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "root": root_kind,
+            "path": normalized_rel,
+            "absolutePath": resolved.display().to_string(),
+            "exists": true,
+            "sha256": sha,
+            "sizeBytes": content.len(),
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}

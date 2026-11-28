@@ -55,19 +55,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         ));
     }
 
-    if path == "/af/diagnostics" {
-        let payload = json!({
-            "enabled": false,
-            "traces": []
-        });
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &payload,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
     if path == "/af/retro/incidents" {
         let tracking = read_incident_tracking(ctx.data_dir);
         let count = tracking.as_object().map(|m| m.len()).unwrap_or(0);

@@ -1,0 +1,826 @@
+use std::fs;
+use std::net::{IpAddr, ToSocketAddrs};
+
+use af_desk_db::write::{QaArtifactInput, sha256_lower_hex, write_json_atomic};
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::{HeaderName, Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+use url::{Host, Url};
+
+use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
+use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
+use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub async fn handle(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if path.starts_with("/automations") || path.contains("/automations") {
+        return handle_automations(method, path, ctx).await;
+    }
+    if path.starts_with("/prs")
+        || path == "/github/connection"
+        || path.ends_with("/github")
+        || path.contains("/github/")
+    {
+        return handle_github(method, path, ctx).await;
+    }
+    if path.starts_with("/qa") {
+        return handle_qa(method, path, ctx).await;
+    }
+    if path == "/usage/breakdown" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let group_by = body
+            .get("groupBy")
+            .and_then(Value::as_str)
+            .unwrap_or("provider");
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "groupBy": group_by, "buckets": [] }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/usage/settings" && *method == Method::PUT {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let _ = write_json_atomic(&ctx.data_dir.join("usage-settings.json"), &body);
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "settings": body, "bundledPrices": [] }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/images/test" && *method == Method::POST {
+        let _ = parse_json_body(ctx.body, ctx).ok()?;
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/remote-image" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(url_str) = body.get("url").and_then(Value::as_str) else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Missing url",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        if let Err(msg) = validate_ssrf_remote_image_url(url_str) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "ssrf_blocked",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let id = ctx.state.issue_remote_image_grant(url_str.to_string());
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "id": id }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if let Some(id) = path.strip_prefix("/remote-image/")
+        && *method == Method::GET
+        && !id.is_empty()
+    {
+        let Some(url_str) = ctx.state.take_remote_image_grant(id) else {
+            return Some(json_error_opts(
+                StatusCode::NOT_FOUND,
+                "image_not_found",
+                "This image link has expired; load the image again",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        if let Err(msg) = validate_ssrf_remote_image_url(&url_str) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "ssrf_blocked",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        return Some(fetch_safe_remote_image(&url_str, ctx).await);
+    }
+
+    None
+}
+
+async fn handle_automations(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+
+    if path == "/automations" {
+        return match *method {
+            Method::GET => {
+                let res = run_db(ctx.db, |db| db.list_automations()).await;
+                Some(match res {
+                    Ok(list) => {
+                        json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            Method::POST => {
+                let body = match parse_json_body(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let res = run_db(ctx.db, move |db| db.create_automation(&body)).await;
+                Some(match res {
+                    Ok(auto) => {
+                        json_response_opts(StatusCode::CREATED, &auto, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            _ => None,
+        };
+    }
+
+    if path == "/automations/templates" && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "templates": [] }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/automations/export" && *method == Method::GET {
+        let res = run_db(ctx.db, |db| db.list_automations()).await;
+        return Some(match res {
+            Ok(list) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "automations": list }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if path == "/automations/upcoming" && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "upcoming": [] }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path == "/automations/runs" && *method == Method::GET {
+        let res = run_db(ctx.db, |db| db.list_scheduled_runs(100)).await;
+        return Some(match res {
+            Ok(runs) => json_response_opts(StatusCode::OK, &runs, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if path == "/automations/power-gate" && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "allowed": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if matches!(
+        path,
+        "/automations/import/preview"
+            | "/automations/import/link"
+            | "/automations/import"
+            | "/automations/reload"
+            | "/automations/precheck/validate-args"
+    ) && *method == Method::POST
+    {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("/automations/runs/") {
+        if let Some(rid) = rest.strip_suffix("/cancel")
+            && *method == Method::POST
+        {
+            let run_id = rid.to_string();
+            let res = run_db(ctx.db, move |db| db.cancel_automation_run(&run_id)).await;
+            return Some(match res {
+                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if !rest.contains('/') && *method == Method::GET {
+            let run_id = rest.to_string();
+            let res = run_db(ctx.db, move |db| db.get_automation_run(&run_id)).await;
+            return Some(match res {
+                Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/projects/")
+        && let Some((pid, sub)) = rest.split_once("/automations/")
+    {
+        let project_id = pid.to_string();
+        match (method, sub) {
+            (&Method::GET, "settings") => {
+                let res = run_db(ctx.db, move |db| {
+                    db.get_project_automation_settings(&project_id)
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::PATCH, "settings") => {
+                let body = match parse_json_body(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let res = run_db(ctx.db, move |db| {
+                    db.set_project_automation_settings(&project_id, enabled)
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::POST, "starter") => {
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "created": [] }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/automations/") {
+        let mut parts = rest.splitn(2, '/');
+        let id = parts.next().unwrap_or_default().to_string();
+        let sub = parts.next();
+        match (method, sub) {
+            (&Method::GET, None) => {
+                let res = run_db(ctx.db, move |db| db.get_automation(&id)).await;
+                return Some(match res {
+                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::PATCH, None) => {
+                let body = match parse_json_body(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let res = run_db(ctx.db, move |db| db.update_automation(&id, &body)).await;
+                return Some(match res {
+                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::DELETE, None) => {
+                let res = run_db(ctx.db, move |db| db.delete_automation(&id)).await;
+                return Some(match res {
+                    Ok(()) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::POST, Some("enable" | "disable")) => {
+                let enabled = sub == Some("enable");
+                let res = run_db(ctx.db, move |db| {
+                    db.update_automation(&id, &json!({ "enabled": enabled }))
+                })
+                .await;
+                return Some(match res {
+                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::POST, Some("run")) => {
+                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let pid = body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let res = run_db(ctx.db, move |db| {
+                    db.create_automation_run(&id, pid.as_deref())
+                })
+                .await;
+                return Some(match res {
+                    Ok(run) => json_response_opts(StatusCode::OK, &run, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (
+                &Method::POST,
+                Some("pause" | "resume" | "skip-next" | "unskip-next" | "clear-override"),
+            ) => {
+                let paused = if sub == Some("pause") {
+                    Some(true)
+                } else if sub == Some("resume") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let skip = if sub == Some("skip-next") {
+                    Some(true)
+                } else if sub == Some("unskip-next") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let clear = sub == Some("clear-override");
+                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let pid = body
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("_global")
+                    .to_string();
+                let res = run_db(ctx.db, move |db| {
+                    db.set_automation_schedule_flag(&id, &pid, paused, skip, clear)
+                })
+                .await;
+                return Some(match res {
+                    Ok(()) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::GET, Some("export")) => {
+                let res = run_db(ctx.db, move |db| db.get_automation(&id)).await;
+                return Some(match res {
+                    Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            (&Method::POST, Some("duplicate")) => {
+                let res = run_db(ctx.db, move |db| {
+                    let orig = db.get_automation(&id)?;
+                    db.create_automation(&json!({
+                        "name": format!("{} (copy)", orig.name),
+                        "description": orig.description,
+                        "enabled": false,
+                        "trigger": orig.trigger,
+                        "action": orig.action,
+                        "target": orig.target,
+                        "guards": orig.guards,
+                    }))
+                })
+                .await;
+                return Some(match res {
+                    Ok(a) => {
+                        json_response_opts(StatusCode::CREATED, &a, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+async fn handle_github(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if path == "/github/connection" && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "connected": false, "account": Value::Null }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("/projects/")
+        && let Some((pid, sub)) = rest.split_once("/github")
+    {
+        let project_id = pid.to_string();
+        if sub == "/issues" {
+            return match *method {
+                Method::GET => {
+                    let res = run_db(ctx.db, move |db| db.list_github_issues(&project_id)).await;
+                    Some(match res {
+                        Ok(list) => json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "issues": list }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                        Err(err) => db_error_response(err, &b1),
+                    })
+                }
+                Method::POST => {
+                    let body = match parse_json_body(ctx.body, ctx) {
+                        Ok(v) => v,
+                        Err(r) => return Some(*r),
+                    };
+                    let res =
+                        run_db(ctx.db, move |db| db.upsert_github_issue(&project_id, &body)).await;
+                    Some(match res {
+                        Ok(issue) => json_response_opts(
+                            StatusCode::CREATED,
+                            &issue,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                        Err(err) => db_error_response(err, &b1),
+                    })
+                }
+                _ => None,
+            };
+        }
+        if sub == "/prs" && *method == Method::GET {
+            let res = run_db(ctx.db, move |db| db.list_github_prs(&project_id)).await;
+            return Some(match res {
+                Ok(list) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "prs": list }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if sub == "/sync" && *method == Method::POST {
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+    if path.starts_with("/prs/") && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "diff": "" }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path.starts_with("/prs/") && path.ends_with("/merge") && *method == Method::POST {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if path.starts_with("/sessions/") && path.ends_with("/github") && *method == Method::GET {
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "prs": [], "issues": [] }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    None
+}
+
+async fn handle_qa(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if path == "/qa/requests" {
+        return match *method {
+            Method::GET => {
+                let res = run_db(ctx.db, |db| db.list_qa_requests()).await;
+                Some(match res {
+                    Ok(list) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "requests": list }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            Method::POST => {
+                let body = match parse_json_body(ctx.body, ctx) {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let res = run_db(ctx.db, move |db| db.create_qa_request(&body)).await;
+                Some(match res {
+                    Ok(req) => {
+                        json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                })
+            }
+            _ => None,
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/qa/requests/") {
+        if let Some(rid) = rest.strip_suffix("/approve")
+            && *method == Method::POST
+        {
+            let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+            let approver = body
+                .get("approvedBy")
+                .and_then(Value::as_str)
+                .unwrap_or("local-human")
+                .to_string();
+            let req_id = rid.to_string();
+            let res = run_db(ctx.db, move |db| db.approve_qa_request(&req_id, &approver)).await;
+            return Some(match res {
+                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if !rest.contains('/') && *method == Method::GET {
+            let req_id = rest.to_string();
+            let res = run_db(ctx.db, move |db| db.get_qa_request(&req_id)).await;
+            return Some(match res {
+                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        let segs: Vec<&str> = rest.split('/').collect();
+        if segs.len() == 6 && segs[1] == "jobs" && segs[4] == "artifacts" && *method == Method::GET
+        {
+            let (rid, plat, att, aid) = (
+                segs[0].to_string(),
+                segs[2].to_string(),
+                segs[3].parse::<i64>().unwrap_or(1),
+                segs[5].to_string(),
+            );
+            let res = run_db(ctx.db, move |db| {
+                db.get_qa_artifact_path(&rid, &plat, att, &aid)
+            })
+            .await;
+            let rel = match res {
+                Ok(r) => r,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let qa_root = ctx.data_dir.join("qa-artifacts");
+            let Ok(target) = resolve_contained_path(&qa_root, &rel) else {
+                return Some(json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "artifact_not_found",
+                    "QA artifact not found",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let Ok(bytes) = fs::read(target) else {
+                return Some(json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "artifact_not_found",
+                    "QA artifact not found",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            return Some(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(CONTENT_LENGTH, bytes.len().to_string())
+                    .header(HeaderName::from_static("x-content-type-options"), "nosniff")
+                    .body(Full::new(Bytes::from(bytes)))
+                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+            );
+        }
+        if segs.len() == 5 && segs[1] == "jobs" && segs[4] == "cancel" && *method == Method::POST {
+            let (rid, plat, att) = (
+                segs[0].to_string(),
+                segs[2].to_string(),
+                segs[3].parse::<i64>().unwrap_or(1),
+            );
+            let res = run_db(ctx.db, move |db| {
+                db.update_qa_attempt_state(&rid, &plat, att, "cancelled", None)
+            })
+            .await;
+            return Some(match res {
+                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/qa-node/") {
+        if rest.starts_with("jobs/") {
+            let segs: Vec<&str> = rest.trim_start_matches("jobs/").split('/').collect();
+            if segs.len() == 5 && segs[3] == "artifacts" && *method == Method::PUT {
+                let (rid, plat, att, aid) = (
+                    segs[0].to_string(),
+                    segs[1].to_string(),
+                    segs[2].parse::<i64>().unwrap_or(1),
+                    segs[4].to_string(),
+                );
+                let qa_root = ctx.data_dir.join("qa-artifacts");
+                let rel = format!("{rid}/{plat}/{att}/{aid}");
+                let _ = fs::create_dir_all(&qa_root);
+                let Ok(target) = resolve_contained_path(&qa_root, &rel) else {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_path",
+                        "Invalid QA artifact path",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                if let Some(p) = target.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                if fs::write(&target, ctx.body).is_err() {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "write_failed",
+                        "Failed to store QA artifact",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let sha = sha256_lower_hex(ctx.body);
+                let bytes_len = ctx.body.len() as i64;
+                let res = run_db(ctx.db, move |db| {
+                    db.record_qa_artifact(QaArtifactInput {
+                        request_id: &rid,
+                        platform: &plat,
+                        attempt: att,
+                        artifact_id: &aid,
+                        rel_path: &rel,
+                        sha256: &sha,
+                        bytes: bytes_len,
+                    })
+                })
+                .await;
+                return Some(match res {
+                    Ok(rec) => json_response_opts(StatusCode::OK, &rec, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            if segs.len() == 4 && *method == Method::POST {
+                let (rid, plat, att, action) = (
+                    segs[0].to_string(),
+                    segs[1].to_string(),
+                    segs[2].parse::<i64>().unwrap_or(1),
+                    segs[3],
+                );
+                let new_state = match action {
+                    "started" => "running",
+                    "report" => "reported",
+                    "cancel-ack" => "cancelled",
+                    "release" => "queued",
+                    _ => "running",
+                };
+                let body = parse_json_body_or_empty_obj(ctx.body, ctx).ok()?;
+                let verdict = body
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let res = run_db(ctx.db, move |db| {
+                    db.update_qa_attempt_state(&rid, &plat, att, new_state, verdict.as_deref())
+                })
+                .await;
+                return Some(match res {
+                    Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+        }
+        if *method == Method::POST
+            && matches!(
+                rest,
+                "claim" | "heartbeat" | "started" | "report" | "cancel-ack" | "release"
+            )
+        {
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http and https URLs are allowed".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Credentials in image URL are not allowed".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("URL missing host".to_string());
+    };
+    match host {
+        Host::Ipv4(v4) => {
+            if is_forbidden_ip(IpAddr::V4(v4)) {
+                return Err("Blocked private/loopback IPv4 host".to_string());
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_forbidden_ip(IpAddr::V6(v6)) {
+                return Err("Blocked private/loopback IPv6 host".to_string());
+            }
+        }
+        Host::Domain(dom) => {
+            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err("Blocked local hostname".to_string());
+            }
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            if let Ok(addrs) = (dom, port).to_socket_addrs() {
+                for sa in addrs {
+                    if is_forbidden_ip(sa.ip()) {
+                        return Err("Blocked resolved private/loopback IP".to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_safe_remote_image(url: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    json_error_opts(
+        StatusCode::BAD_GATEWAY,
+        "remote_image_fetch_unavailable",
+        &format!("Remote image fetch for {url} requires external TLS egress"),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}

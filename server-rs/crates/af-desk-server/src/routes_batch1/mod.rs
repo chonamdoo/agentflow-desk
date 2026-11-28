@@ -91,6 +91,13 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             ctx.csp_host,
             ctx.skip_csp,
         ),
+        DbError::Conflict { code, message } => json_error_opts(
+            StatusCode::CONFLICT,
+            code,
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
         other => json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "database_error",

@@ -8,6 +8,7 @@ pub mod http1;
 pub mod lock;
 pub mod proxy;
 pub mod routes_batch1;
+pub mod routes_batch2;
 pub mod routes_wave0;
 pub mod server;
 pub mod shadow_log;
