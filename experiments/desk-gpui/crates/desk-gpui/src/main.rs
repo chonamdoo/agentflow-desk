@@ -89,7 +89,9 @@ use crate::bots_pane::{
 use crate::cli::{Args, CliDiffScope};
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
-use crate::diff_pane::{DiffPane, DiffScopeChoice};
+use crate::diff_pane::{
+    DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, format_badge_count,
+};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
@@ -314,6 +316,11 @@ struct SessionModelMeta {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
+    project_id: Option<String>,
+    cwd: String,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+    status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +405,10 @@ struct DeskApp {
     next_attach_gen: u64,
     thread_gen: Arc<AtomicU64>,
     diff_gen: Arc<AtomicU64>,
+    files_gen: Arc<AtomicU64>,
+    file_content_gen: Arc<AtomicU64>,
+    git_status_gen: Arc<AtomicU64>,
+    last_active_session_was_running: bool,
     center_mode: CenterMode,
     last_workspace_mode: CenterMode,
     project_tab: ProjectTab,
@@ -985,21 +996,54 @@ impl DeskApp {
             )
         });
 
-        let diff_backend = backend.clone();
-        let sid_for_diff = session_slot.clone();
+        let diff_backend_reload = backend.clone();
+        let diff_backend_refresh = backend.clone();
+        let diff_backend_read = backend.clone();
+        let sid_for_diff_reload = session_slot.clone();
+        let sid_for_diff_refresh = session_slot.clone();
         let diff_gen = Arc::new(AtomicU64::new(0));
-        let diff_gen_cb = diff_gen.clone();
+        let files_gen = Arc::new(AtomicU64::new(0));
+        let file_content_gen = Arc::new(AtomicU64::new(0));
+        let git_status_gen = Arc::new(AtomicU64::new(0));
+        let diff_gen_reload = diff_gen.clone();
+        let files_gen_reload = files_gen.clone();
+        let git_gen_reload = git_status_gen.clone();
+        let diff_gen_refresh = diff_gen.clone();
+        let files_gen_refresh = files_gen.clone();
+        let git_gen_refresh = git_status_gen.clone();
+        let file_content_gen_cb = file_content_gen.clone();
         let diff_pane = cx.new(|cx| {
             DiffPane::new(
                 cx,
                 initial_diff_scope,
-                Arc::new(move |scope_choice, turn_id| {
-                    if let Some(sid) = sid_for_diff.lock().expect("sid").clone() {
-                        let attach_gen = diff_gen_cb.fetch_add(1, Ordering::Relaxed) + 1;
-                        let scope = to_proto_scope(scope_choice, turn_id);
-                        diff_backend.request_diff(sid, attach_gen, scope);
-                    }
-                }),
+                DiffPaneCallbacks {
+                    on_reload: Arc::new(move |scope_choice, turn_id| {
+                        if let Some(sid) = sid_for_diff_reload.lock().expect("sid").clone() {
+                            let d_gen = diff_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
+                            let f_gen = files_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
+                            let g_gen = git_gen_reload.fetch_add(1, Ordering::Relaxed) + 1;
+                            let scope = to_proto_scope(scope_choice, turn_id);
+                            diff_backend_reload.request_diff(sid.clone(), d_gen, scope);
+                            diff_backend_reload.load_session_files(sid.clone(), f_gen);
+                            diff_backend_reload.load_session_git_status(sid, g_gen);
+                        }
+                    }),
+                    on_refresh_all: Arc::new(move |scope_choice, turn_id| {
+                        if let Some(sid) = sid_for_diff_refresh.lock().expect("sid").clone() {
+                            let d_gen = diff_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
+                            let f_gen = files_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
+                            let g_gen = git_gen_refresh.fetch_add(1, Ordering::Relaxed) + 1;
+                            let scope = to_proto_scope(scope_choice, turn_id);
+                            diff_backend_refresh.request_diff(sid.clone(), d_gen, scope);
+                            diff_backend_refresh.load_session_files(sid.clone(), f_gen);
+                            diff_backend_refresh.load_session_git_status(sid, g_gen);
+                        }
+                    }),
+                    on_read_file: Arc::new(move |sid, path| {
+                        let c_gen = file_content_gen_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                        diff_backend_read.read_session_file(sid, path, c_gen);
+                    }),
+                },
             )
         });
 
@@ -1411,6 +1455,10 @@ impl DeskApp {
             next_attach_gen: 1,
             thread_gen,
             diff_gen,
+            files_gen,
+            file_content_gen,
+            git_status_gen,
+            last_active_session_was_running: false,
             center_mode,
             last_workspace_mode: center_mode,
             project_tab: ProjectTab::Chat,
@@ -2163,6 +2211,7 @@ impl DeskApp {
         *session_slot.lock().expect("sid") = None;
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.last_active_session_was_running = false;
         if !self.bench_enabled {
             self.show_diff_pane = false;
         }
@@ -2324,16 +2373,69 @@ impl DeskApp {
         });
     }
 
+    fn resolve_workspace_context_for_session(
+        &self,
+        sid: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let meta = self.sessions_meta.get(sid);
+        let project_name = meta
+            .and_then(|m| m.project_id.as_deref())
+            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .or_else(|| self.active_project().map(|p| p.name.clone()))
+            .or_else(|| {
+                meta.and_then(|m| {
+                    m.cwd
+                        .trim()
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+        let branch = meta.and_then(|m| m.branch.clone());
+        let worktree_path = meta.and_then(|m| m.worktree_path.clone());
+        (project_name, branch, worktree_path)
+    }
+
+    fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
+        self.backend.request_diff(
+            sid.to_string(),
+            d_gen,
+            to_proto_scope(scope_choice, turn_id),
+        );
+        self.backend.load_session_files(sid.to_string(), f_gen);
+        self.backend.load_session_git_status(sid.to_string(), g_gen);
+        if let Some(path) = open_file {
+            let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            self.backend.read_session_file(sid.to_string(), path, c_gen);
+        }
+    }
+
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.last_active_session_was_running = self
+            .sessions_meta
+            .get(sid)
+            .is_some_and(|m| is_active_turn_status(&m.status));
         if !self.bench_enabled {
             self.show_diff_pane = false;
         }
+        let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
+            pane.set_workspace_context(repo_label, branch, worktree_path);
             cx.notify();
             pane.scope
         });
@@ -2344,6 +2446,8 @@ impl DeskApp {
         self.sync_thread_model_picker(cx);
         self.backend
             .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
+        self.backend.load_session_files(sid.to_string(), f_gen);
+        self.backend.load_session_git_status(sid.to_string(), g_gen);
         self.backend.request_thread(sid.to_string(), t_gen);
     }
 
@@ -3152,15 +3256,21 @@ impl DeskApp {
                 match result {
                     Ok((title, status, items, raw_count)) => {
                         let clean_title = normalize_session_title(&title);
+                        let prev_running = self.last_active_session_was_running;
+                        let now_running = is_active_turn_status(&status);
+                        self.last_active_session_was_running = now_running;
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.session_id = Some(session_id.clone());
                             pane.session_title = clean_title;
                             pane.session_status = status;
-                            pane.set_items(session_id, items);
+                            pane.set_items(session_id.clone(), items);
                             pane.sync_working_timer(cx);
                             pane.error_message = None;
                             cx.notify();
                         });
+                        if prev_running && !now_running {
+                            self.refresh_active_workspace_inspector(&session_id, cx);
+                        }
                         self.bench
                             .lock()
                             .expect("bench")
@@ -3518,22 +3628,22 @@ impl DeskApp {
                 }
                 match result {
                     Ok(diff) => {
-                        let (file_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
+                        let (changed_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
                             pane.apply_result(session_id, diff);
-                            let fc = pane.files.len();
+                            let cc = pane.changed_files().len();
                             let lc = pane.line_count;
                             cx.notify();
-                            (fc, lc)
+                            (cc, lc)
                         });
-                        self.diff_file_count = file_count;
+                        self.diff_file_count = changed_count;
                         self.show_diff_pane = should_show_diff_after_load(
                             self.bench_enabled,
                             self.diff_manual_override,
-                            file_count,
+                            changed_count,
                         );
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
-                            self.pending_diff_loaded = Some((file_count, line_count));
+                            self.pending_diff_loaded = Some((changed_count, line_count));
                         }
                         cx.notify();
                     }
@@ -3545,6 +3655,73 @@ impl DeskApp {
                         });
                     }
                 }
+            }
+            BackendMsg::SessionFilesLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.files_gen.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                self.diff_pane.update(cx, |pane, cx| {
+                    match result {
+                        Ok(list) => pane.apply_file_list(list),
+                        Err(err) => {
+                            pane.files_loading = false;
+                            pane.files_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::SessionFileContentLoaded {
+                session_id,
+                path,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.file_content_gen.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                self.diff_pane.update(cx, |pane, cx| {
+                    match result {
+                        Ok(content) => pane.apply_file_content(&path, content),
+                        Err(err) => pane.apply_file_error(&path, err),
+                    }
+                    cx.notify();
+                });
+            }
+            BackendMsg::SessionGitStatusLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.git_status_gen.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let changed_count = self.diff_pane.update(cx, |pane, cx| {
+                    match result {
+                        Ok(status) => pane.apply_git_status(status),
+                        Err(err) => pane.git_status_error = Some(err),
+                    }
+                    let cc = pane.changed_files().len();
+                    cx.notify();
+                    cc
+                });
+                self.diff_file_count = changed_count;
+                self.show_diff_pane = should_show_diff_after_load(
+                    self.bench_enabled,
+                    self.diff_manual_override,
+                    changed_count,
+                );
+                cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
                 self.active_bot_id = Some(bot_id.clone());
@@ -4661,6 +4838,11 @@ impl DeskApp {
                         provider: s.provider.clone(),
                         model: s.model.clone(),
                         effort: s.effort.clone(),
+                        project_id: s.project_id.clone(),
+                        cwd: s.cwd.clone(),
+                        branch: s.branch.clone(),
+                        worktree_path: s.worktree_path.clone(),
+                        status: format!("{:?}", s.status).to_lowercase(),
                     },
                 );
                 if s.archived_at.is_some() {
@@ -5071,6 +5253,22 @@ impl DeskApp {
         self.sessions_meta = sessions_meta;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
         self.project_defaults = project_defaults;
+        if let Some(active_sid) = self.active_session_id.clone() {
+            let (repo_label, branch, worktree_path) =
+                self.resolve_workspace_context_for_session(&active_sid);
+            self.diff_pane.update(cx, |pane, _| {
+                pane.set_workspace_context(repo_label, branch, worktree_path);
+            });
+            let now_running = self
+                .sessions_meta
+                .get(&active_sid)
+                .is_some_and(|m| is_active_turn_status(&m.status));
+            let prev_running = self.last_active_session_was_running;
+            self.last_active_session_was_running = now_running;
+            if prev_running && !now_running {
+                self.refresh_active_workspace_inspector(&active_sid, cx);
+            }
+        }
         let bot_picker_providers = self.picker_providers.clone();
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_picker_providers(bot_picker_providers, cx);
@@ -5828,7 +6026,7 @@ impl DeskApp {
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.running))
-                                .child(diff_count.to_string()),
+                                .child(format_badge_count(diff_count)),
                         )
                     });
                 right = right.child(diff_toggle);
@@ -8412,15 +8610,25 @@ fn resolve_new_task_target_project(
         .or_else(|| projects.first().map(|p| p.id.clone()))
 }
 
+fn is_active_turn_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "active" | "working" | "running" | "busy" | "starting" | "waiting" | "queued"
+    )
+}
+
 fn should_show_diff_after_load(
     bench_enabled: bool,
     manual_override: Option<bool>,
-    _file_count: usize,
+    file_count: usize,
 ) -> bool {
     if bench_enabled {
         return true;
     }
-    manual_override.unwrap_or(false)
+    match manual_override {
+        Some(explicit) => explicit,
+        None => file_count > 0,
+    }
 }
 
 impl Render for DeskApp {
@@ -8991,6 +9199,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", WizardPaste, Some("ConnectWizardModal")),
         KeyBinding::new("secondary-v", AddAccountPaste, Some("AddAccountModal")),
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),
+        KeyBinding::new("secondary-v", DiffFilterPaste, Some("DiffPane")),
     ];
 
     #[cfg(target_os = "macos")]
@@ -9489,7 +9698,7 @@ mod tests {
         assert!(should_show_diff_after_load(true, None, 0));
         assert!(should_show_diff_after_load(true, Some(false), 0));
         assert!(!should_show_diff_after_load(false, None, 0));
-        assert!(!should_show_diff_after_load(false, None, 3));
+        assert!(should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
     }

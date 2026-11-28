@@ -27,7 +27,7 @@ use crate::sessions::{
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
     DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
-    Snapshot,
+    SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, Snapshot,
 };
 
 #[derive(Serialize)]
@@ -288,6 +288,57 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         decode_json_response(response).await
+    }
+
+    pub async fn list_session_files(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionFileListResponse, DeskError> {
+        let url = self.session_url(session_id, "files")?;
+        self.get_url_json(url).await
+    }
+
+    pub async fn read_session_file(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<SessionFileContentResponse, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        if path.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "path must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/sessions")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(session_id)
+            .push("files")
+            .push("content");
+        url.query_pairs_mut().append_pair("path", path);
+        self.get_url_json(url).await
+    }
+
+    pub async fn get_session_git_status(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionGitStatusResponse, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/sessions")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(session_id)
+            .push("git")
+            .push("status");
+        self.get_url_json(url).await
     }
 
     /// Calls `GET /api/sessions/:id/snapshot` with optional `?turns=N`.
@@ -1402,6 +1453,111 @@ mod tests {
 
         let fallback = client.probe_all_provider_accounts().await.unwrap();
         assert!(fallback.accounts.is_empty());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_files_content_and_git_status_wire_requests_match_contracts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = vec![0u8; 4096];
+            let n1 = s1.read(&mut b1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&b1[..n1]).into_owned();
+            assert!(req1.starts_with("GET /api/sessions/sess-1/files HTTP/1.1"));
+            let files_resp = json!({
+                "root": "/tmp/repo",
+                "entries": [
+                    { "path": "src", "kind": "dir" },
+                    { "path": "src/main.rs", "kind": "file", "sizeBytes": 128 }
+                ],
+                "truncated": false
+            })
+            .to_string();
+            let http1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                files_resp.len(),
+                files_resp
+            );
+            s1.write_all(http1.as_bytes()).await.unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = vec![0u8; 4096];
+            let n2 = s2.read(&mut b2).await.unwrap();
+            let req2 = String::from_utf8_lossy(&b2[..n2]).into_owned();
+            assert!(req2.starts_with(
+                "GET /api/sessions/sess-1/files/content?path=docs%2Fread+me.md HTTP/1.1"
+            ));
+            let content_resp = json!({
+                "path": "docs/read me.md",
+                "content": "# Hello\n",
+                "sizeBytes": 8,
+                "binary": false,
+                "truncated": false
+            })
+            .to_string();
+            let http2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                content_resp.len(),
+                content_resp
+            );
+            s2.write_all(http2.as_bytes()).await.unwrap();
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut b3 = vec![0u8; 4096];
+            let n3 = s3.read(&mut b3).await.unwrap();
+            let req3 = String::from_utf8_lossy(&b3[..n3]).into_owned();
+            assert!(req3.starts_with("GET /api/sessions/sess-1/git/status HTTP/1.1"));
+            let git_resp = json!({
+                "branch": "main",
+                "baseBranch": "origin/main",
+                "ahead": 2,
+                "behind": 1,
+                "files": [{ "path": "src/main.rs", "status": "M" }]
+            })
+            .to_string();
+            let http3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                git_resp.len(),
+                git_resp
+            );
+            s3.write_all(http3.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(client.list_session_files("  ").await.is_err());
+        assert!(client.read_session_file("  ", "a.rs").await.is_err());
+        assert!(client.read_session_file("sess-1", "  ").await.is_err());
+        assert!(client.get_session_git_status("  ").await.is_err());
+
+        let files = client.list_session_files("sess-1").await.unwrap();
+        assert_eq!(files.root, "/tmp/repo");
+        assert_eq!(files.entries.len(), 2);
+        assert_eq!(files.entries[1].size_bytes, Some(128));
+
+        let file = client
+            .read_session_file("sess-1", "docs/read me.md")
+            .await
+            .unwrap();
+        assert_eq!(file.path, "docs/read me.md");
+        assert_eq!(file.content, "# Hello\n");
+        assert_eq!(file.size_bytes, 8);
+        assert!(!file.binary);
+
+        let git = client.get_session_git_status("sess-1").await.unwrap();
+        assert_eq!(git.branch.as_deref(), Some("main"));
+        assert_eq!(git.base_branch.as_deref(), Some("origin/main"));
+        assert_eq!(git.ahead, 2);
+        assert_eq!(git.behind, 1);
+        assert_eq!(git.files.len(), 1);
 
         server.await.unwrap();
     }

@@ -32,6 +32,7 @@ use desk_protocol::{
     UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
     WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
     WorkflowRunStepsResponse, classify_project_remove_op, parse_af_abort_outcome,
+    types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -204,6 +205,22 @@ pub enum BackendMsg {
         session_id: String,
         generation: u64,
         result: Result<DiffResult, String>,
+    },
+    SessionFilesLoaded {
+        session_id: String,
+        generation: u64,
+        result: Result<SessionFileListResponse, String>,
+    },
+    SessionFileContentLoaded {
+        session_id: String,
+        path: String,
+        generation: u64,
+        result: Result<SessionFileContentResponse, String>,
+    },
+    SessionGitStatusLoaded {
+        session_id: String,
+        generation: u64,
+        result: Result<SessionGitStatusResponse, String>,
     },
     SelectBot(String),
     BotsLoaded {
@@ -841,6 +858,67 @@ impl BackendController {
             let res = map_diff_response(client.post_session_diff(&session_id, &scope).await, scope);
             let _ = tx
                 .send(BackendMsg::DiffLoaded {
+                    session_id,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_files(&self, session_id: String, generation: u64) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_session_files(&session_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionFilesLoaded {
+                    session_id,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn read_session_file(&self, session_id: String, path: String, generation: u64) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .read_session_file(&session_id, &path)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionFileContentLoaded {
+                    session_id,
+                    path,
+                    generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_git_status(&self, session_id: String, generation: u64) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_session_git_status(&session_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionGitStatusLoaded {
                     session_id,
                     generation,
                     result: res,
