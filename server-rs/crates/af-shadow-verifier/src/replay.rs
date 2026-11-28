@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::cassette::{CassetteCase, REDACTED_VALUE, RecordedHttpCase, is_sensitive_header};
+use crate::diff::redact::redact_location_preview;
 use crate::diff::{
     DiffReport, HeaderCompareOptions, HttpResponseSnapshot, Mismatch,
     compare_http_responses_with_options, compare_ws_transcripts_with_options, make_mismatch,
@@ -19,6 +20,7 @@ use crate::diff::{
 use crate::replay_ws::{WsSessionOutcome, run_ws_session};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -61,7 +63,7 @@ fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
     let uri: Uri = raw
         .parse()
         .map_err(|err: http::uri::InvalidUri| ReplayError::InvalidUrl {
-            url: raw.to_string(),
+            url: redact_location_preview(raw),
             message: err.to_string(),
         })?;
     let scheme = uri.scheme_str().unwrap_or("http");
@@ -70,15 +72,21 @@ fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
         "ws" => true,
         other => {
             return Err(ReplayError::InvalidUrl {
-                url: raw.to_string(),
+                url: redact_location_preview(raw),
                 message: format!("unsupported scheme {other}"),
             });
         }
     };
     let authority = uri.authority().ok_or_else(|| ReplayError::InvalidUrl {
-        url: raw.to_string(),
+        url: redact_location_preview(raw),
         message: "missing host in URL".to_string(),
     })?;
+    if authority.as_str().contains('@') {
+        return Err(ReplayError::InvalidUrl {
+            url: redact_location_preview(raw),
+            message: "target URL must not contain userinfo".to_string(),
+        });
+    }
     let host = authority.host();
     let port = authority.port_u16().unwrap_or(80);
     let connect_addr = if host.contains(':') && !host.starts_with('[') {
@@ -213,14 +221,50 @@ pub(crate) fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, 
     merged
 }
 
+async fn read_bounded_http_body(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+    target: &ParsedTarget,
+    case_id: &str,
+) -> Result<Vec<u8>, ReplayError> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case_id.to_string(),
+            message: err.to_string(),
+        })?;
+        if let Some(chunk) = frame.data_ref() {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ReplayError::Transport {
+                    target: target.connect_addr.clone(),
+                    case_id: case_id.to_string(),
+                    message: format!("HTTP response body exceeded {max_bytes} byte limit"),
+                });
+            }
+            out.extend_from_slice(chunk);
+        }
+    }
+    Ok(out)
+}
+
 async fn send_http_request(
     target: &ParsedTarget,
     case: &RecordedHttpCase,
     token: Option<&str>,
 ) -> Result<HttpResponseSnapshot, ReplayError> {
+    send_http_request_with_body_limit(target, case, token, MAX_HTTP_RESPONSE_BODY_BYTES).await
+}
+
+async fn send_http_request_with_body_limit(
+    target: &ParsedTarget,
+    case: &RecordedHttpCase,
+    token: Option<&str>,
+    max_body_bytes: usize,
+) -> Result<HttpResponseSnapshot, ReplayError> {
     if target.is_ws {
         return Err(ReplayError::InvalidUrl {
-            url: target.host_header.clone(),
+            url: redact_location_preview(&target.host_header),
             message: "expected http target URL for HTTP case".to_string(),
         });
     }
@@ -307,19 +351,22 @@ async fn send_http_request(
             })?;
         let status = res.status().as_u16();
         let headers = collect_response_headers(res.headers());
-        let collected = res
-            .into_body()
-            .collect()
-            .await
-            .map_err(|err| ReplayError::Transport {
+        if let Some(cl_raw) = headers.get("content-length")
+            && let Ok(cl_len) = cl_raw.trim().parse::<usize>()
+            && cl_len > max_body_bytes
+        {
+            return Err(ReplayError::Transport {
                 target: target.connect_addr.clone(),
                 case_id: case.id.clone(),
-                message: err.to_string(),
-            })?;
+                message: format!("HTTP response body exceeded {max_body_bytes} byte limit"),
+            });
+        }
+        let body =
+            read_bounded_http_body(res.into_body(), max_body_bytes, target, &case.id).await?;
         Ok(HttpResponseSnapshot {
             status,
             headers,
-            body: collected.to_bytes().to_vec(),
+            body,
         })
     })
     .await
@@ -1246,5 +1293,77 @@ mod tests {
         let ws_target = parse_target_url("ws://[::1]:4317/ws").unwrap();
         assert_eq!(ws_target.connect_addr, "[::1]:4317");
         assert!(ws_target.is_ws);
+    }
+
+    #[test]
+    fn parse_target_url_redacts_rejected_urls_and_rejects_userinfo() {
+        for bad in [
+            "http://alice:s3cret_pw@bad host/cb?token=TOK_S",
+            "https://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
+            "http:///?token=TOK_S",
+            "http://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
+        ] {
+            let err = parse_target_url(bad).unwrap_err();
+            let rendered = err.to_string();
+            assert!(!rendered.contains("alice"), "leaked user in {rendered}");
+            assert!(
+                !rendered.contains("s3cret_pw"),
+                "leaked password in {rendered}"
+            );
+            assert!(!rendered.contains("TOK_S"), "leaked token in {rendered}");
+            assert!(
+                rendered.contains("[REDACTED sha256:"),
+                "missing redaction marker in {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_http_request_rejects_oversized_response_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body_chunk = "a".repeat(2048);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body_chunk}\r\n0\r\n\r\n",
+                        body_chunk.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let target = parse_target_url(&format!("http://{addr}")).unwrap();
+        let case = RecordedHttpCase {
+            id: "big-body".to_string(),
+            method: "GET".to_string(),
+            path: "/big".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            body: None,
+            volatile: BTreeMap::new(),
+        };
+        let ok = send_http_request_with_body_limit(&target, &case, None, 2048)
+            .await
+            .expect("exact limit should succeed");
+        assert_eq!(ok.body.len(), 2048);
+
+        let err = send_http_request_with_body_limit(&target, &case, None, 1024)
+            .await
+            .unwrap_err();
+        match err {
+            ReplayError::Transport { message, .. } => {
+                assert!(
+                    message.contains("exceeded 1024 byte limit"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

@@ -24,11 +24,43 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_IDLE_FRAME_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const WS_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_WS_REJECTION_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_CONTROL_FRAMES: usize = 64;
+const MAX_WS_DATA_FRAMES: usize = 1024;
 const MAX_RESPONSE_HEADERS: usize = 256;
 const MAX_INTERMEDIATE_1XX: usize = 16;
+
+struct WsReplayLimits {
+    first_frame_timeout: Duration,
+    idle_frame_timeout: Duration,
+    close_timeout: Duration,
+    session_timeout: Duration,
+    max_control_frames: usize,
+    max_data_frames: usize,
+}
+
+impl Default for WsReplayLimits {
+    fn default() -> Self {
+        Self {
+            first_frame_timeout: WS_FIRST_FRAME_TIMEOUT,
+            idle_frame_timeout: WS_IDLE_FRAME_TIMEOUT,
+            close_timeout: WS_CLOSE_TIMEOUT,
+            session_timeout: WS_SESSION_TIMEOUT,
+            max_control_frames: MAX_WS_CONTROL_FRAMES,
+            max_data_frames: MAX_WS_DATA_FRAMES,
+        }
+    }
+}
+
+enum WsFrameAction {
+    Continue,
+    Close,
+    ControlLimit,
+    DataLimit,
+}
 
 pub(crate) enum WsSessionOutcome {
     Upgraded {
@@ -49,38 +81,54 @@ fn format_binary_hex(bytes: &[u8]) -> String {
 fn push_ws_message(
     frames: &mut Vec<WsFrameSnapshot>,
     data_frames: &mut usize,
+    control_frames: &mut usize,
+    limits: &WsReplayLimits,
     message: Message,
-) -> bool {
+) -> WsFrameAction {
     match message {
         Message::Text(text) => {
             *data_frames += 1;
+            if *data_frames > limits.max_data_frames {
+                return WsFrameAction::DataLimit;
+            }
             frames.push(WsFrameSnapshot {
                 kind: "text".to_string(),
                 text: text.to_string(),
             });
-            false
+            WsFrameAction::Continue
         }
         Message::Binary(bin) => {
             *data_frames += 1;
+            if *data_frames > limits.max_data_frames {
+                return WsFrameAction::DataLimit;
+            }
             frames.push(WsFrameSnapshot {
                 kind: "binary".to_string(),
                 text: format_binary_hex(&bin),
             });
-            false
+            WsFrameAction::Continue
         }
         Message::Ping(data) => {
+            *control_frames += 1;
+            if *control_frames > limits.max_control_frames {
+                return WsFrameAction::ControlLimit;
+            }
             frames.push(WsFrameSnapshot {
                 kind: "ping".to_string(),
                 text: format_binary_hex(&data),
             });
-            false
+            WsFrameAction::Continue
         }
         Message::Pong(data) => {
+            *control_frames += 1;
+            if *control_frames > limits.max_control_frames {
+                return WsFrameAction::ControlLimit;
+            }
             frames.push(WsFrameSnapshot {
                 kind: "pong".to_string(),
                 text: format_binary_hex(&data),
             });
-            false
+            WsFrameAction::Continue
         }
         Message::Close(close_frame) => {
             let text = match close_frame {
@@ -91,9 +139,9 @@ fn push_ws_message(
                 kind: "close".to_string(),
                 text,
             });
-            true
+            WsFrameAction::Close
         }
-        Message::Frame(_) => false,
+        Message::Frame(_) => WsFrameAction::Continue,
     }
 }
 
@@ -505,6 +553,15 @@ pub(crate) async fn run_ws_session(
     case: &RecordedWsCase,
     token: Option<&str>,
 ) -> Result<WsSessionOutcome, ReplayError> {
+    run_ws_session_with_limits(target, case, token, &WsReplayLimits::default()).await
+}
+
+async fn run_ws_session_with_limits(
+    target: &ParsedTarget,
+    case: &RecordedWsCase,
+    token: Option<&str>,
+    limits: &WsReplayLimits,
+) -> Result<WsSessionOutcome, ReplayError> {
     let sec_key = generate_key();
     let expected_accept = derive_accept_key(sec_key.as_bytes());
     let req_bytes = build_ws_upgrade_request(target, case, token, &sec_key)?;
@@ -550,19 +607,38 @@ pub(crate) async fn run_ws_session(
     let mut ws_stream =
         WebSocketStream::from_partially_read(stream, leftover, Role::Client, None).await;
 
+    let deadline = tokio::time::Instant::now() + limits.session_timeout;
+
     for payload in &case.send_frames {
-        ws_stream
-            .send(Message::Text(payload.clone().into()))
-            .await
-            .map_err(|err| ReplayError::Transport {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ReplayError::Transport {
                 target: target.connect_addr.clone(),
                 case_id: case.id.clone(),
-                message: err.to_string(),
-            })?;
+                message: "WebSocket replay exceeded overall deadline while sending frames"
+                    .to_string(),
+            });
+        }
+        timeout(
+            remaining,
+            ws_stream.send(Message::Text(payload.clone().into())),
+        )
+        .await
+        .map_err(|_| ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case.id.clone(),
+            message: "WebSocket replay exceeded overall deadline while sending frames".to_string(),
+        })?
+        .map_err(|err| ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case.id.clone(),
+            message: err.to_string(),
+        })?;
     }
 
     let mut frames = Vec::new();
     let mut data_frames = 0usize;
+    let mut control_frames = 0usize;
     let mut saw_close = false;
     loop {
         if let Some(expected) = case.expected_frames
@@ -570,27 +646,67 @@ pub(crate) async fn run_ws_session(
         {
             break;
         }
-        let wait_duration = if data_frames == 0 {
-            WS_FIRST_FRAME_TIMEOUT
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case.id.clone(),
+                message: format!(
+                    "WebSocket replay exceeded overall deadline after {data_frames} data frames"
+                ),
+            });
+        }
+        let per_frame_wait = if data_frames == 0 {
+            limits.first_frame_timeout
         } else {
-            WS_IDLE_FRAME_TIMEOUT
+            limits.idle_frame_timeout
         };
+        let wait_duration = per_frame_wait.min(remaining);
         match timeout(wait_duration, ws_stream.next()).await {
             Ok(Some(Ok(msg))) => {
-                if push_ws_message(&mut frames, &mut data_frames, msg) {
-                    saw_close = true;
-                    if let Some(expected) = case.expected_frames
-                        && data_frames < expected
-                    {
+                match push_ws_message(
+                    &mut frames,
+                    &mut data_frames,
+                    &mut control_frames,
+                    limits,
+                    msg,
+                ) {
+                    WsFrameAction::Continue => {}
+                    WsFrameAction::ControlLimit => {
                         return Err(ReplayError::Transport {
                             target: target.connect_addr.clone(),
                             case_id: case.id.clone(),
                             message: format!(
-                                "WebSocket closed early after {data_frames} data frames (expected {expected})"
+                                "WebSocket control frame count exceeded limit ({})",
+                                limits.max_control_frames
                             ),
                         });
                     }
-                    break;
+                    WsFrameAction::DataLimit => {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket data frame count exceeded limit ({})",
+                                limits.max_data_frames
+                            ),
+                        });
+                    }
+                    WsFrameAction::Close => {
+                        saw_close = true;
+                        if let Some(expected) = case.expected_frames
+                            && data_frames < expected
+                        {
+                            return Err(ReplayError::Transport {
+                                target: target.connect_addr.clone(),
+                                case_id: case.id.clone(),
+                                message: format!(
+                                    "WebSocket closed early after {data_frames} data frames (expected {expected})"
+                                ),
+                            });
+                        }
+                        break;
+                    }
                 }
             }
             Ok(None) => {
@@ -622,6 +738,15 @@ pub(crate) async fn run_ws_session(
                 });
             }
             Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ReplayError::Transport {
+                        target: target.connect_addr.clone(),
+                        case_id: case.id.clone(),
+                        message: format!(
+                            "WebSocket replay exceeded overall deadline after {data_frames} data frames"
+                        ),
+                    });
+                }
                 if let Some(expected) = case.expected_frames {
                     return Err(ReplayError::Transport {
                         target: target.connect_addr.clone(),
@@ -643,23 +768,67 @@ pub(crate) async fn run_ws_session(
     }
 
     if !saw_close {
-        ws_stream
-            .send(Message::Close(None))
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case.id.clone(),
+                message: format!(
+                    "WebSocket replay exceeded overall deadline after {data_frames} data frames"
+                ),
+            });
+        }
+        timeout(remaining, ws_stream.send(Message::Close(None)))
             .await
+            .map_err(|_| ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case.id.clone(),
+                message: "WebSocket timed out waiting for close handshake".to_string(),
+            })?
             .map_err(|err| ReplayError::Transport {
                 target: target.connect_addr.clone(),
                 case_id: case.id.clone(),
                 message: err.to_string(),
             })?;
-        let close_res = timeout(WS_CLOSE_TIMEOUT, async {
+        let close_wait = limits
+            .close_timeout
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let close_res = timeout(close_wait, async {
             while let Some(item) = ws_stream.next().await {
                 let msg = item.map_err(|err| ReplayError::Transport {
                     target: target.connect_addr.clone(),
                     case_id: case.id.clone(),
                     message: err.to_string(),
                 })?;
-                if push_ws_message(&mut frames, &mut data_frames, msg) {
-                    return Ok(());
+                match push_ws_message(
+                    &mut frames,
+                    &mut data_frames,
+                    &mut control_frames,
+                    limits,
+                    msg,
+                ) {
+                    WsFrameAction::Continue => {}
+                    WsFrameAction::Close => return Ok(()),
+                    WsFrameAction::ControlLimit => {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket control frame count exceeded limit ({})",
+                                limits.max_control_frames
+                            ),
+                        });
+                    }
+                    WsFrameAction::DataLimit => {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket data frame count exceeded limit ({})",
+                                limits.max_data_frames
+                            ),
+                        });
+                    }
                 }
             }
             Err(ReplayError::Transport {
@@ -687,7 +856,36 @@ pub(crate) async fn run_ws_session(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
     use super::*;
+
+    async fn spawn_ping_flood_ws_server(interval: Duration) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    loop {
+                        if ws
+                            .send(Message::Ping(Bytes::from_static(b"hb")))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(interval).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
 
     #[test]
     fn build_ws_upgrade_request_rejects_invalid_header_bearer_tokens() {
@@ -718,6 +916,78 @@ mod tests {
         ] {
             let err = build_ws_upgrade_request(&target, &case, Some(&bad), "k").unwrap_err();
             assert!(matches!(err, ReplayError::InvalidHeader { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_replay_caps_control_frames_and_overall_deadline() {
+        let fast_ping_addr = spawn_ping_flood_ws_server(Duration::from_millis(5)).await;
+        let fast_target = ParsedTarget {
+            host_header: fast_ping_addr.to_string(),
+            port: fast_ping_addr.port(),
+            connect_addr: fast_ping_addr.to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        let case = RecordedWsCase {
+            id: "ws-ping-flood".to_string(),
+            path: "/ws".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: Some(1),
+            volatile: BTreeMap::new(),
+        };
+        let control_cap_limits = WsReplayLimits {
+            first_frame_timeout: Duration::from_millis(200),
+            idle_frame_timeout: Duration::from_millis(200),
+            close_timeout: Duration::from_millis(200),
+            session_timeout: Duration::from_secs(2),
+            max_control_frames: 4,
+            max_data_frames: 16,
+        };
+        let cap_err = run_ws_session_with_limits(&fast_target, &case, None, &control_cap_limits)
+            .await
+            .err()
+            .expect("control frame flood should fail");
+        match cap_err {
+            ReplayError::Transport { message, .. } => {
+                assert!(
+                    message.contains("control frame count exceeded limit (4)"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let slow_ping_addr = spawn_ping_flood_ws_server(Duration::from_millis(25)).await;
+        let slow_target = ParsedTarget {
+            host_header: slow_ping_addr.to_string(),
+            port: slow_ping_addr.port(),
+            connect_addr: slow_ping_addr.to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        let deadline_limits = WsReplayLimits {
+            first_frame_timeout: Duration::from_millis(80),
+            idle_frame_timeout: Duration::from_millis(80),
+            close_timeout: Duration::from_millis(80),
+            session_timeout: Duration::from_millis(120),
+            max_control_frames: 100,
+            max_data_frames: 16,
+        };
+        let deadline_err = run_ws_session_with_limits(&slow_target, &case, None, &deadline_limits)
+            .await
+            .err()
+            .expect("continuous control frames should hit overall deadline");
+        match deadline_err {
+            ReplayError::Transport { message, .. } => {
+                assert!(
+                    message.contains("overall deadline"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 }

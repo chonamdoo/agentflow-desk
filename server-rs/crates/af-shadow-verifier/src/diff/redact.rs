@@ -1120,10 +1120,11 @@ fn maybe_redact_decoded_string(decoded: &str, depth: usize) -> Option<String> {
     } else {
         decoded.to_string()
     };
-    let step2 =
-        redact_embedded_queries_with_depth(&step1, is_json_string_query_boundary, depth + 1);
-    let step3 = redact_remote_image_paths(&step2);
-    (step3 != decoded).then_some(step3)
+    let step2 = redact_url_userinfo(&step1);
+    let step3 =
+        redact_embedded_queries_with_depth(&step2, is_json_string_query_boundary, depth + 1);
+    let step4 = redact_remote_image_paths(&step3);
+    (step4 != decoded).then_some(step4)
 }
 
 fn redact_json_like_secrets_with_depth(text: &str, depth: usize) -> String {
@@ -1483,7 +1484,7 @@ fn redact_path_and_collect_grants(
 fn layer_matches_any_grant(cur: &str, grants: &BTreeSet<String>) -> bool {
     grants.contains(cur)
         || cur
-            .split(['/', '\\'])
+            .split(['/', '\\', '?', '#'])
             .any(|sub| !sub.is_empty() && grants.contains(sub))
 }
 
@@ -1491,10 +1492,11 @@ fn segment_matches_any_grant(seg: &str, grants: &BTreeSet<String>) -> bool {
     if seg.is_empty() || is_exact_redacted_marker(seg) || grants.is_empty() {
         return false;
     }
-    if layer_matches_any_grant(seg, grants) {
+    let cleaned_seg = strip_whatwg_ascii_ws(seg);
+    if layer_matches_any_grant(&cleaned_seg, grants) {
         return true;
     }
-    let mut cur = seg.to_string();
+    let mut cur = cleaned_seg;
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         if !cur.contains('%') {
             break;
@@ -1654,12 +1656,152 @@ pub(crate) fn redact_remote_image_paths(text: &str) -> String {
     redact_remote_image_paths_with_depth(text, 0)
 }
 
+fn has_valid_url_scheme_before(bytes: &[u8], colon_idx: usize) -> bool {
+    let mut start = colon_idx;
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
+    {
+        start -= 1;
+    }
+    start < colon_idx && bytes[start].is_ascii_alphabetic()
+}
+
+fn is_url_authority_start(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
+    let Some(pair) = bytes.get(i..i + 2) else {
+        return false;
+    };
+    if i > 0
+        && bytes[i - 1] == b':'
+        && matches!(pair, b"//" | b"/\\" | b"\\/" | b"\\\\")
+        && has_valid_url_scheme_before(bytes, i - 1)
+    {
+        return true;
+    }
+    if pair != b"//" {
+        return false;
+    }
+    match text[..i].chars().next_back() {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | '='
+                        | '`'
+                )
+        }
+    }
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    if !text.contains('@')
+        || (!text.contains("//") && !text.contains(":/") && !text.contains(":\\"))
+    {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(candidate) = text.get(i..i + 30)
+            && is_exact_redacted_marker(candidate)
+        {
+            i += 30;
+            continue;
+        }
+        if is_url_authority_start(text, i) {
+            let auth_start = i + 2;
+            let mut k = auth_start;
+            let mut last_at: Option<usize> = None;
+            while k < bytes.len() {
+                if let Some(candidate) = text.get(k..k + 30)
+                    && is_exact_redacted_marker(candidate)
+                {
+                    k += 30;
+                    continue;
+                }
+                let Some(ch) = text[k..].chars().next() else {
+                    break;
+                };
+                if ch == '@' {
+                    last_at = Some(k);
+                    k += 1;
+                    continue;
+                }
+                if ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(
+                        ch,
+                        '/' | '\\'
+                            | '?'
+                            | '#'
+                            | '"'
+                            | '\''
+                            | '<'
+                            | '>'
+                            | '`'
+                            | '{'
+                            | '}'
+                            | '['
+                            | ']'
+                    )
+                {
+                    break;
+                }
+                k += ch.len_utf8();
+            }
+            if let Some(at_pos) = last_at
+                && at_pos > auth_start
+            {
+                let userinfo = &text[auth_start..at_pos];
+                out.push_str(&text[copied..auth_start]);
+                if is_exact_redacted_marker(userinfo) {
+                    out.push_str(userinfo);
+                } else {
+                    out.push_str(&redacted_marker(userinfo));
+                }
+                out.push('@');
+                i = at_pos + 1;
+                copied = i;
+                continue;
+            }
+            i = auth_start;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    if copied == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 fn redact_text_secrets_untruncated(text: &str, is_boundary: fn(char) -> bool) -> String {
     if contains_bearer_scheme(text) || text.to_ascii_lowercase().contains("codeden_token_") {
         return redacted_marker(text);
     }
     let json_redacted = redact_json_like_secrets(text);
-    let query_redacted = redact_embedded_queries_with_depth(&json_redacted, is_boundary, 0);
+    let userinfo_redacted = redact_url_userinfo(&json_redacted);
+    let query_redacted = redact_embedded_queries_with_depth(&userinfo_redacted, is_boundary, 0);
     redact_remote_image_paths(&query_redacted)
 }
 
@@ -2804,14 +2946,46 @@ mod tests {
         assert_eq!(arr_out.matches("[REDACTED sha256:").count(), 5001);
         assert_eq!(arr_out.matches(r#","nested":{"a":[1,2]}}"#).count(), 5001);
         assert!(!arr_out.contains(r#""token":1"#));
+        let mut arr_tv = JsonTailValidator::new(&large_arr);
+        let first_arr_close = large_arr.find('}').unwrap();
+        let second_arr_close =
+            large_arr[first_arr_close + 1..].find('}').unwrap() + first_arr_close + 1;
+        let third_arr_close =
+            large_arr[second_arr_close + 1..].find('}').unwrap() + second_arr_close + 1;
+        assert!(arr_tv.is_valid_after_object_close(first_arr_close));
+        let arr_cache_len_after_first = arr_tv.container_end_cache.len();
+        assert!(arr_cache_len_after_first >= 10_000);
+        assert!(arr_tv.is_valid_after_object_close(third_arr_close));
+        assert_eq!(arr_tv.container_end_cache.len(), arr_cache_len_after_first);
+        assert_ne!(arr_tv.get_tail_cache(third_arr_close + 1, None), 0);
 
         let mut deep_chain = String::from(r#"[{"token":1}]"#);
         for _ in 0..399 {
             deep_chain = format!(r#"[{{"token":1}},{{"k":{deep_chain}}}]"#);
         }
         let deep_chain_out = redact_text_secrets_untruncated(&deep_chain, is_plain_query_boundary);
+        let token_marker = redacted_marker("1");
+        let mut expected_deep_chain = format!(r#"[{{"token":"{token_marker}"}}]"#);
+        for _ in 0..399 {
+            expected_deep_chain =
+                format!(r#"[{{"token":"{token_marker}"}},{{"k":{expected_deep_chain}}}]"#);
+        }
         assert_eq!(deep_chain_out.matches("[REDACTED sha256:").count(), 400);
         assert!(!deep_chain_out.contains(r#""token":1"#));
+        assert_eq!(deep_chain_out, expected_deep_chain);
+        let mut chain_tv = JsonTailValidator::new(&deep_chain);
+        let chain_first_close = deep_chain.find('}').unwrap();
+        let chain_second_close =
+            deep_chain[chain_first_close + 1..].find('}').unwrap() + chain_first_close + 1;
+        assert!(chain_tv.is_valid_after_object_close(chain_first_close));
+        let chain_cache_len_after_first = chain_tv.container_end_cache.len();
+        assert!(chain_cache_len_after_first >= 798);
+        assert!(chain_tv.is_valid_after_object_close(chain_second_close));
+        assert_eq!(
+            chain_tv.container_end_cache.len(),
+            chain_cache_len_after_first
+        );
+        assert_ne!(chain_tv.get_tail_cache(chain_second_close + 1, None), 0);
 
         for valid_edge in [
             r#"{"token":"s","bad":"\uD800"}"#,
@@ -2845,6 +3019,30 @@ mod tests {
             (
                 "/api/remote-image%2Fgrant-a/%252Fremote-image%252Fgrant-b",
                 vec!["grant-a", "grant-b"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%3Ffoo",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%23frag",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%253Ffoo",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a%3Ffoo/other/grant-a",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant%09-a/other/grant-a%3Ffoo",
+                vec!["grant-a", "grant%09-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant%09-a%3Ffoo",
+                vec!["grant-a", "grant%09-a"],
             ),
             (
                 "/api/remote-image/[tmp]/../grant-synthetic",
@@ -2891,5 +3089,86 @@ mod tests {
         let valid_pair = redact_sensitive_text(r#"{"a":{"token":"x"},"b":"ok"}"#);
         assert!(valid_pair.ends_with(r#"},"b":"ok"}"#), "got {valid_pair}");
         assert!(!valid_pair.contains("\"x\""));
+
+        let sens_eof_ok = r#"{"token":"x","secret":"S3C_EOF"  "#;
+        let sens_eof_comma = sens_eof_ok.find(',').unwrap();
+        assert!(is_sensitive_member_at_eof(sens_eof_ok, sens_eof_comma + 1));
+        let sens_eof_out = redact_text_secrets_untruncated(sens_eof_ok, is_plain_query_boundary);
+        assert!(!sens_eof_out.contains("S3C_EOF"));
+        assert!(!sens_eof_out.contains("\"x\""));
+        assert_eq!(sens_eof_out.matches("[REDACTED sha256:").count(), 2);
+        assert_eq!(
+            sens_eof_out,
+            format!(
+                r#"{{"token":"{}","secret":"{}"  "#,
+                redacted_marker("\"x\""),
+                redacted_marker("\"S3C_EOF\"")
+            )
+        );
+
+        for (sens_eof_bad, leak) in [
+            (r#"{"token":"x","secret":"S3C_TRUNC"#, "S3C_TRUNC"),
+            (r#"{"token":"x","secret":"S3C_1" "TRAILING""#, "TRAILING"),
+            (r#"{"token":"x","secret":12345"#, "12345"),
+            ("{\"token\":\"x\",\"secret\":\"S3C_1\"\u{00a0}", "S3C_1"),
+        ] {
+            let comma = sens_eof_bad.find(',').unwrap();
+            assert!(!is_sensitive_member_at_eof(sens_eof_bad, comma + 1));
+            let out = format_bytes_preview(sens_eof_bad.as_bytes());
+            assert!(!out.contains(leak), "leaked {leak} in {out}");
+            assert!(!out.contains("S3C_1"), "leaked S3C_1 in {out}");
+            assert_eq!(out.matches("[REDACTED sha256:").count(), 1);
+        }
+
+        for (raw_url, leaks) in [
+            (
+                "https://alice:s3cret_pw@example.com/api/health?ok=1",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http://user:p@ss@127.0.0.1:4317/api/remote-image/grant-1?token=TOK_S#frag=1",
+                vec!["user", "p@ss", "grant-1", "TOK_S"],
+            ),
+            (
+                "//alice:s3cret_pw@example.com/cb?ok=1",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "https://alice:s3cret_pw@[::1]:4317/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+        ] {
+            let plain_out = redact_sensitive_text(raw_url);
+            let hdr_loc = redact_header_preview("location", raw_url);
+            let hdr_ref = redact_header_preview("referer", raw_url);
+            let hdr_custom = redact_header_preview("x-origin-url", raw_url);
+            let json_out = single_field_doc_preview(raw_url);
+            let bad_json = format!(r#"{{"u":"{raw_url}","s":"\ud800""#);
+            let bad_json_out = format_bytes_preview(bad_json.as_bytes());
+            for out in [
+                &plain_out,
+                &hdr_loc,
+                &hdr_ref,
+                &hdr_custom,
+                &json_out,
+                &bad_json_out,
+            ] {
+                for leak in &leaks {
+                    assert!(!out.contains(leak), "leaked {leak} in {out}");
+                }
+                assert!(out.contains("[REDACTED sha256:"));
+            }
+            assert_eq!(redact_sensitive_text(&plain_out), plain_out);
+        }
+
+        for safe_url in [
+            "https://example.com/@alice/profile",
+            "https://example.com/path?email=alice@example.com",
+            "contact alice@example.com",
+            "// comment @bob",
+            "https://example.com\n@bob",
+        ] {
+            assert_eq!(redact_sensitive_text(safe_url), safe_url);
+        }
     }
 }

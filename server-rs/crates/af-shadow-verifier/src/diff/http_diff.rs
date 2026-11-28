@@ -201,6 +201,20 @@ pub(crate) fn compare_response_headers(
         .map(|s| s.trim().to_string());
     compare_header_value(case_id, "content-type", legacy_ct, candidate_ct, mismatches);
 
+    let legacy_cd = legacy_headers
+        .get("content-disposition")
+        .map(|s| s.trim().to_string());
+    let candidate_cd = candidate_headers
+        .get("content-disposition")
+        .map(|s| s.trim().to_string());
+    compare_header_value(
+        case_id,
+        "content-disposition",
+        legacy_cd,
+        candidate_cd,
+        mismatches,
+    );
+
     let legacy_csp = legacy_headers.get("content-security-policy").map(|s| {
         normalize_csp_for_host(
             s,
@@ -1595,5 +1609,52 @@ mod tests {
                 ref_m[0].legacy
             );
         }
+    }
+
+    #[test]
+    fn content_disposition_mismatch_and_missing_detection() {
+        let mut legacy = json_snapshot(200, r#"{"ok":true}"#);
+        legacy.headers.insert(
+            "content-disposition".to_string(),
+            r#"attachment; filename="session.json""#.to_string(),
+        );
+        let mut same = json_snapshot(200, r#"{"ok":true}"#);
+        same.headers.insert(
+            "content-disposition".to_string(),
+            r#"  attachment; filename="session.json"  "#.to_string(),
+        );
+        assert!(compare_http_responses("cd-match", &legacy, &same, &BTreeMap::new()).is_empty());
+
+        let missing_cand = json_snapshot(200, r#"{"ok":true}"#);
+        let missing_m =
+            compare_http_responses("cd-missing", &legacy, &missing_cand, &BTreeMap::new());
+        assert_eq!(missing_m.len(), 1);
+        assert_eq!(missing_m[0].kind, "header");
+        assert_eq!(missing_m[0].path, "$content-disposition");
+        assert_eq!(
+            missing_m[0].legacy,
+            r#"attachment; filename="session.json""#
+        );
+        assert_eq!(missing_m[0].candidate, "<none>");
+
+        let extra_m = compare_http_responses("cd-extra", &missing_cand, &legacy, &BTreeMap::new());
+        assert_eq!(extra_m.len(), 1);
+        assert_eq!(extra_m[0].kind, "header");
+        assert_eq!(extra_m[0].path, "$content-disposition");
+        assert_eq!(extra_m[0].legacy, "<none>");
+        assert_eq!(
+            extra_m[0].candidate,
+            r#"attachment; filename="session.json""#
+        );
+
+        let mut diff_cand = json_snapshot(200, r#"{"ok":true}"#);
+        diff_cand.headers.insert(
+            "content-disposition".to_string(),
+            r#"inline; filename="other.json""#.to_string(),
+        );
+        let diff_m = compare_http_responses("cd-diff", &legacy, &diff_cand, &BTreeMap::new());
+        assert_eq!(diff_m.len(), 1);
+        assert_eq!(diff_m[0].kind, "header");
+        assert_eq!(diff_m[0].path, "$content-disposition");
     }
 }
