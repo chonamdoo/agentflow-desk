@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -9,6 +10,12 @@ use crate::projection::ProjectionReader;
 fn parse_json_or(raw: Option<String>, fallback: Value) -> Value {
     raw.and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(fallback)
+}
+
+fn millis_to_iso(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
 }
 
 fn parse_json_str(raw: &str, fallback: Value) -> Value {
@@ -182,25 +189,37 @@ impl DeskDb {
             let rows = stmt
                 .query_map([bid.as_deref()], |r| {
                     let aid: String = r.get(0)?;
+                    let action_id: String = r.get(4)?;
+                    let action_class: String = r.get(5)?;
+                    let expires_ms: i64 = r.get(12)?;
                     Ok(json!({
                         "approvalId": aid,
                         "cardId": format!("apr:{aid}"),
+                        "kind": "bot_approval",
                         "botId": r.get::<_, String>(1)?,
                         "botName": r.get::<_, String>(2)?,
                         "runId": r.get::<_, String>(3)?,
-                        "actionId": r.get::<_, String>(4)?,
-                        "actionClass": r.get::<_, String>(5)?,
+                        "actionId": action_id,
+                        "actionClass": action_class,
+                        "descriptor": {
+                            "tool": action_id,
+                            "actionClass": action_class,
+                            "target": ""
+                        },
                         "reversible": r.get::<_, i64>(6)? != 0,
                         "tainted": r.get::<_, i64>(7)? != 0,
                         "payloadSha256": r.get::<_, String>(8)?,
                         "policyEpoch": r.get::<_, i64>(9)?,
                         "status": r.get::<_, String>(10)?,
                         "createdAt": r.get::<_, i64>(11)?,
-                        "expiresAt": r.get::<_, i64>(12)?,
+                        "expiresAt": millis_to_iso(expires_ms),
                         "approvedAt": r.get::<_, Option<i64>>(13)?,
                         "consumedAt": r.get::<_, Option<i64>>(14)?,
                         "approvedBy": r.get::<_, Option<String>>(15)?,
-                        "channel": r.get::<_, Option<String>>(16)?
+                        "channel": r.get::<_, Option<String>>(16)?,
+                        "actions": [],
+                        "source": "bot",
+                        "isAfItem": false
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
+use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 fn json_text(value: Option<&Value>) -> Option<String> {
@@ -221,11 +222,12 @@ impl DeskDb {
                         account_id
                     ],
                 )?;
+                let created = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.created",
-                    &json!({ "sessionId": sid, "projectId": project_id, "role": role }),
+                    &json!({ "session": created }),
                 )
             })
         })?;
@@ -289,11 +291,12 @@ impl DeskDb {
                         now
                     ],
                 )?;
+                let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "sessionId": sid, "patch": patch_clone }),
+                    &json!({ "session": updated }),
                 )
             })
         })?;
@@ -328,15 +331,12 @@ impl DeskDb {
                      status = ?4, updated_at = ?5 WHERE id = ?1",
                     params![sid, archived_val, ended_val, status, now],
                 )?;
+                let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
-                    if archived {
-                        "session.archived"
-                    } else {
-                        "session.unarchived"
-                    },
-                    &json!({ "sessionId": sid, "archived": archived }),
+                    "session.updated",
+                    &json!({ "session": updated, "archived": archived }),
                 )
             })
         })?;

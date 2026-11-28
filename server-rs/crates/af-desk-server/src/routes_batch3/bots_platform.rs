@@ -92,7 +92,8 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let enabled = body
-                .get("enabled")
+                .get("active")
+                .or_else(|| body.get("enabled"))
                 .or_else(|| body.get("estop"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
@@ -215,7 +216,7 @@ pub async fn handle(
                     };
                     json_response_opts(
                         StatusCode::OK,
-                        &json!({ "approvals": filtered, "items": filtered }),
+                        &json!({ "cards": filtered, "approvals": filtered, "items": filtered }),
                         ctx.csp_host,
                         ctx.skip_csp,
                     )
@@ -540,7 +541,21 @@ async fn handle_bot_subroute(
             };
             let res = run_db(ctx.db, move |db| db.create_bot_run(&bot_id, &body)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => json_response_opts(
+                    StatusCode::CREATED,
+                    &json!({
+                        "run": v,
+                        "runId": v.get("runId").cloned().unwrap_or(Value::Null),
+                        "botId": v.get("botId").cloned().unwrap_or(Value::Null),
+                        "stepId": v.get("stepId").cloned().unwrap_or(Value::Null),
+                        "domain": v.get("domain").cloned().unwrap_or(Value::Null),
+                        "state": v.get("state").cloned().unwrap_or(Value::Null),
+                        "policyEpoch": v.get("policyEpoch").cloned().unwrap_or(Value::Null),
+                        "createdAt": v.get("createdAt").cloned().unwrap_or(Value::Null)
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -553,7 +568,12 @@ async fn handle_bot_subroute(
             return Some(match res {
                 Ok(approvals) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "botId": bot_id, "approvals": approvals, "items": approvals }),
+                    &json!({
+                        "botId": bot_id,
+                        "cards": approvals,
+                        "approvals": approvals,
+                        "items": approvals
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
@@ -635,6 +655,11 @@ async fn handle_bot_subroute(
             .get("channel")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let expected_sha = body
+            .get("expectedPayloadSha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
         let res = run_db(ctx.db, move |db| {
             db.consume_bot_approval_cas(ConsumeBotApprovalInput {
@@ -643,6 +668,8 @@ async fn handle_bot_subroute(
                 decision: &decision,
                 run_id: run_id.as_deref(),
                 step_id: step_id.as_deref(),
+                expected_payload_sha256: expected_sha.as_deref(),
+                expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
                 actor: "local-human",
             })
@@ -1085,26 +1112,40 @@ async fn handle_bot_subroute(
                 ));
             };
             let key = format!("{bot_id}:{block_id}");
-            let existing = ctx
-                .state
-                .bot_genui
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&key).cloned());
-            let Some(mut block) = existing else {
-                return Some(ctx.err(
-                    StatusCode::NOT_FOUND,
-                    "block_not_found",
-                    "GenUI block not found",
-                ));
+            let mut block = {
+                let Ok(mut guard) = ctx.state.bot_genui.lock() else {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "state_lock_failed",
+                        "Failed to acquire GenUI lock",
+                    ));
+                };
+                let Some(entry) = guard.get_mut(&key) else {
+                    return Some(ctx.err(
+                        StatusCode::NOT_FOUND,
+                        "block_not_found",
+                        "GenUI block not found",
+                    ));
+                };
+                let status = entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open");
+                if status == "submitted" || status == "submitting" {
+                    return Some(ctx.err(
+                        StatusCode::CONFLICT,
+                        "block_already_submitted",
+                        "GenUI block already submitted",
+                    ));
+                }
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "status".to_string(),
+                        Value::String("submitting".to_string()),
+                    );
+                }
+                entry.clone()
             };
-            if block.get("status").and_then(Value::as_str) == Some("submitted") {
-                return Some(ctx.err(
-                    StatusCode::CONFLICT,
-                    "block_already_submitted",
-                    "GenUI block already submitted",
-                ));
-            }
             let bid = bot_id.clone();
             let blk_id = block_id.to_string();
             let run_id_opt = block
@@ -1173,7 +1214,15 @@ async fn handle_bot_subroute(
                         ctx.skip_csp,
                     )
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => {
+                    if let Ok(mut guard) = ctx.state.bot_genui.lock()
+                        && let Some(entry) = guard.get_mut(&key)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("status".to_string(), Value::String("open".to_string()));
+                    }
+                    db_error_response(err, &b1)
+                }
             });
         }
         if !genui_rest.is_empty() && !genui_rest.contains('/') && *method == Method::GET {
@@ -1277,21 +1326,52 @@ async fn handle_bot_subroute(
         }
     }
 
-    if *method == Method::POST
-        && (tail == "onboarding/first-chat/accept"
-            || tail == "mcp-connectors"
-            || tail == "browser/wall/resolve"
-            || tail.ends_with("/approve-script")
-            || tail.ends_with("/promote")
-            || tail.ends_with("/run")
-            || tail.ends_with("/preview"))
+    if *method == Method::POST && tail == "browser/wall/resolve" {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let action = body
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("continue")
+            .to_string();
+        let run_id = body
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| db.get_bot(&bid)).await;
+        return Some(match res {
+            Ok(_) => json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "botId": bot_id,
+                    "action": action,
+                    "runId": run_id,
+                    "runState": null
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if *method == Method::POST && matches!(tail, "onboarding/first-chat/accept" | "mcp-connectors")
     {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "botId": bot_id }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| db.get_bot(&bid)).await;
+        return Some(match res {
+            Ok(_) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true, "botId": bot_id }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
     }
 
     None

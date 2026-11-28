@@ -46,7 +46,7 @@ use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4State, Batch4WsParams, NativeWsFuture,
-    infer_publish_from_api_mutation, try_handle_batch4_http, try_handle_batch4_ws,
+    sync_db_events_and_notify, try_handle_batch4_http, try_handle_batch4_ws,
 };
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
@@ -1858,12 +1858,13 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
-            infer_publish_from_api_mutation(
-                &parts.method,
-                &decoded_path,
-                resp.status(),
-                &state.batch4_state,
-            );
+            if matches!(
+                parts.method,
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            ) && resp.status().is_success()
+            {
+                sync_db_events_and_notify(db, &state.batch4_state).await;
+            }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,
@@ -1884,12 +1885,13 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch3(&parts.method, &decoded_path, &batch3_ctx).await {
-            infer_publish_from_api_mutation(
-                &parts.method,
-                &decoded_path,
-                resp.status(),
-                &state.batch4_state,
-            );
+            if matches!(
+                parts.method,
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            ) && resp.status().is_success()
+            {
+                sync_db_events_and_notify(db, &state.batch4_state).await;
+            }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,

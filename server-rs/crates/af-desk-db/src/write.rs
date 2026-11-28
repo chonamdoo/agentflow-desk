@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, ProjectRecord};
+use crate::read::get_project_on_conn;
 use crate::settings::read_settings_json;
 
 pub struct QaArtifactInput<'a> {
@@ -241,11 +242,12 @@ impl DeskDb {
                         now,
                     ],
                 )?;
+                let proj = get_project_on_conn(tx, &proj_id)?;
                 let _ = append_event_on_conn(
                     tx,
                     None,
                     "project.created",
-                    &json!({ "project": { "id": proj_id, "name": name, "path": path_str } }),
+                    &json!({ "project": proj }),
                 )?;
                 Ok(())
             })
@@ -334,12 +336,9 @@ impl DeskDb {
                     "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "project.updated",
-                    &json!({ "projectId": pid, "patch": patch_clone }),
-                )?;
+                let proj = get_project_on_conn(tx, &pid)?;
+                let _ =
+                    append_event_on_conn(tx, None, "project.updated", &json!({ "project": proj }))?;
                 Ok(())
             })
         })?;

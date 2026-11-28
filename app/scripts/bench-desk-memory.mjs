@@ -24,11 +24,19 @@ function killProcessTree(pid, signal = "SIGKILL") {
     try {
       process.kill(-pid, signal);
       return;
-    } catch {}
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ESRCH") {
+        return;
+      }
+    }
   }
   try {
     process.kill(pid, signal);
-  } catch {}
+  } catch (err) {
+    if (!(err && typeof err === "object" && "code" in err && err.code === "ESRCH")) {
+      process.stderr.write(`bench cleanup kill(${pid}) warning: ${String(err)}\n`);
+    }
+  }
 }
 
 function cleanupResources() {
@@ -39,7 +47,9 @@ function cleanupResources() {
   for (const dir of [...activeTempDirs]) {
     try {
       rmSync(dir, { recursive: true, force: true });
-    } catch {}
+    } catch (err) {
+      process.stderr.write(`bench cleanup rm(${dir}) warning: ${String(err)}\n`);
+    }
     activeTempDirs.delete(dir);
   }
 }
@@ -67,7 +77,9 @@ function removeManagedTempDir(dir) {
   activeTempDirs.delete(dir);
   try {
     rmSync(dir, { recursive: true, force: true });
-  } catch {}
+  } catch (err) {
+    process.stderr.write(`bench rm(${dir}) warning: ${String(err)}\n`);
+  }
 }
 
 function toMb(bytes) {
@@ -315,7 +327,9 @@ function runJsonChild(executable, args, opts = {}) {
         const parsed = JSON.parse(line.slice("__BENCH_JSON__:".length));
         messages.push(parsed);
         opts.onMessage?.(parsed, child);
-      } catch {}
+      } catch (err) {
+        process.stderr.write(`bench parse warning: ${String(err)}\n`);
+      }
     });
     child.stderr.on("data", (chunk) => {
       stderrChunks.push(String(chunk));
@@ -936,17 +950,16 @@ export async function measureStreamMemoryComparison({ sessions = 50, streamLines
 
 export function findLocalElectronBinary(appDir = APP_DIR) {
   try {
-    const req = createRequire(join(appDir, "apps/desktop/package.json"));
+    const req = createRequire(join(appDir, "package.json"));
     const resolved = req("electron");
     if (typeof resolved === "string" && existsSync(resolved)) return resolved;
-  } catch {}
-  const candidates = [
-    join(appDir, "apps/desktop/node_modules/.bin/electron"),
-    join(appDir, "node_modules/.bin/electron"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code !== "MODULE_NOT_FOUND") {
+      process.stderr.write(`electron resolve warning: ${String(err)}\n`);
+    }
   }
+  const candidate = join(appDir, "node_modules/.bin/electron");
+  if (existsSync(candidate)) return candidate;
   return null;
 }
 

@@ -181,8 +181,42 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         .expect("ws ok");
     let ev_json: Value = serde_json::from_str(ev_frame.to_text().expect("text")).expect("json");
     assert_eq!(ev_json["type"], "events");
-    assert_eq!(ev_json["events"][0]["payload"]["path"], "/api/projects");
+    assert_eq!(ev_json["events"][0]["type"], "project.created");
+    assert_eq!(
+        ev_json["events"][0]["payload"]["project"]["name"],
+        "B4 Proj"
+    );
+    let live_seq = ev_json["events"][0]["seq"].as_i64().expect("event seq");
+    assert!(live_seq >= 1);
     let _ = ws.close(None).await;
+
+    let mut catchup_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(token))
+        .await
+        .expect("catchup ws");
+    let catchup_hello = catchup_ws.next().await.expect("hello").expect("msg");
+    let catchup_hello_json: Value =
+        serde_json::from_str(catchup_hello.to_text().expect("text")).expect("json");
+    assert_eq!(catchup_hello_json["type"], "hello");
+    assert_eq!(catchup_hello_json["seq"], live_seq);
+    catchup_ws
+        .send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send subscribe");
+    let replay_frame = tokio::time::timeout(Duration::from_secs(2), catchup_ws.next())
+        .await
+        .expect("catchup timeout")
+        .expect("catchup frame")
+        .expect("msg");
+    let replay_json: Value =
+        serde_json::from_str(replay_frame.to_text().expect("text")).expect("json");
+    assert_eq!(replay_json["type"], "events");
+    assert_eq!(replay_json["events"][0]["seq"], live_seq);
+    assert_eq!(replay_json["events"][0]["type"], "project.created");
+    let _ = catchup_ws.close(None).await;
 
     let mut pty_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws/pty"), Some(token))
         .await

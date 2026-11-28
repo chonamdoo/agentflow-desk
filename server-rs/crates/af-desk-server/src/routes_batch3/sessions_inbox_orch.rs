@@ -23,7 +23,12 @@ pub async fn handle(
         return Some(match res {
             Ok((session, seq)) => json_response_opts(
                 StatusCode::CREATED,
-                &json!({ "session": session, "seq": seq }),
+                &json!({
+                    "status": "started",
+                    "sessionId": session.id,
+                    "session": session,
+                    "seq": seq
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
@@ -46,12 +51,9 @@ pub async fn handle(
             };
             let res = run_db(ctx.db, move |db| db.update_session(&sid, &body)).await;
             return Some(match res {
-                Ok((session, seq)) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "session": session, "seq": seq }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok((session, _seq)) => {
+                    json_response_opts(StatusCode::OK, &session, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -110,7 +112,15 @@ pub async fn handle(
                 return Some(match res {
                     Ok((session, seq)) => json_response_opts(
                         StatusCode::OK,
-                        &json!({ "session": session, "seq": seq }),
+                        &json!({
+                            "session": session,
+                            "worktree": {
+                                "status": "none",
+                                "message": null,
+                                "unpushed": null
+                            },
+                            "seq": seq
+                        }),
                         ctx.csp_host,
                         ctx.skip_csp,
                     ),

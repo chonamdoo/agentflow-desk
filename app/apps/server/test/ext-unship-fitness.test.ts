@@ -564,19 +564,12 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     dbConn.close();
   });
 
-  it("handles 4-way rm -rf unship with real copy-assets/CLI/Desktop pinning, real HTTP MCP native dispatch, and start/call/restart without orphans", async () => {
+  it("handles 4-way rm -rf unship with real copy-assets/CLI pinning, real HTTP MCP native dispatch, and start/call/restart without orphans", async () => {
     const cliCopyOut = execFileSync("node", ["apps/cli/scripts/copy-assets.mjs"], {
       cwd: APP_ROOT,
       encoding: "utf8",
     });
     expect(cliCopyOut).toContain("extensions");
-    const desktopStageDir = makeTempDir("afdesk-desktop-unship-stage-");
-    const desktopCopyOut = execFileSync("node", ["apps/desktop/scripts/copy-assets.mjs"], {
-      cwd: APP_ROOT,
-      env: { ...process.env, AFDESK_TSDOWN_OUT_DIR: desktopStageDir },
-      encoding: "utf8",
-    });
-    expect(desktopCopyOut).toContain("extensions");
 
     const deletionSets: ReadonlyArray<ReadonlyArray<string>> = [
       ["ext-mcp-tasks"],
@@ -590,7 +583,7 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       const dataDir = join(workDir, "data");
       mkdirSync(dataDir, { recursive: true });
       const extCopy = join(workDir, "extensions");
-      cpSync(join(desktopStageDir, "extensions"), extCopy, { recursive: true });
+      cpSync(join(APP_ROOT, "apps/cli/dist/extensions"), extCopy, { recursive: true });
       for (const name of deleted) {
         rmSync(join(extCopy, name), { recursive: true, force: true });
         expect(existsSync(join(extCopy, name))).toBe(false);
@@ -1101,7 +1094,6 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
 
     for (const scriptRel of [
       "apps/cli/scripts/copy-assets.mjs",
-      "apps/desktop/scripts/copy-assets.mjs",
     ]) {
       const content = readFileSync(join(APP_ROOT, scriptRel), "utf8");
       expect(content).toContain("af-provider-exec");

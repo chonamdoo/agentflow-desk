@@ -45,6 +45,8 @@ pub struct ConsumeBotApprovalInput<'a> {
     pub decision: &'a str,
     pub run_id: Option<&'a str>,
     pub step_id: Option<&'a str>,
+    pub expected_payload_sha256: Option<&'a str>,
+    pub expected_policy_epoch: Option<i64>,
     pub channel: Option<&'a str>,
     pub actor: &'a str,
 }
@@ -96,9 +98,9 @@ impl DeskDb {
                     tx,
                     None,
                     "bots.estop.updated",
-                    &json!({ "estop": enabled }),
+                    &json!({ "estop": enabled, "active": enabled }),
                 )?;
-                Ok(json!({ "ok": true, "estop": enabled, "updatedAt": now, "seq": seq }))
+                Ok(json!({ "ok": true, "estop": enabled, "active": enabled, "updatedAt": now, "seq": seq }))
             })
         })
     }
@@ -201,7 +203,7 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("bot-{}", &bot_id[..8]));
+            .unwrap_or_else(|| format!("bot-{}", bot_id.chars().take(8).collect::<String>()));
         let kind = input
             .get("kind")
             .and_then(Value::as_str)
@@ -413,6 +415,11 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("RUNNING")
             .to_string();
+        let prompt = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
@@ -445,8 +452,10 @@ impl DeskDb {
                     "stepId": step_id,
                     "domain": domain,
                     "state": initial_state,
+                    "prompt": prompt,
                     "policyEpoch": policy_epoch,
-                    "createdAt": now
+                    "createdAt": now,
+                    "updatedAt": now
                 }))
             })
         })
@@ -551,6 +560,8 @@ impl DeskDb {
         let dec = input.decision.to_string();
         let rid = input.run_id.map(ToString::to_string);
         let sid = input.step_id.map(ToString::to_string);
+        let exp_sha = input.expected_payload_sha256.map(ToString::to_string);
+        let exp_epoch = input.expected_policy_epoch;
         let act_by = input.actor.to_string();
         let now = now_millis();
 
@@ -589,13 +600,15 @@ impl DeskDb {
                 if dec == "deny" {
                     let changed = tx.execute(
                         "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
-                         WHERE approval_id = ?1 AND status = 'pending'",
-                        params![aid, act_by],
+                         WHERE approval_id = ?1 AND status = 'pending' \
+                         AND (?3 IS NULL OR payload_sha256 = ?3) \
+                         AND (?4 IS NULL OR policy_epoch = ?4)",
+                        params![aid, act_by, exp_sha, exp_epoch],
                     )?;
                     if changed != 1 {
                         return Err(DbError::Conflict {
                             code: "approval_already_consumed",
-                            message: format!("Approval {aid} already decided (status={row_status})"),
+                            message: format!("Approval {aid} already decided or mismatched (status={row_status})"),
                         });
                     }
                     let _ = tx.execute(
@@ -624,8 +637,10 @@ impl DeskDb {
                      WHERE approval_id = ?3 AND status IN ('pending', 'approved') \
                      AND expires_at > ?1 \
                      AND (?4 IS NULL OR run_id = ?4) \
-                     AND (?5 IS NULL OR action_id = ?5)",
-                    params![now, act_by, aid, rid, sid],
+                     AND (?5 IS NULL OR action_id = ?5) \
+                     AND (?6 IS NULL OR payload_sha256 = ?6) \
+                     AND (?7 IS NULL OR policy_epoch = ?7)",
+                    params![now, act_by, aid, rid, sid, exp_sha, exp_epoch],
                 )?;
                 if changed != 1 {
                     return Err(DbError::Conflict {
@@ -691,22 +706,34 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
                 if let Some(cmid) = client_msg_id.as_deref() {
-                    let dup: Option<(String, String)> = tx
+                    let dup: Option<(String, String, i64, String)> = tx
                         .query_row(
-                            "SELECT message_id, content FROM bot_chat_messages \
+                            "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
                              WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
                             params![bid, cmid],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?;
-                    if let Some((mid, _)) = dup {
+                    if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_reply: Option<(String, i64, String)> = tx
+                            .query_row(
+                                "SELECT message_id, seq, content FROM bot_chat_messages \
+                                 WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
+                                 ORDER BY seq ASC LIMIT 1",
+                                params![stored_conv, user_seq],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        let (reply_id, reply_seq, reply_content) = stored_reply
+                            .unwrap_or_else(|| (format!("{mid}-reply"), user_seq + 1, String::new()));
                         return Ok(json!({
                             "ok": true,
-                            "conversationId": conv_id,
+                            "conversationId": stored_conv,
                             "duplicate": true,
-                            "userMessage": { "messageId": mid, "role": "user", "content": content },
-                            "assistantMessage": { "messageId": format!("{mid}-reply"), "role": "assistant", "content": "Acknowledged", "toolEvents": [] },
+                            "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                            "assistantMessage": { "messageId": reply_id, "role": "assistant", "content": reply_content, "seq": reply_seq, "toolEvents": [] },
                             "pendingApprovals": []
                         }));
                     }

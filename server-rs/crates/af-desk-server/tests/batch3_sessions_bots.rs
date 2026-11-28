@@ -105,7 +105,21 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(s_resp["status"], "started");
     let sid = s_resp["session"]["id"].as_str().expect("sid").to_string();
+    assert_eq!(s_resp["sessionId"], sid);
+
+    let (st, patched_session) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "title": "Orch Updated" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched_session["id"], sid);
+    assert_eq!(patched_session["title"], "Orch Updated");
 
     let (st, q_resp) = http_req(
         base,
@@ -128,7 +142,7 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _) = http_req(
+    let (st, arch_resp) = http_req(
         base,
         token,
         Method::POST,
@@ -137,6 +151,7 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(arch_resp["worktree"]["status"], "none");
 
     let (st, err_resp) = http_req(
         base,
@@ -273,6 +288,41 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(estop_err["error"]["code"], "estop_active");
+
+    let (st, estop_off) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(estop_off["active"], false);
+
+    let (st, resumed_run) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/runs"),
+        Some(json!({ "domain": "custom", "prompt": "after estop" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(resumed_run["run"]["prompt"], "after estop");
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::GET,
+        "/api/studios/studio-1/unknown-endpoint",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = http_req(base, token, Method::POST, "/api/voice/unknown", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     for bad_url in [
         "http://127.0.0.1:8080/hook",

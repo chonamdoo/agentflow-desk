@@ -394,3 +394,14 @@ pub struct UsageSettingsResponse {
     pub settings: Value,
     pub bundled_prices: Vec<Value>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRecord {
+    pub seq: i64,
+    pub session_id: Option<String>,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: Value,
+    pub ts: String,
+}

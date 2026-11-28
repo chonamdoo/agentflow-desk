@@ -759,12 +759,7 @@ fn handle_studio_subroute(
         });
     }
 
-    Some(json_response_opts(
-        StatusCode::OK,
-        &json!({ "ok": true, "studioId": studio_id }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+    None
 }
 
 fn handle_browser(
@@ -821,12 +816,7 @@ fn handle_browser(
             ctx.skip_csp,
         ));
     }
-    Some(json_response_opts(
-        StatusCode::OK,
-        &json!({ "ok": true }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+    None
 }
 
 fn handle_voice(
@@ -848,12 +838,7 @@ fn handle_voice(
             ctx.skip_csp,
         ));
     }
-    Some(json_response_opts(
-        StatusCode::OK,
-        &json!({ "ok": true }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+    None
 }
 
 async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -915,17 +900,81 @@ fn parse_git_status_output(raw: &str) -> (Option<String>, Vec<Value>) {
     (branch, files)
 }
 
-fn parse_numstat_files(raw: &str) -> Vec<Value> {
+fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
+    let mut chunks = Vec::new();
+    let mut starts = Vec::new();
+    let mut offset = 0usize;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    for (idx, start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(raw.len());
+        let section = &raw[*start..end];
+        let header = section.lines().next().unwrap_or("");
+        let mut path = header
+            .strip_prefix("diff --git ")
+            .and_then(|rest| rest.rsplit_once(" b/"))
+            .map(|(_, rhs)| rhs.trim_matches('"').to_string())
+            .unwrap_or_default();
+        for line in section.lines().skip(1).take(6) {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                path = p.trim_matches('"').to_string();
+                break;
+            }
+            if let Some(p) = line.strip_prefix("--- a/")
+                && path.is_empty()
+            {
+                path = p.trim_matches('"').to_string();
+            }
+            if let Some(p) = line.strip_prefix("rename to ") {
+                path = p.trim_matches('"').to_string();
+                break;
+            }
+        }
+        let change = if section.contains("\nnew file mode ") {
+            "add"
+        } else if section.contains("\ndeleted file mode ") {
+            "delete"
+        } else if section.contains("\nrename from ") {
+            "rename"
+        } else {
+            "modify"
+        };
+        chunks.push((path, section.to_string(), change));
+    }
+    chunks
+}
+
+fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
+    let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
     for line in raw.lines() {
         let mut cols = line.splitn(3, '\t');
         let (Some(add), Some(del), Some(path)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
+        let binary = add.trim() == "-" && del.trim() == "-";
+        let clean_path = path
+            .rsplit_once(" => ")
+            .map(|(_, rhs)| rhs.trim_end_matches('}'))
+            .unwrap_or(path);
+        let matched = patches
+            .iter()
+            .find(|(p, _, _)| p == path || p == clean_path);
+        let (patch, change) = match matched {
+            Some((_, sec, ch)) => (sec.clone(), *ch),
+            None => (String::new(), "modify"),
+        };
         files.push(json!({
             "path": path,
-            "additions": add.parse::<i64>().unwrap_or(0),
-            "deletions": del.parse::<i64>().unwrap_or(0)
+            "change": change,
+            "additions": add.parse::<u64>().unwrap_or(0),
+            "deletions": del.parse::<u64>().unwrap_or(0),
+            "binary": binary,
+            "patch": patch
         }));
     }
     files
@@ -1073,11 +1122,16 @@ async fn handle_workbench(
             let files = stat_out
                 .ok()
                 .filter(|o| o.status.success())
-                .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout)))
+                .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
                 .unwrap_or_default();
+            let scope_resp = if body.get("kind").and_then(Value::as_str).is_some() {
+                body
+            } else {
+                json!({ "kind": "uncommitted" })
+            };
             Some(json_response_opts(
                 StatusCode::OK,
-                &json!({ "scope": body, "diff": diff_text, "files": files }),
+                &json!({ "scope": scope_resp, "diff": diff_text, "files": files }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ))
@@ -1125,24 +1179,41 @@ async fn handle_workbench(
                 for p in &paths {
                     add_args.push(p.as_str());
                 }
-                if let Ok(o) = run_git(&workdir, &add_args).await
-                    && !o.status.success()
-                {
-                    return Some(ctx.err(
-                        StatusCode::CONFLICT,
-                        "git_commit_failed",
-                        &String::from_utf8_lossy(&o.stderr),
-                    ));
+                match run_git(&workdir, &add_args).await {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        return Some(ctx.err(
+                            StatusCode::CONFLICT,
+                            "git_commit_failed",
+                            &String::from_utf8_lossy(&o.stderr),
+                        ));
+                    }
+                    Err(msg) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "git_commit_failed",
+                            &msg,
+                        ));
+                    }
                 }
-            } else if body.get("stageAll").and_then(Value::as_bool) != Some(false)
-                && let Ok(o) = run_git(&workdir, &["add", "-A"]).await
-                && !o.status.success()
-            {
-                return Some(ctx.err(
-                    StatusCode::CONFLICT,
-                    "git_commit_failed",
-                    &String::from_utf8_lossy(&o.stderr),
-                ));
+            } else if body.get("stageAll").and_then(Value::as_bool) != Some(false) {
+                match run_git(&workdir, &["add", "-A"]).await {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        return Some(ctx.err(
+                            StatusCode::CONFLICT,
+                            "git_commit_failed",
+                            &String::from_utf8_lossy(&o.stderr),
+                        ));
+                    }
+                    Err(msg) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "git_commit_failed",
+                            &msg,
+                        ));
+                    }
+                }
             }
             match run_git(&workdir, &["commit", "-m", message]).await {
                 Ok(o) if o.status.success() => {}

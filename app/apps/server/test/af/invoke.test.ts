@@ -712,7 +712,6 @@ const timer = setInterval(() => {
     const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
     const serverEntrypoints = [
       "apps/server/src/dev.ts",
-      "apps/desktop/src/server/serve.ts",
       "apps/cli/src/commands.ts",
     ];
     for (const rel of serverEntrypoints) {

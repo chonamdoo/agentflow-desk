@@ -52,7 +52,8 @@ async fn run_main_ws(
         return;
     }
 
-    let mut rx = realtime.subscribe();
+    let mut cursor_seq = head_seq;
+    let mut db_rx = realtime.db_notify_tx.subscribe();
     loop {
         tokio::select! {
             incoming = ws.next() => {
@@ -62,12 +63,32 @@ async fn run_main_ws(
                         let msg_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
                         if msg_type == "ping" {
                             let ping_id = parsed.get("id").and_then(Value::as_str).unwrap_or("");
-                            let pong = json!({ "type": "pong", "id": ping_id, "seq": head_seq });
+                            let pong = json!({ "type": "pong", "id": ping_id, "seq": cursor_seq });
                             if ws.send(Message::Text(pong.to_string().into())).await.is_err() {
                                 break;
                             }
+                        } else if msg_type == "subscribe" {
+                            let from_seq = parsed
+                                .get("fromSeq")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(head_seq)
+                                .max(0);
+                            cursor_seq = from_seq;
+                            let events = run_db(&db, move |d| d.list_events_after(from_seq, 500))
+                                .await
+                                .unwrap_or_default();
+                            if let Some(last) = events.last() {
+                                cursor_seq = last.seq;
+                                let frame = json!({
+                                    "type": "events",
+                                    "events": events
+                                });
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
                         } else if msg_type == "snapshot" {
-                            let seq_now = run_db(&db, |d| d.head_seq()).await.unwrap_or(head_seq);
+                            let seq_now = run_db(&db, |d| d.head_seq()).await.unwrap_or(cursor_seq);
                             let snap = json!({ "type": "snapshot", "seq": seq_now });
                             if ws.send(Message::Text(snap.to_string().into())).await.is_err() {
                                 break;
@@ -84,25 +105,24 @@ async fn run_main_ws(
                     _ => {}
                 }
             }
-            ev = rx.recv() => {
+            ev = db_rx.recv() => {
                 match ev {
-                    Ok(event) => {
-                        let frame = json!({
-                            "type": "events",
-                            "events": [{
-                                "seq": event.seq,
-                                "type": event.event_type,
-                                "ts": chrono::Utc::now().to_rfc3339(),
-                                "payload": event.payload,
-                                "botId": event.bot_id,
-                                "sessionId": event.session_id
-                            }]
-                        });
-                        if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
-                            break;
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let since = cursor_seq;
+                        let events = run_db(&db, move |d| d.list_events_after(since, 500))
+                            .await
+                            .unwrap_or_default();
+                        if let Some(last) = events.last() {
+                            cursor_seq = last.seq;
+                            let frame = json!({
+                                "type": "events",
+                                "events": events
+                            });
+                            if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                break;
+                            }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
