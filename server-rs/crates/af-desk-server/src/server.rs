@@ -1,34 +1,36 @@
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::SET_COOKIE;
-use http::{HeaderValue, Method, Request, StatusCode, Version};
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST, SET_COOKIE, TRANSFER_ENCODING};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::Full;
-use hyper::Response;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use hyper::body::{Body, Incoming};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, authorize_request, decode_hono_path, forbidden_network_response,
-    has_upgrade_header, is_loopback_ip, with_csp_header,
+    AuthConfig, AuthDecision, authorize_request, decode_hono_path, first_host_header,
+    forbidden_network_response, has_upgrade_header, is_loopback_ip, joined_host_header,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
 use crate::config::{Config, HostMode};
 use crate::http1::{
-    BodyDrainState, BodyFraming, BodyReadCtx, MAX_HEADER_BYTES, drain_pending_get_head_body,
-    finish_early_response, read_http1_body_with_discard, read_http1_head, write_buffered_response,
-    write_streamed_response,
+    BoxBody, MAX_HEADER_BYTES, boxed_response, drain_early_body, empty_boxed_response,
+    empty_status_response, is_valid_http_host, parse_content_length_header,
+    payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
-    ProxyForwardOpts, ProxyOutcome, UpstreamTarget, WsUpgradeOpts, forward_request_with_cancel,
-    forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
+    ProxyForwardOpts, UpstreamTarget, WsUpgradeOpts, forward_request, forward_websocket_upgrade,
+    is_websocket_upgrade, not_found_response,
 };
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
@@ -336,16 +338,37 @@ pub fn dispatch_accepted_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     });
 }
 
+async fn write_raw_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    response: Response<Full<Bytes>>,
+) -> std::io::Result<()> {
+    let (parts, body) = response.into_parts();
+    let body_bytes = body.into_inner().unwrap_or_default();
+    let reason = parts.status.canonical_reason().unwrap_or("");
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16()).into_bytes();
+    for (name, value) in &parts.headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+            continue;
+        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(format!("content-length: {}\r\n", body_bytes.len()).as_bytes());
+    head.extend_from_slice(b"connection: close\r\n\r\n");
+    stream.write_all(&head).await?;
+    if !body_bytes.is_empty() {
+        stream.write_all(&body_bytes).await?;
+    }
+    stream.flush().await
+}
+
 async fn write_forbidden_network_and_shutdown<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
-        write_buffered_response(
-            &mut stream,
-            forbidden_network_response(),
-            false,
-            false,
-            Version::HTTP_11,
-        ),
+        write_raw_http_response(&mut stream, forbidden_network_response()),
     )
     .await;
     let _ = stream.shutdown().await;
@@ -359,8 +382,8 @@ struct AuthParts {
     proxy_only: bool,
 }
 
-pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
-    mut stream: S,
+pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -369,357 +392,405 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         write_forbidden_network_and_shutdown(stream).await;
         return;
     }
-    let mut buf = Vec::with_capacity(4096);
-    let mut is_keepalive_reuse = false;
-    loop {
-        let head = match read_http1_head(
-            &mut stream,
-            &mut buf,
-            is_keepalive_reuse,
-            &mut shutdown_rx,
-        )
-        .await
-        {
-            Ok(Some(parsed)) => parsed,
-            Ok(None) => break,
-            Err(head_err) => {
-                let resp = if head_err.skip_csp {
-                    head_err.response
-                } else {
-                    with_csp_header(head_err.response, None)
-                };
-                let _ = write_buffered_response(&mut stream, resp, false, false, Version::HTTP_11)
-                    .await;
-                break;
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .max_buf_size(MAX_HEADER_BYTES)
+        .max_header_size(MAX_HEADER_BYTES)
+        .preserve_header_case(true)
+        .keep_alive(true)
+        .timer(TokioTimer::new());
+
+    let service =
+        hyper::service::service_fn(move |req: Request<Incoming>| {
+            let conn_state = Arc::clone(&state);
+            let is_lifecycle = req.method() == Method::POST
+                && matches!(
+                    decode_hono_path(&crate::auth::resolve_pathname(req.uri().path())).as_str(),
+                    "/api/host/resume" | "/api/shutdown"
+                )
+                && !is_websocket_upgrade(req.headers());
+            if is_lifecycle {
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let Ok(resp) = handle_http_request(req, peer_ip, conn_state).await;
+                    let _ = tx.send(resp);
+                });
+                Box::pin(async move {
+                    Ok::<_, Infallible>(rx.await.unwrap_or_else(|_| {
+                        empty_status_response(StatusCode::INTERNAL_SERVER_ERROR)
+                    }))
+                })
+                    as std::pin::Pin<
+                        Box<dyn Future<Output = Result<Response<BoxBody>, Infallible>> + Send>,
+                    >
+            } else {
+                Box::pin(handle_http_request(req, peer_ip, conn_state))
             }
-        };
+        });
+    let conn = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    tokio::pin!(conn);
 
-        let is_ws_upgrade = is_websocket_upgrade(&head.parts.headers);
-        let raw_host = if is_ws_upgrade {
-            crate::auth::first_host_header(&head.parts.headers)
-        } else {
-            crate::auth::joined_host_header(&head.parts.headers)
-        };
-        let csp_host = raw_host.as_deref();
-        let req_version = head.parts.version;
-        let is_head = head.parts.method == Method::HEAD;
-        let skip_csp = has_upgrade_header(&head.parts);
-
-        let auth_parts =
-            match authorize_request(&head.parts, peer_ip, &state.auth, state.upstream.is_some()) {
-                AuthDecision::Allow {
-                    set_cookie,
-                    strip_query_token,
-                    resolved_path,
-                    decoded_path,
-                } => AuthParts {
-                    set_cookie,
-                    strip_query_token,
-                    resolved_path,
-                    decoded_path,
-                    proxy_only: false,
-                },
-                AuthDecision::ProxyOnly {
-                    strip_query_token,
-                    resolved_path,
-                } => AuthParts {
-                    set_cookie: None,
-                    strip_query_token,
-                    decoded_path: decode_hono_path(&resolved_path),
-                    resolved_path,
-                    proxy_only: true,
-                },
-                AuthDecision::Respond(resp) => {
-                    let resp = if is_ws_upgrade {
-                        resp.map(|_| Full::new(Bytes::new()))
-                    } else {
-                        resp
-                    };
-                    let _ = write_buffered_response(
-                        &mut stream,
-                        resp,
-                        is_head && !is_ws_upgrade,
-                        false,
-                        req_version,
-                    )
-                    .await;
-                    finish_early_response(&mut stream).await;
+    loop {
+        if *shutdown_rx.borrow() {
+            conn.as_mut().graceful_shutdown();
+            break;
+        }
+        tokio::select! {
+            res = &mut conn => {
+                let _ = res;
+                return;
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    conn.as_mut().graceful_shutdown();
                     break;
                 }
-            };
-
-        let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
-            ATTACHMENT_API_BODY_LIMIT_BYTES
-        } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/")
-        {
-            resolve_api_body_limit(&head.parts.method, &auth_parts.resolved_path)
-        } else {
-            ATTACHMENT_API_BODY_LIMIT_BYTES
-        };
-        let boot_hold_immediate_len = match head.framing {
-            BodyFraming::Empty => Some(0),
-            BodyFraming::ContentLength(len) if len <= max_body_bytes => Some(len),
-            _ => None,
-        };
-        if !is_ws_upgrade
-            && is_boot_hold_blocked(
-                &state,
-                &head.parts.method,
-                &auth_parts.decoded_path,
-                auth_parts.proxy_only,
-            )
-            && let Some(cl_len) = boot_hold_immediate_len
-        {
-            let (drained_body, keep_alive, needs_early_finish) = if cl_len == 0 {
-                (Vec::new(), head.keep_alive, false)
-            } else if buf.len() >= cl_len {
-                let drained: Vec<u8> = buf.drain(..cl_len).collect();
-                (drained, head.keep_alive, false)
-            } else {
-                (Vec::new(), false, true)
-            };
-            if let Some(logger) = &state.shadow_logger {
-                logger
-                    .log_request(
-                        head.parts.method.as_str(),
-                        &head.parts.uri,
-                        &head.parts.headers,
-                        &drained_body,
-                    )
-                    .await;
             }
-            let resp = attach_cookie(
-                boot_hold_response(csp_host, skip_csp),
-                auth_parts.set_cookie,
-            );
-            let ok = write_buffered_response(&mut stream, resp, is_head, keep_alive, req_version)
-                .await
-                .is_ok();
-            if needs_early_finish {
-                finish_early_response(&mut stream).await;
-                break;
-            }
-            if !ok || !keep_alive {
-                break;
-            }
-            is_keepalive_reuse = true;
-            continue;
         }
-        let immediate_chunked_get_head = state.upstream.is_none()
-            || (!auth_parts.proxy_only
-                && is_native_wave0_path(&head.parts.method, &auth_parts.decoded_path));
-        let (body_bytes, drain_state) = match read_http1_body_with_discard(
-            &mut stream,
-            &mut buf,
-            &head.parts,
-            head.framing,
-            max_body_bytes,
-            BodyReadCtx {
-                csp_host,
-                skip_csp,
-                immediate_chunked_get_head,
-            },
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err_resp) => {
-                let err_resp = if is_ws_upgrade {
-                    err_resp.map(|_| Full::new(Bytes::new()))
-                } else {
-                    err_resp
-                };
-                let _ = write_buffered_response(
-                    &mut stream,
-                    err_resp,
-                    is_head && !is_ws_upgrade,
-                    false,
-                    req_version,
-                )
-                .await;
-                finish_early_response(&mut stream).await;
-                break;
-            }
-        };
+    }
+    let _ = (&mut conn).await;
+}
 
-        if is_ws_upgrade {
+fn has_valid_host_headers(parts: &http::request::Parts, is_ws_upgrade: bool) -> bool {
+    if !parts.headers.contains_key(HOST) {
+        return parts.version != Version::HTTP_11;
+    }
+    if is_ws_upgrade {
+        return first_host_header(&parts.headers).is_some_and(|h| is_valid_http_host(&h));
+    }
+    parts.headers.get_all(HOST).iter().all(|val| {
+        val.to_str()
+            .ok()
+            .map(|s| s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')))
+            .is_some_and(is_valid_http_host)
+    })
+}
+
+fn with_close_header(mut resp: Response<BoxBody>) -> Response<BoxBody> {
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+fn finalize_local_response(resp: Response<Full<Bytes>>, is_head: bool) -> Response<BoxBody> {
+    if is_head {
+        empty_boxed_response(resp)
+    } else {
+        boxed_response(resp)
+    }
+}
+
+fn ws_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Response<BoxBody> {
+    let mut out = empty_boxed_response(resp);
+    if is_head {
+        out.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
+    with_close_header(out)
+}
+
+async fn handle_http_request(
+    mut req: Request<Incoming>,
+    peer_ip: IpAddr,
+    state: Arc<ServerState>,
+) -> Result<Response<BoxBody>, Infallible> {
+    let is_ws_upgrade = is_websocket_upgrade(req.headers());
+    let on_upgrade = is_ws_upgrade.then(|| hyper::upgrade::on(&mut req));
+    let (parts, body) = req.into_parts();
+
+    if !has_valid_host_headers(&parts, is_ws_upgrade) {
+        return Ok(with_close_header(empty_status_response(
+            StatusCode::BAD_REQUEST,
+        )));
+    }
+
+    let raw_host = if is_ws_upgrade {
+        first_host_header(&parts.headers)
+    } else {
+        joined_host_header(&parts.headers)
+    };
+    let csp_host = raw_host.as_deref();
+    let is_head = parts.method == Method::HEAD;
+    let skip_csp = has_upgrade_header(&parts);
+
+    let auth_parts = match authorize_request(&parts, peer_ip, &state.auth, state.upstream.is_some())
+    {
+        AuthDecision::Allow {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+        } => AuthParts {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+            proxy_only: false,
+        },
+        AuthDecision::ProxyOnly {
+            strip_query_token,
+            resolved_path,
+        } => AuthParts {
+            set_cookie: None,
+            strip_query_token,
+            decoded_path: decode_hono_path(&resolved_path),
+            resolved_path,
+            proxy_only: true,
+        },
+        AuthDecision::Respond(resp) => {
+            drain_early_body(&parts.headers, body).await;
+            if is_ws_upgrade {
+                return Ok(ws_rejected_response(boxed_response(resp), is_head));
+            }
+            return Ok(finalize_local_response(resp, is_head));
+        }
+    };
+
+    let max_body_bytes = if auth_parts.proxy_only && state.upstream.is_some() {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/") {
+        resolve_api_body_limit(&parts.method, &auth_parts.resolved_path)
+    } else {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    };
+
+    let ignore_get_head_body_limit =
+        matches!(parts.method, Method::GET | Method::HEAD) && !is_ws_upgrade;
+    if !ignore_get_head_body_limit {
+        let cl_over = parse_content_length_header(&parts.headers)
+            .is_some_and(|cl| cl > max_body_bytes)
+            || body
+                .size_hint()
+                .exact()
+                .is_some_and(|exact| exact > max_body_bytes as u64);
+        if cl_over {
+            drain_early_body(&parts.headers, body).await;
+            let err_resp = payload_too_large_response(max_body_bytes, csp_host, skip_csp);
+            if is_ws_upgrade {
+                return Ok(ws_rejected_response(err_resp, is_head));
+            }
+            return Ok(if is_head {
+                empty_boxed_response(err_resp)
+            } else {
+                err_resp
+            });
+        }
+    }
+
+    if !is_ws_upgrade
+        && is_boot_hold_blocked(
+            &state,
+            &parts.method,
+            &auth_parts.decoded_path,
+            auth_parts.proxy_only,
+        )
+        && (parts.headers.contains_key(CONTENT_LENGTH) || body.is_end_stream())
+    {
+        if let Some(logger) = &state.shadow_logger {
+            logger
+                .log_request(parts.method.as_str(), &parts.uri, &parts.headers, &[])
+                .await;
+        }
+        return Ok(boxed_response(attach_cookie(
+            boot_hold_response(csp_host, skip_csp),
+            auth_parts.set_cookie,
+        )));
+    }
+
+    let is_resume_call = !is_ws_upgrade
+        && parts.method == Method::POST
+        && auth_parts.decoded_path == "/api/host/resume";
+    let is_shutdown_call = !is_ws_upgrade
+        && state.upstream.is_some()
+        && parts.method == Method::POST
+        && auth_parts.decoded_path == "/api/shutdown";
+
+    if is_resume_call || is_shutdown_call {
+        let (tx, rx) = oneshot::channel();
+        let bg_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let csp_host_ref = raw_host.as_deref();
+            let body_bytes = match read_bounded_body(
+                &parts.headers,
+                body,
+                max_body_bytes,
+                csp_host_ref,
+                skip_csp,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(err_resp) => {
+                    let _ = tx.send(*err_resp);
+                    return;
+                }
+            };
             if !auth_parts.proxy_only
-                && let Some(logger) = &state.shadow_logger
+                && let Some(logger) = &bg_state.shadow_logger
             {
                 logger
                     .log_request(
-                        head.parts.method.as_str(),
-                        &head.parts.uri,
-                        &head.parts.headers,
+                        parts.method.as_str(),
+                        &parts.uri,
+                        &parts.headers,
                         &body_bytes,
                     )
                     .await;
             }
-            if let Some(upstream) = &state.upstream {
-                forward_websocket_upgrade(
-                    upstream,
-                    &head.parts,
-                    stream,
-                    &body_bytes,
-                    &buf,
-                    WsUpgradeOpts {
-                        rust_port: state.auth.port,
-                        csp_host,
-                        strip_token: auth_parts.strip_query_token,
-                        rust_set_cookie: auth_parts.set_cookie.as_deref(),
-                    },
-                )
-                .await;
-            } else {
-                let resp = attach_cookie(
-                    not_found_response(csp_host, skip_csp),
-                    auth_parts.set_cookie,
-                )
-                .map(|_| Full::new(Bytes::new()));
-                let _ = write_buffered_response(&mut stream, resp, false, false, req_version).await;
-            }
-            break;
-        }
+            let args = OwnedDispatchArgs {
+                parts,
+                body_bytes,
+                decoded_path: auth_parts.decoded_path,
+                set_cookie: auth_parts.set_cookie,
+                strip_query_token: auth_parts.strip_query_token,
+                proxy_only: auth_parts.proxy_only,
+                csp_host: raw_host,
+                skip_csp,
+                is_resume_call,
+                is_shutdown_call,
+            };
+            let resp = dispatch_and_apply_lifecycle(args, &bg_state).await;
+            let _ = tx.send(resp);
+        });
+        return Ok(rx
+            .await
+            .unwrap_or_else(|_| empty_status_response(StatusCode::INTERNAL_SERVER_ERROR)));
+    }
 
+    let body_bytes = if is_ws_upgrade {
+        match read_bounded_body(&parts.headers, body, max_body_bytes, csp_host, skip_csp).await {
+            Ok(bytes) => bytes,
+            Err(err_resp) => return Ok(ws_rejected_response(*err_resp, is_head)),
+        }
+    } else if ignore_get_head_body_limit {
+        let skip_body_read = state.upstream.is_none()
+            || (!auth_parts.proxy_only
+                && is_native_wave0_path(&parts.method, &auth_parts.decoded_path));
+        if skip_body_read || body.is_end_stream() {
+            Bytes::new()
+        } else if parts.headers.contains_key(TRANSFER_ENCODING)
+            || parse_content_length_header(&parts.headers).is_some_and(|cl| cl <= max_body_bytes)
+        {
+            match read_bounded_body(&parts.headers, body, max_body_bytes, csp_host, skip_csp).await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => Bytes::new(),
+            }
+        } else {
+            Bytes::new()
+        }
+    } else {
+        match read_bounded_body(&parts.headers, body, max_body_bytes, csp_host, skip_csp).await {
+            Ok(bytes) => bytes,
+            Err(err_resp) => return Ok(*err_resp),
+        }
+    };
+
+    if is_ws_upgrade {
         if !auth_parts.proxy_only
             && let Some(logger) = &state.shadow_logger
         {
             logger
                 .log_request(
-                    head.parts.method.as_str(),
-                    &head.parts.uri,
-                    &head.parts.headers,
+                    parts.method.as_str(),
+                    &parts.uri,
+                    &parts.headers,
                     &body_bytes,
                 )
                 .await;
         }
-
-        let is_resume_call =
-            head.parts.method == Method::POST && auth_parts.decoded_path == "/api/host/resume";
-        let is_shutdown_call = state.upstream.is_some()
-            && head.parts.method == Method::POST
-            && auth_parts.decoded_path == "/api/shutdown";
-
-        let outcome = dispatch_authenticated(
-            DispatchArgs {
-                parts: head.parts,
+        if let Some(upstream) = &state.upstream {
+            return Ok(forward_websocket_upgrade(
+                upstream,
+                &parts,
                 body_bytes,
-                use_chunked: head.framing == crate::http1::BodyFraming::Chunked,
-                decoded_path: &auth_parts.decoded_path,
-                set_cookie: auth_parts.set_cookie,
-                strip_query_token: auth_parts.strip_query_token,
-                proxy_only: auth_parts.proxy_only,
-                csp_host,
-                skip_csp,
-                cancel_on_disconnect: !(is_resume_call || is_shutdown_call),
-                client_stream: &mut stream,
-                read_buf: &mut buf,
-            },
-            &state,
-        )
-        .await;
-
-        let status_is_ok = match &outcome {
-            ProxyOutcome::Buffered(r) => r.status() == StatusCode::OK,
-            ProxyOutcome::Streamed { response, .. } => response.status() == StatusCode::OK,
-            ProxyOutcome::ClientDisconnected => false,
-        };
-        let resume_succeeded = is_resume_call && status_is_ok;
-        let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
-        if resume_succeeded && state.upstream.is_some() {
-            state.host_state.mark_resumed(HostMode::Normal);
+                on_upgrade,
+                WsUpgradeOpts {
+                    rust_port: state.auth.port,
+                    csp_host,
+                    strip_token: auth_parts.strip_query_token,
+                    rust_set_cookie: auth_parts.set_cookie.as_deref(),
+                },
+            )
+            .await);
         }
-        if shutdown_triggered {
-            let _ = state.resume_deadline_tx.send_if_modified(|current| {
-                if current.is_some() {
-                    false
-                } else {
-                    *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
-                    true
-                }
-            });
-        }
-        let body_discarded = matches!(drain_state, BodyDrainState::Discarded);
-        let conn_keep_alive = head.keep_alive && !shutdown_triggered && !body_discarded;
-
-        let write_outcome = match outcome {
-            ProxyOutcome::Buffered(resp) => {
-                write_buffered_response(&mut stream, resp, is_head, conn_keep_alive, req_version)
-                    .await
-                    .map(|()| conn_keep_alive)
-            }
-            ProxyOutcome::Streamed {
-                response,
-                upstream_conn,
-            } => {
-                write_streamed_response(
-                    &mut stream,
-                    &mut buf,
-                    response,
-                    upstream_conn,
-                    is_head,
-                    conn_keep_alive,
-                    req_version,
-                )
-                .await
-            }
-            ProxyOutcome::ClientDisconnected => break,
-        };
-        if shutdown_triggered {
-            if write_outcome.is_ok() {
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
-            }
-            break;
-        }
-        let Ok(keep_alive) = write_outcome else {
-            break;
-        };
-        if body_discarded
-            || (!keep_alive
-                && matches!(
-                    drain_state,
-                    BodyDrainState::PendingContentLength(_) | BodyDrainState::PendingChunked(_)
-                ))
-        {
-            finish_early_response(&mut stream).await;
-        }
-        if !keep_alive {
-            break;
-        }
-        if !drain_pending_get_head_body(&mut stream, &mut buf, drain_state, &mut shutdown_rx).await
-        {
-            break;
-        }
-        is_keepalive_reuse = true;
+        let resp = boxed_response(attach_cookie(
+            not_found_response(csp_host, skip_csp),
+            auth_parts.set_cookie,
+        ));
+        return Ok(ws_rejected_response(resp, is_head));
     }
+
+    if !auth_parts.proxy_only
+        && let Some(logger) = &state.shadow_logger
+    {
+        logger
+            .log_request(
+                parts.method.as_str(),
+                &parts.uri,
+                &parts.headers,
+                &body_bytes,
+            )
+            .await;
+    }
+
+    let args = OwnedDispatchArgs {
+        parts,
+        body_bytes,
+        decoded_path: auth_parts.decoded_path,
+        set_cookie: auth_parts.set_cookie,
+        strip_query_token: auth_parts.strip_query_token,
+        proxy_only: auth_parts.proxy_only,
+        csp_host: raw_host,
+        skip_csp,
+        is_resume_call: false,
+        is_shutdown_call: false,
+    };
+
+    Ok(dispatch_and_apply_lifecycle(args, &state).await)
 }
 
-async fn wait_client_disconnect<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) {
-    let mut probe = [0u8; 512];
-    while buf.len() < MAX_HEADER_BYTES {
-        let max_read = MAX_HEADER_BYTES.saturating_sub(buf.len()).min(probe.len());
-        match stream.read(&mut probe[..max_read]).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => buf.extend_from_slice(&probe[..n]),
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
-struct DispatchArgs<'a, S> {
+struct OwnedDispatchArgs {
     parts: http::request::Parts,
     body_bytes: Bytes,
-    use_chunked: bool,
-    decoded_path: &'a str,
+    decoded_path: String,
     set_cookie: Option<String>,
     strip_query_token: bool,
     proxy_only: bool,
-    csp_host: Option<&'a str>,
+    csp_host: Option<String>,
     skip_csp: bool,
-    cancel_on_disconnect: bool,
-    client_stream: &'a mut S,
-    read_buf: &'a mut Vec<u8>,
+    is_resume_call: bool,
+    is_shutdown_call: bool,
+}
+
+async fn dispatch_and_apply_lifecycle(
+    args: OwnedDispatchArgs,
+    state: &ServerState,
+) -> Response<BoxBody> {
+    let is_resume_call = args.is_resume_call;
+    let is_shutdown_call = args.is_shutdown_call;
+    let resp = dispatch_authenticated(args, state).await;
+    let status_is_ok = resp.status() == StatusCode::OK;
+    let resume_succeeded = is_resume_call && status_is_ok;
+    let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
+    if resume_succeeded && state.upstream.is_some() {
+        state.host_state.mark_resumed(HostMode::Normal);
+    }
+    if shutdown_triggered {
+        let _ = state.resume_deadline_tx.send_if_modified(|current| {
+            if current.is_some() {
+                false
+            } else {
+                *current = Some(tokio::time::Instant::now() + RESUME_SHUTDOWN_DELAY);
+                true
+            }
+        });
+        return with_close_header(resp);
+    }
+    resp
 }
 
 fn is_boot_hold_blocked(
@@ -739,28 +810,23 @@ fn is_native_wave0_path(method: &Method, decoded_path: &str) -> bool {
         && matches!(decoded_path, "/api/health" | "/api/host/status")
 }
 
-async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
-    args: DispatchArgs<'_, S>,
-    state: &ServerState,
-) -> ProxyOutcome {
-    let DispatchArgs {
+async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) -> Response<BoxBody> {
+    let OwnedDispatchArgs {
         parts,
         body_bytes,
-        use_chunked,
         decoded_path,
         set_cookie,
         strip_query_token,
         proxy_only,
         csp_host,
         skip_csp,
-        cancel_on_disconnect,
-        client_stream,
-        read_buf,
+        ..
     } = args;
+    let csp_host_ref = csp_host.as_deref();
 
-    if is_boot_hold_blocked(state, &parts.method, decoded_path, proxy_only) {
-        return ProxyOutcome::Buffered(attach_cookie(
-            boot_hold_response(csp_host, skip_csp),
+    if is_boot_hold_blocked(state, &parts.method, &decoded_path, proxy_only) {
+        return boxed_response(attach_cookie(
+            boot_hold_response(csp_host_ref, skip_csp),
             set_cookie,
         ));
     }
@@ -772,65 +838,50 @@ async fn dispatch_authenticated<S: AsyncRead + Unpin + Send>(
         host_state: &state.host_state,
         headless_host: state.config.headless_host,
         resume_handler: state.resume_handler.as_ref(),
-        csp_host,
+        csp_host: csp_host_ref,
         skip_csp,
         proxy_only,
         has_upstream: state.upstream.is_some(),
     };
-    if let Some(resp) = try_handle_wave0(&parts.method, decoded_path, &wave0_ctx).await {
-        return ProxyOutcome::Buffered(attach_cookie(resp, set_cookie));
+    if let Some(resp) = try_handle_wave0(&parts.method, &decoded_path, &wave0_ctx).await {
+        return finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        );
     }
 
     match &state.upstream {
         Some(upstream) => {
             let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, body_bytes);
-            let cancel = async {
-                if cancel_on_disconnect {
-                    wait_client_disconnect(client_stream, read_buf).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            let outcome = forward_request_with_cancel(
+            let resp = forward_request(
                 upstream,
                 reconstructed,
                 ProxyForwardOpts {
                     rust_port: state.auth.port,
-                    csp_host,
+                    csp_host: csp_host_ref,
                     skip_csp,
                     strip_token: strip_query_token,
                     dedup_set_cookie,
-                    use_chunked,
                 },
-                cancel,
             )
             .await;
-            match outcome {
-                ProxyOutcome::Buffered(resp) => {
-                    ProxyOutcome::Buffered(attach_cookie(resp, set_cookie))
-                }
-                ProxyOutcome::Streamed {
-                    response,
-                    upstream_conn,
-                } => ProxyOutcome::Streamed {
-                    response: attach_cookie(response, set_cookie),
-                    upstream_conn,
-                },
-                ProxyOutcome::ClientDisconnected => ProxyOutcome::ClientDisconnected,
-            }
+            attach_cookie(resp, set_cookie)
         }
-        None if proxy_only => ProxyOutcome::Buffered(json_error_opts(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Missing or invalid token",
-            csp_host,
-            skip_csp,
-        )),
-        None => ProxyOutcome::Buffered(attach_cookie(
-            not_found_response(csp_host, skip_csp),
-            set_cookie,
-        )),
+        None if proxy_only => finalize_local_response(
+            json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid token",
+                csp_host_ref,
+                skip_csp,
+            ),
+            parts.method == Method::HEAD,
+        ),
+        None => finalize_local_response(
+            attach_cookie(not_found_response(csp_host_ref, skip_csp), set_cookie),
+            parts.method == Method::HEAD,
+        ),
     }
 }
 
