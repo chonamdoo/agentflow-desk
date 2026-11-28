@@ -471,3 +471,70 @@ async fn batch2_af_project_add_remove_install_argv_and_registration_sync() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn batch2_af_state_root_tools_lock_resolution_without_home_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use af_desk_server::routes_batch2::af_cli::{
+        AfCallKind, AfInvokeOptions, default_xdg_af_state_root_if_locked_from, invoke_af_with_env,
+    };
+
+    let root = temp_dir("af-xdg-lock");
+    let data_dir = root.join("home");
+    let fake_user_home = root.join("user-home");
+    let state_root = fake_user_home.join(".local/state/agent-flow");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("home");
+    fs::create_dir_all(&state_root).expect("state_root");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo .git");
+
+    assert_eq!(
+        default_xdg_af_state_root_if_locked_from(None, Some(fake_user_home.to_str().unwrap())),
+        None
+    );
+
+    let fake_af = root.join("af-stub");
+    fs::write(
+        &fake_af,
+        "#!/bin/sh\necho \"$1 $2 $3|STATE=$AGENT_FLOW_STATE_ROOT\"\n",
+    )
+    .expect("write af-stub");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(
+        state_root.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+    )
+    .expect("write state root lock");
+
+    let discovered =
+        default_xdg_af_state_root_if_locked_from(None, Some(fake_user_home.to_str().unwrap()))
+            .expect("discovered default state root");
+    assert_eq!(discovered, state_root.display().to_string());
+
+    let out = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &data_dir,
+            cwd: &data_dir,
+            argv: &[
+                "project".to_string(),
+                "add".to_string(),
+                repo_dir.display().to_string(),
+            ],
+            kind: AfCallKind::Write,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        },
+        None,
+        Some(&discovered),
+    )
+    .await
+    .expect("invoke_af_with_env should resolve state root tools.lock.json");
+    assert_eq!(out.code, Some(0));
+    assert!(out.stdout.contains(&format!("project add {}", repo_dir.display())));
+    assert!(out.stdout.contains(&format!("STATE={}", state_root.display())));
+
+    let _ = fs::remove_dir_all(&root);
+}

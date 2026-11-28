@@ -660,7 +660,7 @@ async fn spawn_and_wait_for_server_with_ports(
         bundled_bin_dir.as_deref(),
         launch_bin,
     );
-    sync_bundled_af_if_present(bundled_bin_dir.as_deref(), &enriched_path);
+    let synced_state_root = sync_bundled_af_if_present(bundled_bin_dir.as_deref(), &enriched_path);
 
     for (idx, &port) in candidates.iter().enumerate() {
         let has_fallback = idx + 1 < candidates.len();
@@ -678,6 +678,12 @@ async fn spawn_and_wait_for_server_with_ports(
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
+
+        if let Some(ref state_root) = synced_state_root
+            && std::env::var_os("AGENT_FLOW_STATE_ROOT").is_none()
+        {
+            command.env("AGENT_FLOW_STATE_ROOT", state_root);
+        }
 
         if backend.is_legacy_node() {
             if std::env::var_os("CODEDEN_DEPS_INSTALLER").is_none() {
@@ -1173,16 +1179,21 @@ struct ToolsLockAfEntry {
     sha256: Option<String>,
 }
 
-fn sync_bundled_af_if_present(bundled_bin_dir: Option<&Path>, enriched_path: &OsStr) {
-    let Some(dir) = bundled_bin_dir else {
-        return;
-    };
-    if let Err(err) = sync_bundled_af_with(
+fn sync_bundled_af_if_present(
+    bundled_bin_dir: Option<&Path>,
+    enriched_path: &OsStr,
+) -> Option<PathBuf> {
+    let dir = bundled_bin_dir?;
+    match sync_bundled_af_with(
         dir,
         std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
         Some(enriched_path),
     ) {
-        eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err:#}");
+        Ok(state_root) => state_root,
+        Err(err) => {
+            eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err:#}");
+            None
+        }
     }
 }
 
@@ -1190,10 +1201,10 @@ fn sync_bundled_af_with(
     bundled_bin_dir: &Path,
     explicit_state_root: Option<&OsStr>,
     path_env: Option<&OsStr>,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
     if !is_executable_file(&bundled_af) {
-        return Ok(());
+        return Ok(None);
     }
     let bundled_bytes = fs::read(&bundled_af)
         .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))?;
@@ -1207,7 +1218,7 @@ fn sync_bundled_af_with(
 
     if is_tools_lock_current(&state_root, &target_af, &sha256) {
         ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-        return Ok(());
+        return Ok(Some(state_root));
     }
 
     install_bundled_af_binary(&target_af, &bundled_bytes, &sha256)?;
@@ -1243,7 +1254,7 @@ fn sync_bundled_af_with(
         );
     }
     ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-    Ok(())
+    Ok(Some(state_root))
 }
 
 fn ensure_bundled_af_symlinks(
@@ -3241,8 +3252,9 @@ exit 1
         )
         .unwrap();
 
-        sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
+        let synced_first = sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
             .expect("sync should upgrade stale tools.lock.json");
+        assert_eq!(synced_first.as_deref(), Some(state_root.as_path()));
 
         let expected_target = state_root
             .join("install")
@@ -3287,7 +3299,9 @@ exit 1
 
         let broken_dir = root.join("broken/bin");
         write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
-        sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
+        let broken_res =
+            sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
+        assert_eq!(broken_res, None);
 
         let _ = fs::remove_dir_all(&root);
     }

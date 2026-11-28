@@ -1034,12 +1034,50 @@ fn append_af_call_audit(
     Ok(())
 }
 
+pub fn default_xdg_af_state_root_if_locked_from(
+    xdg_state_home: Option<&str>,
+    user_home: Option<&str>,
+) -> Option<String> {
+    let base = xdg_state_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("agent-flow"))
+        .or_else(|| {
+            user_home
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local").join("state").join("agent-flow"))
+        })?;
+    fs::symlink_metadata(base.join("tools.lock.json"))
+        .ok()
+        .map(|_| base.display().to_string())
+}
+
+fn default_xdg_af_state_root_if_locked() -> Option<String> {
+    let xdg = std::env::var("XDG_STATE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    default_xdg_af_state_root_if_locked_from(xdg.as_deref(), home.as_deref())
+}
+
 pub async fn invoke_af_with_options(
     opts: AfInvokeOptions<'_>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
     let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
     let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
-    invoke_af_with_env(opts, af_bin_env.as_deref(), state_root_env.as_deref()).await
+    let effective_state_root_env = if opts.state_root_override.is_none()
+        && state_root_env.is_none()
+        && af_bin_env.is_none()
+        && fs::symlink_metadata(opts.home_dir.join("tools.lock.json")).is_err()
+    {
+        default_xdg_af_state_root_if_locked()
+    } else {
+        state_root_env
+    };
+    invoke_af_with_env(opts, af_bin_env.as_deref(), effective_state_root_env.as_deref()).await
 }
 
 pub async fn invoke_af_with_env(
