@@ -6,7 +6,9 @@ use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 
 pub const ACTIVE_RUN_IMMUTABILITY_NOTICE_KO: &str = "변경한 흐름은 다음 작업부터 적용됩니다.";
 pub const MODEL_PRIORITY_SUMMARY_KO: &str =
-    "이번 실행 선택 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
+    "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
+pub const AF_PROVIDER_SCOPE_HINT_KO: &str =
+    "코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다. (Antigravity는 홈·봇 대화에서 사용)";
 pub const BUILTIN_APPROVAL_LOCK_NOTICE_KO: &str =
     "조사 보고서 확인과 사람 승인 단계는 내장 흐름 전용입니다.";
 pub const YAML_INVALID_FORM_LOCK_KO: &str =
@@ -41,7 +43,7 @@ impl AfWorkflowModelDefault {
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
         let effort = if model.is_some() {
             self.effort
@@ -154,24 +156,47 @@ pub fn lookup_workflow_default<'a>(
         .map(|(_, v)| v)
 }
 
-pub fn build_workflow_default_settings_patch(
-    selector_or_id: &str,
-    default: Option<&AfWorkflowModelDefault>,
-) -> serde_json::Value {
-    let key = normalize_workflow_default_key(selector_or_id);
-    let entry_val = match default.cloned().map(AfWorkflowModelDefault::normalized) {
+fn workflow_default_patch_entry(default: Option<&AfWorkflowModelDefault>) -> serde_json::Value {
+    match default.cloned().map(AfWorkflowModelDefault::normalized) {
         Some(norm) if !norm.is_empty() => serde_json::json!({
             "provider": norm.provider,
             "model": norm.model,
             "effort": norm.effort,
         }),
         _ => serde_json::Value::Null,
-    };
+    }
+}
+
+pub fn build_workflow_default_settings_patch(
+    selector_or_id: &str,
+    default: Option<&AfWorkflowModelDefault>,
+) -> serde_json::Value {
+    let key = normalize_workflow_default_key(selector_or_id);
+    let entry_val = workflow_default_patch_entry(default);
     serde_json::json!({
         "af": {
             "workflowDefaults": {
                 key: entry_val,
             }
+        }
+    })
+}
+
+pub fn build_bulk_workflow_defaults_settings_patch(
+    keys: &[String],
+    default: Option<&AfWorkflowModelDefault>,
+) -> serde_json::Value {
+    let entry_val = workflow_default_patch_entry(default);
+    let mut map = serde_json::Map::new();
+    for raw_key in keys {
+        let key = normalize_workflow_default_key(raw_key);
+        if !key.is_empty() {
+            map.insert(key, entry_val.clone());
+        }
+    }
+    serde_json::json!({
+        "af": {
+            "workflowDefaults": serde_json::Value::Object(map),
         }
     })
 }
@@ -268,9 +293,16 @@ pub fn resolve_af_models_for_provider(
     if let Some(found) = providers
         .iter()
         .find(|p| p.id.eq_ignore_ascii_case(provider_id))
-        && !found.models.is_empty()
     {
-        return found.models.clone();
+        let filtered: Vec<PickerModelOption> = found
+            .models
+            .iter()
+            .filter(|m| !m.id.trim().eq_ignore_ascii_case("default"))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
     }
     fallback_af_picker_providers()
         .into_iter()
@@ -1714,6 +1746,7 @@ edges:
         let mut samples = vec![
             ACTIVE_RUN_IMMUTABILITY_NOTICE_KO.to_string(),
             MODEL_PRIORITY_SUMMARY_KO.to_string(),
+            AF_PROVIDER_SCOPE_HINT_KO.to_string(),
             BUILTIN_APPROVAL_LOCK_NOTICE_KO.to_string(),
             YAML_INVALID_FORM_LOCK_KO.to_string(),
         ];
@@ -1872,6 +1905,130 @@ edges:
                 "af": {
                     "workflowDefaults": {
                         "fast-flow": null
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn filters_virtual_default_model_and_builds_bulk_workflow_defaults_patch() {
+        let normalized_default = AfWorkflowModelDefault {
+            provider: Some("Claude".to_string()),
+            model: Some(" default ".to_string()),
+            effort: Some("high".to_string()),
+        }
+        .normalized();
+        assert_eq!(normalized_default.provider.as_deref(), Some("claude"));
+        assert_eq!(normalized_default.model, None);
+        assert_eq!(normalized_default.effort, None);
+
+        let normalized_upper = AfWorkflowModelDefault {
+            provider: Some("codex".to_string()),
+            model: Some("DEFAULT".to_string()),
+            effort: Some("medium".to_string()),
+        }
+        .normalized();
+        assert_eq!(normalized_upper.model, None);
+        assert_eq!(normalized_upper.effort, None);
+
+        let providers_with_virtual = vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                models: vec![
+                    PickerModelOption {
+                        id: "default".to_string(),
+                        label: "Default".to_string(),
+                        resolved_id: None,
+                        efforts: vec![],
+                        default_effort: None,
+                        is_default: true,
+                    },
+                    PickerModelOption {
+                        id: "opus".to_string(),
+                        label: "Opus".to_string(),
+                        resolved_id: None,
+                        efforts: vec!["low".to_string(), "high".to_string()],
+                        default_effort: None,
+                        is_default: false,
+                    },
+                ],
+            },
+            PickerProvider {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                supports_effort: true,
+                models: vec![PickerModelOption {
+                    id: " DEFAULT ".to_string(),
+                    label: "Default".to_string(),
+                    resolved_id: None,
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: true,
+                }],
+            },
+        ];
+
+        let claude_models = resolve_af_models_for_provider(&providers_with_virtual, "claude");
+        assert_eq!(claude_models.len(), 1);
+        assert_eq!(claude_models[0].id, "opus");
+        assert!(!claude_models.iter().any(|m| m.id.eq_ignore_ascii_case("default")));
+
+        let codex_models = resolve_af_models_for_provider(&providers_with_virtual, "codex");
+        assert!(!codex_models.is_empty());
+        assert!(!codex_models.iter().any(|m| m.id.trim().eq_ignore_ascii_case("default")));
+        assert_eq!(codex_models[0].id, "gpt-6.1-sol");
+
+        let bulk_patch = build_bulk_workflow_defaults_settings_patch(
+            &[
+                "core-stage1".to_string(),
+                "bugfix".to_string(),
+                ".agent-flow/compositions/fast-flow.yaml".to_string(),
+            ],
+            Some(&AfWorkflowModelDefault {
+                provider: Some("codex".to_string()),
+                model: Some("gpt-6.1-sol".to_string()),
+                effort: Some("medium".to_string()),
+            }),
+        );
+        assert_eq!(
+            bulk_patch,
+            serde_json::json!({
+                "af": {
+                    "workflowDefaults": {
+                        "core-stage1": {
+                            "provider": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "medium"
+                        },
+                        "bugfix": {
+                            "provider": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "medium"
+                        },
+                        "fast-flow": {
+                            "provider": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "medium"
+                        }
+                    }
+                }
+            })
+        );
+
+        let bulk_reset = build_bulk_workflow_defaults_settings_patch(
+            &["core-stage1".to_string(), "bugfix".to_string()],
+            None,
+        );
+        assert_eq!(
+            bulk_reset,
+            serde_json::json!({
+                "af": {
+                    "workflowDefaults": {
+                        "core-stage1": null,
+                        "bugfix": null
                     }
                 }
             })

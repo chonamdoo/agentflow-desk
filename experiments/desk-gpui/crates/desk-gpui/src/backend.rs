@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,18 +23,16 @@ use desk_protocol::{
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
     McpMarketplaceToggleRequest, McpServerTestResult, OAuthCompleteRequest, OAuthStartRequest,
     OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
-    ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, PtyBinding,
-    PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RateLimitsResponse,
-    RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SendExecuteRequest,
-    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    ProviderAccountsListResponse, ProviderFailoverEvent, ProjectAddFailure, QaPlatform, QaRequest,
+    RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse,
+    SendExecuteRequest, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
+    ToolCallItemFields, TurnStatus, UnifiedConnectorsResponse, UpdateProviderAccountRequest,
+    UpdateSessionRequest, UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph,
+    WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
     WorkflowRunStepsResponse, classify_project_remove_op, parse_af_abort_outcome,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::bot_import_views::BotImportPreviewOutcome;
 
@@ -182,25 +179,6 @@ pub enum BackendMsg {
     BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
     SessionStarted(Result<StartSessionOutcome, String>),
-    RetryTerminalTab(u64),
-    PtyConnecting {
-        tab_id: u64,
-        attach_gen: u64,
-    },
-    PtyEvent {
-        tab_id: u64,
-        attach_gen: u64,
-        event: PtyEvent,
-    },
-    PtyAttachFailed {
-        tab_id: u64,
-        attach_gen: u64,
-        error: String,
-    },
-    PtyKillCompleted {
-        tab_id: u64,
-        error: Option<String>,
-    },
     DiffLoaded {
         session_id: String,
         generation: u64,
@@ -345,50 +323,10 @@ pub enum BackendMsg {
     },
 }
 
-pub enum PtyCommand {
-    Input {
-        tab_id: u64,
-        data: String,
-    },
-    Resize {
-        tab_id: u64,
-        cols: u16,
-        rows: u16,
-    },
-    AttachExisting {
-        tab_id: u64,
-        attach_gen: u64,
-        pty_id: String,
-        slot_key: Option<String>,
-        session_id: Option<String>,
-        save_default: bool,
-    },
-    OpenNew {
-        tab_id: u64,
-        attach_gen: u64,
-        session_id: Option<String>,
-        slot_key: Option<String>,
-        save_default: bool,
-    },
-    DetachTab {
-        tab_id: u64,
-        attach_gen: u64,
-        remove_slot: Option<String>,
-    },
-    KillTab {
-        tab_id: u64,
-        attach_gen: u64,
-        remove_slot: Option<String>,
-    },
-    Shutdown,
-}
-
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
-    pub pty_cmd_tx: mpsc::UnboundedSender<PtyCommand>,
     client_slot: Arc<Mutex<Option<DeskClient>>>,
-    binding_store_slot: Arc<Mutex<Option<PtyBindingStore>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     realtime_gen: Arc<AtomicU64>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
@@ -442,7 +380,6 @@ fn map_import_preview_response(
 pub struct ConnectedDesk {
     pub client: DeskClient,
     pub auto_discovered: bool,
-    pub state_file: Option<PathBuf>,
     pub managed_server: Option<ManagedDeskServer>,
     pub remote_tunnel: Option<ManagedSshTunnel>,
     pub connection_mode: ConnectionMode,
@@ -465,7 +402,10 @@ fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
 }
 
 #[cfg(test)]
-fn format_discovered_server_label(home_dir: &Path, managed_pid: Option<u32>) -> String {
+fn format_discovered_server_label(
+    home_dir: &std::path::Path,
+    managed_pid: Option<u32>,
+) -> String {
     match managed_pid {
         Some(pid) => format!("standalone: {} (pid {pid})", home_dir.display()),
         None => format!("auto: {}", home_dir.display()),
@@ -484,7 +424,6 @@ pub fn resolve_connection_sync(
             Ok(attached) => Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
                 client: attached.client,
                 auto_discovered: false,
-                state_file: None,
                 managed_server: None,
                 remote_tunnel: Some(attached.tunnel),
                 connection_mode: ConnectionMode::Remote {
@@ -508,7 +447,6 @@ pub fn resolve_connection_sync(
         return Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
             client,
             auto_discovered: false,
-            state_file: args.state_file.clone(),
             managed_server: None,
             remote_tunnel: None,
             connection_mode: ConnectionMode::Local {
@@ -545,16 +483,11 @@ fn build_from_discovered(
         }
         (None, _) => discovered.config,
     };
-    let state_file = args
-        .state_file
-        .clone()
-        .or(Some(discovered.default_state_file));
     let client = DeskClient::new(config)?;
     let managed_pid = managed_server.as_ref().map(ManagedDeskServer::pid);
     Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
         client,
         auto_discovered: true,
-        state_file,
         managed_server,
         remote_tunnel: None,
         connection_mode: ConnectionMode::Local {
@@ -566,29 +499,17 @@ fn build_from_discovered(
 
 impl BackendController {
     pub fn new(runtime: Arc<Runtime>, ui_tx: async_channel::Sender<BackendMsg>) -> Self {
-        let (pty_cmd_tx, pty_cmd_rx) = mpsc::unbounded_channel();
         let client_slot = Arc::new(Mutex::new(None));
-        let binding_store_slot = Arc::new(Mutex::new(None));
         let realtime_slot = Arc::new(Mutex::new(None));
         let realtime_gen = Arc::new(AtomicU64::new(0));
         let managed_server_slot = Arc::new(Mutex::new(None));
         let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
 
-        spawn_pty_loop(
-            &runtime,
-            pty_cmd_rx,
-            client_slot.clone(),
-            binding_store_slot.clone(),
-            ui_tx.clone(),
-        );
-
         Self {
             runtime,
             ui_tx,
-            pty_cmd_tx,
             client_slot,
-            binding_store_slot,
             realtime_slot,
             realtime_gen,
             managed_server_slot,
@@ -658,22 +579,6 @@ impl BackendController {
         )
     }
 
-    pub fn bind_store(&self, path: Option<&Path>) -> Result<()> {
-        let store = match path {
-            Some(p) => Some(PtyBindingStore::new(p)?),
-            None => None,
-        };
-        *self.binding_store_slot.lock().expect("binding store") = store;
-        Ok(())
-    }
-
-    pub fn binding_store(&self) -> Option<PtyBindingStore> {
-        self.binding_store_slot
-            .lock()
-            .expect("binding store")
-            .clone()
-    }
-
     pub fn connect_client(&self, client: DeskClient) {
         *self.client_slot.lock().expect("client slot") = Some(client.clone());
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();
@@ -693,7 +598,6 @@ impl BackendController {
     pub fn retry_discovery(&self, args: Args) {
         let tx = self.ui_tx.clone();
         let client_slot = self.client_slot.clone();
-        let store_slot = self.binding_store_slot.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
@@ -723,7 +627,6 @@ impl BackendController {
                         if let Some(mut old) = prev_tunnel {
                             let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                         }
-                        *store_slot.lock().expect("binding store") = None;
                         *client_slot.lock().expect("client slot") = Some(attached.client.clone());
                         let old_rt = rt_slot.lock().expect("realtime slot").take();
                         if let Some(prev) = old_rt {
@@ -772,7 +675,6 @@ impl BackendController {
                         ResolvedConnection::Connected(Box::new(ConnectedDesk {
                             client,
                             auto_discovered: false,
-                            state_file: args.state_file.clone(),
                             managed_server: None,
                             remote_tunnel: None,
                             connection_mode: ConnectionMode::Local {
@@ -796,7 +698,6 @@ impl BackendController {
                     let ConnectedDesk {
                         client,
                         auto_discovered,
-                        state_file,
                         managed_server,
                         remote_tunnel: _,
                         connection_mode,
@@ -808,11 +709,6 @@ impl BackendController {
                     };
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
-                    }
-                    if let Some(p) = state_file
-                        && let Ok(store) = PtyBindingStore::new(p)
-                    {
-                        *store_slot.lock().expect("binding store") = Some(store);
                     }
                     *client_slot.lock().expect("client slot") = Some(client.clone());
                     let old_rt = rt_slot.lock().expect("realtime slot").take();
@@ -3050,7 +2946,6 @@ impl BackendController {
 
     pub fn shutdown(&self) {
         self.realtime_gen.fetch_add(1, Ordering::AcqRel);
-        let _ = self.pty_cmd_tx.send(PtyCommand::Shutdown);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
             self.runtime.spawn(async move {
                 handle.shutdown().await;
@@ -3624,353 +3519,6 @@ async fn start_realtime_with_policy(
             }
         }
     }
-}
-
-struct ActivePtyEntry {
-    client: PtyClient,
-    done_rx: Arc<AsyncMutex<Option<oneshot::Receiver<()>>>>,
-}
-
-fn spawn_pty_loop(
-    runtime: &Runtime,
-    mut pty_cmd_rx: mpsc::UnboundedReceiver<PtyCommand>,
-    client_slot: Arc<Mutex<Option<DeskClient>>>,
-    binding_store_slot: Arc<Mutex<Option<PtyBindingStore>>>,
-    ui_tx: async_channel::Sender<BackendMsg>,
-) {
-    runtime.spawn(async move {
-        let active_ptys: Arc<AsyncMutex<HashMap<u64, ActivePtyEntry>>> =
-            Arc::new(AsyncMutex::new(HashMap::new()));
-        let latest_gens: Arc<AsyncMutex<HashMap<u64, u64>>> =
-            Arc::new(AsyncMutex::new(HashMap::new()));
-        let tab_dims: Arc<AsyncMutex<HashMap<u64, (u16, u16)>>> =
-            Arc::new(AsyncMutex::new(HashMap::new()));
-        let mut resize_tasks: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
-
-        while let Some(cmd) = pty_cmd_rx.recv().await {
-            match cmd {
-                PtyCommand::Input { tab_id, data } => {
-                    let ptys = active_ptys.lock().await;
-                    if let Some(entry) = ptys.get(&tab_id) {
-                        let _ = entry.client.send_input(data);
-                    }
-                }
-                PtyCommand::Resize { tab_id, cols, rows } => {
-                    {
-                        let mut dims = tab_dims.lock().await;
-                        if dims.get(&tab_id).copied() == Some((cols, rows)) {
-                            continue;
-                        }
-                        dims.insert(tab_id, (cols, rows));
-                    }
-                    if let Some(handle) = resize_tasks.remove(&tab_id) {
-                        handle.abort();
-                    }
-                    let ptys_clone = active_ptys.clone();
-                    let dims_clone = tab_dims.clone();
-                    resize_tasks.insert(
-                        tab_id,
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(60)).await;
-                            let Some((c, r)) = dims_clone.lock().await.get(&tab_id).copied() else {
-                                return;
-                            };
-                            let ptys = ptys_clone.lock().await;
-                            if let Some(entry) = ptys.get(&tab_id) {
-                                let _ = entry.client.resize(c, r);
-                            }
-                        }),
-                    );
-                }
-                PtyCommand::AttachExisting {
-                    tab_id,
-                    attach_gen,
-                    pty_id,
-                    slot_key,
-                    session_id,
-                    save_default,
-                } => {
-                    latest_gens.lock().await.insert(tab_id, attach_gen);
-                    if let Some(prev) = active_ptys.lock().await.remove(&tab_id) {
-                        tokio::spawn(async move {
-                            prev.client.detach().await;
-                        });
-                    }
-                    let Some(client) = client_slot.lock().expect("client").clone() else {
-                        let _ = ui_tx
-                            .send(BackendMsg::PtyAttachFailed {
-                                tab_id,
-                                attach_gen,
-                                error: "Not connected to Desk server".to_string(),
-                            })
-                            .await;
-                        continue;
-                    };
-                    let active_ptys_ref = active_ptys.clone();
-                    let latest_gens_ref = latest_gens.clone();
-                    let dims_ref = tab_dims.clone();
-                    let store_ref = binding_store_slot.clone();
-                    let tx_ref = ui_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx_ref
-                            .send(BackendMsg::PtyConnecting { tab_id, attach_gen })
-                            .await;
-                        let (cols, rows) = dims_ref
-                            .lock()
-                            .await
-                            .get(&tab_id)
-                            .copied()
-                            .unwrap_or((100, 30));
-                        match PtyClient::attach_existing(&client, &pty_id, cols, rows).await {
-                            Ok((pty, rx)) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied()
-                                    != Some(attach_gen)
-                                {
-                                    pty.detach().await;
-                                    return;
-                                }
-                                persist_tab_binding(
-                                    &store_ref,
-                                    &pty.info().pty_id,
-                                    slot_key.as_deref(),
-                                    session_id.as_deref(),
-                                    save_default,
-                                );
-                                let (done_tx, done_rx) = oneshot::channel();
-                                active_ptys_ref.lock().await.insert(
-                                    tab_id,
-                                    ActivePtyEntry {
-                                        client: pty,
-                                        done_rx: Arc::new(AsyncMutex::new(Some(done_rx))),
-                                    },
-                                );
-                                forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
-                            }
-                            Err(err) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied()
-                                    == Some(attach_gen)
-                                {
-                                    let _ = tx_ref
-                                        .send(BackendMsg::PtyAttachFailed {
-                                            tab_id,
-                                            attach_gen,
-                                            error: err.to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    });
-                }
-                PtyCommand::OpenNew {
-                    tab_id,
-                    attach_gen,
-                    session_id,
-                    slot_key,
-                    save_default,
-                } => {
-                    latest_gens.lock().await.insert(tab_id, attach_gen);
-                    if let Some(prev) = active_ptys.lock().await.remove(&tab_id) {
-                        tokio::spawn(async move {
-                            prev.client.detach().await;
-                        });
-                    }
-                    let Some(client) = client_slot.lock().expect("client").clone() else {
-                        let _ = ui_tx
-                            .send(BackendMsg::PtyAttachFailed {
-                                tab_id,
-                                attach_gen,
-                                error: "Not connected to Desk server".to_string(),
-                            })
-                            .await;
-                        continue;
-                    };
-                    let active_ptys_ref = active_ptys.clone();
-                    let latest_gens_ref = latest_gens.clone();
-                    let dims_ref = tab_dims.clone();
-                    let store_ref = binding_store_slot.clone();
-                    let tx_ref = ui_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx_ref
-                            .send(BackendMsg::PtyConnecting { tab_id, attach_gen })
-                            .await;
-                        let (cols, rows) = dims_ref
-                            .lock()
-                            .await
-                            .get(&tab_id)
-                            .copied()
-                            .unwrap_or((100, 30));
-                        match PtyClient::open_new(&client, session_id.as_deref(), cols, rows).await
-                        {
-                            Ok((pty, rx)) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied()
-                                    != Some(attach_gen)
-                                {
-                                    pty.detach().await;
-                                    return;
-                                }
-                                persist_tab_binding(
-                                    &store_ref,
-                                    &pty.info().pty_id,
-                                    slot_key.as_deref(),
-                                    session_id.as_deref(),
-                                    save_default,
-                                );
-                                let (done_tx, done_rx) = oneshot::channel();
-                                active_ptys_ref.lock().await.insert(
-                                    tab_id,
-                                    ActivePtyEntry {
-                                        client: pty,
-                                        done_rx: Arc::new(AsyncMutex::new(Some(done_rx))),
-                                    },
-                                );
-                                forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
-                            }
-                            Err(err) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied()
-                                    == Some(attach_gen)
-                                {
-                                    let _ = tx_ref
-                                        .send(BackendMsg::PtyAttachFailed {
-                                            tab_id,
-                                            attach_gen,
-                                            error: err.to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    });
-                }
-                PtyCommand::DetachTab {
-                    tab_id,
-                    attach_gen,
-                    remove_slot,
-                } => {
-                    latest_gens.lock().await.insert(tab_id, attach_gen);
-                    tab_dims.lock().await.remove(&tab_id);
-                    if let Some(handle) = resize_tasks.remove(&tab_id) {
-                        handle.abort();
-                    }
-                    if let Some(entry) = active_ptys.lock().await.remove(&tab_id) {
-                        tokio::spawn(async move {
-                            entry.client.detach().await;
-                        });
-                    }
-                    if let Some(slot) = remove_slot
-                        && let Some(store) = binding_store_slot.lock().expect("store").clone()
-                    {
-                        let _ = store.remove(&slot);
-                    }
-                }
-                PtyCommand::KillTab {
-                    tab_id,
-                    attach_gen,
-                    remove_slot,
-                } => {
-                    latest_gens.lock().await.insert(tab_id, attach_gen);
-                    if let Some(handle) = resize_tasks.remove(&tab_id) {
-                        handle.abort();
-                    }
-                    let entry = active_ptys.lock().await.remove(&tab_id);
-                    let store_ref = binding_store_slot.clone();
-                    let tx_ref = ui_tx.clone();
-                    tokio::spawn(async move {
-                        let error = if let Some(entry) = entry {
-                            match entry.client.kill() {
-                                Ok(()) => {
-                                    let done_rx = entry.done_rx.lock().await.take();
-                                    if let Some(rx) = done_rx {
-                                        let _ =
-                                            tokio::time::timeout(Duration::from_secs(3), rx).await;
-                                    }
-                                    drop(entry.client);
-                                    None
-                                }
-                                Err(err) => Some(err.to_string()),
-                            }
-                        } else {
-                            None
-                        };
-                        if error.is_none()
-                            && let Some(slot) = &remove_slot
-                            && let Some(store) = store_ref.lock().expect("store").clone()
-                        {
-                            let _ = store.remove(slot);
-                        }
-                        let _ = tx_ref
-                            .send(BackendMsg::PtyKillCompleted { tab_id, error })
-                            .await;
-                    });
-                }
-                PtyCommand::Shutdown => {
-                    for (_, handle) in resize_tasks.drain() {
-                        handle.abort();
-                    }
-                    let mut ptys = active_ptys.lock().await;
-                    for (_, entry) in ptys.drain() {
-                        entry.client.detach().await;
-                    }
-                    break;
-                }
-            }
-        }
-    });
-}
-
-fn persist_tab_binding(
-    store_slot: &Arc<Mutex<Option<PtyBindingStore>>>,
-    pty_id: &str,
-    slot_key: Option<&str>,
-    session_id: Option<&str>,
-    save_default: bool,
-) {
-    let Some(store) = store_slot.lock().expect("store").clone() else {
-        return;
-    };
-    let binding = PtyBinding {
-        pty_id: pty_id.to_string(),
-        session_id: session_id.map(str::to_string),
-        updated_at: None,
-    };
-    if let Some(slot) = slot_key {
-        let _ = store.set(slot, binding.clone());
-    }
-    if save_default {
-        let _ = store.set("default", binding);
-    }
-}
-
-fn forward_pty_events(
-    tab_id: u64,
-    attach_gen: u64,
-    mut rx: mpsc::Receiver<PtyEvent>,
-    ui_tx: async_channel::Sender<BackendMsg>,
-    done_tx: oneshot::Sender<()>,
-) {
-    tokio::spawn(async move {
-        let mut done = Some(done_tx);
-        while let Some(event) = rx.recv().await {
-            let is_terminal = matches!(event, PtyEvent::Exited { .. } | PtyEvent::Closed);
-            if ui_tx
-                .send(BackendMsg::PtyEvent {
-                    tab_id,
-                    attach_gen,
-                    event,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if is_terminal && let Some(tx) = done.take() {
-                let _ = tx.send(());
-            }
-        }
-        if let Some(tx) = done.take() {
-            let _ = tx.send(());
-        }
-    });
 }
 
 const SYSTEM_PROMPT_TAGS: [&str; 5] = [
@@ -4804,7 +4352,7 @@ mod tests {
 
     #[test]
     fn formats_standalone_and_auto_server_labels() {
-        let home = Path::new("/tmp/agentflow-desk");
+        let home = std::path::Path::new("/tmp/agentflow-desk");
         assert_eq!(
             format_discovered_server_label(home, Some(4242)),
             "standalone: /tmp/agentflow-desk (pid 4242)"

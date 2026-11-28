@@ -222,7 +222,7 @@ impl AfStartModalState {
         self.selected_model = model_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
         self.model_source = AfStartModelSource::ManualOverride;
         if self.selected_model.is_none() {
@@ -346,7 +346,7 @@ impl AfStartModalState {
             .selected_model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(|m| format!("worker={m}"));
         let effort = model
             .as_ref()
@@ -1844,5 +1844,104 @@ mod tests {
         assert_eq!(state.selected_model, None);
         assert_eq!(state.selected_effort, None);
         assert_eq!(state.model_source, AfStartModelSource::None);
+    }
+
+    #[test]
+    fn start_modal_switches_between_distinct_per_workflow_defaults_and_supports_manual_override() {
+        let providers = crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![
+                    serde_json::json!({ "id": "default", "label": "Default" }),
+                    serde_json::json!({
+                        "id": "opus",
+                        "label": "Opus",
+                        "efforts": ["low", "medium", "high"],
+                        "defaultEffort": "medium"
+                    }),
+                    serde_json::json!({
+                        "id": "sonnet",
+                        "label": "Sonnet",
+                        "efforts": ["low", "medium", "high"],
+                        "defaultEffort": "medium"
+                    }),
+                ],
+            },
+            desk_protocol::ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "gpt-6.1-sol",
+                    "label": "gpt-6.1-sol",
+                    "efforts": ["low", "medium", "high"],
+                    "defaultEffort": "medium"
+                })],
+            },
+        ]);
+
+        let mut defaults = HashMap::new();
+        defaults.insert(
+            "core-stage1".to_string(),
+            AfWorkflowModelDefault {
+                provider: Some("claude".to_string()),
+                model: Some("opus".to_string()),
+                effort: Some("high".to_string()),
+            },
+        );
+        defaults.insert(
+            "bugfix".to_string(),
+            AfWorkflowModelDefault {
+                provider: Some("codex".to_string()),
+                model: Some("gpt-6.1-sol".to_string()),
+                effort: Some("medium".to_string()),
+            },
+        );
+
+        let mut state = AfStartModalState::default();
+        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.set_picker_providers(providers);
+        state.sync_workflow_defaults(defaults);
+        state.title_composer.replace_text_in_range(None, "흐름별 전환 테스트");
+
+        assert!(!state.available_models().iter().any(|m| m.id == "default"));
+        assert_eq!(state.provider_choice, AfStartProviderChoice::Claude);
+        assert_eq!(state.selected_model.as_deref(), Some("opus"));
+        assert_eq!(state.selected_effort.as_deref(), Some("high"));
+        assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
+
+        state.select_composition("bugfix".to_string());
+        assert_eq!(state.provider_choice, AfStartProviderChoice::Codex);
+        assert_eq!(state.selected_model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(state.selected_effort.as_deref(), Some("medium"));
+        assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
+        let req_bugfix = state.build_request().expect("bugfix request");
+        assert_eq!(req_bugfix.provider, "codex");
+        assert_eq!(req_bugfix.model.as_deref(), Some("worker=gpt-6.1-sol"));
+        assert_eq!(req_bugfix.effort.as_deref(), Some("worker=medium"));
+        assert_eq!(req_bugfix.managed, Some(true));
+
+        state.select_composition("refactor".to_string());
+        assert_eq!(state.provider_choice, AfStartProviderChoice::FollowDefault);
+        assert_eq!(state.selected_model, None);
+        assert_eq!(state.selected_effort, None);
+        assert_eq!(state.model_source, AfStartModelSource::None);
+        let req_refactor = state.build_request().expect("refactor request");
+        assert_eq!(req_refactor.provider, "claude");
+        assert_eq!(req_refactor.model, None);
+        assert_eq!(req_refactor.effort, None);
+        assert_eq!(req_refactor.managed, None);
+
+        state.select_provider(AfStartProviderChoice::Claude);
+        state.select_model(Some("sonnet".to_string()));
+        state.select_effort(Some("low".to_string()));
+        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
+        let req_manual = state.build_request().expect("manual override request");
+        assert_eq!(req_manual.provider, "claude");
+        assert_eq!(req_manual.model.as_deref(), Some("worker=sonnet"));
+        assert_eq!(req_manual.effort.as_deref(), Some("worker=low"));
+        assert_eq!(req_manual.managed, Some(true));
     }
 }

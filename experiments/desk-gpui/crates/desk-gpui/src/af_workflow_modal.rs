@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,13 +15,14 @@ use gpui::{
 };
 
 use crate::af_workflow_codec::{
-    ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfV2GraphDraft, AfWorkflowModelDefault,
-    BUILTIN_APPROVAL_LOCK_NOTICE_KO, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue,
-    YAML_INVALID_FORM_LOCK_KO, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, clone_template_yaml_with_id, fallback_builtin_template_yaml,
-    format_finding_diagnostic_line, format_finding_summary_ko, format_route_key_ko,
-    format_route_target_ko, lookup_workflow_default, normalize_workflow_default_key,
-    parse_v2_composition_yaml, resolve_af_models_for_provider, serialize_v2_composition_yaml,
+    ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AF_PROVIDER_SCOPE_HINT_KO, AfStageKind, AfV2GraphDraft,
+    AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, MODEL_PRIORITY_SUMMARY_KO,
+    RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO, available_af_efforts_for_model,
+    builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
+    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
+    format_route_key_ko, format_route_target_ko, lookup_workflow_default,
+    normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    serialize_v2_composition_yaml,
 };
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
@@ -60,6 +61,8 @@ pub struct AfWorkflowModalCallbacks {
     pub on_delete: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
     pub on_save_model_default: Arc<dyn Fn(String, Option<AfWorkflowModelDefault>) + Send + Sync>,
+    pub on_apply_all_model_defaults:
+        Arc<dyn Fn(Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -223,11 +226,90 @@ impl AfWorkflowModalState {
         self.model_default_dirty = true;
     }
 
+    pub fn selected_flow_display_label(&self) -> String {
+        if self.selected_is_new_draft {
+            let draft = self.custom_id_composer.text().trim();
+            if !draft.is_empty() {
+                return draft.to_string();
+            }
+        }
+        let Some(id) = self
+            .selected_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return "이 흐름".to_string();
+        };
+        if self.selected_is_builtin {
+            return self
+                .builtins
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.label.clone())
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| builtin_flow_label_ko(id));
+        }
+        id.to_string()
+    }
+
+    pub fn all_flow_default_overview(&self) -> Vec<(String, String, Option<String>)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for item in self.builtins.iter().chain(self.customs.iter()) {
+            let raw_key = if item.selector.trim().is_empty() {
+                item.id.as_str()
+            } else {
+                item.selector.as_str()
+            };
+            let key = normalize_workflow_default_key(raw_key);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let display_label = if item.source == AfCompositionSource::Builtin {
+                if item.label.trim().is_empty() {
+                    builtin_flow_label_ko(&item.id)
+                } else {
+                    item.label.clone()
+                }
+            } else {
+                item.id.clone()
+            };
+            let summary = lookup_workflow_default(&self.workflow_defaults, raw_key)
+                .and_then(AfWorkflowModelDefault::summary_label_ko);
+            out.push((key, display_label, summary));
+        }
+        out
+    }
+
+    pub fn select_flow_by_key(&mut self, key: &str) -> bool {
+        let norm = normalize_workflow_default_key(key);
+        if let Some(item) = self
+            .builtins
+            .iter()
+            .chain(self.customs.iter())
+            .find(|item| {
+                let item_key = if item.selector.trim().is_empty() {
+                    normalize_workflow_default_key(&item.id)
+                } else {
+                    normalize_workflow_default_key(&item.selector)
+                };
+                item_key == norm || item.id == norm
+            })
+            .cloned()
+        {
+            self.load_composition_item(&item);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn select_default_model(&mut self, model: Option<String>) {
         let cleaned = model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
         self.model_default_model = cleaned;
         if self.model_default_model.is_none() {
@@ -284,6 +366,55 @@ impl AfWorkflowModalState {
         }
     }
 
+    pub fn build_apply_all_model_defaults_payload(
+        &self,
+    ) -> (Vec<String>, Option<AfWorkflowModelDefault>) {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for item in self.builtins.iter().chain(self.customs.iter()) {
+            let raw_key = if item.selector.trim().is_empty() {
+                item.id.as_str()
+            } else {
+                item.selector.as_str()
+            };
+            let key = normalize_workflow_default_key(raw_key);
+            if !key.is_empty() && seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        if self.builtins.is_empty() {
+            for builtin_id in [
+                "core-stage1",
+                "bugfix",
+                "refactor",
+                "figure-out",
+                "doc-stage1",
+                "parallel",
+                "orchestrate",
+            ] {
+                let key = builtin_id.to_string();
+                if seen.insert(key.clone()) {
+                    keys.push(key);
+                }
+            }
+        }
+        if let Some(selected_key) = self.selected_flow_default_key() {
+            let can_include =
+                !self.selected_is_new_draft || validate_composition_id(&selected_key).is_ok();
+            if can_include && seen.insert(selected_key.clone()) {
+                keys.push(selected_key);
+            }
+        }
+        let norm = AfWorkflowModelDefault {
+            provider: self.model_default_provider.clone(),
+            model: self.model_default_model.clone(),
+            effort: self.model_default_effort.clone(),
+        }
+        .normalized();
+        let value = (!norm.is_empty()).then_some(norm);
+        (keys, value)
+    }
+
     pub fn apply_model_default_saved_locally(
         &mut self,
         key: &str,
@@ -291,6 +422,9 @@ impl AfWorkflowModalState {
     ) {
         let norm_key = normalize_workflow_default_key(key);
         if let Some(val) = value.map(AfWorkflowModelDefault::normalized).filter(|v| !v.is_empty()) {
+            self.model_default_provider = val.provider.clone();
+            self.model_default_model = val.model.clone();
+            self.model_default_effort = val.effort.clone();
             self.workflow_defaults.insert(norm_key, val);
             self.status_notice_ko = Some("이 흐름의 기본 모델을 저장했습니다.".to_string());
         } else {
@@ -299,6 +433,43 @@ impl AfWorkflowModalState {
             self.model_default_model = None;
             self.model_default_effort = None;
             self.status_notice_ko = Some("이 흐름의 기본 모델을 초기화했습니다.".to_string());
+        }
+        self.error_notice_ko = None;
+        self.model_default_dirty = false;
+    }
+
+    pub fn apply_model_defaults_saved_all_locally(
+        &mut self,
+        keys: &[String],
+        value: Option<AfWorkflowModelDefault>,
+    ) {
+        let cleaned = value
+            .map(AfWorkflowModelDefault::normalized)
+            .filter(|v| !v.is_empty());
+        if let Some(val) = cleaned {
+            self.model_default_provider = val.provider.clone();
+            self.model_default_model = val.model.clone();
+            self.model_default_effort = val.effort.clone();
+            for raw_key in keys {
+                let norm_key = normalize_workflow_default_key(raw_key);
+                if !norm_key.is_empty() {
+                    self.workflow_defaults.insert(norm_key, val.clone());
+                }
+            }
+            self.status_notice_ko =
+                Some("모든 작업 흐름에 기본 모델을 적용했습니다.".to_string());
+        } else {
+            for raw_key in keys {
+                let norm_key = normalize_workflow_default_key(raw_key);
+                if !norm_key.is_empty() {
+                    self.workflow_defaults.remove(&norm_key);
+                }
+            }
+            self.model_default_provider = None;
+            self.model_default_model = None;
+            self.model_default_effort = None;
+            self.status_notice_ko =
+                Some("모든 작업 흐름의 기본 모델을 초기화했습니다.".to_string());
         }
         self.error_notice_ko = None;
         self.model_default_dirty = false;
@@ -1131,6 +1302,14 @@ impl AfWorkflowModal {
         };
         (self.callbacks.on_save_model_default)(key.clone(), None);
         self.state.apply_model_default_saved_locally(&key, None);
+        cx.notify();
+    }
+
+    fn trigger_apply_all_model_defaults(&mut self, cx: &mut Context<Self>) {
+        let (keys, value) = self.state.build_apply_all_model_defaults_payload();
+        (self.callbacks.on_apply_all_model_defaults)(keys.clone(), value.clone());
+        self.state
+            .apply_model_defaults_saved_all_locally(&keys, value);
         cx.notify();
     }
 
@@ -3612,6 +3791,10 @@ impl AfWorkflowModal {
             );
         }
 
+        let model_card_title = format!("{} 기본 모델", self.state.selected_flow_display_label());
+        let flow_overview = self.state.all_flow_default_overview();
+        let active_flow_key = self.state.selected_flow_default_key();
+
         let mut model_card = div()
             .id("af-wf-model-default-card")
             .w_full()
@@ -3641,7 +3824,7 @@ impl AfWorkflowModal {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("이 흐름의 기본 모델"),
+                                    .child(model_card_title),
                             )
                             .child(status_pill(
                                 palette,
@@ -3657,6 +3840,7 @@ impl AfWorkflowModal {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -3679,6 +3863,25 @@ impl AfWorkflowModal {
                             )
                             .child(
                                 div()
+                                    .id("af-wf-default-apply-all")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_apply_all_model_defaults(cx);
+                                    }))
+                                    .child("모든 흐름에 적용"),
+                            )
+                            .child(
+                                div()
                                     .id("af-wf-default-save")
                                     .px(px(10.0))
                                     .py(px(4.0))
@@ -3691,7 +3894,7 @@ impl AfWorkflowModal {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_save_model_default(cx);
                                     }))
-                                    .child("기본 모델 저장"),
+                                    .child("이 흐름만 저장"),
                             ),
                     ),
             )
@@ -3707,7 +3910,13 @@ impl AfWorkflowModal {
                             .text_color(rgb(palette.fg3))
                             .child("프로바이더"),
                     )
-                    .child(provider_row),
+                    .child(provider_row)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(AF_PROVIDER_SCOPE_HINT_KO),
+                    ),
             )
             .child(
                 div()
@@ -3794,6 +4003,91 @@ impl AfWorkflowModal {
                             .child("추론 강도"),
                     )
                     .child(effort_row),
+            );
+        }
+
+        if !flow_overview.is_empty() {
+            let mut overview_row = div().w_full().flex().flex_wrap().gap(px(5.0));
+            for (oidx, (flow_key, flow_label, summary_opt)) in
+                flow_overview.into_iter().enumerate()
+            {
+                let is_selected = active_flow_key.as_deref() == Some(flow_key.as_str());
+                let summary_text = summary_opt
+                    .clone()
+                    .unwrap_or_else(|| "기본값 따름".to_string());
+                let is_configured = summary_opt.is_some();
+                let target_key = flow_key.clone();
+                overview_row = overview_row.child(
+                    div()
+                        .id(("af-wf-default-overview", oidx))
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(radius::MD))
+                        .bg(if is_selected {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(if is_selected {
+                            palette.active_border()
+                        } else if is_configured {
+                            palette.tint_border(palette.done)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.select_flow_by_key(&target_key) {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg2)
+                                })
+                                .child(flow_label),
+                        )
+                        .child(
+                            div()
+                                .text_color(if is_configured {
+                                    rgb(palette.done)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .child(summary_text),
+                        ),
+                );
+            }
+            model_card = model_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pt(px(2.0))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("흐름별 적용 현황"),
+                    )
+                    .child(overview_row),
             );
         }
 
@@ -4101,5 +4395,117 @@ mod tests {
         assert_eq!(state.model_default_model, None);
         assert_eq!(state.model_default_effort, None);
         assert!(!state.workflow_defaults.contains_key("core-stage1-custom"));
+    }
+
+    #[test]
+    fn workflow_modal_supports_bulk_apply_all_overview_and_rejects_virtual_default_model() {
+        let mut bugfix_item = sample_builtin_item();
+        bugfix_item.id = "bugfix".to_string();
+        bugfix_item.selector = "bugfix".to_string();
+        bugfix_item.label = "버그 수정".to_string();
+
+        let custom_item = AfCompositionItem {
+            id: "fast-flow".to_string(),
+            selector: ".agent-flow/compositions/fast-flow.yaml".to_string(),
+            source: AfCompositionSource::Custom,
+            read_only: false,
+            cloneable: false,
+            label: "fast-flow".to_string(),
+            summary: "빠른 흐름".to_string(),
+            disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
+            rel_path: Some(".agent-flow/compositions/fast-flow.yaml".to_string()),
+            yaml: Some(BUILTIN_TEMPLATE_CORE_STAGE1.to_string()),
+            sha256: Some("b".repeat(64)),
+            valid: true,
+            digest_expanded: None,
+            fuel_bound: Some(110),
+            errors: Vec::new(),
+            nodes: None,
+            edges: None,
+            nodes_summary: None,
+            has_active_run: Some(false),
+        };
+
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item(), bugfix_item],
+            customs: vec![custom_item],
+            ..Default::default()
+        };
+        state.load_composition_item(&state.builtins[0].clone());
+        assert_eq!(state.selected_flow_display_label(), "기본 개발 흐름");
+
+        state.select_default_model(Some("default".to_string()));
+        assert_eq!(state.model_default_model, None);
+        assert_eq!(state.model_default_effort, None);
+
+        state.select_default_provider(Some("codex"));
+        state.select_default_model(Some("gpt-6.1-sol".to_string()));
+        state.select_default_effort(Some("medium".to_string()));
+
+        let (keys, value) = state.build_apply_all_model_defaults_payload();
+        assert_eq!(keys, vec!["core-stage1", "bugfix", "fast-flow"]);
+        assert_eq!(
+            value,
+            Some(AfWorkflowModelDefault {
+                provider: Some("codex".to_string()),
+                model: Some("gpt-6.1-sol".to_string()),
+                effort: Some("medium".to_string()),
+            })
+        );
+
+        let patch = crate::af_workflow_codec::build_bulk_workflow_defaults_settings_patch(
+            &keys,
+            value.as_ref(),
+        );
+        assert_eq!(
+            patch["af"]["workflowDefaults"]["fast-flow"]["model"],
+            serde_json::json!("gpt-6.1-sol")
+        );
+
+        state.apply_model_defaults_saved_all_locally(&keys, value);
+        let overview = state.all_flow_default_overview();
+        assert_eq!(overview.len(), 3);
+        assert_eq!(
+            overview[0],
+            (
+                "core-stage1".to_string(),
+                "기본 개발 흐름".to_string(),
+                Some("Codex · gpt-6.1-sol · 중간".to_string())
+            )
+        );
+        assert_eq!(
+            overview[1],
+            (
+                "bugfix".to_string(),
+                "버그 수정".to_string(),
+                Some("Codex · gpt-6.1-sol · 중간".to_string())
+            )
+        );
+        assert_eq!(
+            overview[2],
+            (
+                "fast-flow".to_string(),
+                "fast-flow".to_string(),
+                Some("Codex · gpt-6.1-sol · 중간".to_string())
+            )
+        );
+
+        assert!(state.select_flow_by_key("fast-flow"));
+        assert_eq!(state.selected_flow_display_label(), "fast-flow");
+        assert_eq!(state.model_default_provider.as_deref(), Some("codex"));
+        assert_eq!(state.model_default_model.as_deref(), Some("gpt-6.1-sol"));
+
+        state.apply_model_defaults_saved_all_locally(&keys, None);
+        assert!(state.workflow_defaults.is_empty());
+        assert_eq!(state.model_default_provider, None);
+        assert_eq!(state.model_default_model, None);
+        assert_eq!(state.model_default_effort, None);
+        assert!(
+            state
+                .all_flow_default_overview()
+                .iter()
+                .all(|(_, _, summary)| summary.is_none())
+        );
     }
 }
