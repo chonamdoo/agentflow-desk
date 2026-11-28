@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -148,6 +148,7 @@ impl Config {
         let mut shadow_log: Option<PathBuf> = None;
         let mut allowed_origins = Vec::new();
         let mut resume_cmd: Option<String> = None;
+        let mut home: Option<PathBuf> = None;
         let mut lock_home: Option<PathBuf> = None;
         let mut legacy_home: Option<PathBuf> = None;
         let mut data_dir: Option<PathBuf> = None;
@@ -179,6 +180,13 @@ impl Config {
                 "--shadow-log" => shadow_log = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--allowed-origin" => allowed_origins.push(next_value(&mut iter, &arg)?),
                 "--resume-cmd" => resume_cmd = Some(next_value(&mut iter, &arg)?),
+                "--home" => {
+                    let raw = next_value(&mut iter, &arg)?;
+                    if raw.trim().is_empty() {
+                        return Err(ConfigError::MissingValue(arg));
+                    }
+                    home = Some(PathBuf::from(raw));
+                }
                 "--lock-home" => lock_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--legacy-home" => legacy_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--data-dir" => data_dir = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
@@ -196,7 +204,7 @@ impl Config {
                 .and_then(|v| parse_env_bool_flag(&v))
                 .unwrap_or(false);
         let port = port.ok_or(ConfigError::MissingRequired("--port"))?;
-        let token = resolve_token(token_file.as_deref())?;
+        let token = resolve_token(token_file.as_deref(), home.as_deref())?;
         let host_mode = resolve_startup_host_mode(
             headless_host,
             explicit_host_mode,
@@ -217,8 +225,11 @@ impl Config {
             }
         }
         let user_home_res = resolve_user_home_resolution();
+        let effective_lock_home = lock_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| home.clone());
         let lock_home = resolve_lock_home_with_home_resolution(
-            lock_home,
+            effective_lock_home,
             env_lock_home.as_deref(),
             env_afdesk_home.as_deref(),
             env_codeden_home.as_deref(),
@@ -231,7 +242,10 @@ impl Config {
             return Err(ConfigError::ResumeCmdWithLegacyUpstream);
         }
 
-        let resolved_data_dir = resolve_optional_path(data_dir, DATA_DIR_ENV_VAR);
+        let resolved_data_dir = data_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .or(home)
+            .or_else(|| resolve_optional_path(None, DATA_DIR_ENV_VAR));
         let resolved_web_dir = resolve_optional_path(web_dir, WEB_DIR_ENV_VAR);
         let resolved_migrations_dir = resolve_optional_path(migrations_dir, MIGRATIONS_DIR_ENV_VAR);
 
@@ -828,11 +842,13 @@ pub fn resolve_lock_home_with_home_resolution(
     Ok(resolved)
 }
 
-fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
+fn resolve_token(token_file: Option<&Path>, home: Option<&Path>) -> Result<String, ConfigError> {
     let raw = if let Some(path) = token_file {
         read_secure_token_file(path)?
     } else if let Ok(env_tok) = std::env::var(TOKEN_ENV_VAR) {
         trim_ecma_whitespace(&env_tok).to_string()
+    } else if let Some(home_dir) = home {
+        ensure_install_token_file(home_dir)?
     } else {
         return Err(ConfigError::MissingRequired("--token-file or AFDESK_TOKEN"));
     };
@@ -844,6 +860,63 @@ fn resolve_token(token_file: Option<&Path>) -> Result<String, ConfigError> {
         return Err(ConfigError::ReservedTokenPrefix);
     }
     Ok(raw)
+}
+
+fn ensure_install_token_file(home_dir: &Path) -> Result<String, ConfigError> {
+    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(home_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(ConfigError::TokenFileNotRegular(
+            home_dir.display().to_string(),
+        ));
+    }
+    fs::create_dir_all(home_dir).map_err(|source| ConfigError::TokenFileRead {
+        path: home_dir.display().to_string(),
+        source,
+    })?;
+    let token_path = home_dir.join("install-token");
+    match read_secure_token_file(&token_path) {
+        Ok(tok) => return Ok(tok),
+        Err(ConfigError::TokenFileRead { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(&token_path) {
+        Ok(mut file) => {
+            if let Err(source) = file
+                .write_all(token.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = fs::remove_file(&token_path);
+                return Err(ConfigError::TokenFileRead {
+                    path: token_path.display().to_string(),
+                    source,
+                });
+            }
+            Ok(token)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_secure_token_file(&token_path)
+        }
+        Err(source) => Err(ConfigError::TokenFileRead {
+            path: token_path.display().to_string(),
+            source,
+        }),
+    }
 }
 
 fn read_secure_token_file(path: &Path) -> Result<String, ConfigError> {

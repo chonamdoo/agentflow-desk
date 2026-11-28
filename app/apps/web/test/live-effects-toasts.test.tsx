@@ -14,12 +14,47 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import type { PlatformBridge } from "@/lib/platform";
 import { createDesktopPlatform } from "@/lib/platform-desktop";
-import {
-  createNotifier,
-  type NativeNotification,
-  type NativeNotificationOptions,
-} from "../../desktop/src/main/notifications";
 import { created, inboxItem, snapshot } from "./attention-fixtures";
+
+interface TestNotificationOptions {
+  title: string;
+  body: string;
+  silent: boolean;
+}
+
+function createTagTrackingNotifier(onClick: (tag: string | undefined) => void) {
+  const onScreen = new Map<string, { close(): void }>();
+  const shown: Array<{ opts: TestNotificationOptions; onScreen: boolean; click(): void }> = [];
+
+  return {
+    shown,
+    show({ title, body, tag }: { title: string; body: string; tag?: string }) {
+      const previous = tag === undefined ? undefined : onScreen.get(tag);
+      const entry = {
+        opts: { title, body, silent: previous !== undefined },
+        onScreen: true,
+        close: () => {
+          entry.onScreen = false;
+        },
+        click: () => {
+          if (tag === undefined) {
+            onClick(undefined);
+            return;
+          }
+          if (onScreen.get(tag) !== entry) return;
+          onScreen.delete(tag);
+          onClick(tag);
+        },
+      };
+      if (tag !== undefined) {
+        onScreen.delete(tag);
+        onScreen.set(tag, entry);
+      }
+      previous?.close();
+      shown.push(entry);
+    },
+  };
+}
 
 /**
  * Issue #97: the toasts `LiveEffects` raises while a dark factory runs. Renders the real toaster
@@ -131,35 +166,10 @@ afterEach(() => {
  * notifications.
  */
 function backgroundDesktop() {
-  const shown: Array<{ opts: NativeNotificationOptions; onScreen: boolean; click(): void }> = [];
   const clickListeners: Array<(tag: string) => void> = [];
-  const notifier = createNotifier(
-    (opts): NativeNotification => {
-      const clicks: Array<() => void> = [];
-      const entry = {
-        opts,
-        onScreen: false,
-        click: () => {
-          for (const l of clicks) l();
-        },
-      };
-      shown.push(entry);
-      return {
-        on: (event, listener) => {
-          if (event === "click") clicks.push(listener);
-        },
-        show: () => {
-          entry.onScreen = true;
-        },
-        close: () => {
-          entry.onScreen = false;
-        },
-      };
-    },
-    (tag) => {
-      if (tag) for (const l of clickListeners) l(tag);
-    },
-  );
+  const notifier = createTagTrackingNotifier((tag) => {
+    if (tag) for (const l of clickListeners) l(tag);
+  });
   const api = {
     notify: (n: { title: string; body?: string; tag?: string }) =>
       notifier.show({ title: n.title, body: n.body ?? "", tag: n.tag }),
@@ -170,7 +180,10 @@ function backgroundDesktop() {
   } as unknown as CodedenDesktopApi;
   const web = { isFocused: () => false, capabilities: {} } as unknown as PlatformBridge;
   live.platform = createDesktopPlatform(api, web);
-  return { shown, onScreen: () => shown.filter((n) => n.onScreen) };
+  return {
+    shown: notifier.shown,
+    onScreen: () => notifier.shown.filter((n) => n.onScreen),
+  };
 }
 
 describe("toasts while a dark factory runs (#97)", () => {

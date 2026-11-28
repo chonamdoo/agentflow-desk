@@ -142,19 +142,26 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         .expect("ws ticket connect");
     let welcome = ws.next().await.expect("welcome frame").expect("msg");
     let welcome_json: Value = serde_json::from_str(welcome.to_text().expect("text")).expect("json");
-    assert_eq!(welcome_json["type"], "welcome");
+    assert_eq!(welcome_json["type"], "hello");
+    assert_eq!(welcome_json["protocolVersion"], 1);
+    assert_eq!(welcome_json["serverVersion"], "0.2.0-b4");
 
     let replay_status = connect_ws(&format!("ws://127.0.0.1:{port}/ws?ticket={ticket}"), None)
         .await
         .expect_err("replayed single-use ws ticket must fail");
     assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
 
-    ws.send(Message::Text(json!({ "type": "ping" }).to_string().into()))
-        .await
-        .expect("send ping");
+    ws.send(Message::Text(
+        json!({ "type": "ping", "id": "hb-test-1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send ping");
     let pong = ws.next().await.expect("pong").expect("msg");
     let pong_json: Value = serde_json::from_str(pong.to_text().expect("text")).expect("json");
     assert_eq!(pong_json["type"], "pong");
+    assert_eq!(pong_json["id"], "hb-test-1");
 
     let (st, proj_resp, _) = http_req(
         port,
@@ -173,9 +180,43 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         .expect("ws event")
         .expect("ws ok");
     let ev_json: Value = serde_json::from_str(ev_frame.to_text().expect("text")).expect("json");
-    assert_eq!(ev_json["type"], "event");
-    assert_eq!(ev_json["payload"]["path"], "/api/projects");
+    assert_eq!(ev_json["type"], "events");
+    assert_eq!(ev_json["events"][0]["type"], "project.created");
+    assert_eq!(
+        ev_json["events"][0]["payload"]["project"]["name"],
+        "B4 Proj"
+    );
+    let live_seq = ev_json["events"][0]["seq"].as_i64().expect("event seq");
+    assert!(live_seq >= 1);
     let _ = ws.close(None).await;
+
+    let mut catchup_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(token))
+        .await
+        .expect("catchup ws");
+    let catchup_hello = catchup_ws.next().await.expect("hello").expect("msg");
+    let catchup_hello_json: Value =
+        serde_json::from_str(catchup_hello.to_text().expect("text")).expect("json");
+    assert_eq!(catchup_hello_json["type"], "hello");
+    assert_eq!(catchup_hello_json["seq"], live_seq);
+    catchup_ws
+        .send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send subscribe");
+    let replay_frame = tokio::time::timeout(Duration::from_secs(2), catchup_ws.next())
+        .await
+        .expect("catchup timeout")
+        .expect("catchup frame")
+        .expect("msg");
+    let replay_json: Value =
+        serde_json::from_str(replay_frame.to_text().expect("text")).expect("json");
+    assert_eq!(replay_json["type"], "events");
+    assert_eq!(replay_json["events"][0]["seq"], live_seq);
+    assert_eq!(replay_json["events"][0]["type"], "project.created");
+    let _ = catchup_ws.close(None).await;
 
     let mut pty_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws/pty"), Some(token))
         .await

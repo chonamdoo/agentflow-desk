@@ -1121,7 +1121,7 @@ impl ConnectWizardModal {
                 .line_height(px(17.0))
                 .text_color(rgb(palette.fg2))
                 .child(
-                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 기기 내 암호화 금고에만 안전하게 보관됩니다.",
+                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 기기 내 암호화 시크릿에만 안전하게 보관됩니다.",
                 ),
         );
 
@@ -1712,12 +1712,8 @@ impl Render for ConnectWizardModal {
         }
 
         let mut content = div()
-            .id("wizard-scroll-content")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(px(36.0))
+            .w_full()
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap(px(12.0));
@@ -2040,7 +2036,7 @@ impl Render for ConnectWizardModal {
                                 .line_height(px(17.0))
                                 .text_color(rgb(palette.fg2))
                                 .child(
-                                    "입력한 인증 정보는 기기 내 암호화 금고에만 저장되며, 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인합니다.",
+                                    "입력한 인증 정보는 기기 내 암호화 시크릿에만 저장되며, 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인합니다.",
                                 ),
                         )
                         .child(
@@ -2095,7 +2091,7 @@ impl Render for ConnectWizardModal {
                                                 },
                                             ))
                                         })
-                                        .child("금고 저장 및 연결 확인"),
+                                        .child("시크릿 저장 및 연결 확인"),
                                 ),
                         );
                 }
@@ -2132,8 +2128,12 @@ impl Render for ConnectWizardModal {
             );
         }
 
-        content = content.child(div().h(px(24.0)).w_full().flex_shrink_0());
-        body = body.child(content);
+        let wizard_scroll = crate::ui_components::render_block_scroll_viewport(
+            "wizard-scroll-content",
+            &self.scroll,
+            content,
+        );
+        body = body.child(wizard_scroll);
 
         div()
             .id("connect-wizard-modal")

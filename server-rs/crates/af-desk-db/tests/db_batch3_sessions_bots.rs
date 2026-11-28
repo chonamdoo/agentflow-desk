@@ -100,6 +100,12 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
         .expect("approvalId")
         .to_string();
 
+    let approval_sha = approval["payloadSha256"]
+        .as_str()
+        .expect("payloadSha256")
+        .to_string();
+    let approval_epoch = approval["policyEpoch"].as_i64().expect("policyEpoch");
+
     let mismatch_err = db
         .consume_bot_approval_cas(ConsumeBotApprovalInput {
             bot_id: &bot_id,
@@ -107,11 +113,43 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             decision: "approve",
             run_id: Some(&run_id),
             step_id: Some("wrong-step"),
+            expected_payload_sha256: None,
+            expected_policy_epoch: None,
             channel: Some("desktop"),
             actor: "owner",
         })
         .expect_err("step mismatch must conflict");
     assert!(matches!(mismatch_err, DbError::Conflict { .. }));
+
+    let bad_sha_err = db
+        .consume_bot_approval_cas(ConsumeBotApprovalInput {
+            bot_id: &bot_id,
+            approval_id: &approval_id,
+            decision: "approve",
+            run_id: Some(&run_id),
+            step_id: Some(&step_id),
+            expected_payload_sha256: Some("wrong-sha"),
+            expected_policy_epoch: Some(approval_epoch),
+            channel: Some("desktop"),
+            actor: "owner",
+        })
+        .expect_err("payload sha mismatch must conflict");
+    assert!(matches!(bad_sha_err, DbError::Conflict { .. }));
+
+    let bad_epoch_err = db
+        .consume_bot_approval_cas(ConsumeBotApprovalInput {
+            bot_id: &bot_id,
+            approval_id: &approval_id,
+            decision: "approve",
+            run_id: Some(&run_id),
+            step_id: Some(&step_id),
+            expected_payload_sha256: Some(&approval_sha),
+            expected_policy_epoch: Some(approval_epoch + 99),
+            channel: Some("desktop"),
+            actor: "owner",
+        })
+        .expect_err("policy epoch mismatch must conflict");
+    assert!(matches!(bad_epoch_err, DbError::Conflict { .. }));
 
     let email_consume_err = db
         .consume_bot_approval_cas(ConsumeBotApprovalInput {
@@ -120,6 +158,8 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             decision: "approve",
             run_id: Some(&run_id),
             step_id: Some(&step_id),
+            expected_payload_sha256: Some(&approval_sha),
+            expected_policy_epoch: Some(approval_epoch),
             channel: Some("email"),
             actor: "owner",
         })
@@ -139,6 +179,8 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             decision: "approve",
             run_id: Some(&run_id),
             step_id: Some(&step_id),
+            expected_payload_sha256: Some(&approval_sha),
+            expected_policy_epoch: Some(approval_epoch),
             channel: Some("desktop"),
             actor: "owner",
         })
@@ -152,11 +194,41 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
             decision: "approve",
             run_id: Some(&run_id),
             step_id: Some(&step_id),
+            expected_payload_sha256: None,
+            expected_policy_epoch: None,
             channel: Some("desktop"),
             actor: "owner",
         })
         .expect_err("second CAS consume must conflict");
     assert!(matches!(double_err, DbError::Conflict { .. }));
+
+    let turn1 = db
+        .upsert_bot_chat_turn(
+            &bot_id,
+            &json!({
+                "conversationId": "conv-dup",
+                "clientMessageId": "cm-1",
+                "content": "original text"
+            }),
+        )
+        .expect("first chat turn");
+    assert_eq!(turn1["duplicate"], false);
+    let turn_dup = db
+        .upsert_bot_chat_turn(
+            &bot_id,
+            &json!({
+                "conversationId": "conv-dup",
+                "clientMessageId": "cm-1",
+                "content": "tampered text"
+            }),
+        )
+        .expect("duplicate chat turn");
+    assert_eq!(turn_dup["duplicate"], true);
+    assert_eq!(turn_dup["userMessage"]["content"], "original text");
+    assert_eq!(
+        turn_dup["assistantMessage"]["content"],
+        turn1["assistantMessage"]["content"]
+    );
 
     db.set_estop(true).expect("enable estop");
     let estop_err = db

@@ -420,20 +420,10 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     expect(cliBadRef.stderr).toContain("Invalid --diff base ref");
   });
 
-  it("audits the real repo: 0 import boundary violations across web/preload/main and zero unexpected sync IO outside window.ts", () => {
+  it("audits the real repo: 0 boundary violations across apps/web/src when apps/desktop is absent", () => {
     const report = scanElectronBoundaries({ rootDir: APP_ROOT });
+    expect(report.ok).toBe(true);
     expect(report.scannedFiles).toBeGreaterThan(50);
-
-    const importViolations = report.violations.filter(
-      (v) => v.ruleId !== ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-    );
-    expect(importViolations).toEqual([]);
-
-    const unexpectedSyncViolations = report.violations.filter(
-      (v) =>
-        v.ruleId === ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO &&
-        v.file !== "apps/desktop/src/main/window.ts",
-    );
-    expect(unexpectedSyncViolations).toEqual([]);
+    expect(report.violations).toEqual([]);
   });
 });

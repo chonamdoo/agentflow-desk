@@ -115,8 +115,32 @@ async fn handle_channels(
                 ctx.skip_csp,
             ));
         }
-        (&Method::POST, "/pairings/confirm")
-        | (&Method::POST, "/inbound")
+        (&Method::POST, "/pairings/confirm") => {
+            let body = match ctx.parse_json_or_empty() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            if let Some(pid) = body.get("id").and_then(Value::as_str)
+                && let Ok(mut m) = ctx.state.pairings.lock()
+                && let Some(entry) = m.get_mut(pid)
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("status".to_string(), Value::String("confirmed".to_string()));
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    entry,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        (&Method::POST, "/inbound")
         | (&Method::POST, "/inbound/test")
         | (&Method::GET, "/tickets")
         | (&Method::POST, "/tickets") => {
@@ -128,6 +152,32 @@ async fn handle_channels(
             ));
         }
         _ => {}
+    }
+
+    if let Some(pid) = sub.strip_prefix("/pairings/")
+        && !pid.is_empty()
+        && !pid.contains('/')
+        && *method == Method::DELETE
+    {
+        let removed = ctx
+            .state
+            .pairings
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(pid));
+        return Some(match removed {
+            Some(_) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "ok": true, "id": pid }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            None => ctx.err(
+                StatusCode::NOT_FOUND,
+                "pairing_not_found",
+                "Channel pairing not found",
+            ),
+        });
     }
 
     if let Some(rest) = sub.strip_prefix("/connectors/") {
@@ -241,12 +291,18 @@ async fn handle_connectors(
     if let Some(rest) = sub.strip_prefix("/bots/") {
         let segs: Vec<&str> = rest.split('/').collect();
         if segs.len() == 2 && segs[1] == "bindings" && *method == Method::GET {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "botId": segs[0], "bindings": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let bid = segs[0].to_string();
+            let bid_resp = bid.clone();
+            let res = run_db(ctx.db, move |db| db.list_bot_channel_bindings(&bid)).await;
+            return Some(match res {
+                Ok(bindings) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "botId": bid_resp, "bindings": bindings }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
         }
         if segs.len() == 3 && segs[1] == "bindings" && *method == Method::PUT {
             let body = match ctx.parse_json_or_empty() {
@@ -271,6 +327,25 @@ async fn handle_connectors(
             .await;
             return Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if segs.len() == 3 && segs[1] == "bindings" && *method == Method::DELETE {
+            let bid = segs[0].to_string();
+            let cid = segs[2].to_string();
+            let res = run_db(ctx.db, move |db| db.delete_bot_channel_binding(&bid, &cid)).await;
+            return Some(match res {
+                Ok(true) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Ok(false) => ctx.err(
+                    StatusCode::NOT_FOUND,
+                    "binding_not_found",
+                    "Bot channel binding not found",
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }

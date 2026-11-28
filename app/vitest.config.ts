@@ -58,7 +58,6 @@ const SERVER_PROCESS_TESTS = [
   "test/browser-native.test.ts",
   "test/rust-api-shadow-wave0.test.ts",
 ];
-const DESKTOP_PROCESS_TESTS = ["test/relay-chromium.test.ts"];
 
 /**
  * Server suites that start a real runner process with the Fake provider: they call
@@ -143,14 +142,6 @@ const FAST = [
   "apps/web",
   "apps/cli",
   {
-    test: {
-      name: "@codeden/desktop",
-      root: "apps/desktop",
-      include: ["test/**/*.test.ts"],
-      exclude: [...configDefaults.exclude, ...DESKTOP_PROCESS_TESTS],
-    },
-  },
-  {
     test: { name: "scripts", root: "scripts", include: ["**/*.test.mjs"], ...SPAWNS_PROCESSES },
   },
   {
@@ -196,14 +187,6 @@ const FAST = [
  * release. Run them when working on the browser, terminals or the runner's processes.
  */
 const SLOW = [
-  {
-    test: {
-      name: "@codeden/desktop (processes)",
-      root: "apps/desktop",
-      include: DESKTOP_PROCESS_TESTS,
-      fileParallelism: false,
-    },
-  },
   {
     test: {
       name: "@codeden/runner (processes)",

@@ -2216,16 +2216,12 @@ impl AddBotModal {
         }
 
         let mut left_items = div()
-            .id("picker-left-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
+            .w_full()
             .flex()
             .flex_col()
             .gap_1()
             .px_2p5()
-            .pb(px(36.0));
+            .py(px(8.0));
 
         if matches!(
             self.state.selected_category,
@@ -2282,14 +2278,14 @@ impl AddBotModal {
                             .bg(if selected {
                                 rgb(palette.s2)
                             } else {
-                                rgba(0x0000_0000)
+                                crate::theme::transparent()
                             })
                             .hover(|s| s.bg(rgb(palette.s2)))
                             .border_1()
                             .border_color(if selected {
                                 palette.active_border()
                             } else {
-                                rgba(0x0000_0000)
+                                crate::theme::transparent()
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2381,14 +2377,14 @@ impl AddBotModal {
                     .bg(if selected {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2478,8 +2474,11 @@ impl AddBotModal {
             );
         }
 
-        left_items = left_items.child(div().h(px(14.0)).w_full().flex_shrink_0());
-
+        let left_scroll = crate::ui_components::render_block_scroll_viewport(
+            "picker-left-scroll",
+            &self.list_scroll,
+            left_items,
+        );
         let left_col = div()
             .w(px(292.0))
             .flex_shrink_0()
@@ -2530,7 +2529,7 @@ impl AddBotModal {
                 ),
             )
             .child(category_chips)
-            .child(left_items.child(div().h(px(32.0)).w_full().flex_shrink_0()));
+            .child(left_scroll);
 
         let right_detail = self.render_picker_detail_pane(palette, cx);
 
@@ -2682,16 +2681,9 @@ impl AddBotModal {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let mut detail = div()
-            .id("picker-detail-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.detail_scroll)
+            .w_full()
             .px_5()
-            .pt_5()
-            .pb(px(36.0))
+            .py(px(20.0))
             .flex()
             .flex_col()
             .gap_3p5();
@@ -2949,9 +2941,12 @@ impl AddBotModal {
                                 .text_xs()
                                 .text_color(rgb(palette.fg3))
                                 .child("여기서 바꾸지 않습니다. 고치려면 열기로 들어가야 하고, 이 창은 고르는 자리입니다."),
-                        )
-                        .child(div().h(px(32.0)).w_full().flex_shrink_0());
-                    return detail;
+                        );
+                    return crate::ui_components::render_block_scroll_viewport(
+                        "picker-detail-scroll",
+                        &self.detail_scroll,
+                        detail,
+                    );
                 }
             }
             PickerSelection::Template(tpl_id) => {
@@ -3163,21 +3158,27 @@ impl AddBotModal {
                                 .text_xs()
                                 .text_color(rgb(palette.fg3))
                                 .child("자동화는 꺼진 채로 들어옵니다. 템플릿을 설치했다고 반복 작업이 조용히 돌기 시작하지 않습니다."),
-                        )
-                        .child(div().h(px(32.0)).w_full().flex_shrink_0());
-                    return detail;
+                        );
+                    return crate::ui_components::render_block_scroll_viewport(
+                        "picker-detail-scroll",
+                        &self.detail_scroll,
+                        detail,
+                    );
                 }
             }
         }
 
-        detail
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.fg3))
-                    .child("왼쪽에서 봇이나 템플릿을 선택하세요."),
-            )
-            .child(div().h(px(32.0)).w_full().flex_shrink_0())
+        let detail = detail.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child("왼쪽에서 봇이나 템플릿을 선택하세요."),
+        );
+        crate::ui_components::render_block_scroll_viewport(
+            "picker-detail-scroll",
+            &self.detail_scroll,
+            detail,
+        )
     }
 
     fn render_create_form(
@@ -3406,13 +3407,13 @@ impl AddBotModal {
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .border_1()
                     .border_color(if active {
                         rgba(palette.line2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .text_center()
                     .text_size(px(11.0))
@@ -3550,13 +3551,8 @@ impl AddBotModal {
         );
 
         let mut form_body = div()
-            .id("add-bot-create-scroll")
             .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.form_scroll)
-            .pb(px(36.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap_3()
@@ -3814,7 +3810,7 @@ impl AddBotModal {
                                     .bg(if self.state.browser_enabled {
                                         rgb(palette.s2)
                                     } else {
-                                        rgba(0x0000_0000)
+                                        crate::theme::transparent()
                                     })
                                     .border_1()
                                     .border_color(if self.state.browser_enabled {
@@ -3857,7 +3853,7 @@ impl AddBotModal {
                                     .bg(if self.state.browser_enabled && self.state.browser_interact {
                                         rgb(palette.s2)
                                     } else {
-                                        rgba(0x0000_0000)
+                                        crate::theme::transparent()
                                     })
                                     .border_1()
                                     .border_color(if self.state.browser_enabled && self.state.browser_interact {
@@ -3978,7 +3974,11 @@ impl AddBotModal {
             );
         }
 
-        form_body = form_body.child(div().h(px(32.0)).w_full().flex_shrink_0());
+        let form_scroll = crate::ui_components::render_block_scroll_viewport(
+            "add-bot-create-scroll",
+            &self.form_scroll,
+            form_body,
+        );
 
         let card = div()
             .id("add-bot-modal")
@@ -4056,7 +4056,7 @@ impl AddBotModal {
                             ),
                     ),
             )
-            .child(form_body);
+            .child(form_scroll);
 
         card.child(
             div()
@@ -4158,13 +4158,13 @@ impl AddBotModal {
                     .bg(if is_tab_active {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .border_1()
                     .border_color(if is_tab_active {
                         rgba(palette.line2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .text_xs()
                     .font_weight(if is_tab_active {
@@ -4266,12 +4266,8 @@ impl AddBotModal {
             .child(tab_bar.flex_shrink_0());
 
         let mut import_scroll_body = div()
-            .id("add-bot-import-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.import_scroll)
-            .pb(px(28.0))
+            .w_full()
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap_3();
@@ -4307,8 +4303,11 @@ impl AddBotModal {
             );
         }
 
-        import_scroll_body = import_scroll_body.child(div().h(px(24.0)).w_full().flex_shrink_0());
-        card = card.child(import_scroll_body);
+        card = card.child(crate::ui_components::render_block_scroll_viewport(
+            "add-bot-import-scroll",
+            &self.import_scroll,
+            import_scroll_body,
+        ));
 
         let footer_hint = match active_tab {
             AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",

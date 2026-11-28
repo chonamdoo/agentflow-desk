@@ -1,0 +1,862 @@
+use std::collections::HashSet;
+
+use chrono::DateTime;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::migrate::{DbError, DeskDb};
+use crate::projection::ProjectionReader;
+
+fn parse_json_or(raw: Option<String>, fallback: Value) -> Value {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(fallback)
+}
+
+fn millis_to_iso(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn parse_json_str(raw: &str, fallback: Value) -> Value {
+    serde_json::from_str(raw).unwrap_or(fallback)
+}
+
+fn row_to_bot_page_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let allowed_raw: String = r.get(8)?;
+    Ok(json!({
+        "pageId": r.get::<_, String>(0)?,
+        "botId": r.get::<_, String>(1)?,
+        "ownerId": r.get::<_, String>(2)?,
+        "title": r.get::<_, String>(3)?,
+        "sourceKind": r.get::<_, String>(4)?,
+        "currentVersion": r.get::<_, i64>(5)?,
+        "approvedVersion": r.get::<_, Option<i64>>(6)?,
+        "visibility": r.get::<_, String>(7)?,
+        "allowedReaders": parse_json_str(&allowed_raw, json!([])),
+        "shareApprovalId": r.get::<_, Option<String>>(9)?,
+        "shareApprovalDigest": r.get::<_, Option<String>>(10)?,
+        "bundlePath": r.get::<_, String>(11)?,
+        "compiledSha256": r.get::<_, String>(12)?,
+        "sourceSha256": r.get::<_, String>(13)?,
+        "dataSnapshotSha256": r.get::<_, String>(14)?,
+        "assetsSha256": r.get::<_, String>(15)?,
+        "styleSha256": r.get::<_, String>(16)?,
+        "compilerVersion": r.get::<_, String>(17)?,
+        "expiresAt": r.get::<_, Option<i64>>(18)?,
+        "revokedAt": r.get::<_, Option<i64>>(19)?,
+        "createdAt": r.get::<_, i64>(20)?,
+        "updatedAt": r.get::<_, i64>(21)?
+    }))
+}
+
+fn row_to_workflow_run_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "workflowRunId": r.get::<_, String>(0)?,
+        "workflowId": r.get::<_, String>(1)?,
+        "definitionVersion": r.get::<_, i64>(2)?,
+        "definitionSha256": r.get::<_, String>(3)?,
+        "botId": r.get::<_, String>(4)?,
+        "status": r.get::<_, String>(5)?,
+        "stepCount": r.get::<_, i64>(6)?,
+        "completedSteps": r.get::<_, i64>(7)?,
+        "currentStepIndex": r.get::<_, i64>(8)?,
+        "stateSeq": r.get::<_, i64>(9)?,
+        "stateJson": r.get::<_, String>(10)?,
+        "stateSha256": r.get::<_, String>(11)?,
+        "taint": r.get::<_, i64>(12)?,
+        "authorityCeiling": r.get::<_, i64>(13)?,
+        "policyEpoch": r.get::<_, i64>(14)?,
+        "createdAt": r.get::<_, i64>(15)?,
+        "updatedAt": r.get::<_, i64>(16)?
+    }))
+}
+
+pub(crate) fn row_to_watch_cursor_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let wm_raw: String = r.get(6)?;
+    Ok(json!({
+        "watchId": r.get::<_, String>(0)?,
+        "botId": r.get::<_, String>(1)?,
+        "routineId": r.get::<_, String>(2)?,
+        "baselineRecorded": r.get::<_, i64>(3)? != 0,
+        "changeSeq": r.get::<_, i64>(4)?,
+        "lastDigestSha256": r.get::<_, Option<String>>(5)?,
+        "watermark": parse_json_str(&wm_raw, json!({})),
+        "consecutiveErrors": r.get::<_, i64>(7)?,
+        "needsYouCardId": r.get::<_, Option<String>>(8)?,
+        "watchDisabled": r.get::<_, i64>(9)? != 0,
+        "updatedAt": r.get::<_, i64>(10)?
+    }))
+}
+
+fn row_to_route_step_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let caps_raw: String = r.get(6)?;
+    let params_raw: String = r.get(7)?;
+    Ok(json!({
+        "botId": r.get::<_, String>(0)?,
+        "routineKey": r.get::<_, String>(1)?,
+        "seq": r.get::<_, i64>(2)?,
+        "stepKey": r.get::<_, String>(3)?,
+        "slot": r.get::<_, String>(4)?,
+        "bindingId": r.get::<_, String>(5)?,
+        "requiredCaps": parse_json_str(&caps_raw, json!([])),
+        "params": parse_json_str(&params_raw, json!({})),
+        "createdAt": r.get::<_, i64>(8)?,
+        "updatedAt": r.get::<_, i64>(9)?
+    }))
+}
+
+fn list_route_steps_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Value>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, \
+         params_json, created_at, updated_at \
+         FROM bot_route_steps WHERE bot_id = ?1 ORDER BY routine_key ASC, seq ASC",
+    )?;
+    let rows = stmt
+        .query_map([bot_id], row_to_route_step_json)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn projection_runs_list(proj_conn: &Connection) -> Vec<Value> {
+    let Ok(mut stmt) = proj_conn.prepare(
+        "SELECT origin, project, run, card_state, desired, row_json \
+         FROM runs ORDER BY project ASC, run ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            r.get::<_, String>(5)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (origin, project, run_id, card_state, desired, row_json) = row;
+        let parsed = parse_json_str(&row_json, json!({}));
+        let provider = parsed
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("codex");
+        let card_key = parsed
+            .get("card_key")
+            .or_else(|| parsed.get("cardKey"))
+            .and_then(Value::as_str)
+            .unwrap_or(&run_id);
+        let updated_at = parsed
+            .get("updated_at")
+            .or_else(|| parsed.get("updatedAt"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        out.push(json!({
+            "schema": 1,
+            "runId": run_id,
+            "projectId": project,
+            "cardKey": card_key,
+            "origin": origin,
+            "provider": provider,
+            "state": card_state,
+            "desired": desired,
+            "connected": card_state == "running",
+            "readOnly": true,
+            "lastObservedAt": updated_at,
+            "row": parsed
+        }));
+    }
+    out
+}
+
+impl DeskDb {
+    pub fn list_bot_approvals(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
+        let bid = bot_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT a.approval_id, a.bot_id, COALESCE(b.display_name, a.bot_id), a.run_id, \
+                 a.action_id, a.action_class, a.reversible, a.tainted, a.payload_sha256, \
+                 a.policy_epoch, a.status, a.created_at, a.expires_at, a.approved_at, \
+                 a.consumed_at, a.approved_by, a.channel \
+                 FROM bot_approvals a LEFT JOIN bots b ON b.bot_id = a.bot_id \
+                 WHERE (?1 IS NULL OR a.bot_id = ?1) \
+                 ORDER BY a.created_at DESC LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([bid.as_deref()], |r| {
+                    let aid: String = r.get(0)?;
+                    let action_id: String = r.get(4)?;
+                    let action_class: String = r.get(5)?;
+                    let expires_ms: i64 = r.get(12)?;
+                    Ok(json!({
+                        "approvalId": aid,
+                        "cardId": format!("apr:{aid}"),
+                        "kind": "bot_approval",
+                        "botId": r.get::<_, String>(1)?,
+                        "botName": r.get::<_, String>(2)?,
+                        "runId": r.get::<_, String>(3)?,
+                        "actionId": action_id,
+                        "actionClass": action_class,
+                        "descriptor": {
+                            "tool": action_id,
+                            "actionClass": action_class,
+                            "target": ""
+                        },
+                        "reversible": r.get::<_, i64>(6)? != 0,
+                        "tainted": r.get::<_, i64>(7)? != 0,
+                        "payloadSha256": r.get::<_, String>(8)?,
+                        "policyEpoch": r.get::<_, i64>(9)?,
+                        "status": r.get::<_, String>(10)?,
+                        "createdAt": r.get::<_, i64>(11)?,
+                        "expiresAt": millis_to_iso(expires_ms),
+                        "approvedAt": r.get::<_, Option<i64>>(13)?,
+                        "consumedAt": r.get::<_, Option<i64>>(14)?,
+                        "approvedBy": r.get::<_, Option<String>>(15)?,
+                        "channel": r.get::<_, Option<String>>(16)?,
+                        "actions": [],
+                        "source": "bot",
+                        "isAfItem": false
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_provider_bindings(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter \
+                 FROM provider_bindings ORDER BY binding_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "bindingId": r.get::<_, String>(0)?,
+                        "harness": r.get::<_, String>(1)?,
+                        "model": r.get::<_, String>(2)?,
+                        "authMode": r.get::<_, String>(3)?,
+                        "vaultRef": r.get::<_, Option<String>>(4)?,
+                        "endpoint": r.get::<_, Option<String>>(5)?,
+                        "adapter": r.get::<_, Option<String>>(6)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_runs(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, bot_id, domain, parent_run_id, chain_id, routine_id, studio_id, \
+                 root_principal, taint, authority_ceiling, policy_epoch, state, consecutive_failures, \
+                 token_budget, tokens_used, last_event_seq, last_event_sha256, created_at, updated_at, finished_at \
+                 FROM bot_runs WHERE bot_id = ?1 ORDER BY updated_at DESC, created_at DESC LIMIT 50",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    Ok(json!({
+                        "runId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "domain": r.get::<_, String>(2)?,
+                        "parentRunId": r.get::<_, Option<String>>(3)?,
+                        "chainId": r.get::<_, String>(4)?,
+                        "routineId": r.get::<_, Option<String>>(5)?,
+                        "studioId": r.get::<_, Option<String>>(6)?,
+                        "rootPrincipal": r.get::<_, String>(7)?,
+                        "taint": r.get::<_, i64>(8)?,
+                        "authorityCeiling": r.get::<_, i64>(9)?,
+                        "policyEpoch": r.get::<_, i64>(10)?,
+                        "state": r.get::<_, String>(11)?,
+                        "consecutiveFailures": r.get::<_, i64>(12)?,
+                        "tokenBudget": r.get::<_, i64>(13)?,
+                        "tokensUsed": r.get::<_, i64>(14)?,
+                        "lastEventSeq": r.get::<_, i64>(15)?,
+                        "lastEventSha256": r.get::<_, String>(16)?,
+                        "createdAt": r.get::<_, i64>(17)?,
+                        "updatedAt": r.get::<_, i64>(18)?,
+                        "finishedAt": r.get::<_, Option<i64>>(19)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_pages(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
+                 visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
+                 compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, \
+                 compiler_version, expires_at, revoked_at, created_at, updated_at \
+                 FROM bot_pages WHERE bot_id = ?1 ORDER BY updated_at DESC LIMIT 50",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], row_to_bot_page_json)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT page_id, bot_id, owner_id, title, source_kind, current_version, approved_version, \
+                 visibility, allowed_readers_json, share_approval_id, share_approval_digest, bundle_path, \
+                 compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, \
+                 compiler_version, expires_at, revoked_at, created_at, updated_at \
+                 FROM bot_pages WHERE bot_id = ?1 AND page_id = ?2 LIMIT 1",
+                params![bot_id, page_id],
+                row_to_bot_page_json,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "page_not_found",
+                message: format!("Page {page_id} not found"),
+            })
+        })
+    }
+
+    pub fn list_bot_worktrees(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT worktree_id, bot_id, run_id, repo_id, slug, canonical_path, mirror_repo_path, \
+                 commit_sha, status, lock_reason, created_at, updated_at \
+                 FROM bot_worktrees WHERE bot_id = ?1 ORDER BY updated_at DESC LIMIT 50",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    Ok(json!({
+                        "worktreeId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "runId": r.get::<_, String>(2)?,
+                        "repoId": r.get::<_, String>(3)?,
+                        "slug": r.get::<_, String>(4)?,
+                        "canonicalPath": r.get::<_, String>(5)?,
+                        "mirrorRepoPath": r.get::<_, String>(6)?,
+                        "commitSha": r.get::<_, String>(7)?,
+                        "status": r.get::<_, String>(8)?,
+                        "lockReason": r.get::<_, String>(9)?,
+                        "createdAt": r.get::<_, i64>(10)?,
+                        "updatedAt": r.get::<_, i64>(11)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_skills(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, \
+                 allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at \
+                 FROM bot_skill_catalog WHERE bot_id = ?1 ORDER BY skill_id ASC LIMIT 256",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    let triggers_raw: String = r.get(6)?;
+                    let tools_raw: String = r.get(7)?;
+                    let manifest_raw: String = r.get(9)?;
+                    Ok(json!({
+                        "botId": r.get::<_, String>(0)?,
+                        "skillId": r.get::<_, String>(1)?,
+                        "gitCommit": r.get::<_, String>(2)?,
+                        "treeSha256": r.get::<_, String>(3)?,
+                        "name": r.get::<_, String>(4)?,
+                        "description": r.get::<_, String>(5)?,
+                        "triggers": parse_json_str(&triggers_raw, json!([])),
+                        "allowedTools": parse_json_str(&tools_raw, json!([])),
+                        "version": r.get::<_, Option<String>>(8)?,
+                        "manifest": parse_json_str(&manifest_raw, json!({})),
+                        "instructionsBytes": r.get::<_, i64>(10)?,
+                        "origin": r.get::<_, String>(11)?,
+                        "pinnedBy": r.get::<_, String>(12)?,
+                        "pinnedAt": r.get::<_, i64>(13)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_playbooks(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT playbook_id, bot_id, name, revision, status, parameters_json, steps_json, \
+                 playbook_sha256, last_dry_run_status, dry_run_revision, approval_id, \
+                 supervised_first_run_completed, created_at, updated_at \
+                 FROM bot_playbooks WHERE bot_id = ?1 ORDER BY updated_at DESC LIMIT 100",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    let params_raw: String = r.get(5)?;
+                    let steps_raw: String = r.get(6)?;
+                    Ok(json!({
+                        "playbookId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "revision": r.get::<_, i64>(3)?,
+                        "status": r.get::<_, String>(4)?,
+                        "parameters": parse_json_str(&params_raw, json!({})),
+                        "steps": parse_json_str(&steps_raw, json!([])),
+                        "playbookSha256": r.get::<_, String>(7)?,
+                        "lastDryRunStatus": r.get::<_, Option<String>>(8)?,
+                        "dryRunRevision": r.get::<_, Option<i64>>(9)?,
+                        "approvalId": r.get::<_, Option<String>>(10)?,
+                        "supervisedFirstRunCompleted": r.get::<_, i64>(11)? != 0,
+                        "createdAt": r.get::<_, i64>(12)?,
+                        "updatedAt": r.get::<_, i64>(13)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_chat_messages(
+        &self,
+        bot_id: &str,
+        conv_id: Option<&str>,
+    ) -> Result<Vec<Value>, DbError> {
+        let cid = conv_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT message_id, conversation_id, bot_id, seq, role, content, client_message_id, \
+                 linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code, \
+                 tool_events_json, created_at \
+                 FROM bot_chat_messages \
+                 WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2) \
+                 ORDER BY created_at ASC, seq ASC LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map(params![bot_id, cid.as_deref()], |r| {
+                    let tools_raw: Option<String> = r.get(12)?;
+                    Ok(json!({
+                        "messageId": r.get::<_, String>(0)?,
+                        "conversationId": r.get::<_, String>(1)?,
+                        "botId": r.get::<_, String>(2)?,
+                        "seq": r.get::<_, i64>(3)?,
+                        "role": r.get::<_, String>(4)?,
+                        "content": r.get::<_, String>(5)?,
+                        "clientMessageId": r.get::<_, Option<String>>(6)?,
+                        "linkedRunId": r.get::<_, Option<String>>(7)?,
+                        "linkedApprovalId": r.get::<_, Option<String>>(8)?,
+                        "linkedProjectId": r.get::<_, Option<String>>(9)?,
+                        "statusCode": r.get::<_, Option<String>>(10)?,
+                        "reasonCode": r.get::<_, Option<String>>(11)?,
+                        "toolEvents": parse_json_or(tools_raw, json!([])),
+                        "createdAt": r.get::<_, i64>(13)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_route_steps(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| list_route_steps_on_conn(conn, bot_id))
+    }
+
+    pub fn list_workflow_runs(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
+        let bid = bot_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
+                 status, step_count, completed_steps, current_step_index, state_seq, state_json, \
+                 state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                 FROM workflow_runs \
+                 WHERE (?1 IS NULL OR bot_id = ?1) \
+                 ORDER BY updated_at DESC, workflow_run_id ASC LIMIT 100",
+            )?;
+            let rows = stmt
+                .query_map([bid.as_deref()], row_to_workflow_run_json)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_workflow_steps(&self, run_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let run = conn
+                .query_row(
+                    "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
+                     status, step_count, completed_steps, current_step_index, state_seq, state_json, \
+                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                     FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+                    [run_id],
+                    row_to_workflow_run_json,
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run {run_id} not found"),
+                })?;
+
+            let mut step_stmt = conn.prepare(
+                "SELECT workflow_run_id, step_index, attempt, kind, status, input_sha256, \
+                 output_sha256, output_json, llm_calls, started_at, ended_at \
+                 FROM workflow_step_executions WHERE workflow_run_id = ?1 \
+                 ORDER BY step_index ASC, attempt ASC",
+            )?;
+            let steps = step_stmt
+                .query_map([run_id], |r| {
+                    let out_raw: String = r.get(7)?;
+                    Ok(json!({
+                        "workflowRunId": r.get::<_, String>(0)?,
+                        "stepIndex": r.get::<_, i64>(1)?,
+                        "attempt": r.get::<_, i64>(2)?,
+                        "kind": r.get::<_, String>(3)?,
+                        "status": r.get::<_, String>(4)?,
+                        "inputSha256": r.get::<_, String>(5)?,
+                        "outputSha256": r.get::<_, String>(6)?,
+                        "output": parse_json_str(&out_raw, json!({})),
+                        "llmCalls": r.get::<_, i64>(8)?,
+                        "startedAt": r.get::<_, i64>(9)?,
+                        "endedAt": r.get::<_, i64>(10)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut handoff_stmt = conn.prepare(
+                "SELECT handoff_id, workflow_run_id, step_index, generation, kind, goal_json, \
+                 deadline_at, state, escalation_card_id, result_json, created_at, updated_at \
+                 FROM workflow_handoffs WHERE workflow_run_id = ?1 \
+                 ORDER BY step_index ASC, generation ASC",
+            )?;
+            let handoffs = handoff_stmt
+                .query_map([run_id], |r| {
+                    let goal_raw: String = r.get(5)?;
+                    let res_raw: Option<String> = r.get(9)?;
+                    Ok(json!({
+                        "handoffId": r.get::<_, String>(0)?,
+                        "workflowRunId": r.get::<_, String>(1)?,
+                        "stepIndex": r.get::<_, i64>(2)?,
+                        "generation": r.get::<_, i64>(3)?,
+                        "kind": r.get::<_, String>(4)?,
+                        "goal": parse_json_str(&goal_raw, json!({})),
+                        "deadlineAt": r.get::<_, i64>(6)?,
+                        "state": r.get::<_, String>(7)?,
+                        "escalationCardId": r.get::<_, Option<String>>(8)?,
+                        "result": parse_json_or(res_raw, Value::Null),
+                        "createdAt": r.get::<_, i64>(10)?,
+                        "updatedAt": r.get::<_, i64>(11)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(json!({
+                "workflowRun": run,
+                "steps": steps,
+                "handoffs": handoffs
+            }))
+        })
+    }
+
+    pub fn list_bot_watch_cursors(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
+        let bid = bot_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
+                 watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at \
+                 FROM bot_watch_cursors \
+                 WHERE (?1 IS NULL OR bot_id = ?1) \
+                 ORDER BY updated_at DESC, watch_id ASC LIMIT 100",
+            )?;
+            let rows = stmt
+                .query_map([bid.as_deref()], row_to_watch_cursor_json)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_p4_rooms(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq, \
+                 turn_deadline, policy_epoch, max_hops, chain_token_budget, active_chain_id, \
+                 interrupt_requested \
+                 FROM p4_rooms ORDER BY room_id ASC",
+            )?;
+            let mut rooms = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "roomId": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "mode": r.get::<_, String>(2)?,
+                        "coordinatorBotId": r.get::<_, Option<String>>(3)?,
+                        "state": r.get::<_, String>(4)?,
+                        "turnOwner": r.get::<_, Option<String>>(5)?,
+                        "turnSeq": r.get::<_, i64>(6)?,
+                        "turnDeadline": r.get::<_, Option<i64>>(7)?,
+                        "policyEpoch": r.get::<_, i64>(8)?,
+                        "maxHops": r.get::<_, i64>(9)?,
+                        "chainTokenBudget": r.get::<_, i64>(10)?,
+                        "activeChainId": r.get::<_, Option<String>>(11)?,
+                        "interruptRequested": r.get::<_, i64>(12)? != 0
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut member_stmt = conn.prepare(
+                "SELECT bot_id FROM p4_room_members WHERE room_id = ?1 ORDER BY ordinal ASC",
+            )?;
+            for room in &mut rooms {
+                if let Some(rid) = room
+                    .get("roomId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                {
+                    let members = member_stmt
+                        .query_map([&rid], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Some(obj) = room.as_object_mut() {
+                        obj.insert("members".to_string(), json!(members));
+                    }
+                }
+            }
+            Ok(rooms)
+        })
+    }
+
+    pub fn list_exec_hosts(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT host_id, kind, label, address, state, created_at, updated_at \
+                 FROM bot_exec_hosts ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "hostId": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "label": r.get::<_, String>(2)?,
+                        "address": r.get::<_, Option<String>>(3)?,
+                        "state": r.get::<_, String>(4)?,
+                        "createdAt": r.get::<_, i64>(5)?,
+                        "updatedAt": r.get::<_, i64>(6)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_bot_channel_bindings(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at \
+                 FROM bot_channel_bindings WHERE bot_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    let allow_raw: String = r.get(4)?;
+                    Ok(json!({
+                        "botId": r.get::<_, String>(0)?,
+                        "connectorId": r.get::<_, String>(1)?,
+                        "mode": r.get::<_, String>(2)?,
+                        "ownerOnlyChat": r.get::<_, i64>(3)? != 0,
+                        "allowlist": parse_json_str(&allow_raw, json!({})),
+                        "createdAt": r.get::<_, i64>(5)?,
+                        "updatedAt": r.get::<_, i64>(6)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_harness_progress(&self) -> Result<Vec<Value>, DbError> {
+        let mut runs = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Some(dir) = self.data_dir()
+            && let Some(proj_conn) = ProjectionReader::for_data_dir(dir).open_readonly()
+        {
+            for item in projection_runs_list(&proj_conn) {
+                if let Some(rid) = item.get("runId").and_then(Value::as_str) {
+                    seen.insert(rid.to_string());
+                }
+                runs.push(item);
+            }
+        }
+
+        let db_runs = self.with_conn(|conn| {
+            let mut out = Vec::new();
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.af_run, s.project_id, s.provider, s.status, s.model, s.updated_at \
+                 FROM sessions s WHERE s.af_run IS NOT NULL AND s.archived_at IS NULL \
+                 ORDER BY s.updated_at DESC LIMIT 100",
+            )?;
+            let session_rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (sid, af_run, pid, provider, status, model, updated_at) in session_rows {
+                out.push(json!({
+                    "schema": 1,
+                    "runId": af_run,
+                    "sessionId": sid,
+                    "projectId": pid.unwrap_or_default(),
+                    "provider": provider,
+                    "state": status,
+                    "model": model,
+                    "connected": status == "running",
+                    "readOnly": true,
+                    "lastObservedAt": updated_at
+                }));
+            }
+
+            let mut bot_stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, r.domain, r.state, r.updated_at, COALESCE(pb.harness, 'codex') \
+                 FROM bot_runs r \
+                 LEFT JOIN bots b ON b.bot_id = r.bot_id \
+                 LEFT JOIN provider_bindings pb ON pb.binding_id = b.binding_id \
+                 ORDER BY r.updated_at DESC LIMIT 100",
+            )?;
+            let bot_rows = bot_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (run_id, bot_id, domain, state, updated_at, harness) in bot_rows {
+                out.push(json!({
+                    "schema": 1,
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "projectId": "",
+                    "domain": domain,
+                    "provider": harness,
+                    "state": state,
+                    "connected": state == "RUNNING",
+                    "readOnly": true,
+                    "lastObservedAt": updated_at
+                }));
+            }
+            Ok(out)
+        })?;
+
+        for item in db_runs {
+            let Some(rid) = item.get("runId").and_then(Value::as_str) else {
+                continue;
+            };
+            if seen.insert(rid.to_string()) {
+                runs.push(item);
+            }
+        }
+        Ok(runs)
+    }
+
+    pub fn get_harness_progress(&self, run_id: &str) -> Result<Value, DbError> {
+        let runs = self.list_harness_progress()?;
+        runs.into_iter()
+            .find(|r| r.get("runId").and_then(Value::as_str) == Some(run_id))
+            .ok_or_else(|| DbError::NotFound {
+                code: "harness_progress_not_found",
+                message: format!("Harness progress not found for run {run_id}"),
+            })
+    }
+
+    pub fn list_bot_routines(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
+                 c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
+                 FROM bot_watch_cursors c \
+                 LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
+                 WHERE c.bot_id = ?1 ORDER BY c.updated_at DESC, c.routine_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    let wm_raw: String = r.get(3)?;
+                    let wm = parse_json_str(&wm_raw, json!({}));
+                    let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                    let disabled = r.get::<_, i64>(4)? != 0;
+                    let state: String = r.get(6)?;
+                    Ok(json!({
+                        "watchId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "routineId": r.get::<_, String>(2)?,
+                        "state": state,
+                        "paused": disabled || state == "paused",
+                        "watchDisabled": disabled,
+                        "meta": meta,
+                        "updatedAt": r.get::<_, i64>(5)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_qa_evidence(
+        &self,
+        project_id: Option<&str>,
+        run_id: Option<&str>,
+        layer: Option<&str>,
+    ) -> Result<Vec<Value>, DbError> {
+        let pid = project_id.map(ToString::to_string);
+        let rid = run_id.map(ToString::to_string);
+        let lyr = layer.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT record_json FROM qa_evidence_records \
+                 WHERE (?1 IS NULL OR project_id = ?1) \
+                 AND (?2 IS NULL OR run_id = ?2) \
+                 AND (?3 IS NULL OR layer = ?3) \
+                 ORDER BY created_seq DESC LIMIT 500",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![pid.as_deref(), rid.as_deref(), lyr.as_deref()],
+                    |r| {
+                        let raw: String = r.get(0)?;
+                        Ok(parse_json_str(&raw, json!({})))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_qa_evidence(&self, evidence_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT record_json FROM qa_evidence_records WHERE evidence_id = ?1 LIMIT 1",
+                    [evidence_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Err(DbError::NotFound {
+                    code: "evidence_not_found",
+                    message: format!("QA evidence not found: {evidence_id}"),
+                });
+            };
+            Ok(parse_json_str(&raw, json!({})))
+        })
+    }
+}

@@ -930,12 +930,8 @@ impl Render for AddProjectModal {
             );
 
         let mut body = div()
-            .id("add-project-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .pb(px(36.0))
+            .w_full()
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap_3p5()
@@ -1238,9 +1234,13 @@ impl Render for AddProjectModal {
             body = body.child(err_box);
         }
 
-        body = body.child(div().h(px(24.0)).w_full().flex_shrink_0());
+        let body_scroll = crate::ui_components::render_block_scroll_viewport(
+            "add-project-body",
+            &self.body_scroll,
+            body,
+        );
 
-        card.child(body).child(
+        card.child(body_scroll).child(
             div()
                 .flex_shrink_0()
                 .flex()

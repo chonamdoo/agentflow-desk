@@ -242,6 +242,18 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     let snap: Value = serde_json::from_slice(&body).expect("snapshot json");
     assert_eq!(snap.get("seq").and_then(Value::as_i64), Some(1));
     assert_eq!(
+        snap.get("runner")
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str),
+        Some("disconnected")
+    );
+    assert!(
+        snap.get("runner")
+            .and_then(|r| r.get("providers"))
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert_eq!(
         snap.get("archivedSessionCounts")
             .and_then(|c| c.get("p1"))
             .and_then(Value::as_i64),

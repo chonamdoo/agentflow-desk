@@ -189,7 +189,7 @@ browser.
 
 Tests: `test/browser-native.test.ts` uses a second, empty Chromium's CDP endpoint as a
 stand-in for the relay (`test/browser-stand-in.ts`; the runner's own Chromium has no such
-endpoint, and the relay itself is tested in `apps/desktop/test`).
+endpoint).
 
 ## Spike: Playwright MCP over CDP vs our own primitives (DESIGN §20, spike 4)
 

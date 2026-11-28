@@ -5,16 +5,14 @@
 
 .DESCRIPTION
     Mirrors experiments/desk-gpui/scripts/bundle-macos-app.sh for Windows x64/ARM64:
-      1. Builds the release `desk-gpui.exe` binary via Cargo.
-      2. Builds the standalone Desk server + web UI via `pnpm --dir app build` (when missing or not skipped).
+      1. Builds the release `desk-gpui.exe` and `af-desk-server.exe` binaries via Cargo.
+      2. Optionally builds the web UI (`@codeden/web`) when missing and pnpm is available.
       3. Stages a self-contained portable directory containing:
            - desk-gpui.exe
-           - node.exe
-           - af.exe (optional, copied when located)
-           - desk-server\dist\cli.js, desk-server\dist\runner.js, etc.
-           - desk-server\package.json
-           - desk-server\node_modules\
-           - desk-server\apps\web\dist\
+           - bin\af-desk-server.exe
+           - bin\af.exe (optional, copied when located)
+           - drizzle\ (SQLite migrations)
+           - web\ (static web UI assets, when present)
       4. Packages the portable directory into a `.zip` archive.
       5. Optionally builds an `.msi` installer via WiX Toolset (`wix`) or an `.exe` installer
          via Inno Setup (`iscc`) when either tool is installed on PATH.
@@ -22,20 +20,19 @@
 .PREREQUISITES
     - Windows 10/11 (PowerShell 5.1+ or PowerShell 7+)
     - Rust MSVC toolchain (`cargo`, Visual Studio Build Tools with C++ & Windows SDK)
-    - Node.js 24+ (`node.exe`, `npm`) and `pnpm`
+    - Optional: `pnpm` (only if `app\apps\web\dist` is not built yet)
     - Optional: WiX Toolset v4+ (`wix`) for `.msi` output, or Inno Setup 6 (`iscc`) for `.exe` installer
 
 .EXAMPLE
     pwsh -File experiments/desk-gpui/scripts/bundle-windows-app.ps1
     pwsh -File experiments/desk-gpui/scripts/bundle-windows-app.ps1 -SkipBuild -SkipInstaller
-    pwsh -File experiments/desk-gpui/scripts/bundle-windows-app.ps1 -NodeExe "C:\Program Files\nodejs\node.exe" -AfExe "C:\tools\af.exe"
+    pwsh -File experiments/desk-gpui/scripts/bundle-windows-app.ps1 -AfExe "C:\tools\af.exe"
 #>
 
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
-    [string]$NodeExe = "",
     [string]$AfExe = "",
     [string]$OutDir = "",
     [string]$Version = "0.2.0"
@@ -98,35 +95,6 @@ function Invoke-CheckedCommand {
     }
 }
 
-function Resolve-NodeBinary {
-    param([string]$ExplicitPath)
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
-        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
-            throw "Explicit -NodeExe path does not exist: $ExplicitPath"
-        }
-        return (Resolve-Path -LiteralPath $ExplicitPath).Path
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:AFDESK_NODE_BIN) -and (Test-Path -LiteralPath $env:AFDESK_NODE_BIN -PathType Leaf)) {
-        return (Resolve-Path -LiteralPath $env:AFDESK_NODE_BIN).Path
-    }
-    $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        $cmd = Get-Command node -ErrorAction SilentlyContinue
-    }
-    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
-        return $cmd.Source
-    }
-    foreach ($fallback in @(
-        "C:\Program Files\nodejs\node.exe",
-        "C:\Program Files (x86)\nodejs\node.exe"
-    )) {
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) {
-            return $fallback
-        }
-    }
-    throw "Unable to locate node.exe. Install Node.js 24+ or pass -NodeExe <path>."
-}
-
 function Resolve-AfBinary {
     param(
         [string]$ExplicitPath,
@@ -142,14 +110,10 @@ function Resolve-AfBinary {
     }
 
     $candidates = @(
-        (Join-Path $RepoRoot "vendor\af\win32-$ArchTag\af.exe"),
-        (Join-Path $RepoRoot "app\apps\desktop\release\win-unpacked\resources\bin\af.exe")
+        (Join-Path $RepoRoot "vendor\af\win32-$ArchTag\af.exe")
     )
     if ($PrimaryRepoRoot) {
-        $candidates += @(
-            (Join-Path $PrimaryRepoRoot "vendor\af\win32-$ArchTag\af.exe"),
-            (Join-Path $PrimaryRepoRoot "app\apps\desktop\release\win-unpacked\resources\bin\af.exe")
-        )
+        $candidates += (Join-Path $PrimaryRepoRoot "vendor\af\win32-$ArchTag\af.exe")
     }
 
     foreach ($candidate in $candidates) {
@@ -172,7 +136,9 @@ $PrimaryRepoRoot = Resolve-PrimaryRepoRoot -RepoRoot $RepoRoot
 $ArchTag = Resolve-ArchTag
 
 $ManifestPath = Join-Path $RootDir "Cargo.toml"
+$ServerManifestPath = Join-Path $RepoRoot "server-rs\Cargo.toml"
 $BinSrc = Join-Path $RootDir "target\release\desk-gpui.exe"
+$ServerBinSrc = Join-Path $RepoRoot "server-rs\target\release\af-desk-server.exe"
 $DistRoot = if ([string]::IsNullOrWhiteSpace($OutDir)) {
     Join-Path $RootDir "dist"
 } else {
@@ -180,38 +146,44 @@ $DistRoot = if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 $BundleName = "AgentFlow-Desk-GPUI-windows-$ArchTag"
 $StageDir = Join-Path $DistRoot $BundleName
-$DeskServerDir = Join-Path $StageDir "desk-server"
+$StageBinDir = Join-Path $StageDir "bin"
 $ZipPath = Join-Path $DistRoot "$BundleName.zip"
 
 $AppDir = Join-Path $RepoRoot "app"
-$CliDir = Join-Path $AppDir "apps\cli"
-$CliDistDir = Join-Path $CliDir "dist"
+$DrizzleDir = Join-Path $AppDir "apps\server\drizzle"
 $WebDistDir = Join-Path $AppDir "apps\web\dist"
 
 if (-not $SkipBuild) {
     Write-Host "Building release desk-gpui.exe..."
     Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ManifestPath)
 
-    if ((Test-Path -LiteralPath (Join-Path $AppDir "node_modules")) -and (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-        Write-Host "Building AgentFlow Desk server and web UI via pnpm --dir app build..."
-        Invoke-CheckedCommand -FilePath "pnpm" -ArgumentList @("--dir", $AppDir, "build")
-    } elseif (-not (Test-Path -LiteralPath (Join-Path $CliDistDir "cli.js"))) {
-        Write-Warning "pnpm or app\node_modules not found and $CliDistDir\cli.js is missing; run 'pnpm --dir app build' first."
+    Write-Host "Building release af-desk-server.exe..."
+    Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("build", "--release", "--manifest-path", $ServerManifestPath, "--offline", "--locked")
+
+    if ((-not (Test-Path -LiteralPath $WebDistDir -PathType Container)) -and
+        (Test-Path -LiteralPath (Join-Path $AppDir "node_modules")) -and
+        (Get-Command pnpm -ErrorAction SilentlyContinue)) {
+        Write-Host "Building Web UI (@codeden/web)..."
+        Invoke-CheckedCommand -FilePath "pnpm" -ArgumentList @("--dir", $AppDir, "--filter", "@codeden/web", "build")
     }
 }
 
 if (-not (Test-Path -LiteralPath $BinSrc -PathType Leaf)) {
     throw "Release binary not found at $BinSrc. Re-run without -SkipBuild."
 }
+if (-not (Test-Path -LiteralPath $ServerBinSrc -PathType Leaf)) {
+    throw "Release server binary not found at $ServerBinSrc. Re-run without -SkipBuild."
+}
 
-if ((-not (Test-Path -LiteralPath (Join-Path $CliDistDir "cli.js"))) -and $PrimaryRepoRoot) {
-    $fallbackCli = Join-Path $PrimaryRepoRoot "app\apps\cli"
-    if (Test-Path -LiteralPath (Join-Path $fallbackCli "dist\cli.js")) {
-        $CliDir = $fallbackCli
-        $CliDistDir = Join-Path $fallbackCli "dist"
+if ((-not (Test-Path -LiteralPath $DrizzleDir -PathType Container)) -and $PrimaryRepoRoot) {
+    $fallbackDrizzle = Join-Path $PrimaryRepoRoot "app\apps\server\drizzle"
+    if (Test-Path -LiteralPath $fallbackDrizzle -PathType Container) {
+        $DrizzleDir = $fallbackDrizzle
     }
+}
+if ((-not (Test-Path -LiteralPath $WebDistDir -PathType Container)) -and $PrimaryRepoRoot) {
     $fallbackWeb = Join-Path $PrimaryRepoRoot "app\apps\web\dist"
-    if ((-not (Test-Path -LiteralPath $WebDistDir)) -and (Test-Path -LiteralPath $fallbackWeb)) {
+    if (Test-Path -LiteralPath $fallbackWeb -PathType Container) {
         $WebDistDir = $fallbackWeb
     }
 }
@@ -220,95 +192,33 @@ if (Test-Path -LiteralPath $StageDir) {
     Remove-Item -LiteralPath $StageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $DeskServerDir "dist") -Force | Out-Null
+New-Item -ItemType Directory -Path $StageBinDir -Force | Out-Null
 
 Copy-Item -LiteralPath $BinSrc -Destination (Join-Path $StageDir "desk-gpui.exe") -Force
-
-$ResolvedNode = Resolve-NodeBinary -ExplicitPath $NodeExe
-Copy-Item -LiteralPath $ResolvedNode -Destination (Join-Path $StageDir "node.exe") -Force
-Write-Host "Bundled node.exe from $ResolvedNode"
+Copy-Item -LiteralPath $ServerBinSrc -Destination (Join-Path $StageBinDir "af-desk-server.exe") -Force
 
 $ResolvedAf = Resolve-AfBinary -ExplicitPath $AfExe -RepoRoot $RepoRoot -PrimaryRepoRoot $PrimaryRepoRoot -ArchTag $ArchTag
 if ($ResolvedAf) {
-    Copy-Item -LiteralPath $ResolvedAf -Destination (Join-Path $StageDir "af.exe") -Force
+    Copy-Item -LiteralPath $ResolvedAf -Destination (Join-Path $StageBinDir "af.exe") -Force
     Write-Host "Bundled af.exe from $ResolvedAf"
 } else {
     Write-Warning "af.exe not found; skipping optional af.exe bundling."
 }
 
-if (Test-Path -LiteralPath (Join-Path $CliDistDir "cli.js")) {
-    Copy-Item -Path (Join-Path $CliDistDir "*") -Destination (Join-Path $DeskServerDir "dist") -Recurse -Force
-    Get-ChildItem -Path (Join-Path $DeskServerDir "dist") -Filter "*.map" -Recurse -File | Remove-Item -Force
-
-    if (Test-Path -LiteralPath $WebDistDir -PathType Container) {
-        $StagedWebDist = Join-Path $DeskServerDir "apps\web\dist"
-        New-Item -ItemType Directory -Path $StagedWebDist -Force | Out-Null
-        Copy-Item -Path (Join-Path $WebDistDir "*") -Destination $StagedWebDist -Recurse -Force
-    }
-
-    $CliPkgPath = Join-Path $CliDir "package.json"
-    $StagedPkgPath = Join-Path $DeskServerDir "package.json"
-    if (Test-Path -LiteralPath $CliPkgPath -PathType Leaf) {
-        $srcPkg = Get-Content -LiteralPath $CliPkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $pkgVersion = if ($srcPkg.version) { [string]$srcPkg.version } else { $Version }
-        $deps = if ($srcPkg.dependencies) { $srcPkg.dependencies } else { @{} }
-        $runtimePkg = [ordered]@{
-            name         = "agentflow-desk-server"
-            private      = $true
-            version      = $pkgVersion
-            type         = "module"
-            dependencies = $deps
-        }
-        $runtimePkg | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $StagedPkgPath -Encoding UTF8
-    } else {
-        @{
-            name         = "agentflow-desk-server"
-            private      = $true
-            version      = $Version
-            type         = "module"
-            dependencies = @{
-                "@napi-rs/keyring" = "^2.1.2"
-                "node-pty"         = "1.1.0"
-                "playwright-core"  = "1.64.1"
-            }
-        } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $StagedPkgPath -Encoding UTF8
-    }
-
-    $prebuiltCandidates = @(
-        (Join-Path $RepoRoot "app\apps\desktop\release\win-unpacked\resources\app\node_modules")
-    )
-    if ($PrimaryRepoRoot) {
-        $prebuiltCandidates += (Join-Path $PrimaryRepoRoot "app\apps\desktop\release\win-unpacked\resources\app\node_modules")
-    }
-
-    $prebuiltNm = ""
-    foreach ($candidate in $prebuiltCandidates) {
-        if ((Test-Path -LiteralPath (Join-Path $candidate "@napi-rs\keyring")) -and
-            (Test-Path -LiteralPath (Join-Path $candidate "node-pty")) -and
-            (Test-Path -LiteralPath (Join-Path $candidate "playwright-core"))) {
-            $prebuiltNm = $candidate
-            break
-        }
-    }
-
-    if ($prebuiltNm) {
-        Copy-Item -LiteralPath $prebuiltNm -Destination (Join-Path $DeskServerDir "node_modules") -Recurse -Force
-        Write-Host "Bundled Desk server runtime dependencies from $prebuiltNm"
-    } elseif (Get-Command npm -ErrorAction SilentlyContinue) {
-        Write-Host "Installing Desk server runtime dependencies in $DeskServerDir..."
-        Invoke-CheckedCommand -FilePath "npm" -ArgumentList @("install", "--omit=dev", "--no-audit", "--no-fund", "--no-package-lock") -WorkingDirectory $DeskServerDir
-    } else {
-        Write-Warning "npm not found; desk-server\node_modules was not installed."
-    }
-
-    foreach ($expected in @("cli.js", "runner.js")) {
-        $checkPath = Join-Path $DeskServerDir "dist\$expected"
-        if (-not (Test-Path -LiteralPath $checkPath -PathType Leaf)) {
-            Write-Warning "Expected server artifact not present: $checkPath"
-        }
-    }
+if (Test-Path -LiteralPath $DrizzleDir -PathType Container) {
+    $StagedDrizzle = Join-Path $StageDir "drizzle"
+    New-Item -ItemType Directory -Path $StagedDrizzle -Force | Out-Null
+    Copy-Item -Path (Join-Path $DrizzleDir "*") -Destination $StagedDrizzle -Recurse -Force
 } else {
-    Write-Warning "$CliDistDir\cli.js not found; desk-server was not staged."
+    Write-Warning "$DrizzleDir not found; skipping drizzle migrations."
+}
+
+if (Test-Path -LiteralPath $WebDistDir -PathType Container) {
+    $StagedWebDist = Join-Path $StageDir "web"
+    New-Item -ItemType Directory -Path $StagedWebDist -Force | Out-Null
+    Copy-Item -Path (Join-Path $WebDistDir "*") -Destination $StagedWebDist -Recurse -Force
+} else {
+    Write-Warning "$WebDistDir not found; skipping web UI assets."
 }
 
 if (Test-Path -LiteralPath $ZipPath) {

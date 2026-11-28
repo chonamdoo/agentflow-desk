@@ -268,6 +268,7 @@ pub struct ArtifactRecord {
 pub struct RunnerRecord {
     pub id: String,
     pub backend: String,
+    #[serde(rename = "home")]
     pub is_home: bool,
     pub runner_id: Option<String>,
     pub sandbox_ref: Option<String>,
@@ -392,4 +393,15 @@ pub struct UsageBudgetsResponse {
 pub struct UsageSettingsResponse {
     pub settings: Value,
     pub bundled_prices: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRecord {
+    pub seq: i64,
+    pub session_id: Option<String>,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: Value,
+    pub ts: String,
 }

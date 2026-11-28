@@ -80,12 +80,14 @@ pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<
                             )
                         })
                         .await;
-                        realtime.publish(
+                        realtime.publish_event(
+                            0,
                             "runner.welcome",
                             None,
                             None,
                             json!({ "id": id, "runnerId": rid, "state": "ready" }),
                         );
+                        realtime.notify_db_changed();
                         let ack = json!({ "type": "welcome_ack", "runnerId": active_runner_id });
                         if ws
                             .send(Message::Text(ack.to_string().into()))
@@ -130,7 +132,7 @@ pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<
                         }
                     }
                     _ => {
-                        realtime.publish("runner.event", None, None, msg);
+                        realtime.publish_event(0, "runner.event", None, None, msg);
                     }
                 }
             }

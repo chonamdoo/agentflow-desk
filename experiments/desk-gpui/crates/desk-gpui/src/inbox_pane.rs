@@ -474,26 +474,29 @@ impl Render for InboxPane {
             );
         } else {
             if !visible_bot_cards.is_empty() {
-                let mut bot_cards_col = div()
-                    .id("inbox-bot-approvals-list")
-                    .track_scroll(&self.bot_scroll_handle)
+                let mut body_col = div()
                     .w_full()
                     .px(px(24.0))
-                    .pb(px(36.0))
+                    .py(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .overflow_y_scroll();
+                    .gap(px(10.0));
+                for (ix, card) in visible_bot_cards.into_iter().enumerate() {
+                    body_col =
+                        body_col.child(render_bot_approval_inbox_card(ix, card, self, palette));
+                }
+                let mut bot_cards_col = div()
+                    .id("inbox-bot-approvals-list")
+                    .block()
+                    .track_scroll(&self.bot_scroll_handle)
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(body_col);
                 if filtered_count > 0 {
                     bot_cards_col = bot_cards_col.flex_shrink_0().max_h(px(340.0));
                 } else {
                     bot_cards_col = bot_cards_col.flex_1().min_h_0();
                 }
-                for (ix, card) in visible_bot_cards.into_iter().enumerate() {
-                    bot_cards_col =
-                        bot_cards_col.child(render_bot_approval_inbox_card(ix, card, self, palette));
-                }
-                bot_cards_col = bot_cards_col.child(div().h(px(36.0)).w_full().flex_shrink_0());
                 list_col = list_col.child(bot_cards_col);
             }
             if filtered_count > 0 {
@@ -891,22 +894,17 @@ fn render_inbox_detail(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(
+        .child(crate::ui_components::render_block_scroll_viewport(
+            "inbox-detail-scroll",
+            &pane.detail_scroll_handle,
             div()
-                .id("inbox-detail-scroll")
-                .flex_1()
-                .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&pane.detail_scroll_handle)
                 .px(px(14.0))
-                .pt(px(14.0))
-                .pb(px(36.0))
+                .py(px(14.0))
                 .flex()
                 .flex_col()
-                .child(card)
-                .child(div().h(px(36.0)).w_full().flex_shrink_0()),
-        )
+                .child(card),
+        ))
         .with_animation(
             "inbox-detail-slide",
             Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),

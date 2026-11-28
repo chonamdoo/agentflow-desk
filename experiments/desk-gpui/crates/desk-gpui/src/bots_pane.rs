@@ -5199,25 +5199,20 @@ impl BotsPane {
             }
         }
 
-        let feed = div()
-            .id("bots-runs-scroll")
-            .flex_1()
-            .min_h_0()
+        let body_col = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.runs_scroll)
             .px(px(24.0))
-            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+            .py(px(spacing::CHAT_TAIL_BREATHING_PX))
             .flex()
             .flex_col()
             .items_center()
-            .child(feed_inner)
-            .child(
-                div()
-                    .h(px(spacing::CHAT_TAIL_BREATHING_PX))
-                    .w_full()
-                    .flex_shrink_0(),
-            );
+            .child(feed_inner);
+
+        let feed = crate::ui_components::render_block_scroll_viewport(
+            "bots-runs-scroll",
+            &self.runs_scroll,
+            body_col,
+        );
 
         let mut section = div()
             .flex_1()
@@ -5470,32 +5465,14 @@ impl BotsPane {
                     });
                 },
             ))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .child("@ 멘션"),
-            )
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .child("/ 스킬"),
-            )
+            .child(crate::ui_components::render_composer_hint_chip(
+                palette,
+                "@ 멘션",
+            ))
+            .child(crate::ui_components::render_composer_hint_chip(
+                palette,
+                "/ 스킬",
+            ))
             .child({
                 let on_open_new_session = self.callbacks.on_open_new_session.clone();
                 div()
@@ -5820,14 +5797,14 @@ impl BotsPane {
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(if active {
                         rgba(palette.line2)
                     } else {
-                        rgba(0x0000_0000)
+                        crate::theme::transparent()
                     })
                     .text_center()
                     .text_size(px(11.0))
@@ -5902,21 +5879,16 @@ impl BotsPane {
                     .child("연결 관리 →"),
             );
 
-        let mut scroll_body = div()
-            .id("bots-inspector-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.inspector_scroll)
+        let mut body_col = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .px(px(14.0))
-            .pt(px(14.0))
-            .pb(px(40.0));
+            .py(px(14.0));
 
-        scroll_body = match self.inspector_tab {
-            BotsInspectorTab::Overview => scroll_body
+        body_col = match self.inspector_tab {
+            BotsInspectorTab::Overview => body_col
                 .child(render_inspector_summary_card(
                     bot,
                     runs,
@@ -5930,15 +5902,18 @@ impl BotsPane {
                 .child(render_inspector_description_card(bot, pack_copy, palette))
                 .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
                 .child(self.render_diagnostics_card(bot, runs, palette, cx)),
-            BotsInspectorTab::Permissions => scroll_body
+            BotsInspectorTab::Permissions => body_col
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_browser_capability_card(bot, palette, cx))
                 .child(render_inspector_permissions_summary_card(bot, palette)),
-            BotsInspectorTab::History => {
-                scroll_body.child(render_inspector_history_card(runs, palette))
-            }
+            BotsInspectorTab::History => body_col.child(render_inspector_history_card(runs, palette)),
         };
-        scroll_body = scroll_body.child(div().h(px(32.0)).w_full().flex_shrink_0());
+
+        let scroll_body = crate::ui_components::render_block_scroll_viewport(
+            "bots-inspector-scroll",
+            &self.inspector_scroll,
+            body_col,
+        );
 
         div()
             .h_full()
@@ -5995,13 +5970,13 @@ impl BotsPane {
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
-                        rgba(0x00000000)
+                        crate::theme::transparent()
                     })
                     .border_1()
                     .border_color(if active {
                         palette.tint_border(palette.tone_hex(mode.tone()))
                     } else {
-                        rgba(0x00000000)
+                        crate::theme::transparent()
                     })
                     .flex()
                     .items_center()
@@ -9939,8 +9914,6 @@ mod tests {
         assert_eq!(roster_status_badge(&bot, &[], &[]).label, "대기");
         assert_eq!(roster_status_badge(&bot, &[], &[]).tone, StatusTone::Done);
 
-        // autonomy_level == 0 or historical NEEDS_YOU/WAITING_APPROVAL run without active
-        // BotApprovalCard must NOT display false "확인 필요" or phantom inline confirm cards.
         bot.autonomy_level = 0;
         let stale_waiting = vec![BotRunItemView {
             run_id: "run-stale".into(),

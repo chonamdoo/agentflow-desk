@@ -1301,17 +1301,12 @@ impl Render for TaskListPane {
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
         let mut flat_nav = div()
-            .id("flat-sidebar-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll)
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .px(px(8.0))
-            .pt(px(6.0))
-            .pb(px(36.0))
+            .py(px(6.0))
             .child(render_primary_sidebar_row(
                 "sidebar-nav-home",
                 IconName::Home,
@@ -1590,9 +1585,13 @@ impl Render for TaskListPane {
             }
         }
 
-        flat_nav = flat_nav.child(div().h(px(36.0)).w_full().flex_shrink_0());
+        let flat_scroll = crate::ui_components::render_block_scroll_viewport(
+            "flat-sidebar-scroll",
+            &self.sidebar_scroll,
+            flat_nav,
+        );
 
-        root.child(flat_nav).child(footer)
+        root.child(flat_scroll).child(footer)
     }
 }
 
@@ -1626,7 +1625,7 @@ fn render_primary_sidebar_row(
         .bg(if active {
             palette.sidebar_active_bg()
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
@@ -1634,7 +1633,7 @@ fn render_primary_sidebar_row(
         .border_color(if active {
             rgba(palette.line2)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
@@ -1702,7 +1701,7 @@ fn render_sidebar_footer_icon_btn(
         .bg(if active {
             palette.sidebar_active_bg()
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(rgb(palette.s2)))
         .active(|s| s.bg(rgb(palette.s3)))
@@ -1710,7 +1709,7 @@ fn render_sidebar_footer_icon_btn(
         .border_color(if active {
             rgba(palette.line2)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
@@ -1754,7 +1753,7 @@ fn render_sidebar_bot_row(
         .bg(if active {
             palette.sidebar_active_bg()
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
@@ -1762,7 +1761,7 @@ fn render_sidebar_bot_row(
         .border_color(if active {
             rgba(palette.line2)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
@@ -1880,7 +1879,7 @@ fn render_flat_entity_row(
         .bg(if row_highlighted {
             palette.sidebar_active_bg()
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
@@ -1888,7 +1887,7 @@ fn render_flat_entity_row(
         .border_color(if row_highlighted {
             rgba(palette.line2)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .when(row_highlighted, |d| d.shadow(palette.lift_1()))
         .on_click(on_click)
@@ -2048,7 +2047,7 @@ fn render_sidebar_project_task_row(
         .bg(if active {
             palette.sidebar_active_bg()
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
@@ -2056,7 +2055,7 @@ fn render_sidebar_project_task_row(
         .border_color(if active {
             rgba(palette.line2)
         } else {
-            rgba(0x00000000)
+            crate::theme::transparent()
         })
         .when(active, |d| d.shadow(palette.lift_1()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2330,14 +2329,14 @@ fn render_task_row(
     } else if is_selected {
         rgb(palette.s1)
     } else {
-        rgba(0x00000000)
+        crate::theme::transparent()
     };
     let border_col = if is_active {
         palette.active_border()
     } else if is_selected {
         rgba(palette.line2)
     } else {
-        rgba(0x00000000)
+        crate::theme::transparent()
     };
     let title_color = if highlighted {
         rgb(palette.fg)
@@ -2643,18 +2642,14 @@ mod tests {
     #[test]
     fn toggles_project_collapse_and_expands_on_new_task() {
         let mut collapsed = BTreeSet::new();
-        // Projects start expanded by default.
         assert!(!collapsed.contains("proj-a"));
 
-        // First toggle collapses the project.
         assert!(toggle_project_collapsed(&mut collapsed, "proj-a"));
         assert!(collapsed.contains("proj-a"));
 
-        // Second toggle expands it again.
         assert!(!toggle_project_collapsed(&mut collapsed, "proj-a"));
         assert!(!collapsed.contains("proj-a"));
 
-        // Collapsing and then clicking `+` (ensure_project_expanded) re-expands cleanly.
         assert!(toggle_project_collapsed(&mut collapsed, "proj-a"));
         assert!(ensure_project_expanded(&mut collapsed, "proj-a"));
         assert!(!collapsed.contains("proj-a"));
@@ -2695,7 +2690,6 @@ mod tests {
         assert_eq!(capped_again.len(), 5);
         assert_eq!(hidden_again, 3);
 
-        // Five or fewer tasks show no overflow toggle.
         let (exact_five, zero_hidden) = visible_project_tasks(&tasks[..5], false);
         assert_eq!(exact_five.len(), 5);
         assert_eq!(zero_hidden, 0);
@@ -2734,7 +2728,6 @@ mod tests {
             is_pm_role: false,
         };
 
-        // Draft child displays "새 작업" with amber/needs "초안" tag.
         assert_eq!(draft.title, "새 작업");
         assert_eq!(project_task_status_spec(&draft).tone, StatusTone::Needs);
         assert_eq!(
@@ -2751,7 +2744,6 @@ mod tests {
             StatusTone::Running
         );
 
-        // Active draft highlights only the draft row of that project.
         assert!(is_project_task_active(&draft, None, Some("proj-a")));
         assert!(!is_project_task_active(&draft, None, Some("proj-b")));
         assert!(!is_project_task_active(
@@ -2760,7 +2752,6 @@ mod tests {
             Some("proj-a")
         ));
 
-        // Active session highlights only the matching session row.
         assert!(!is_project_task_active(&draft, Some("sess-2"), None));
         assert!(!is_project_task_active(&needs_card, Some("sess-2"), None));
         assert!(is_project_task_active(

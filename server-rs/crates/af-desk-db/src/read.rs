@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
     ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
-    InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord, QueuedMessageRecord,
-    RateLimitWindowRecord, RateLimitsResponse, RunnerRecord, SessionRecord,
+    EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord,
+    QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, RunnerRecord, SessionRecord,
     SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
     TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
@@ -253,6 +253,36 @@ impl DeskDb {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             Ok(seq)
+        })
+    }
+
+    pub fn list_events_after(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, DbError> {
+        let cap = limit.clamp(1, 2000) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, session_id, type, payload, ts FROM events
+                 WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_seq, cap], |row| {
+                let raw_payload: String = row.get(3)?;
+                let payload = parse_json_req(raw_payload, json!({}));
+                Ok(EventRecord {
+                    seq: row.get(0)?,
+                    session_id: row.get(1)?,
+                    event_type: row.get(2)?,
+                    payload,
+                    ts: row.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 
@@ -1406,7 +1436,17 @@ impl DeskDb {
     }
 }
 
-fn get_session_on_conn(conn: &Connection, id: &str) -> Result<SessionRecord, DbError> {
+pub(crate) fn get_project_on_conn(conn: &Connection, id: &str) -> Result<ProjectRecord, DbError> {
+    let sql = format!("{PROJECT_SELECT} WHERE id = ?1 LIMIT 1");
+    conn.query_row(&sql, [id], row_to_project)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "project_not_found",
+            message: format!("No project {id}"),
+        })
+}
+
+pub(crate) fn get_session_on_conn(conn: &Connection, id: &str) -> Result<SessionRecord, DbError> {
     let sql = format!("{SESSION_SELECT} WHERE id = ?1 LIMIT 1");
     conn.query_row(&sql, [id], row_to_session)
         .optional()?

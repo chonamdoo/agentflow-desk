@@ -2290,7 +2290,7 @@ impl Render for AfWorkflowModal {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .pb(px(16.0));
+            .py(px(8.0));
 
         body_col = body_col.child(
             div()
@@ -2970,16 +2970,11 @@ impl Render for AfWorkflowModal {
             body_col = body_col.child(diag_box);
         }
 
-        let scroll = div()
-            .id("af-workflow-modal-scroll")
-            .block()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .child(body_col)
-            .child(div().h(px(12.0)).w_full());
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "af-workflow-modal-scroll",
+            &self.body_scroll,
+            body_col,
+        );
 
         let can_save = !self.state.selected_is_builtin && !self.state.busy;
         let can_delete =

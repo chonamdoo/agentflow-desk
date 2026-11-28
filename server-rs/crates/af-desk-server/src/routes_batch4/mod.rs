@@ -6,9 +6,9 @@ pub mod ws_hub;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, EventRecord};
 use bytes::Bytes;
 use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SET_COOKIE, UPGRADE};
 use http::{HeaderValue, Method, Response, StatusCode};
@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::http1::{BoxBody, empty_status_response};
+use crate::routes_batch1::run_db;
 use crate::routes_wave0::json_error_opts;
 
 pub type NativeWsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -34,31 +35,34 @@ pub struct RealtimeEvent {
 
 pub struct Batch4State {
     pub events_tx: broadcast::Sender<RealtimeEvent>,
+    pub db_notify_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
-    pub next_seq: AtomicU64,
+    pub last_broadcast_seq: AtomicI64,
 }
 
 impl Default for Batch4State {
     fn default() -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let (db_notify_tx, _) = broadcast::channel(256);
         let (browser_relay_tx, _) = broadcast::channel(128);
         Self {
             events_tx,
+            db_notify_tx,
             browser_relay_tx,
-            next_seq: AtomicU64::new(1),
+            last_broadcast_seq: AtomicI64::new(0),
         }
     }
 }
 
 impl Batch4State {
-    pub fn publish(
+    pub fn publish_event(
         &self,
+        seq: i64,
         event_type: &str,
         bot_id: Option<String>,
         session_id: Option<String>,
         payload: Value,
     ) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) as i64;
         let _ = self.events_tx.send(RealtimeEvent {
             seq,
             event_type: event_type.to_string(),
@@ -66,6 +70,29 @@ impl Batch4State {
             session_id,
             payload,
         });
+    }
+
+    pub fn publish_records(&self, records: &[EventRecord]) {
+        for ev in records {
+            self.last_broadcast_seq.fetch_max(ev.seq, Ordering::AcqRel);
+            let bot_id = ev
+                .payload
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            self.publish_event(
+                ev.seq,
+                &ev.event_type,
+                bot_id,
+                ev.session_id.clone(),
+                ev.payload.clone(),
+            );
+        }
+        let _ = self.db_notify_tx.send(());
+    }
+
+    pub fn notify_db_changed(&self) {
+        let _ = self.db_notify_tx.send(());
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<RealtimeEvent> {
@@ -130,6 +157,7 @@ pub struct Batch4WsParams<'a> {
     pub skip_csp: bool,
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
+    pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
 }
 
@@ -191,6 +219,7 @@ pub fn try_handle_batch4_ws(
     let path = params.decoded_path.to_string();
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
+    let server_version = params.server_version.to_string();
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
@@ -198,47 +227,16 @@ pub fn try_handle_batch4_ws(
         if path == "/runner" {
             runner_hub::serve_runner_ws(upgraded, db, realtime).await;
         } else {
-            ws_hub::serve_socket(path, upgraded, db, realtime).await;
+            ws_hub::serve_socket(path, upgraded, db, realtime, server_version).await;
         }
     });
     Some((resp, Some(fut)))
 }
 
-pub fn infer_publish_from_api_mutation(
-    method: &Method,
-    decoded_path: &str,
-    status: StatusCode,
-    realtime: &Batch4State,
-) {
-    if !matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) || !status.is_success()
-    {
-        return;
+pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4State>) {
+    let after_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
+    match run_db(db, move |d| d.list_events_after(after_seq, 500)).await {
+        Ok(events) if !events.is_empty() => realtime.publish_records(&events),
+        _ => realtime.notify_db_changed(),
     }
-    let Some(trimmed) = decoded_path.strip_prefix("/api/") else {
-        return;
-    };
-    let bot_id = trimmed
-        .strip_prefix("bots/")
-        .and_then(|rest| rest.split('/').next())
-        .filter(|seg| !seg.is_empty())
-        .map(ToString::to_string);
-    let session_id = trimmed
-        .strip_prefix("sessions/")
-        .and_then(|rest| rest.split('/').next())
-        .filter(|seg| !seg.is_empty())
-        .map(ToString::to_string);
-    let event_type = format!("api.{}.{trimmed}", method.as_str().to_lowercase());
-    realtime.publish(
-        &event_type,
-        bot_id,
-        session_id,
-        serde_json::json!({
-            "path": decoded_path,
-            "method": method.as_str(),
-            "status": status.as_u16()
-        }),
-    );
 }

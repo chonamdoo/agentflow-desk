@@ -39,7 +39,25 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 };
                 let (orchestrator, pms) = db.role_session_refs()?;
                 let runners = db.list_runners()?;
-                let home_runner = runners.iter().find(|r| r.is_home).cloned();
+                let home_runner = runners.iter().find(|r| r.is_home);
+                let runner_status = match home_runner {
+                    Some(r) => json!({
+                        "state": r.state,
+                        "runnerId": r.runner_id,
+                        "version": r.version,
+                        "providers": [],
+                        "lastError": r.last_error,
+                        "responsive": r.state == "connected",
+                    }),
+                    None => json!({
+                        "state": "disconnected",
+                        "runnerId": null,
+                        "version": null,
+                        "providers": [],
+                        "lastError": null,
+                        "responsive": null,
+                    }),
+                };
                 let projection = ProjectionReader::for_data_dir(&data_dir);
                 let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
                     .ok()
@@ -70,7 +88,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "features": {
                         "automations": automations_enabled,
                     },
-                    "runner": home_runner,
+                    "runner": runner_status,
                     "runners": runners,
                 });
                 if let Some(af) = af_state

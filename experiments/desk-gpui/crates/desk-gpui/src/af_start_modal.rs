@@ -891,7 +891,7 @@ impl Render for AfStartTaskModal {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .pb(px(16.0));
+            .py(px(8.0));
 
         if let Some(err) = &self.state.validation_error_ko {
             body_col = body_col.child(
@@ -1504,16 +1504,11 @@ impl Render for AfStartTaskModal {
             );
         }
 
-        let scroll = div()
-            .id("af-start-modal-scroll")
-            .block()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .child(body_col)
-            .child(div().h(px(12.0)).w_full());
+        let scroll = crate::ui_components::render_block_scroll_viewport(
+            "af-start-modal-scroll",
+            &self.body_scroll,
+            body_col,
+        );
 
         div()
             .id("af-start-task-modal")

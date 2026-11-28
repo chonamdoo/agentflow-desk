@@ -976,7 +976,7 @@ fn toggle_chip(
         )
     } else {
         (
-            rgba((palette.s2 << 8) | 0xff),
+            rgb(palette.s2),
             rgba(palette.line2),
             rgb(palette.text_tertiary),
         )
