@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -6,6 +6,13 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::projection::ProjectionReader;
+use crate::write::{now_millis, sha256_lower_hex};
+use crate::write_bots::{
+    GENESIS_EVENT_SHA256, MAX_BOT_RUN_EVENT_PAYLOAD_BYTES, compute_bot_run_event_sha256,
+};
+
+pub const MEMORY_INJECT_MAX_BYTES: usize = 6144;
+pub const MEMORY_INJECT_MAX_NOTES: usize = 24;
 
 fn parse_json_or(raw: Option<String>, fallback: Value) -> Value {
     raw.and_then(|s| serde_json::from_str(&s).ok())
@@ -230,7 +237,7 @@ impl DeskDb {
     pub fn list_provider_bindings(&self) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter \
+                "SELECT binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
                  FROM provider_bindings ORDER BY binding_id ASC",
             )?;
             let rows = stmt
@@ -242,7 +249,8 @@ impl DeskDb {
                         "authMode": r.get::<_, String>(3)?,
                         "vaultRef": r.get::<_, Option<String>>(4)?,
                         "endpoint": r.get::<_, Option<String>>(5)?,
-                        "adapter": r.get::<_, Option<String>>(6)?
+                        "adapter": r.get::<_, Option<String>>(6)?,
+                        "accountId": r.get::<_, Option<String>>(7)?
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -354,35 +362,135 @@ impl DeskDb {
 
     pub fn list_bot_skills(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, \
-                 allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at \
-                 FROM bot_skill_catalog WHERE bot_id = ?1 ORDER BY skill_id ASC LIMIT 256",
-            )?;
-            let rows = stmt
-                .query_map([bot_id], |r| {
-                    let triggers_raw: String = r.get(6)?;
-                    let tools_raw: String = r.get(7)?;
-                    let manifest_raw: String = r.get(9)?;
-                    Ok(json!({
-                        "botId": r.get::<_, String>(0)?,
-                        "skillId": r.get::<_, String>(1)?,
-                        "gitCommit": r.get::<_, String>(2)?,
-                        "treeSha256": r.get::<_, String>(3)?,
-                        "name": r.get::<_, String>(4)?,
-                        "description": r.get::<_, String>(5)?,
-                        "triggers": parse_json_str(&triggers_raw, json!([])),
-                        "allowedTools": parse_json_str(&tools_raw, json!([])),
-                        "version": r.get::<_, Option<String>>(8)?,
-                        "manifest": parse_json_str(&manifest_raw, json!({})),
-                        "instructionsBytes": r.get::<_, i64>(10)?,
-                        "origin": r.get::<_, String>(11)?,
-                        "pinnedBy": r.get::<_, String>(12)?,
-                        "pinnedAt": r.get::<_, i64>(13)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            let mut pin_rows = BTreeMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT skill_id, git_commit, tree_sha256, pinned_by, pinned_at \
+                     FROM bot_skills WHERE bot_id = ?1 ORDER BY skill_id ASC LIMIT 256",
+                )?;
+                let rows = stmt.query_map([bot_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ),
+                    ))
+                })?;
+                for r in rows {
+                    let (sid, val) = r?;
+                    pin_rows.insert(sid, val);
+                }
+            }
+
+            let mut cat_rows = BTreeMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT skill_id, git_commit, tree_sha256, name, description, triggers_json, \
+                     allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at \
+                     FROM bot_skill_catalog WHERE bot_id = ?1 ORDER BY skill_id ASC LIMIT 256",
+                )?;
+                let rows = stmt.query_map([bot_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, i64>(9)?,
+                            r.get::<_, String>(10)?,
+                            r.get::<_, String>(11)?,
+                            r.get::<_, i64>(12)?,
+                        ),
+                    ))
+                })?;
+                for r in rows {
+                    let (sid, val) = r?;
+                    cat_rows.insert(sid, val);
+                }
+            }
+
+            let mut all_ids = BTreeSet::new();
+            all_ids.extend(pin_rows.keys().cloned());
+            all_ids.extend(cat_rows.keys().cloned());
+
+            let mut out = Vec::with_capacity(all_ids.len());
+            for skill_id in all_ids {
+                let Some((pin_commit, pin_tree, pinned_by, pinned_at)) = pin_rows.get(&skill_id)
+                else {
+                    return Err(DbError::Conflict {
+                        code: "skill_pin_conflict",
+                        message: format!(
+                            "Catalog entry exists without authoritative pin in bot_skills for ({bot_id}, {skill_id})"
+                        ),
+                    });
+                };
+                if let Some((
+                    cat_commit,
+                    cat_tree,
+                    name,
+                    description,
+                    triggers_raw,
+                    tools_raw,
+                    version,
+                    manifest_raw,
+                    instructions_bytes,
+                    origin,
+                    _,
+                    _,
+                )) = cat_rows.get(&skill_id)
+                {
+                    if pin_commit != cat_commit || pin_tree != cat_tree {
+                        return Err(DbError::Conflict {
+                            code: "skill_pin_conflict",
+                            message: format!(
+                                "Conflicting pins between bot_skills and bot_skill_catalog for ({bot_id}, {skill_id})"
+                            ),
+                        });
+                    }
+                    out.push(json!({
+                        "botId": bot_id,
+                        "skillId": skill_id,
+                        "gitCommit": pin_commit,
+                        "treeSha256": pin_tree,
+                        "name": name,
+                        "description": description,
+                        "triggers": parse_json_str(triggers_raw, json!([])),
+                        "allowedTools": parse_json_str(tools_raw, json!([])),
+                        "version": version,
+                        "manifest": parse_json_str(manifest_raw, json!({})),
+                        "instructionsBytes": instructions_bytes,
+                        "origin": origin,
+                        "pinnedBy": pinned_by,
+                        "pinnedAt": pinned_at
+                    }));
+                } else {
+                    out.push(json!({
+                        "botId": bot_id,
+                        "skillId": skill_id,
+                        "gitCommit": pin_commit,
+                        "treeSha256": pin_tree,
+                        "name": skill_id,
+                        "description": "",
+                        "triggers": [],
+                        "allowedTools": [],
+                        "version": Value::Null,
+                        "manifest": {},
+                        "instructionsBytes": 0,
+                        "origin": "owner",
+                        "pinnedBy": pinned_by,
+                        "pinnedAt": pinned_at
+                    }));
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -859,4 +967,378 @@ impl DeskDb {
             Ok(parse_json_str(&raw, json!({})))
         })
     }
+
+    pub fn list_bot_memory_notes(
+        &self,
+        bot_id: &str,
+        include_inactive: bool,
+    ) -> Result<Vec<Value>, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT n.bot_id, n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, \
+                 n.status, n.source_run_id, n.source_taint, n.source_ref, n.scope_ref, n.pinned, \
+                 n.priority, n.expires_at, n.created_at, n.updated_at, n.expiry_notice_emitted \
+                 FROM p4_bot_memory_notes n \
+                 LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
+                 WHERE n.bot_id = ?1 AND t.note_id IS NULL \
+                 AND (?2 = 1 OR (n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?3))) \
+                 ORDER BY n.pinned DESC, (n.provenance = 'owner') DESC, n.priority DESC, n.updated_at DESC, n.note_id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![bot_id, i64::from(include_inactive), now], |r| {
+                    Ok(json!({
+                        "botId": r.get::<_, String>(0)?,
+                        "noteId": r.get::<_, String>(1)?,
+                        "rev": r.get::<_, i64>(2)?,
+                        "title": r.get::<_, String>(3)?,
+                        "body": r.get::<_, String>(4)?,
+                        "bodySha256": r.get::<_, String>(5)?,
+                        "provenance": r.get::<_, String>(6)?,
+                        "status": r.get::<_, String>(7)?,
+                        "sourceRunId": r.get::<_, Option<String>>(8)?,
+                        "sourceTaint": r.get::<_, i64>(9)?,
+                        "sourceRef": r.get::<_, Option<String>>(10)?,
+                        "scopeRef": r.get::<_, Option<String>>(11)?,
+                        "pinned": r.get::<_, i64>(12)? != 0,
+                        "priority": r.get::<_, i64>(13)?,
+                        "expiresAt": r.get::<_, Option<i64>>(14)?,
+                        "createdAt": r.get::<_, i64>(15)?,
+                        "updatedAt": r.get::<_, i64>(16)?,
+                        "expiryNoticeEmitted": r.get::<_, i64>(17)? != 0
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn build_bot_memory_pack(
+        &self,
+        bot_id: &str,
+        now_override: Option<i64>,
+        token_cap_override: Option<i64>,
+    ) -> Result<Value, DbError> {
+        let now = now_override.unwrap_or_else(now_millis);
+        if now < 0 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_timestamp",
+                message: "Timestamp must be non-negative".to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            let bot_meta: Option<(i64, Option<i64>)> = conn
+                .query_row(
+                    "SELECT memory_generation, memory_token_cap FROM bots WHERE bot_id = ?1 LIMIT 1",
+                    [bot_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((memory_generation, db_token_cap)) = bot_meta else {
+                return Err(DbError::NotFound {
+                    code: "bot_not_found",
+                    message: format!("Bot {bot_id} not found"),
+                });
+            };
+            let effective_token_cap = token_cap_override.or(db_token_cap);
+            let mut stmt = conn.prepare(
+                "SELECT n.note_id, n.rev, n.title, n.body, n.body_sha256, n.provenance, n.pinned, n.priority, n.updated_at \
+                 FROM p4_bot_memory_notes n \
+                 LEFT JOIN bot_memory_tombstones t ON t.bot_id = n.bot_id AND t.note_id = n.note_id \
+                 WHERE n.bot_id = ?1 AND t.note_id IS NULL \
+                 AND n.status = 'active' AND n.provenance IN ('owner', 'verified') \
+                 AND (n.expires_at IS NULL OR n.expires_at > ?2)",
+            )?;
+            struct MemoryCandidate {
+                note_id: String,
+                rev: i64,
+                title: String,
+                body: String,
+                body_sha256: String,
+                provenance: String,
+                pinned: bool,
+                priority: i64,
+                updated_at: i64,
+            }
+            let mut candidates: Vec<MemoryCandidate> = stmt
+                .query_map(params![bot_id, now], |r| {
+                    Ok(MemoryCandidate {
+                        note_id: r.get(0)?,
+                        rev: r.get(1)?,
+                        title: r.get(2)?,
+                        body: r.get(3)?,
+                        body_sha256: r.get(4)?,
+                        provenance: r.get(5)?,
+                        pinned: r.get::<_, i64>(6)? != 0,
+                        priority: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            candidates.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| (b.provenance == "owner").cmp(&(a.provenance == "owner")))
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| compare_utf16_code_units(&a.note_id, &b.note_id))
+            });
+
+            let mut included = Vec::new();
+            let mut skipped = Vec::new();
+            let mut rendered = String::new();
+            let mut pack_seeds = Vec::new();
+            let mut total_bytes = 0usize;
+
+            for MemoryCandidate {
+                note_id,
+                rev,
+                title,
+                body,
+                body_sha256: body_sha,
+                provenance,
+                pinned,
+                priority,
+                updated_at,
+            } in candidates
+            {
+                if included.len() >= MEMORY_INJECT_MAX_NOTES {
+                    skipped.push(note_id);
+                    continue;
+                }
+                let entry = format_memory_pack_entry(&note_id, &provenance, &title, &body);
+                let entry_bytes = entry.len();
+                if total_bytes + entry_bytes > MEMORY_INJECT_MAX_BYTES {
+                    skipped.push(note_id);
+                    continue;
+                }
+                let next_total = total_bytes + entry_bytes;
+                let next_tokens = next_total.div_ceil(3) as i64;
+                if let Some(cap) = effective_token_cap
+                    && next_tokens > cap
+                {
+                    skipped.push(note_id);
+                    continue;
+                }
+                total_bytes = next_total;
+                rendered.push_str(&entry);
+                pack_seeds.push(format!("{note_id}:{body_sha}"));
+                included.push(json!({
+                    "noteId": note_id,
+                    "rev": rev,
+                    "title": title,
+                    "body": body,
+                    "bodySha256": body_sha,
+                    "provenance": provenance,
+                    "pinned": pinned,
+                    "priority": priority,
+                    "updatedAt": updated_at,
+                    "byteLength": entry_bytes
+                }));
+            }
+
+            let memory_pack_sha = sha256_lower_hex(pack_seeds.join("\n").as_bytes());
+            let rendered_sha = sha256_lower_hex(rendered.as_bytes());
+            let estimated_tokens = total_bytes.div_ceil(3);
+            Ok(json!({
+                "botId": bot_id,
+                "generatedAt": now,
+                "memoryGeneration": memory_generation,
+                "notes": included,
+                "renderedText": rendered,
+                "totalBytes": total_bytes,
+                "estimatedTokens": estimated_tokens,
+                "memoryTokenCap": effective_token_cap,
+                "memoryPackSha256": memory_pack_sha,
+                "renderedSha256": rendered_sha,
+                "skippedNoteIds": skipped
+            }))
+        })
+    }
+
+    pub fn verify_bot_run_event_chain(&self, run_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, type, payload_json, prev_sha256, sha256, at \
+                 FROM bot_run_events WHERE run_id = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([run_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let count = rows.len();
+            let mut expected_seq = 1i64;
+            let mut expected_prev = GENESIS_EVENT_SHA256.to_string();
+
+            for (seq, ev_type, payload_json, prev_sha, sha256, at) in rows {
+                if seq != expected_seq {
+                    return Ok(json!({
+                        "valid": false,
+                        "count": count,
+                        "headSha256": expected_prev,
+                        "brokenAtSeq": seq,
+                        "reason": format!("Expected sequence {expected_seq}, found {seq}")
+                    }));
+                }
+                if payload_json.len() > MAX_BOT_RUN_EVENT_PAYLOAD_BYTES {
+                    return Ok(json!({
+                        "valid": false,
+                        "count": count,
+                        "headSha256": expected_prev,
+                        "brokenAtSeq": seq,
+                        "reason": "Event payload exceeds 8192 byte cap"
+                    }));
+                }
+                if prev_sha != expected_prev {
+                    return Ok(json!({
+                        "valid": false,
+                        "count": count,
+                        "headSha256": expected_prev,
+                        "brokenAtSeq": seq,
+                        "reason": format!("prev_sha256 mismatch at seq {seq}")
+                    }));
+                }
+                let sha_5tuple =
+                    compute_bot_run_event_sha256(&prev_sha, seq, &ev_type, &payload_json, at);
+                let digest_ok = if ev_type.starts_with("bot.") || ev_type.starts_with("deliverable.")
+                {
+                    sha256 == sha_5tuple
+                } else if ev_type == "run.started" && seq == 1 && prev_sha == GENESIS_EVENT_SHA256 {
+                    let legacy_payload_sha = sha256_lower_hex(payload_json.as_bytes());
+                    sha256 == legacy_payload_sha || sha256 == sha_5tuple
+                } else if ev_type == "run.state_changed" {
+                    sha256 == sha_5tuple
+                } else {
+                    false
+                };
+                if !digest_ok {
+                    return Ok(json!({
+                        "valid": false,
+                        "count": count,
+                        "headSha256": expected_prev,
+                        "brokenAtSeq": seq,
+                        "reason": format!("sha256 mismatch or unsupported event type '{ev_type}' at seq {seq}")
+                    }));
+                }
+                expected_prev = sha256;
+                expected_seq += 1;
+            }
+
+            Ok(json!({
+                "valid": true,
+                "count": count,
+                "headSha256": expected_prev
+            }))
+        })
+    }
+
+    pub fn list_bot_tool_intents(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route, \
+                 schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at \
+                 FROM bot_tool_intents WHERE bot_id = ?1 ORDER BY created_at ASC, slot ASC",
+            )?;
+            let rows = stmt
+                .query_map([bot_id], |r| {
+                    Ok(json!({
+                        "callId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "turnKey": r.get::<_, String>(2)?,
+                        "slot": r.get::<_, i64>(3)?,
+                        "stepId": r.get::<_, Option<String>>(4)?,
+                        "toolName": r.get::<_, String>(5)?,
+                        "actionClass": r.get::<_, String>(6)?,
+                        "route": r.get::<_, String>(7)?,
+                        "schemaSha256": r.get::<_, String>(8)?,
+                        "payloadSha256": r.get::<_, String>(9)?,
+                        "policyEpoch": r.get::<_, i64>(10)?,
+                        "bindingGeneration": r.get::<_, i64>(11)?,
+                        "createdAt": r.get::<_, i64>(12)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_bot_tool_receipt(&self, call_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT call_id, outcome, result_sha256, result_ref, external_effect_ref, recorded_at \
+                 FROM bot_tool_receipts WHERE call_id = ?1 LIMIT 1",
+                [call_id],
+                |r| {
+                    Ok(json!({
+                        "callId": r.get::<_, String>(0)?,
+                        "outcome": r.get::<_, String>(1)?,
+                        "resultSha256": r.get::<_, String>(2)?,
+                        "resultRef": r.get::<_, Option<String>>(3)?,
+                        "externalEffectRef": r.get::<_, Option<String>>(4)?,
+                        "recordedAt": r.get::<_, i64>(5)?
+                    }))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "tool_receipt_not_found",
+                message: format!("Tool receipt not found for callId {call_id}"),
+            })
+        })
+    }
+
+    pub fn list_bot_skill_promotion_sources(
+        &self,
+        staging_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT step_id FROM bot_skill_promotion_sources WHERE staging_id = ?1 ORDER BY step_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([staging_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+fn compare_utf16_code_units(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn escape_xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn format_memory_pack_entry(note_id: &str, provenance: &str, title: &str, body: &str) -> String {
+    format!(
+        "<memory_note id=\"{}\" provenance=\"{}\" title=\"{}\">{}</memory_note>\n",
+        escape_xml_attr(note_id),
+        escape_xml_attr(provenance),
+        escape_xml_attr(title),
+        escape_xml_text(body)
+    )
 }
