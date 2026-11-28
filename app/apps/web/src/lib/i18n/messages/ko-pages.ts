@@ -12,7 +12,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "home.addProject": "프로젝트 추가",
   "home.kbdPalette": "명령 팔레트",
   "home.kbdSkills": "명령 및 스킬",
-  "home.kbdTerminal": "터미널",
   "pm.title": "{name}",
   "pm.subtitle":
     "{name}의 진행 상황을 묻고 작업을 맡겨 보세요. 진행 중인 변경과 PR은 작업 · PR 탭에서 함께 추적됩니다.",
@@ -241,8 +240,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "워크트리가 정리되었습니다. 메시지를 보내면 {branch}에서 다시 생성됩니다.",
   "thread.itsBranch": "해당 브랜치",
   "thread.anotherSession": "다른 세션",
-  "thread.toggleTerminal": "터미널 토글",
-  "thread.terminalTip": "터미널 · {shortcut}",
   "thread.toggleRightPanel": "오른쪽 패널 토글",
   "thread.rightPanelTip": "오른쪽 패널 · {shortcut}",
   "thread.more": "더보기",

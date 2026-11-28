@@ -61,9 +61,11 @@ import {
   EFFORT_LABELS,
   formatWorkflowDefaultBadge,
   lookupWorkflowDefault,
+  normalizeAfModelId,
   resolveAfProviderModels,
 } from "./af-start-dialog";
 import {
+  AF_MODEL_PRIORITY_SUMMARY,
   AF_OUTCOME_KEY_OPTIONS,
   AF_STAGE_KIND_OPTIONS,
   type AfWorkflowDocument,
@@ -262,18 +264,19 @@ export function AfWorkflowDialog({
 
   useEffect(() => {
     if (!selectedFlowKey) return;
+    const savedModel = normalizeAfModelId(savedFlowDefault?.model);
     if (trackedModelFlowKey !== selectedFlowKey) {
       setTrackedModelFlowKey(selectedFlowKey);
       setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
-      setDefaultModelId(savedFlowDefault?.model ?? "");
-      setDefaultEffort(savedFlowDefault?.model ? (savedFlowDefault.effort ?? "") : "");
+      setDefaultModelId(savedModel);
+      setDefaultEffort(savedModel ? (savedFlowDefault?.effort ?? "") : "");
       setModelDefaultDirty(false);
       return;
     }
     if (!modelDefaultDirty) {
       setDefaultProviderChoice(savedFlowDefault?.provider ?? "follow");
-      setDefaultModelId(savedFlowDefault?.model ?? "");
-      setDefaultEffort(savedFlowDefault?.model ? (savedFlowDefault.effort ?? "") : "");
+      setDefaultModelId(savedModel);
+      setDefaultEffort(savedModel ? (savedFlowDefault?.effort ?? "") : "");
     }
   }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
 
@@ -308,13 +311,33 @@ export function AfWorkflowDialog({
     return ["low", "medium", "high", "xhigh", "max"] as const;
   }, [defaultModelOptions, defaultModelId]);
 
+  const allFlowKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const item of allItems) {
+      const key = normalizeWorkflowDefaultKey(item.selector || item.id);
+      if (key) keys.add(key);
+    }
+    if (draft?.isNew && selectedFlowKey) {
+      keys.add(selectedFlowKey);
+    }
+    return [...keys];
+  }, [allItems, draft?.isNew, selectedFlowKey]);
+
+  const buildDraftModelDefaultPayload = (): AfWorkflowModelDefault | null => {
+    const provider = defaultProviderChoice === "follow" ? null : defaultProviderChoice;
+    const model = normalizeAfModelId(defaultModelId) || null;
+    const effort = model && defaultEffort ? (defaultEffort as ReasoningEffort) : null;
+    return provider === null && model === null ? null : { provider, model, effort };
+  };
+
   const modelDefaultMutation = useMutation({
-    mutationFn: async (opts: { key: string; value: AfWorkflowModelDefault | null }) => {
+    mutationFn: async (opts: {
+      entries: Record<string, AfWorkflowModelDefault | null>;
+      scope: "single" | "all";
+    }) => {
       const patch = {
         af: {
-          workflowDefaults: {
-            [opts.key]: opts.value,
-          },
+          workflowDefaults: opts.entries,
         },
       } as unknown as SettingsPatch;
       return client.updateSettings(patch);
@@ -330,13 +353,22 @@ export function AfWorkflowDialog({
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
       }
       setModelDefaultDirty(false);
-      if (vars.value === null) {
+      const isReset = Object.values(vars.entries).every((v) => v === null);
+      if (isReset) {
         setDefaultProviderChoice("follow");
         setDefaultModelId("");
         setDefaultEffort("");
-        toast.success("이 흐름의 기본 모델을 초기화했습니다.");
+        toast.success(
+          vars.scope === "all"
+            ? "모든 작업 흐름의 기본 모델을 초기화했습니다."
+            : "이 흐름의 기본 모델을 초기화했습니다.",
+        );
       } else {
-        toast.success("이 흐름의 기본 모델을 저장했습니다.");
+        toast.success(
+          vars.scope === "all"
+            ? "모든 작업 흐름에 기본 모델을 적용했습니다."
+            : "이 흐름의 기본 모델을 저장했습니다.",
+        );
       }
     },
     onError: (err) => {
@@ -1427,8 +1459,14 @@ export function AfWorkflowDialog({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-xs font-semibold text-[var(--fg)]">
-                            이 흐름의 기본 모델
+                          <span
+                            data-testid="af-wf-default-title"
+                            className="text-xs font-semibold text-[var(--fg)]"
+                          >
+                            {draft.isNew
+                              ? draft.id.trim() || "새 흐름"
+                              : (activeItem?.label ?? draft.id)}{" "}
+                            기본 모델
                           </span>
                           {formatWorkflowDefaultBadge(savedFlowDefault) ? (
                             <Badge tone="done" data-testid="af-wf-default-active-badge">
@@ -1440,7 +1478,7 @@ export function AfWorkflowDialog({
                             </Badge>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Button
                             type="button"
                             size="sm"
@@ -1450,11 +1488,33 @@ export function AfWorkflowDialog({
                             className="h-7 px-2 text-2xs"
                             onClick={() => {
                               if (!selectedFlowKey) return;
-                              modelDefaultMutation.mutate({ key: selectedFlowKey, value: null });
+                              modelDefaultMutation.mutate({
+                                entries: { [selectedFlowKey]: null },
+                                scope: "single",
+                              });
                             }}
                           >
                             <RotateCcw className="mr-1 size-3" />
                             초기화
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={allFlowKeys.length === 0 || modelDefaultMutation.isPending}
+                            data-testid="af-wf-default-apply-all"
+                            className="h-7 px-2 text-2xs"
+                            onClick={() => {
+                              if (allFlowKeys.length === 0) return;
+                              const payload = buildDraftModelDefaultPayload();
+                              const entries: Record<string, AfWorkflowModelDefault | null> = {};
+                              for (const key of allFlowKeys) {
+                                entries[key] = payload;
+                              }
+                              modelDefaultMutation.mutate({ entries, scope: "all" });
+                            }}
+                          >
+                            모든 흐름에 적용
                           </Button>
                           <Button
                             type="button"
@@ -1465,30 +1525,22 @@ export function AfWorkflowDialog({
                             className="h-7 bg-[var(--action)] px-2.5 text-2xs text-[var(--action-ink)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
                             onClick={() => {
                               if (!selectedFlowKey) return;
-                              const provider =
-                                defaultProviderChoice === "follow" ? null : defaultProviderChoice;
-                              const model = defaultModelId.trim() || null;
-                              const effort =
-                                model && defaultEffort ? (defaultEffort as ReasoningEffort) : null;
-                              const payload =
-                                provider === null && model === null
-                                  ? null
-                                  : { provider, model, effort };
                               modelDefaultMutation.mutate({
-                                key: selectedFlowKey,
-                                value: payload,
+                                entries: { [selectedFlowKey]: buildDraftModelDefaultPayload() },
+                                scope: "single",
                               });
                             }}
                           >
-                            <Save className="mr-1 size-3" />
-                            기본 모델 저장
+                            <Save className="mr-1 size-3" />이 흐름만 저장
                           </Button>
                         </div>
                       </div>
 
-                      <p className="text-[11px] text-[var(--fg3)]">
-                        선택한 모델 설정은 흐름 YAML이 아닌 앱 설정에 저장되며, 이 흐름으로 새
-                        작업을 시작하거나 PM이 실행할 때 기본 모델로 적용됩니다.
+                      <p
+                        data-testid="af-wf-model-priority-summary"
+                        className="text-[11px] text-[var(--fg3)]"
+                      >
+                        {AF_MODEL_PRIORITY_SUMMARY}
                       </p>
 
                       <div className="space-y-2">
@@ -1538,6 +1590,13 @@ export function AfWorkflowDialog({
                               );
                             })}
                           </div>
+                          <p
+                            data-testid="af-wf-provider-scope-hint"
+                            className="text-[11px] text-[var(--fg3)]"
+                          >
+                            코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
+                            (Antigravity는 홈·봇 대화에서 사용)
+                          </p>
                         </div>
 
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1608,6 +1667,45 @@ export function AfWorkflowDialog({
                               ))}
                             </select>
                           </div>
+                        </div>
+                      </div>
+
+                      <div
+                        data-testid="af-wf-defaults-overview"
+                        className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/70 p-2.5"
+                      >
+                        <div className="text-[11px] font-medium text-[var(--fg2)]">
+                          흐름별 적용 현황
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {allItems.map((item) => {
+                            const itemBadge = formatWorkflowDefaultBadge(
+                              lookupWorkflowDefault(workflowDefaults, item.selector),
+                            );
+                            const active = draft.id === item.id && !draft.isNew;
+                            return (
+                              <button
+                                key={`overview-${item.id}`}
+                                type="button"
+                                data-testid={`af-wf-overview-item-${item.id}`}
+                                onClick={() => selectExistingItem(item)}
+                                className={cn(
+                                  "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
+                                  active
+                                    ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
+                                    : "border-[var(--line)] bg-[var(--s1)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
+                                )}
+                              >
+                                <span>{item.label}</span>
+                                <Badge
+                                  tone={itemBadge ? "done" : "idle"}
+                                  data-testid={`af-wf-overview-badge-${item.id}`}
+                                >
+                                  {itemBadge ?? "기본값 따름"}
+                                </Badge>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 

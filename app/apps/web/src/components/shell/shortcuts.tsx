@@ -26,7 +26,6 @@ const tabs: Record<string, RightTab> = {
   tab1: "diff",
   tab2: "files",
   tab3: "browser",
-  tab4: "terminal",
   tab5: "github",
   tab6: "details",
 };
@@ -44,7 +43,6 @@ export function useGlobalShortcuts() {
       inbox: () => void navigate({ to: "/inbox" }),
       sidebar: () => useLayoutStore.getState().toggleSidebar(),
       rightPanel: () => useLayoutStore.getState().toggleRight(),
-      terminal: () => useLayoutStore.getState().toggleDrawer(),
       focusComposer: () => useComposerStore.getState().focus(),
     };
     for (const [id, tab] of Object.entries(tabs)) {

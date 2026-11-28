@@ -2,8 +2,10 @@ import {
   AF_BUILTIN_COMPOSITION_SEEDS,
   type AfCompositionListResponse,
   type AfProjectState,
+  type ProviderInfo,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
@@ -377,6 +379,136 @@ describe("AfWorkflowDialog and entry points", () => {
 
     await waitFor(() => {
       expect(screen.queryByTestId("af-workflow-item-model-team-flow")).toBeNull();
+    });
+  });
+
+  it("filters virtual default model, renders scope hint and priority copy, applies uniform defaults across all workflows, and switches via overview strip", async () => {
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: CUSTOM_YAML,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const baseCapabilities = baseSnapshot.runner.providers[0]?.capabilities;
+    if (!baseCapabilities) throw new Error("missing provider capabilities");
+    const providers: ProviderInfo[] = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        capabilities: baseCapabilities,
+        models: [
+          { id: "default", label: "기본값", efforts: [] },
+          {
+            id: "opus",
+            label: "Opus",
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+          },
+        ],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        capabilities: baseCapabilities,
+        models: [{ id: "default", label: "Default", efforts: [] }],
+      },
+    ];
+    const snapshot = {
+      ...baseSnapshot,
+      runner: {
+        ...baseSnapshot.runner,
+        providers,
+      },
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+    const updateSpy = vi.spyOn(client, "updateSettings");
+    const toastSuccessSpy = vi.spyOn(toast, "success");
+
+    const { queryClient } = renderWithClient(
+      <AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />,
+      client,
+    );
+
+    await screen.findByTestId("af-wf-defaults-overview");
+    await waitFor(() => {
+      expect(queryClient.getQueryData(["snapshot"])).toBeTruthy();
+    });
+
+    expect(screen.getByTestId("af-wf-model-priority-summary").textContent).toBe(
+      "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선",
+    );
+    expect(screen.getByTestId("af-wf-provider-scope-hint").textContent).toBe(
+      "코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다. (Antigravity는 홈·봇 대화에서 사용)",
+    );
+    expect(screen.getByTestId("af-wf-default-title").textContent).toContain("team-flow 기본 모델");
+
+    fireEvent.click(screen.getByTestId("af-wf-overview-item-bugfix"));
+    expect(screen.getByTestId("af-wf-default-title").textContent).toContain("버그 수정 기본 모델");
+
+    const modelSelect = screen.getByTestId<HTMLSelectElement>("af-wf-default-model-select");
+    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
+    expect([...modelSelect.options].some((o) => o.value === "opus")).toBe(true);
+
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-codex"));
+    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
+    expect([...modelSelect.options].some((o) => o.value === "gpt-6.1-sol")).toBe(true);
+
+    fireEvent.change(modelSelect, { target: { value: "gpt-6.1-sol" } });
+    fireEvent.change(screen.getByTestId("af-wf-default-effort-select"), {
+      target: { value: "xhigh" },
+    });
+    fireEvent.click(screen.getByTestId("af-wf-default-apply-all"));
+
+    const expectedKeys = [...AF_BUILTIN_COMPOSITION_SEEDS.map((s) => s.id), "team-flow"];
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    });
+    const expectedEntries: Record<string, unknown> = {};
+    for (const key of expectedKeys) {
+      expectedEntries[key] = { provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" };
+    }
+    expect(updateSpy).toHaveBeenCalledWith({
+      af: {
+        workflowDefaults: expectedEntries,
+      },
+    });
+    expect(toastSuccessSpy).toHaveBeenCalledWith("모든 작업 흐름에 기본 모델을 적용했습니다.");
+
+    await waitFor(() => {
+      for (const key of expectedKeys) {
+        expect(screen.getByTestId(`af-wf-overview-badge-${key}`).textContent).toBe(
+          "Codex · gpt-6.1-sol",
+        );
+      }
+    });
+
+    fireEvent.click(screen.getByTestId("af-wf-default-provider-follow"));
+    fireEvent.change(screen.getByTestId("af-wf-default-model-select"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("af-wf-default-apply-all"));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(toastSuccessSpy).toHaveBeenCalledWith("모든 작업 흐름의 기본 모델을 초기화했습니다.");
+    await waitFor(() => {
+      for (const key of expectedKeys) {
+        expect(screen.getByTestId(`af-wf-overview-badge-${key}`).textContent).toBe("기본값 따름");
+      }
     });
   });
 });

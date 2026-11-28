@@ -21,7 +21,6 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
-  SquareTerminal,
   TextSearch,
   Workflow,
 } from "lucide-react";
@@ -378,12 +377,6 @@ export function CommandPalette() {
               label={t("palette.toggleRightPanel")}
               keys="rightPanel"
               onSelect={run(() => layout.toggleRight())}
-            />
-            <Row
-              icon={<SquareTerminal />}
-              label={t("palette.toggleTerminal")}
-              keys="terminal"
-              onSelect={run(() => layout.toggleDrawer())}
             />
             <Row
               icon={<Moon />}

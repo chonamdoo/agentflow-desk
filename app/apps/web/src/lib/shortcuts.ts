@@ -4,7 +4,6 @@ export type ShortcutId =
   | "palette"
   | "sidebar"
   | "rightPanel"
-  | "terminal"
   | "inbox"
   | "orchestrator"
   | "settings"
@@ -19,7 +18,6 @@ export type ShortcutId =
   | "tab1"
   | "tab2"
   | "tab3"
-  | "tab4"
   | "tab5"
   | "tab6";
 
@@ -39,11 +37,9 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "inbox", combo: "alt+i", label: "Go to inbox", group: "Navigation" },
   { id: "sidebar", combo: "mod+b", label: "Toggle sidebar", group: "Panels" },
   { id: "rightPanel", combo: "mod+\\", label: "Toggle right panel", group: "Panels" },
-  { id: "terminal", combo: "mod+j", label: "Toggle terminal drawer", group: "Panels" },
   { id: "tab1", combo: "alt+1", label: "Diff tab", group: "Panels" },
   { id: "tab2", combo: "alt+2", label: "Files tab", group: "Panels" },
   { id: "tab3", combo: "alt+3", label: "Browser tab", group: "Panels" },
-  { id: "tab4", combo: "alt+4", label: "Terminal tab", group: "Panels" },
   { id: "tab5", combo: "alt+5", label: "Issue / PR tab", group: "Panels" },
   { id: "tab6", combo: "alt+6", label: "Details tab", group: "Panels" },
   { id: "focusComposer", combo: "/", label: "Focus the composer", group: "Composer" },

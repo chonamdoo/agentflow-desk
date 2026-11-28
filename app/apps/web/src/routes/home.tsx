@@ -134,10 +134,6 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
           <Kbd>/</Kbd>
           <span>{t("home.kbdSkills")}</span>
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <Kbd>{formatCombo(shortcut("terminal").combo)}</Kbd>
-          <span>{t("home.kbdTerminal")}</span>
-        </span>
       </div>
     </div>
   );

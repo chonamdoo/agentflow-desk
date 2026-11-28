@@ -10,7 +10,6 @@ export const enPages = {
   "home.addProject": "Add project",
   "home.kbdPalette": "Command palette",
   "home.kbdSkills": "Commands & skills",
-  "home.kbdTerminal": "Terminal",
   "pm.title": "{name}",
   "pm.subtitle":
     "Chat directly about {name}. Check progress, triage issues, and delegate coding tasks tracked in Tasks · PR.",
@@ -236,8 +235,6 @@ export const enPages = {
     "Worktree cleaned up. It's recreated from {branch} when you send a message.",
   "thread.itsBranch": "its branch",
   "thread.anotherSession": "another session",
-  "thread.toggleTerminal": "Toggle terminal",
-  "thread.terminalTip": "Terminal · {shortcut}",
   "thread.toggleRightPanel": "Toggle right panel",
   "thread.rightPanelTip": "Right panel · {shortcut}",
   "thread.more": "More",

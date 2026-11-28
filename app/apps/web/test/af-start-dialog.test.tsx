@@ -2,11 +2,12 @@ import {
   AF_BUILTIN_COMPOSITION_SEEDS,
   type AfCompositionListResponse,
   type AfProjectState,
+  type ProviderInfo,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
-import { AfStartDialog } from "@/components/af/af-start-dialog";
+import { AfStartDialog, resolveAfProviderModels } from "@/components/af/af-start-dialog";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
@@ -365,5 +366,122 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("claude");
     expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("");
     expect(screen.queryByTestId("af-start-model-source-badge")).toBeNull();
+  });
+
+  it("filters virtual default models, ignores saved default model, and submits per-run manual override", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const baseCapabilities = baseSnapshot.runner.providers[0]?.capabilities;
+    if (!baseCapabilities) throw new Error("missing provider capabilities");
+
+    const resolvedFallback = resolveAfProviderModels(
+      [
+        {
+          id: "codex",
+          displayName: "Codex",
+          capabilities: baseCapabilities,
+          models: [{ id: " default ", label: "Default", efforts: [] }],
+        },
+      ],
+      "codex",
+    );
+    expect(resolvedFallback.some((m) => m.id.toLowerCase() === "default")).toBe(false);
+    expect(resolvedFallback.map((m) => m.id)).toContain("gpt-6.1-sol");
+
+    const providers: ProviderInfo[] = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        capabilities: baseCapabilities,
+        models: [
+          { id: "default", label: "Default", efforts: [] },
+          {
+            id: "opus",
+            label: "Opus",
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+          },
+        ],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        capabilities: baseCapabilities,
+        models: [{ id: "DEFAULT", label: "Default", efforts: [] }],
+      },
+    ];
+    const snapshot = {
+      ...baseSnapshot,
+      runner: {
+        ...baseSnapshot.runner,
+        providers,
+      },
+      settings: {
+        ...baseSnapshot.settings,
+        af: {
+          ...baseSnapshot.settings.af,
+          workflowDefaults: {
+            "core-stage1": { provider: "claude" as const, model: "opus", effort: "high" as const },
+            bugfix: { provider: "codex" as const, model: "default", effort: null },
+          },
+        },
+      },
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(makeListResponse());
+    const executeAf = vi.fn(async () => true);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      client,
+    );
+
+    const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("opus");
+    });
+    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
+    expect(modelSelect.value).toBe("");
+    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
+    expect([...modelSelect.options].some((o) => o.value === "gpt-6.1-sol")).toBe(true);
+
+    fireEvent.change(modelSelect, { target: { value: "gpt-6-astra" } });
+    fireEvent.change(screen.getByTestId("af-task-effort-select"), {
+      target: { value: "low" },
+    });
+    expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
+      "이 실행에서 직접 변경됨",
+    );
+
+    fireEvent.change(screen.getByTestId("af-task-title-input"), {
+      target: { value: "Override run" },
+    });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Manual model override" },
+    });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({
+          project: "proj-1",
+          provider: "codex",
+          composition: "bugfix",
+          model: "worker=gpt-6-astra",
+          effort: "worker=low",
+          managed: true,
+        }),
+        "작업을 시작했습니다.",
+      );
+    });
   });
 });

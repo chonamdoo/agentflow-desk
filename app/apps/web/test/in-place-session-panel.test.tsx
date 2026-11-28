@@ -261,12 +261,13 @@ describe("the right panel of a session without a worktree (#409)", () => {
     expect(tab.getAttribute("aria-selected")).toBe("true");
   });
 
-  it("opens the panel as a sheet with its Terminal tab on a phone", async () => {
+  it("opens the panel as a sheet without a Terminal tab on a phone", async () => {
     asPhone();
     await renderShell(IN_PLACE.id, inPlaceClient());
     fireEvent.click(screen.getByRole("button", { name: "Toggle right panel" }));
     const sheet = await screen.findByTestId("right-sheet");
-    expect(within(sheet).getByRole("tab", { name: "Terminal" })).toBeTruthy();
+    expect(within(sheet).getByRole("tab", { name: "Details" })).toBeTruthy();
+    expect(within(sheet).queryByRole("tab", { name: "Terminal" })).toBeNull();
   });
 
   it.each(["queued", "starting"] as const)(

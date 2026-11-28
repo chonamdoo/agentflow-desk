@@ -16,7 +16,6 @@ import {
   PanelRight,
   RotateCcw,
   ScanSearch,
-  SquareTerminal,
   Workflow,
   X,
 } from "lucide-react";
@@ -112,7 +111,7 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
 export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
-  const { sheetPanels, phone } = useViewport();
+  const { sheetPanels } = useViewport();
   const { t } = useI18n();
   const panelOpen = sheetPanels ? layout.rightSheetOpen : layout.rightOpen;
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
@@ -198,28 +197,6 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
         {everyday && <EverydayPromoteMenu session={session} />}
-        {!everyday && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className={cn(
-                  "text-muted-foreground",
-                  layout.drawerOpen && "bg-accent text-foreground",
-                  phone && "hidden",
-                )}
-                onClick={() => layout.toggleDrawer()}
-                aria-label={t("thread.toggleTerminal")}
-              >
-                <SquareTerminal />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              {t("thread.terminalTip", { shortcut: formatCombo(shortcut("terminal").combo) })}
-            </TooltipContent>
-          </Tooltip>
-        )}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>
             <TooltipTrigger asChild>

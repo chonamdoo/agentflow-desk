@@ -7,12 +7,11 @@ import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
-import { TerminalDrawer } from "@/components/workbench/terminal-drawer";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
-import { DRAWER, RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
+import { RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
@@ -125,21 +124,6 @@ export function AppShell() {
             <Outlet />
           </div>
           <AmbientStatusFooter />
-          {layout.drawerOpen && !viewport.phone && (
-            <>
-              <ResizeHandle
-                orientation="horizontal"
-                label="Resize terminal"
-                value={layout.drawerHeight}
-                direction={-1}
-                onResize={layout.setDrawerHeight}
-                onReset={() => layout.setDrawerHeight(DRAWER.default)}
-              />
-              <div style={{ height: layout.drawerHeight }} className="shrink-0">
-                <TerminalDrawer sessionId={sessionId ?? null} />
-              </div>
-            </>
-          )}
         </div>
       </main>
 

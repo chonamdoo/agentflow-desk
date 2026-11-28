@@ -1,19 +1,20 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type RightTab =
-  | "diff"
-  | "files"
-  | "browser"
-  | "terminal"
-  | "github"
-  | "details"
-  | "thread"
-  | "side-chat";
+export type RightTab = "diff" | "files" | "browser" | "github" | "details" | "thread" | "side-chat";
+
+const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
+  "diff",
+  "files",
+  "browser",
+  "github",
+  "details",
+  "thread",
+  "side-chat",
+]);
 
 export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
-export const DRAWER = { min: 140, max: 600, default: 260 } as const;
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
@@ -34,8 +35,6 @@ interface LayoutState {
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
   sideChat: { parentSessionId: string; sessionId: string } | null;
-  drawerOpen: boolean;
-  drawerHeight: number;
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
@@ -49,8 +48,6 @@ interface LayoutState {
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
   closeSideChat: () => void;
-  setDrawerHeight: (h: number) => void;
-  toggleDrawer: (open?: boolean) => void;
   toggleProject: (id: string, open?: boolean) => void;
 }
 
@@ -66,8 +63,6 @@ export const useLayoutStore = create<LayoutState>()(
       rightTab: "diff",
       childThread: null,
       sideChat: null,
-      drawerOpen: false,
-      drawerHeight: DRAWER.default,
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       dismissedRightForSession: {},
@@ -117,8 +112,6 @@ export const useLayoutStore = create<LayoutState>()(
           sideChat: null,
           ...(s.rightTab === "side-chat" ? { rightTab: "diff" } : {}),
         })),
-      setDrawerHeight: (h) => set({ drawerHeight: clamp(h, DRAWER.min, DRAWER.max) }),
-      toggleDrawer: (open) => set((s) => ({ drawerOpen: open ?? !s.drawerOpen })),
       toggleProject: (id, open) =>
         set((s) => ({
           expandedProjects: { ...s.expandedProjects, [id]: open ?? !s.expandedProjects[id] },
@@ -133,6 +126,23 @@ export const useLayoutStore = create<LayoutState>()(
         activeRightSessionId: _ar,
         ...rest
       }) => rest,
+      merge: (persistedState, currentState) => {
+        if (!persistedState || typeof persistedState !== "object") {
+          return currentState;
+        }
+        const raw = persistedState as Record<string, unknown>;
+        const { drawerOpen: _drawerOpen, drawerHeight: _drawerHeight, ...rest } = raw;
+        const candidateTab = rest.rightTab;
+        const rightTab: RightTab =
+          typeof candidateTab === "string" && PERSISTABLE_RIGHT_TABS.has(candidateTab as RightTab)
+            ? (candidateTab as RightTab)
+            : currentState.rightTab;
+        return {
+          ...currentState,
+          ...(rest as Partial<LayoutState>),
+          rightTab,
+        };
+      },
     },
   ),
 );

@@ -5,6 +5,9 @@ import {
   type AfStartRefusalDiagnostic,
 } from "@codeden/contracts";
 
+export const AF_MODEL_PRIORITY_SUMMARY =
+  "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
+
 export type AfStageRoundsMax = number | string;
 
 export interface AfWorkflowStage {

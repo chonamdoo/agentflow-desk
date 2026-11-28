@@ -94,8 +94,8 @@ describe("Settings > About on a phone (#296)", () => {
   });
 });
 
-describe("Settings layout, autonomy pick cards, and 21-shortcut table", () => {
-  it("renders the 212px settings rail, 4-level autonomy pick cards, and 21-shortcut dt tables", async () => {
+describe("Settings layout, autonomy pick cards, and 19-shortcut table", () => {
+  it("renders the 212px settings rail, 4-level autonomy pick cards, and 19-shortcut dt tables", async () => {
     const client = createMockClient();
     const { unmount } = renderWithClient(<SettingsPage section="autonomy" />, client, {
       withRouter: true,
@@ -112,6 +112,6 @@ describe("Settings layout, autonomy pick cards, and 21-shortcut table", () => {
     const shortcuts = await screen.findByTestId("settings-shortcuts");
     const tables = shortcuts.querySelectorAll("table.dt");
     expect(tables).toHaveLength(4);
-    expect(shortcuts.querySelectorAll("table.dt tbody tr")).toHaveLength(21);
+    expect(shortcuts.querySelectorAll("table.dt tbody tr")).toHaveLength(19);
   });
 });

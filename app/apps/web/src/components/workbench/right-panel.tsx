@@ -9,11 +9,10 @@ import {
   Info,
   type LucideIcon,
   MessageSquareText,
-  SquareTerminal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { DiffPanel, FilesPanel, TerminalView } from "@/components/on-demand";
+import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -97,19 +96,19 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
     },
     { id: "files", label: lang === "ko" ? "폴더" : "Files", icon: Files },
     { id: "browser", label: lang === "ko" ? "브라우저" : "Browser", icon: Globe },
-    { id: "terminal", label: lang === "ko" ? "터미널" : "Terminal", icon: SquareTerminal },
     { id: "github", label: lang === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
     { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
   ];
 
+  const validTab = tabs.some((item) => item.id === tab) ? tab : "diff";
   const active =
     !hasWorkbench && showSideChat
       ? "side-chat"
-      : tab === "thread" && !showChild
-        ? "diff"
-        : tab === "side-chat" && !showSideChat
-          ? "diff"
-          : tab;
+      : tab === "thread" && showChild
+        ? "thread"
+        : tab === "side-chat" && showSideChat
+          ? "side-chat"
+          : validTab;
 
   return (
     <aside
@@ -166,9 +165,6 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
         {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
-        {active === "terminal" && hasWorkbench && (
-          <TerminalView key={sessionId} sessionId={sessionId} />
-        )}
         {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
         {active === "thread" && showChild && child && (

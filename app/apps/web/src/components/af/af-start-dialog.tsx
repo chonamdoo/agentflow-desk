@@ -92,11 +92,19 @@ export const EFFORT_LABELS: Readonly<Record<string, string>> = {
 
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
 
+export function normalizeAfModelId(model: string | null | undefined): string {
+  const trimmed = model?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "default") return "";
+  return trimmed;
+}
+
 export function resolveAfProviderModels(
   runnerProviders: readonly ProviderInfo[],
   providerId: "claude" | "codex",
 ): readonly AfModelOption[] {
-  const fromRunner = runnerProviders.find((p) => p.id === providerId)?.models ?? [];
+  const fromRunner = (runnerProviders.find((p) => p.id === providerId)?.models ?? []).filter(
+    (m) => m.id.trim().toLowerCase() !== "default",
+  );
   if (fromRunner.length > 0) {
     return fromRunner.map((m) => ({
       id: m.id,
@@ -146,10 +154,11 @@ export function lookupWorkflowDefault(
 export function formatWorkflowDefaultBadge(
   entry: AfWorkflowModelDefault | undefined,
 ): string | null {
-  if (!entry || (!entry.provider && !entry.model)) return null;
+  if (!entry) return null;
+  const rawModel = normalizeAfModelId(entry.model);
+  if (!entry.provider && !rawModel) return null;
   const providerLabel =
     entry.provider === "codex" ? "Codex" : entry.provider === "claude" ? "Claude" : null;
-  const rawModel = entry.model?.trim();
   const modelLabel = rawModel
     ? rawModel === "opus"
       ? "Opus"
@@ -229,7 +238,8 @@ export function AfStartDialog({
   const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
   const initialDefault = useMemo(() => {
     const saved = lookupWorkflowDefault(workflowDefaults, "core-stage1");
-    if (!saved || (!saved.provider && !saved.model)) {
+    const model = normalizeAfModelId(saved?.model);
+    if (!saved || (!saved.provider && !model)) {
       return {
         provider: initialProvider,
         model: "",
@@ -240,7 +250,6 @@ export function AfStartDialog({
     const providerId: "claude" | "codex" =
       saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
     const models = resolveAfProviderModels(runnerProviders, providerId);
-    const model = saved.model ?? "";
     const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
     return {
       provider: providerId,
@@ -259,7 +268,8 @@ export function AfStartDialog({
 
   const applyWorkflowDefaultForSelector = (selector: string) => {
     const saved = lookupWorkflowDefault(workflowDefaults, selector);
-    if (!saved || (!saved.provider && !saved.model)) {
+    const model = normalizeAfModelId(saved?.model);
+    if (!saved || (!saved.provider && !model)) {
       setStartProvider(initialProvider);
       setSelectedModel("");
       setSelectedEffort("");
@@ -269,7 +279,6 @@ export function AfStartDialog({
     const providerId: "claude" | "codex" =
       saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
     const models = resolveAfProviderModels(runnerProviders, providerId);
-    const model = saved.model ?? "";
     const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
     setStartProvider(providerId);
     setSelectedModel(model);
@@ -280,7 +289,8 @@ export function AfStartDialog({
   useEffect(() => {
     if (modelSource === "manual") return;
     const saved = lookupWorkflowDefault(workflowDefaults, selectedComposition);
-    if (!saved || (!saved.provider && !saved.model)) {
+    const model = normalizeAfModelId(saved?.model);
+    if (!saved || (!saved.provider && !model)) {
       setStartProvider(initialProvider);
       setSelectedModel("");
       setSelectedEffort("");
@@ -290,7 +300,6 @@ export function AfStartDialog({
     const providerId: "claude" | "codex" =
       saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
     const models = resolveAfProviderModels(runnerProviders, providerId);
-    const model = saved.model ?? "";
     const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
     setStartProvider(providerId);
     setSelectedModel(model);
@@ -377,8 +386,9 @@ export function AfStartDialog({
       composition: activeCompositionItem?.selector ?? selectedComposition,
     };
 
-    if (selectedModel) {
-      payload.model = `worker=${selectedModel}`;
+    const normalizedModel = normalizeAfModelId(selectedModel);
+    if (normalizedModel) {
+      payload.model = `worker=${normalizedModel}`;
       payload.managed = true;
       if (selectedEffort) {
         payload.effort = `worker=${selectedEffort}`;
