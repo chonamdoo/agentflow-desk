@@ -337,3 +337,137 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn batch2_af_project_add_remove_install_argv_and_registration_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("af-proj-ops");
+    let data_dir = root.join("home");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state-root");
+    let repo_dir = root.join("sample-repo");
+    fs::create_dir_all(&data_dir).expect("home");
+    fs::create_dir_all(&state_root).expect("state-root");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo .git");
+
+    let args_log = root.join("af-args.log");
+    let fake_af = root.join("af-stub");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"state-root\" ]; then\n\
+           echo '{{\"resolved\":\"{}\"}}'\n\
+           exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"{}\"\n\
+         if [ \"$1\" = \"project\" ] && [ \"$2\" = \"add\" ]; then\n\
+           printf '{{\"added\":true,\"kit\":{{\"action\":\"installed\",\"capabilities\":[\"afdesk/5\"],\"differs_from_machine\":false,\"digest\":\"{sha}\",\"version\":\"2.0.0\"}},\"project\":{{\"id\":\"proj-added-1\",\"path\":\"%s\"}}}}\\n' \"$3\"\n\
+           exit 0\n\
+         fi\n\
+         echo '{{\"ok\":true}}'\n",
+        state_root.display(),
+        args_log.display(),
+        sha = "a".repeat(64),
+    );
+    fs::write(&fake_af, script).expect("write af-stub");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod af-stub");
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+    )
+    .expect("write tools.lock.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-b2-proj".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, missing_path_err) =
+        send_req(port, "POST", "/api/af/project-add", Some(&json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_path_err["error"]["code"], "invalid_request");
+
+    let repo_str = repo_dir.display().to_string();
+    let (st, add_res) = send_req(
+        port,
+        "POST",
+        "/api/af/project-add",
+        Some(&json!({ "path": repo_str })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(add_res["code"], 0);
+    assert_eq!(add_res["registration"]["project"]["id"], "proj-added-1");
+    assert_eq!(add_res["registration"]["project"]["path"], repo_str);
+
+    let (st, projects) = send_req(port, "GET", "/api/projects", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = projects.as_array().expect("projects array");
+    assert!(
+        list.iter()
+            .any(|p| p["id"] == "proj-added-1" && p["path"] == repo_str),
+        "project-add must sync project into Desk SQLite DB: {projects}"
+    );
+
+    let (st, rem_res) = send_req(
+        port,
+        "POST",
+        "/api/af/project-remove",
+        Some(&json!({ "id": "proj-added-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rem_res["code"], 0);
+
+    let (st, inst_res) = send_req(
+        port,
+        "POST",
+        "/api/af/install",
+        Some(&json!({ "path": repo_str, "removeV1Registrations": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inst_res["code"], 0);
+
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("project add {repo_str}"),
+            "project remove proj-added-1".to_string(),
+            format!("install --root {repo_str} --remove-v1-registrations"),
+        ]
+    );
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}

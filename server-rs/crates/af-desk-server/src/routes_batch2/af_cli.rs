@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::routes_batch1::parse_query_map;
+use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -421,14 +421,26 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let Some((argv, needs_project)) = build_af_op_argv(op, &body) else {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "unknown_af_op",
-                &format!("Unsupported af operation: {op}"),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+        let (mut argv, needs_project) = match build_af_op_argv(op, &body) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_af_op",
+                    &format!("Unsupported af operation: {op}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            Err((code, message)) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    code,
+                    &message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
         };
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
@@ -440,6 +452,18 @@ pub async fn handle(
         } else {
             ctx.data_dir.to_path_buf()
         };
+        if op == "install" && !argv.iter().any(|a| a == "--root") {
+            argv.push("--root".to_string());
+            argv.push(cwd.display().to_string());
+            if body
+                .get("removeV1Registrations")
+                .or_else(|| body.get("remove_v1_registrations"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                argv.push("--remove-v1-registrations".to_string());
+            }
+        }
         let kind = if matches!(op, "board" | "doctor") {
             AfCallKind::Read
         } else {
@@ -457,27 +481,135 @@ pub async fn handle(
             state_root_override: None,
         })
         .await;
+        if op == "project-add"
+            && let Ok(ref out) = res
+            && !out.timed_out
+            && out.code == Some(0)
+            && let Some(reg) = parse_project_add_registration(&out.stdout)
+        {
+            if let (Some(reg_id), Some(reg_path)) = (
+                reg.get("project")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                reg.get("project")
+                    .and_then(|p| p.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            ) {
+                let _ = run_db(ctx.db, move |db| {
+                    if db.get_project(&reg_id).is_err() {
+                        let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
+                    }
+                    Ok(())
+                })
+                .await;
+            }
+            return Some(af_result_response_with_extra(out, Some(&reg), ctx));
+        }
         return Some(af_result_response(res, ctx));
     }
 
     None
 }
 
-fn build_af_op_argv(op: &str, body: &Value) -> Option<(Vec<String>, bool)> {
-    let mut args = vec![op.to_string()];
-    let mut needs_project = true;
-    match op {
-        "hold-global" | "install" | "reconcile" | "doctor" | "board" => {
-            needs_project = false;
+fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = body
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
         }
-        "start" | "pm-start" | "publish" | "abort" | "pause" | "resume" | "hold" | "unhold"
-        | "approve" | "decide" | "act" | "merge" | "project-add" | "project-remove" | "retro" => {}
-        _ => return None,
     }
-    if op == "hold" && body.get("global").and_then(Value::as_bool) == Some(true) {
-        args.push("--global".to_string());
-        needs_project = false;
+    None
+}
+
+fn hold_mode_flag(body: &Value) -> Option<&'static str> {
+    match body.get("mode").and_then(Value::as_str) {
+        Some("pause") => Some("--pause"),
+        Some("cancel") => Some("--cancel"),
+        Some("clear") => Some("--clear"),
+        _ => None,
     }
+}
+
+fn parse_project_add_registration(stdout: &str) -> Option<Value> {
+    let val = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let proj = val.get("project")?;
+    let id = proj.get("id").and_then(Value::as_str)?.trim();
+    let path = proj.get("path").and_then(Value::as_str)?.trim();
+    if id.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(val)
+}
+
+type AfOpArgvResult = Result<Option<(Vec<String>, bool)>, (&'static str, String)>;
+
+fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
+    let mut needs_project = true;
+    let mut args = match op {
+        "hold-global" => {
+            needs_project = false;
+            let mut out = vec!["hold".to_string(), "--global".to_string()];
+            if let Some(flag) = hold_mode_flag(body) {
+                out.push(flag.to_string());
+            }
+            out
+        }
+        "project-add" => {
+            let Some(path) = non_empty_body_str(body, &["path"]) else {
+                return Err(("invalid_request", "Project path is required".to_string()));
+            };
+            needs_project = false;
+            vec!["project".to_string(), "add".to_string(), path.to_string()]
+        }
+        "project-remove" => {
+            let Some(id) = non_empty_body_str(body, &["id", "project"]) else {
+                return Err(("invalid_request", "Project id is required".to_string()));
+            };
+            needs_project = false;
+            vec!["project".to_string(), "remove".to_string(), id.to_string()]
+        }
+        "install" => {
+            if let Some(path) = non_empty_body_str(body, &["path"]) {
+                needs_project = false;
+                vec![
+                    "install".to_string(),
+                    "--root".to_string(),
+                    path.to_string(),
+                    "--remove-v1-registrations".to_string(),
+                ]
+            } else {
+                vec!["install".to_string()]
+            }
+        }
+        "reconcile" | "doctor" | "board" => {
+            needs_project = false;
+            vec![op.to_string()]
+        }
+        "hold" => {
+            let mut out = vec!["hold".to_string()];
+            if body.get("global").and_then(Value::as_bool) == Some(true) {
+                out.push("--global".to_string());
+                needs_project = false;
+            }
+            if let Some(flag) = hold_mode_flag(body) {
+                out.push(flag.to_string());
+            }
+            out
+        }
+        "start" | "pm-start" | "publish" | "abort" | "pause" | "resume" | "unhold" | "approve"
+        | "decide" | "act" | "merge" | "retro" => vec![op.to_string()],
+        _ => return Ok(None),
+    };
     if let Some(run) = body.get("run").and_then(Value::as_str) {
         args.push("--run".to_string());
         args.push(run.to_string());
@@ -501,7 +633,7 @@ fn build_af_op_argv(op: &str, body: &Value) -> Option<(Vec<String>, bool)> {
             }
         }
     }
-    Some((args, needs_project))
+    Ok(Some((args, needs_project)))
 }
 
 fn resolve_af_verb(argv: &[String]) -> Option<&str> {
@@ -1043,29 +1175,36 @@ pub async fn invoke_af_with_env(
     })
 }
 
+fn af_result_response_with_extra(
+    out: &AfInvokeResult,
+    registration: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let status = if out.timed_out {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::OK
+    };
+    let mut payload = json!({
+        "code": out.code,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+        "timedOut": out.timed_out,
+    });
+    if let Some(reg) = registration
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("registration".to_string(), reg.clone());
+    }
+    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
 fn af_result_response(
     res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
     match res {
-        Ok(out) => {
-            let status = if out.timed_out {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::OK
-            };
-            json_response_opts(
-                status,
-                &json!({
-                    "code": out.code,
-                    "stdout": out.stdout,
-                    "stderr": out.stderr,
-                    "timedOut": out.timed_out,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )
-        }
+        Ok(out) => af_result_response_with_extra(&out, None, ctx),
         Err(err) => json_error_opts(
             StatusCode::BAD_GATEWAY,
             err.code,
