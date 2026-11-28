@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "releases": ["qa-summary@1.0.0"],
+  "clients": {
+    "claude": {
+      "targetRelDir": ".claude/skills",
+      "projectSearchRelDirs": [".claude/skills", ".agents/skills"],
+      "userSearchDirs": ["~/.claude/skills", "~/.agents/skills"]
+    },
+    "codex": {
+      "targetRelDir": ".agents/skills",
+      "projectSearchRelDirs": [".agents/skills"],
+      "userSearchDirs": ["~/.codex/skills", "~/.agents/skills"]
+    },
+    "agy": {
+      "targetRelDir": ".agents/skills",
+      "projectSearchRelDirs": [".agents/skills", ".agent/skills"],
+      "userSearchDirs": ["~/.agents/skills"]
+    }
+  }
+}

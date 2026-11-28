@@ -84,6 +84,11 @@ export const ProviderCapabilities = z.object({
    */
   systemPrompt: z.boolean().optional(),
   oneShot: z.boolean().optional(),
+  /**
+   * One-shot utility runs with built-in tools, configured MCP servers, and user settings
+   * disabled before invocation (§5.6).
+   */
+  textOnlyOneShot: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 

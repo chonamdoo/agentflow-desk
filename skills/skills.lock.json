@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "skills": [
+    {
+      "id": "qa-summary",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/qa-summary/1.0.0",
+            "baseCommit": "4c74f1885b21c5440cfb7eb2562b8dd2f66a9cf0"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382",
+              "bytes": 1494
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "b02b2b1eecf20b04b84805a13babf4016cca35fd2f1ff21751061c04112dc520"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "fe8ff6c3a228b447d26e35446c46728af6e9bbd7714ffec79f8bae7b5da206ef",
+            "bytes": 1305
+          },
+          "toolPolicy": [
+            "get_qa_request"
+          ],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    }
+  ]
+}
