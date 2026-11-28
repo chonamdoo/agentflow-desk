@@ -37,10 +37,12 @@ interface LayoutState {
   drawerOpen: boolean;
   drawerHeight: number;
   expandedProjects: Record<string, boolean>;
+  activeRightSessionId: string | null;
   dismissedRightForSession: Record<string, boolean>;
   setSidebarWidth: (w: number) => void;
   toggleSidebar: () => void;
   setRightWidth: (w: number) => void;
+  setActiveRightSessionId: (sessionId: string | null) => void;
   toggleRight: (open?: boolean, sessionId?: string) => void;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -67,20 +69,26 @@ export const useLayoutStore = create<LayoutState>()(
       drawerOpen: false,
       drawerHeight: DRAWER.default,
       expandedProjects: { "p-storefront": true, "p-billing": true },
+      activeRightSessionId: null,
       dismissedRightForSession: {},
       setSidebarWidth: (w) => set({ sidebarWidth: clamp(w, SIDEBAR.min, SIDEBAR.max) }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setRightWidth: (w) => set({ rightWidth: clamp(w, RIGHT.min, RIGHT.max) }),
+      setActiveRightSessionId: (sessionId) =>
+        set((s) =>
+          s.activeRightSessionId === sessionId ? s : { activeRightSessionId: sessionId },
+        ),
       toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
-          if (!sessionId) return { rightOpen: next, rightSheetOpen: next };
+          const targetSessionId = sessionId ?? s.activeRightSessionId ?? undefined;
+          if (!targetSessionId) return { rightOpen: next, rightSheetOpen: next };
           return {
             rightOpen: next,
             rightSheetOpen: next,
             dismissedRightForSession: {
               ...s.dismissedRightForSession,
-              [sessionId]: !next,
+              [targetSessionId]: !next,
             },
           };
         }),
@@ -118,7 +126,13 @@ export const useLayoutStore = create<LayoutState>()(
     }),
     {
       name: "codeden.layout",
-      partialize: ({ childThread: _c, sideChat: _sc, rightSheetOpen: _s, ...rest }) => rest,
+      partialize: ({
+        childThread: _c,
+        sideChat: _sc,
+        rightSheetOpen: _s,
+        activeRightSessionId: _ar,
+        ...rest
+      }) => rest,
     },
   ),
 );

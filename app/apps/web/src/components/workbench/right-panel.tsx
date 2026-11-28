@@ -33,34 +33,28 @@ function formatTabCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
-export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
-  const { t, lang } = useI18n();
+export function useRightPanelAutoOpen(
+  sessionId: string | undefined,
+  hasWorkbench: boolean,
+): number {
   const client = useClient();
-  const tab = useLayoutStore((s) => s.rightTab);
-  const openTab = useLayoutStore((s) => s.openRightTab);
-  const toggleRight = useLayoutStore((s) => s.toggleRight);
   const autoOpenRightForSession = useLayoutStore((s) => s.autoOpenRightForSession);
-  const dismissedForSession = useLayoutStore((s) => Boolean(s.dismissedRightForSession[sessionId]));
-  const child = useLayoutStore((s) => s.childThread);
-  const sideChat = useLayoutStore((s) => s.sideChat);
-  const closeSideChat = useLayoutStore((s) => s.closeSideChat);
-  const session = useSession(sessionId);
-  const hasWorkbench = hasRightPanel(session);
-  const showChild = Boolean(child && child.sessionId === sessionId);
-  const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
-
+  const dismissedForSession = useLayoutStore((s) =>
+    sessionId ? Boolean(s.dismissedRightForSession[sessionId]) : false,
+  );
+  const enabled = Boolean(sessionId && hasWorkbench);
   const git = useQuery({
-    queryKey: ["git-status", sessionId],
-    queryFn: () => client.gitStatus(sessionId),
-    enabled: hasWorkbench,
+    queryKey: ["git-status", sessionId ?? ""],
+    queryFn: () => client.gitStatus(sessionId ?? ""),
+    enabled,
     staleTime: 10_000,
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
   });
   const diff = useQuery({
-    queryKey: ["diff", sessionId, SESSION_DIFF_SCOPE],
-    queryFn: () => client.getDiff(sessionId, SESSION_DIFF_SCOPE),
-    enabled: hasWorkbench,
+    queryKey: ["diff", sessionId ?? "", SESSION_DIFF_SCOPE],
+    queryFn: () => client.getDiff(sessionId ?? "", SESSION_DIFF_SCOPE),
+    enabled,
     staleTime: 10_000,
     retry: false,
   });
@@ -73,9 +67,26 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   }, [git.data?.files, diff.data?.files]);
 
   useEffect(() => {
-    if (!hasWorkbench || dismissedForSession || modifiedCount === 0) return;
+    if (!sessionId || !hasWorkbench || dismissedForSession || modifiedCount === 0) return;
     autoOpenRightForSession(sessionId);
   }, [hasWorkbench, dismissedForSession, modifiedCount, sessionId, autoOpenRightForSession]);
+
+  return modifiedCount;
+}
+
+export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
+  const { t, lang } = useI18n();
+  const tab = useLayoutStore((s) => s.rightTab);
+  const openTab = useLayoutStore((s) => s.openRightTab);
+  const toggleRight = useLayoutStore((s) => s.toggleRight);
+  const child = useLayoutStore((s) => s.childThread);
+  const sideChat = useLayoutStore((s) => s.sideChat);
+  const closeSideChat = useLayoutStore((s) => s.closeSideChat);
+  const session = useSession(sessionId);
+  const hasWorkbench = hasRightPanel(session);
+  const showChild = Boolean(child && child.sessionId === sessionId);
+  const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
+  const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
 
   const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
     {

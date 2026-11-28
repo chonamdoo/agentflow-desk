@@ -1,16 +1,26 @@
 import type { Session, SessionFileEntry } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
-import { RightPanel } from "@/components/workbench/right-panel";
+import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
+
+function ShellWatcherHarness({ sessionId, panelOpen }: { sessionId: string; panelOpen: boolean }) {
+  const setActiveRightSessionId = useLayoutStore((s) => s.setActiveRightSessionId);
+  useEffect(() => {
+    setActiveRightSessionId(sessionId);
+  }, [sessionId, setActiveRightSessionId]);
+  useRightPanelAutoOpen(sessionId, true);
+  return panelOpen ? <RightPanel sessionId={sessionId} width={460} /> : null;
+}
 
 vi.mock("@pierre/diffs/react", () => ({
   File: ({ file }: { file: { name: string; contents: string } }) => (
@@ -357,5 +367,46 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     });
     expect(screen.getByRole("tab", { name: "변경" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "폴더" })).toBeTruthy();
+  });
+
+  it("auto-opens from AppShell-style headless watcher when rightOpen is false and session switches", async () => {
+    const client = makeClient([WORKTREE_SESSION, IN_PLACE_SESSION], {
+      gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+        branch: "main",
+        baseBranch: "main",
+        ahead: 0,
+        behind: 0,
+        files: [{ path: "src/components/App.tsx", status: "M" }],
+      })),
+      diffFilesCount: 1,
+    });
+
+    useLayoutStore.setState({
+      rightOpen: false,
+      rightSheetOpen: false,
+      activeRightSessionId: WORKTREE_SESSION.id,
+      dismissedRightForSession: { [WORKTREE_SESSION.id]: true },
+    });
+
+    const view = renderWithClient(
+      <ShellWatcherHarness sessionId={WORKTREE_SESSION.id} panelOpen={false} />,
+      client,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(useLayoutStore.getState().rightOpen).toBe(false);
+
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <ShellWatcherHarness sessionId={IN_PLACE_SESSION.id} panelOpen={false} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    await waitFor(() => expect(useLayoutStore.getState().rightOpen).toBe(true));
+
+    useLayoutStore.getState().toggleRight(false);
+    expect(useLayoutStore.getState().dismissedRightForSession[IN_PLACE_SESSION.id]).toBe(true);
   });
 });

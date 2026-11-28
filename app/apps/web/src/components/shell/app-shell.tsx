@@ -6,7 +6,7 @@ import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { RightPanel } from "@/components/workbench/right-panel";
+import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { TerminalDrawer } from "@/components/workbench/terminal-drawer";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
@@ -63,6 +63,10 @@ export function AppShell() {
   // Every agent session has the panel, in a worktree or in place (#409).
   const hasWorkbench = hasRightPanel(useSession(sessionId));
   const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
+  useEffect(() => {
+    layout.setActiveRightSessionId(sessionId ?? null);
+  }, [sessionId, layout.setActiveRightSessionId]);
+  useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   useFirstRunRedirect();
   const inlineSidebar = !viewport.drawerNav;
@@ -140,7 +144,10 @@ export function AppShell() {
       </main>
 
       {panel && viewport.sheetPanels && (
-        <Sheet open={layout.rightSheetOpen} onOpenChange={(open) => layout.toggleRight(open)}>
+        <Sheet
+          open={layout.rightSheetOpen}
+          onOpenChange={(open) => layout.toggleRight(open, panel)}
+        >
           <SheetContent
             side="right"
             showCloseButton={false}

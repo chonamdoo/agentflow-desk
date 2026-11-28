@@ -227,7 +227,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 variant="ghost"
                 size="icon-sm"
                 className={cn("text-muted-foreground", panelOpen && "bg-accent text-foreground")}
-                onClick={() => layout.toggleRight(!panelOpen)}
+                onClick={() => layout.toggleRight(!panelOpen, session.id)}
                 aria-label={t("thread.toggleRightPanel")}
               >
                 <PanelRight />
