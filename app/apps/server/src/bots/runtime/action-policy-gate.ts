@@ -27,9 +27,9 @@ import {
 } from "../core/bot-chat-store";
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
-import { isEstopFlagActive } from "../core/bot-validation";
+import { BotStoreError, isEstopFlagActive } from "../core/bot-validation";
 import { readActiveVitestFaults } from "../core/vitest-fault-harness";
-import { decide as evaluateBotPolicy } from "../policy/policy-engine";
+import { classifyAction, decide as evaluateBotPolicy } from "../policy/policy-engine";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
 import {
   type BotCallMode,
@@ -60,12 +60,83 @@ const BOT_COLLABORATION_REGISTERED_TOOLS: readonly RegisteredTool[] = Object.fre
   { tool: "dispatch_bot", class: "read_local", reversible: true },
 ]);
 
+const BUILTIN_HOST_REGISTERED_TOOLS: readonly RegisteredTool[] = Object.freeze([
+  ...PROJECT_DISCOVERY_REGISTERED_TOOLS,
+  ...BOT_COLLABORATION_REGISTERED_TOOLS,
+]);
+
+const DISPATCH_BOT_ALLOWED_KEYS = new Set(["prompt", "bot", "mode", "projectId", "callChain"]);
+const DISPATCH_BOT_MODES = new Set(["question", "handoff", "notify"]);
+
+export function resolveHostRegisteredTool(
+  tool: string,
+  extraRegisteredTools: readonly RegisteredTool[] = [],
+): RegisteredTool | null {
+  for (const entry of BUILTIN_HOST_REGISTERED_TOOLS) {
+    if (entry.tool === tool) return entry;
+  }
+  for (const entry of extraRegisteredTools) {
+    if (entry.tool === tool) return entry;
+  }
+  return null;
+}
+
+export function validateHostRegisteredToolArgs(
+  tool: string,
+  args: Readonly<Record<string, unknown>>,
+): boolean {
+  if (tool === "list_bots" || tool === "list_registered_projects") {
+    return Object.keys(args).length === 0;
+  }
+  if (tool === "inspect_project_status") {
+    const keys = Object.keys(args);
+    return (
+      keys.length === 1 && typeof args.projectId === "string" && args.projectId.trim().length > 0
+    );
+  }
+  if (tool === "read_project_file") {
+    const keys = Object.keys(args);
+    return (
+      keys.length === 2 &&
+      typeof args.projectId === "string" &&
+      args.projectId.trim().length > 0 &&
+      typeof args.relativePath === "string" &&
+      args.relativePath.trim().length > 0
+    );
+  }
+  if (tool === "dispatch_bot") {
+    if (typeof args.prompt !== "string" || args.prompt.trim().length === 0) {
+      return false;
+    }
+    for (const key of Object.keys(args)) {
+      if (!DISPATCH_BOT_ALLOWED_KEYS.has(key)) return false;
+    }
+    if (args.bot !== undefined && typeof args.bot !== "string") return false;
+    if (
+      args.mode !== undefined &&
+      (typeof args.mode !== "string" || !DISPATCH_BOT_MODES.has(args.mode))
+    ) {
+      return false;
+    }
+    if (args.projectId !== undefined && typeof args.projectId !== "string") return false;
+    if (
+      args.callChain !== undefined &&
+      (!Array.isArray(args.callChain) || !args.callChain.every((item) => typeof item === "string"))
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
 export interface BotProposedToolCall {
   readonly tool: string;
   readonly actionClass: ActionClass;
   readonly reversible: boolean | null;
   readonly target: ActionTarget;
   readonly args: Readonly<Record<string, unknown>>;
+  readonly schemaDrifted?: boolean;
   readonly tainted?: boolean;
   readonly amount?: ActionAmount;
   readonly connectorId?: string;
@@ -100,12 +171,16 @@ export type GatedActionOutcome =
       readonly kind: "allowed";
       readonly statusCode: "completed";
       readonly reasonCode: string;
+      readonly actionClass: ActionClass;
+      readonly reversible: boolean;
       readonly result: ActionExecutionResult;
     }
   | {
       readonly kind: "awaiting_approval";
       readonly statusCode: "awaiting_approval";
       readonly reasonCode: string;
+      readonly actionClass: ActionClass;
+      readonly reversible: boolean;
       readonly approvalId: string;
       readonly actionId: string;
       readonly runId: string;
@@ -118,6 +193,8 @@ export type GatedActionOutcome =
       readonly kind: "denied";
       readonly statusCode: "action_denied";
       readonly reasonCode: string;
+      readonly actionClass: ActionClass;
+      readonly reversible: boolean;
       readonly summary: string;
     };
 
@@ -432,27 +509,7 @@ export async function evaluateAndGateBotToolCall(input: {
   readonly nowMs?: number;
 }): Promise<GatedActionOutcome> {
   const nowMs = input.nowMs ?? Date.now();
-  const payloadSha256 = computeProposedActionPayloadSha256({
-    tool: input.proposed.tool,
-    actionClass: input.proposed.actionClass,
-    target: input.proposed.target,
-    args: input.proposed.args,
-  });
-  const extraTools: RegisteredTool[] = [...(input.extraRegisteredTools ?? [])];
-  if (
-    !PROJECT_DISCOVERY_REGISTERED_TOOLS.some((t) => t.tool === input.proposed.tool) &&
-    !BOT_COLLABORATION_REGISTERED_TOOLS.some((t) => t.tool === input.proposed.tool) &&
-    !extraTools.some((t) => t.tool === input.proposed.tool) &&
-    input.proposed.reversible !== null
-  ) {
-    extraTools.push({
-      tool: input.proposed.tool,
-      class: input.proposed.actionClass,
-      reversible: input.proposed.reversible,
-      ...(input.proposed.connectorId ? { connectorId: input.proposed.connectorId } : {}),
-      ...(input.proposed.guardKey ? { guardKey: input.proposed.guardKey } : {}),
-    });
-  }
+  const extraTools: readonly RegisteredTool[] = [...(input.extraRegisteredTools ?? [])];
   const runId = `run_${randomUUID().replaceAll("-", "")}`;
   const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
   const stepId = `step_${randomUUID().replaceAll("-", "")}`;
@@ -460,23 +517,66 @@ export async function evaluateAndGateBotToolCall(input: {
   const approvalId = `apr_${randomUUID().replaceAll("-", "")}`;
 
   const snapshot = buildBotPolicySnapshotFromDb(input.db, input.bot, extraTools);
-  const descriptor: ActionDescriptor = {
+  const registeredTool = snapshot.registeredTools.find((t) => t.tool === input.proposed.tool);
+  const schemaDrifted =
+    input.proposed.schemaDrifted === true ||
+    (registeredTool !== undefined &&
+      BUILTIN_HOST_REGISTERED_TOOLS.some((t) => t.tool === registeredTool.tool) &&
+      !validateHostRegisteredToolArgs(registeredTool.tool, input.proposed.args));
+
+  const hostResolvedClass: ActionClass =
+    registeredTool && !schemaDrifted ? registeredTool.class : "destructive";
+  const hostResolvedReversible: boolean =
+    registeredTool && !schemaDrifted ? registeredTool.reversible : false;
+
+  const initialPayloadSha256 = computeProposedActionPayloadSha256({
+    tool: input.proposed.tool,
+    actionClass: hostResolvedClass,
+    target: input.proposed.target,
+    args: input.proposed.args,
+  });
+
+  const initialDescriptor: ActionDescriptor = {
     actionId,
     botId: input.bot.botId,
     runId,
     chainId,
     tool: input.proposed.tool,
-    class: input.proposed.actionClass,
-    reversible: input.proposed.reversible,
+    class: hostResolvedClass,
+    reversible: hostResolvedReversible,
     taint: input.proposed.tainted ?? false,
     target: input.proposed.target,
-    payloadSha256,
+    payloadSha256: initialPayloadSha256,
     policyEpoch: input.bot.policyEpoch,
     ...(input.proposed.amount ? { amount: input.proposed.amount } : {}),
     ...(input.proposed.toolManifestSha256
       ? { toolManifestSha256: input.proposed.toolManifestSha256 }
       : {}),
     ...(input.proposed.credentialId ? { credentialId: input.proposed.credentialId } : {}),
+  };
+
+  const classified = classifyAction(initialDescriptor, snapshot);
+  const effectiveActionClass: ActionClass =
+    !registeredTool || schemaDrifted ? "destructive" : classified.effectiveClass;
+  const effectiveReversible: boolean =
+    !registeredTool ||
+    schemaDrifted ||
+    (effectiveActionClass === "destructive" && hostResolvedClass !== "destructive")
+      ? false
+      : hostResolvedReversible;
+
+  const payloadSha256 = computeProposedActionPayloadSha256({
+    tool: input.proposed.tool,
+    actionClass: effectiveActionClass,
+    target: input.proposed.target,
+    args: input.proposed.args,
+  });
+
+  const descriptor: ActionDescriptor = {
+    ...initialDescriptor,
+    class: effectiveActionClass,
+    reversible: effectiveReversible,
+    payloadSha256,
   };
 
   const decision =
@@ -489,6 +589,8 @@ export async function evaluateAndGateBotToolCall(input: {
       kind: "denied",
       statusCode: "action_denied",
       reasonCode: decision.rule,
+      actionClass: effectiveActionClass,
+      reversible: effectiveReversible,
       summary: `안전 규칙에 의해 '${input.proposed.tool}' 실행이 거절되었습니다.`,
     };
   }
@@ -501,7 +603,7 @@ export async function evaluateAndGateBotToolCall(input: {
       runId: "chat_direct",
       actionId,
       tool: input.proposed.tool,
-      actionClass: input.proposed.actionClass,
+      actionClass: effectiveActionClass,
       target: input.proposed.target,
       args: input.proposed.args,
       projectId: input.projectId,
@@ -518,6 +620,8 @@ export async function evaluateAndGateBotToolCall(input: {
       kind: "allowed",
       statusCode: "completed",
       reasonCode: decision.rule,
+      actionClass: effectiveActionClass,
+      reversible: effectiveReversible,
       result,
     };
   }
@@ -543,8 +647,8 @@ export async function evaluateAndGateBotToolCall(input: {
       stepId,
       runId,
       kind: "tool",
-      actionClass: input.proposed.actionClass,
-      sideEffect: isSideEffectActionClass(input.proposed.actionClass),
+      actionClass: effectiveActionClass,
+      sideEffect: isSideEffectActionClass(effectiveActionClass),
       inputSha256: payloadSha256,
     });
     const approval = createApprovalRequestRecord(
@@ -554,8 +658,8 @@ export async function evaluateAndGateBotToolCall(input: {
         botId: input.bot.botId,
         runId,
         actionId,
-        actionClass: input.proposed.actionClass,
-        reversible: input.proposed.reversible === true,
+        actionClass: effectiveActionClass,
+        reversible: effectiveReversible,
         tainted: descriptor.taint,
         payloadSha256,
         ttlSec: decision.approvalTtlSec,
@@ -574,7 +678,7 @@ export async function evaluateAndGateBotToolCall(input: {
       runId,
       conversationId: input.conversationId ?? null,
       toolName: input.proposed.tool,
-      actionClass: input.proposed.actionClass,
+      actionClass: effectiveActionClass,
       targetKind: input.proposed.target.kind,
       targetValue: input.proposed.target.value,
       argsJson: JSON.stringify(input.proposed.args),
@@ -600,7 +704,7 @@ export async function evaluateAndGateBotToolCall(input: {
     botId: input.bot.botId,
     runId,
     actionId,
-    actionClass: input.proposed.actionClass,
+    actionClass: effectiveActionClass,
     reversible: parked.approval.reversible,
     tainted: parked.approval.tainted,
     policyEpoch: parked.approval.policyEpoch,
@@ -618,6 +722,8 @@ export async function evaluateAndGateBotToolCall(input: {
     kind: "awaiting_approval",
     statusCode: "awaiting_approval",
     reasonCode: decision.rule,
+    actionClass: effectiveActionClass,
+    reversible: effectiveReversible,
     approvalId: parked.approval.approvalId,
     actionId,
     runId,
@@ -737,13 +843,26 @@ export async function consumeAndExecutePendingAction(input: {
   }
 
   if (approvalRow.status === "pending") {
-    const approved = approveRequestRecord(input.db, input.approvalId, {
-      approvedBy: input.actorId,
-      channel: input.channel,
-      paired: input.paired ?? true,
-      biometricVerified: input.biometricVerified ?? false,
-      nowMs,
-    });
+    let approved: ReturnType<typeof approveRequestRecord> = null;
+    try {
+      approved = approveRequestRecord(input.db, input.approvalId, {
+        approvedBy: input.actorId,
+        channel: input.channel,
+        paired: input.paired ?? true,
+        biometricVerified: input.biometricVerified ?? false,
+        nowMs,
+      });
+    } catch (err) {
+      if (err instanceof BotStoreError) {
+        return {
+          ok: false,
+          status: 403,
+          code: err.code,
+          message: err.message,
+        };
+      }
+      throw err;
+    }
     if (!approved) {
       return {
         ok: false,

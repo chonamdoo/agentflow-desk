@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { defaultP45SecretScanner, type SecretScanPort } from "../scenarios/scenario-ports.js";
 import {
   buildDeterministicMemoryPack,
   compareCodeUnits,
@@ -10,6 +11,14 @@ import {
 import {
   ensureMemorySqliteSchema,
   loadMemoryStoreState,
+  type MemoryNoteMutation,
+  MemoryRevisionConflictError,
+  type MemorySaveDelta,
+  type MemoryTitleFamilyDelta,
+  noteExistsOrTombstonedInMemoryDb,
+  readBotMemoryTokenCap,
+  readMemorySeqCounter,
+  type SaveMemoryStoreStateResult,
   saveMemoryStoreState,
 } from "./memory-sqlite-store.js";
 import {
@@ -60,12 +69,22 @@ function noteStorageKey(botId: string, noteId: string): string {
   return JSON.stringify([botId, noteId]);
 }
 
+function cloneMutableNote(note: MutableMemoryNote): MutableMemoryNote {
+  return {
+    ...note,
+    warnings: [...note.warnings],
+  };
+}
+
 const MEMORY_GUARD_PROBES = new WeakMap<BotMemoryStore, MemoryStoreGuardProbeFlags>();
 
 export class BotMemoryStore {
   private readonly db: DatabaseSync | null;
   private readonly now: MemoryStoreClock;
+  private readonly secretScanner: SecretScanPort;
   private readonly notes = new Map<string, MutableMemoryNote>();
+  private readonly noteRevisions = new Map<string, number>();
+  private readonly tombstones = new Map<string, number>();
   private readonly proposalsPerRun = new Map<string, { readonly botId: string; count: number }>();
   private readonly seenTitleFamilies = new Set<string>();
   private readonly titleFamilyUpdates = new Map<string, number>();
@@ -75,10 +94,13 @@ export class BotMemoryStore {
   constructor(options: BotMemoryStoreOptions = {}) {
     this.db = options.db ?? null;
     this.now = options.now ?? (() => Date.now());
+    this.secretScanner = defaultP45SecretScanner;
     if (this.db !== null) {
       ensureMemorySqliteSchema(this.db);
       this.seqCounter = loadMemoryStoreState(this.db, {
         notes: this.notes,
+        noteRevisions: this.noteRevisions,
+        tombstones: this.tombstones,
         proposalsPerRun: this.proposalsPerRun,
         seenTitleFamilies: this.seenTitleFamilies,
         titleFamilyUpdates: this.titleFamilyUpdates,
@@ -116,11 +138,13 @@ export class BotMemoryStore {
     const botId = assertMemoryId(input.botId, "botId");
     const title = assertValidTitle(input.title);
     const body = assertValidBody(input.body);
+    this.assertNoSecretMaterial(title, body, null);
     const priority = this.validatePriority(input.priority ?? 0);
     const expiresAt = this.validateExpiresAt(input.expiresAt ?? null);
     const pinned = input.pinned === true;
 
     const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     const existing = this.notes.get(key);
     if (
       existing !== undefined &&
@@ -144,48 +168,65 @@ export class BotMemoryStore {
     const bodySha256 = sha256Hex(body);
     const warnings = scanImperativeWarnings(title, body);
 
-    let record: MutableMemoryNote;
-    if (existing !== undefined) {
-      existing.title = title;
-      existing.body = body;
-      existing.bodySha256 = bodySha256;
-      existing.provenance = "owner";
-      existing.status = "active";
-      existing.sourceRunId = null;
-      existing.sourceTaint = 0;
-      existing.sourceRef = null;
-      existing.pinned = pinned;
-      existing.priority = priority;
-      existing.expiresAt = expiresAt;
-      existing.updatedAt = now;
-      existing.warnings = warnings;
-      existing.expiryNoticeEmitted = false;
-      record = existing;
-    } else {
-      record = {
-        noteId,
-        botId,
-        title,
-        body,
-        bodySha256,
-        provenance: "owner",
-        status: "active",
-        sourceRunId: null,
-        sourceTaint: 0,
-        sourceRef: null,
-        pinned,
-        priority,
-        expiresAt,
-        createdAt: now,
-        updatedAt: now,
-        warnings,
-        expiryNoticeEmitted: false,
-      };
-      this.notes.set(key, record);
-    }
+    const record: MutableMemoryNote =
+      existing !== undefined
+        ? {
+            ...existing,
+            title,
+            body,
+            bodySha256,
+            provenance: "owner",
+            status: "active",
+            sourceRunId: null,
+            sourceTaint: 0,
+            sourceRef: null,
+            pinned,
+            priority,
+            expiresAt,
+            updatedAt: now,
+            warnings,
+            expiryNoticeEmitted: false,
+          }
+        : {
+            noteId,
+            botId,
+            title,
+            body,
+            bodySha256,
+            provenance: "owner",
+            status: "active",
+            sourceRunId: null,
+            sourceTaint: 0,
+            sourceRef: null,
+            pinned,
+            priority,
+            expiresAt,
+            createdAt: now,
+            updatedAt: now,
+            warnings,
+            expiryNoticeEmitted: false,
+          };
 
-    const skillPromotionSuggestion = this.evaluateSkillPromotion(botId, noteId, title, body);
-    this.persist();
+    const promotionPlan = this.planSkillPromotion(botId, noteId, title, body);
+    const expectedRev = this.noteRevisions.get(key) ?? 0;
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "upsert",
+          expectedRev,
+          note: record,
+        },
+      ],
+      titleFamilyDelta: promotionPlan.delta,
+    });
+
+    this.commitNoteInMemory(key, record, saved.committedNoteRevs.get(key));
+    const skillPromotionSuggestion = this.commitTitleFamily(
+      promotionPlan,
+      saved.committedTitleFamily,
+    );
     return { note: this.snapshotNote(record), skillPromotionSuggestion };
   }
 
@@ -237,8 +278,22 @@ export class BotMemoryStore {
       sourceRef = input.sourceRef;
     }
 
-    const noteId = input.noteId ? assertMemoryId(input.noteId, "noteId") : this.nextNoteId(botId);
+    this.assertNoSecretMaterial(title, body, sourceRef);
+
+    let candidateSeq = this.seqCounter;
+    let noteId: string;
+    let seqUpdated = false;
+    if (input.noteId) {
+      noteId = assertMemoryId(input.noteId, "noteId");
+    } else {
+      const next = this.allocateNoteId(botId);
+      noteId = next.noteId;
+      candidateSeq = next.nextSeq;
+      seqUpdated = true;
+    }
+
     const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     if (this.notes.has(key)) {
       throw new MemoryNoteError("invalid_input", `Note ID already exists for bot: ${noteId}`);
     }
@@ -268,9 +323,29 @@ export class BotMemoryStore {
       expiryNoticeEmitted: false,
     };
 
-    this.notes.set(key, record);
-    this.proposalsPerRun.set(sourceRunId, { botId, count: existingCount + 1 });
-    this.persist();
+    const saved = this.persist(
+      {
+        notes: [
+          {
+            botId,
+            noteId,
+            kind: "upsert",
+            expectedRev: this.noteRevisions.get(key) ?? 0,
+            note: record,
+          },
+        ],
+        runProposalDelta: { sourceRunId, botId },
+        updateSeqCounter: seqUpdated,
+      },
+      candidateSeq,
+    );
+
+    this.seqCounter = saved.committedSeqCounter ?? candidateSeq;
+    this.commitNoteInMemory(key, record, saved.committedNoteRevs.get(key));
+    this.proposalsPerRun.set(sourceRunId, {
+      botId,
+      count: saved.committedRunProposalCount?.count ?? existingCount + 1,
+    });
     return { note: this.snapshotNote(record), warnings };
   }
 
@@ -303,6 +378,8 @@ export class BotMemoryStore {
     const noteId = assertMemoryId(input.noteId, "noteId");
     const expectedHash = assertSha256(input.expectedBodySha256, "expectedBodySha256");
 
+    const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     const record = this.requireBotNote(botId, noteId);
     if (record.status !== "pending" && record.status !== "quarantined") {
       throw new MemoryNoteError(
@@ -325,6 +402,7 @@ export class BotMemoryStore {
       input.editedTitle !== undefined ? assertValidTitle(input.editedTitle) : record.title;
     const nextBody =
       input.editedBody !== undefined ? assertValidBody(input.editedBody) : record.body;
+    this.assertNoSecretMaterial(nextTitle, nextBody, record.sourceRef);
     const nextPriority = input.priority !== undefined ? this.validatePriority(input.priority) : 0;
     const nextPinned = input.pinned === true;
     const nextProvenance: MemoryProvenance = edited ? "owner" : "verified";
@@ -332,43 +410,73 @@ export class BotMemoryStore {
     this.assertNoteInvariant(nextProvenance, "active");
 
     const now = this.now();
-    record.title = nextTitle;
-    record.body = nextBody;
-    record.bodySha256 = sha256Hex(nextBody);
-    record.provenance = nextProvenance;
-    record.status = "active";
-    record.pinned = nextPinned;
-    record.priority = nextPriority;
-    record.expiresAt = edited ? null : now + MEMORY_VERIFIED_TTL_MS;
-    record.updatedAt = now;
-    record.warnings = scanImperativeWarnings(nextTitle, nextBody);
-    record.expiryNoticeEmitted = false;
+    const updated: MutableMemoryNote = {
+      ...record,
+      title: nextTitle,
+      body: nextBody,
+      bodySha256: sha256Hex(nextBody),
+      provenance: nextProvenance,
+      status: "active",
+      pinned: nextPinned,
+      priority: nextPriority,
+      expiresAt: edited ? null : now + MEMORY_VERIFIED_TTL_MS,
+      updatedAt: now,
+      warnings: scanImperativeWarnings(nextTitle, nextBody),
+      expiryNoticeEmitted: false,
+    };
 
-    const skillPromotionSuggestion = this.evaluateSkillPromotion(
-      botId,
-      noteId,
-      nextTitle,
-      nextBody,
+    const promotionPlan = this.planSkillPromotion(botId, noteId, nextTitle, nextBody);
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "upsert",
+          expectedRev: this.noteRevisions.get(key) ?? 1,
+          note: updated,
+        },
+      ],
+      titleFamilyDelta: promotionPlan.delta,
+    });
+
+    this.commitNoteInMemory(key, updated, saved.committedNoteRevs.get(key));
+    const skillPromotionSuggestion = this.commitTitleFamily(
+      promotionPlan,
+      saved.committedTitleFamily,
     );
-    this.persist();
-    return { note: this.snapshotNote(record), skillPromotionSuggestion };
+    return { note: this.snapshotNote(updated), skillPromotionSuggestion };
   }
 
   rejectProposal(input: { readonly botId: string; readonly noteId: string }): MemoryNoteRecord {
-    const record = this.requireBotNote(
-      assertMemoryId(input.botId, "botId"),
-      assertMemoryId(input.noteId, "noteId"),
-    );
+    const botId = assertMemoryId(input.botId, "botId");
+    const noteId = assertMemoryId(input.noteId, "noteId");
+    const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
+    const record = this.requireBotNote(botId, noteId);
     if (record.status !== "pending" && record.status !== "quarantined") {
       throw new MemoryNoteError(
         "invalid_note_status",
         `Cannot reject note in status ${record.status}`,
       );
     }
-    record.status = "rejected";
-    record.updatedAt = this.now();
-    this.persist();
-    return this.snapshotNote(record);
+    const updated: MutableMemoryNote = {
+      ...record,
+      status: "rejected",
+      updatedAt: this.now(),
+    };
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "upsert",
+          expectedRev: this.noteRevisions.get(key) ?? 1,
+          note: updated,
+        },
+      ],
+    });
+    this.commitNoteInMemory(key, updated, saved.committedNoteRevs.get(key));
+    return this.snapshotNote(updated);
   }
 
   extendNote(input: {
@@ -382,6 +490,8 @@ export class BotMemoryStore {
     if (!Number.isInteger(ttlMs) || ttlMs <= 0) {
       throw new MemoryNoteError("invalid_input", "ttlMs must be positive integer");
     }
+    const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     const record = this.requireBotNote(botId, noteId);
     if (record.provenance === "bot_proposed") {
       throw new MemoryNoteError(
@@ -406,20 +516,48 @@ export class BotMemoryStore {
     }
     const now = this.now();
     this.assertNoteInvariant(record.provenance, "active");
-    record.status = "active";
-    record.expiresAt = now + ttlMs;
-    record.updatedAt = now;
-    record.expiryNoticeEmitted = false;
-    this.persist();
-    return this.snapshotNote(record);
+    const updated: MutableMemoryNote = {
+      ...record,
+      status: "active",
+      expiresAt: now + ttlMs,
+      updatedAt: now,
+      expiryNoticeEmitted: false,
+    };
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "upsert",
+          expectedRev: this.noteRevisions.get(key) ?? 1,
+          note: updated,
+        },
+      ],
+    });
+    this.commitNoteInMemory(key, updated, saved.committedNoteRevs.get(key));
+    return this.snapshotNote(updated);
   }
 
   deleteOwnerNote(input: { readonly botId: string; readonly noteId: string }): void {
     const botId = assertMemoryId(input.botId, "botId");
     const noteId = assertMemoryId(input.noteId, "noteId");
+    const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     this.requireBotNote(botId, noteId);
-    this.notes.delete(noteStorageKey(botId, noteId));
-    this.persist();
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "delete",
+          expectedRev: this.noteRevisions.get(key) ?? 1,
+          forgottenAt: this.now(),
+        },
+      ],
+    });
+    this.notes.delete(key);
+    this.noteRevisions.delete(key);
+    this.tombstones.set(key, saved.committedTombstones.get(key) ?? 1);
   }
 
   restoreNoteSnapshot(record: MemoryNoteRecord): MemoryNoteRecord {
@@ -448,6 +586,7 @@ export class BotMemoryStore {
           : (() => {
               throw new MemoryNoteError("invalid_input", "Invalid sourceRef in snapshot");
             })();
+    this.assertNoSecretMaterial(title, body, sourceRef);
     if (provenance === "bot_proposed" && record.sourceTaint === 1 && sourceRef === null) {
       throw new MemoryNoteError(
         "source_ref_required",
@@ -477,6 +616,7 @@ export class BotMemoryStore {
       );
     }
     const key = noteStorageKey(botId, noteId);
+    this.assertNotTombstoned(botId, noteId, key);
     const existing = this.notes.get(key);
     this.assertNoteInvariant(provenance, status);
     const willAddActive =
@@ -506,42 +646,113 @@ export class BotMemoryStore {
       warnings: scanImperativeWarnings(title, body),
       expiryNoticeEmitted: record.expiryNoticeEmitted === true,
     };
-    this.notes.set(key, mutable);
-    this.persist();
+    const saved = this.persist({
+      notes: [
+        {
+          botId,
+          noteId,
+          kind: "upsert",
+          expectedRev: this.noteRevisions.get(key) ?? 0,
+          note: mutable,
+        },
+      ],
+    });
+    this.commitNoteInMemory(key, mutable, saved.committedNoteRevs.get(key));
     return this.snapshotNote(mutable);
   }
 
   sweepExpired(at?: number): ExpirySweepResult {
-    const result = sweepExpiredNotes(this.notes.values(), at ?? this.now(), (prefix) =>
-      this.nextId(prefix),
-    );
+    const clonedByKey = new Map<string, MutableMemoryNote>();
+    for (const [key, note] of this.notes.entries()) {
+      clonedByKey.set(key, cloneMutableNote(note));
+    }
+    let nextSeq =
+      this.db !== null ? Math.max(this.seqCounter, readMemorySeqCounter(this.db)) : this.seqCounter;
+    const result = sweepExpiredNotes(clonedByKey.values(), at ?? this.now(), (prefix) => {
+      nextSeq += 1;
+      return `${prefix}_${nextSeq}`;
+    });
+
     if (result.expiredNoteIds.length > 0 || result.renewalCards.length > 0) {
-      this.persist();
+      const mutations: MemoryNoteMutation[] = [];
+      for (const [key, cloned] of clonedByKey.entries()) {
+        const original = this.notes.get(key);
+        if (
+          original !== undefined &&
+          (original.status !== cloned.status ||
+            original.updatedAt !== cloned.updatedAt ||
+            original.expiryNoticeEmitted !== cloned.expiryNoticeEmitted)
+        ) {
+          mutations.push({
+            botId: cloned.botId,
+            noteId: cloned.noteId,
+            kind: "upsert",
+            expectedRev: this.noteRevisions.get(key) ?? 1,
+            note: cloned,
+          });
+        }
+      }
+
+      const saved = this.persist(
+        {
+          notes: mutations,
+          updateSeqCounter: nextSeq !== this.seqCounter,
+        },
+        nextSeq,
+      );
+
+      this.seqCounter = saved.committedSeqCounter ?? nextSeq;
+      for (const mutation of mutations) {
+        if (!mutation.note) continue;
+        const key = noteStorageKey(mutation.botId, mutation.noteId);
+        this.commitNoteInMemory(key, mutation.note, saved.committedNoteRevs.get(key));
+      }
     }
     return result;
   }
 
-  buildMemoryPack(botId: string, at?: number): MemoryPackResult {
+  buildMemoryPack(botId: string, at?: number, tokenCap?: number | null): MemoryPackResult {
+    const validBotId = assertMemoryId(botId, "botId");
+    const effectiveTokenCap =
+      tokenCap !== undefined
+        ? tokenCap
+        : this.db !== null
+          ? readBotMemoryTokenCap(this.db, validBotId)
+          : null;
     if (this.isBotProposedActiveDisabled()) {
       const snapshot = [...this.notes.values()];
       markTestOnlyPackBypass(snapshot);
-      return buildDeterministicMemoryPack(snapshot, botId, at ?? this.now());
+      return buildDeterministicMemoryPack(
+        snapshot,
+        validBotId,
+        at ?? this.now(),
+        effectiveTokenCap,
+      );
     }
-    return buildDeterministicMemoryPack(this.notes.values(), botId, at ?? this.now());
+    return buildDeterministicMemoryPack(
+      this.notes.values(),
+      validBotId,
+      at ?? this.now(),
+      effectiveTokenCap,
+    );
   }
 
   getNote(botId: string, noteId: string): MemoryNoteRecord | null {
-    const record = this.notes.get(
-      noteStorageKey(assertMemoryId(botId, "botId"), assertMemoryId(noteId, "noteId")),
-    );
+    const validBotId = assertMemoryId(botId, "botId");
+    const validNoteId = assertMemoryId(noteId, "noteId");
+    const key = noteStorageKey(validBotId, validNoteId);
+    if (this.tombstones.has(key)) {
+      return null;
+    }
+    const record = this.notes.get(key);
     return record !== undefined ? this.snapshotNote(record) : null;
   }
 
   listNotesForBot(botId: string): readonly MemoryNoteRecord[] {
     const validBotId = assertMemoryId(botId, "botId");
     const result: MemoryNoteRecord[] = [];
-    for (const note of this.notes.values()) {
-      if (note.botId === validBotId) {
+    for (const [key, note] of this.notes.entries()) {
+      if (note.botId === validBotId && !this.tombstones.has(key)) {
         result.push(this.snapshotNote(note));
       }
     }
@@ -549,16 +760,64 @@ export class BotMemoryStore {
     return result;
   }
 
-  private persist(): void {
-    if (this.db !== null) {
-      saveMemoryStoreState(this.db, {
-        notes: this.notes,
-        proposalsPerRun: this.proposalsPerRun,
-        seenTitleFamilies: this.seenTitleFamilies,
-        titleFamilyUpdates: this.titleFamilyUpdates,
-        promotedTitleFamilies: this.promotedTitleFamilies,
-        seqCounter: this.seqCounter,
-      });
+  private assertNoSecretMaterial(title: string, body: string, sourceRef: string | null): void {
+    const titleScan = this.secretScanner.scan(title);
+    const bodyScan = this.secretScanner.scan(body);
+    const refScan = sourceRef !== null ? this.secretScanner.scan(sourceRef) : { clean: true };
+    if (!titleScan.clean || !bodyScan.clean || !refScan.clean) {
+      throw new MemoryNoteError("invalid_input", "Memory note rejected: secret material detected");
+    }
+  }
+
+  private assertNotTombstoned(botId: string, noteId: string, key: string): void {
+    const tombRev = this.tombstones.get(key);
+    if (tombRev !== undefined) {
+      throw new MemoryRevisionConflictError(
+        `Memory note (${botId}, ${noteId}) was forgotten at rev ${tombRev}`,
+      );
+    }
+  }
+
+  private persist(delta: MemorySaveDelta, seqCounterOverride?: number): SaveMemoryStoreStateResult {
+    if (this.db === null) {
+      const committedNoteRevs = new Map<string, number>();
+      const committedTombstones = new Map<string, number>();
+      for (const mutation of delta.notes) {
+        const key = noteStorageKey(mutation.botId, mutation.noteId);
+        if (mutation.kind === "delete") {
+          committedNoteRevs.set(key, 0);
+          committedTombstones.set(key, (this.noteRevisions.get(key) ?? 1) + 1);
+        } else {
+          committedNoteRevs.set(key, (this.noteRevisions.get(key) ?? 0) + 1);
+        }
+      }
+      return { committedNoteRevs, committedTombstones };
+    }
+    return saveMemoryStoreState(this.db, {
+      notes: this.notes,
+      proposalsPerRun: this.proposalsPerRun,
+      seenTitleFamilies: this.seenTitleFamilies,
+      titleFamilyUpdates: this.titleFamilyUpdates,
+      promotedTitleFamilies: this.promotedTitleFamilies,
+      seqCounter: seqCounterOverride ?? this.seqCounter,
+      delta,
+      noteRevisions: this.noteRevisions,
+      noteStorageKey,
+    });
+  }
+
+  private commitNoteInMemory(
+    key: string,
+    record: MutableMemoryNote,
+    committedRev: number | undefined,
+  ): void {
+    this.notes.set(key, record);
+    if (committedRev !== undefined && committedRev > 0) {
+      this.noteRevisions.set(key, committedRev);
+    } else if (committedRev === 0) {
+      this.noteRevisions.delete(key);
+    } else {
+      this.noteRevisions.set(key, (this.noteRevisions.get(key) ?? 0) + 1);
     }
   }
 
@@ -594,43 +853,86 @@ export class BotMemoryStore {
     return count;
   }
 
-  private evaluateSkillPromotion(
+  private planSkillPromotion(
     botId: string,
     noteId: string,
     title: string,
     body: string,
-  ): SkillPromotionSuggestion | null {
+  ): {
+    readonly botId: string;
+    readonly noteId: string;
+    readonly normalizedTitle: string;
+    readonly familyKey: string;
+    readonly numberedStepsCount: number;
+    readonly nextUpdateCount: number;
+    readonly nextPromoted: boolean;
+    readonly delta: MemoryTitleFamilyDelta;
+  } {
     const normalizedTitle = normalizeTitleFamily(title);
     const familyKey = JSON.stringify([botId, normalizedTitle]);
-    let updateCount = this.titleFamilyUpdates.get(familyKey) ?? 0;
-    if (!this.seenTitleFamilies.has(familyKey)) {
-      this.seenTitleFamilies.add(familyKey);
-    } else {
-      updateCount += 1;
-      this.titleFamilyUpdates.set(familyKey, updateCount);
+    const alreadySeen = this.seenTitleFamilies.has(familyKey);
+    const updateCount = alreadySeen ? (this.titleFamilyUpdates.get(familyKey) ?? 0) + 1 : 0;
+    const numberedStepsCount = countNumberedSteps(body);
+    const willPromoteRepeated =
+      numberedStepsCount < MEMORY_SKILL_PROMOTION_STEP_THRESHOLD &&
+      updateCount >= MEMORY_SKILL_PROMOTION_UPDATE_THRESHOLD &&
+      !this.promotedTitleFamilies.has(familyKey);
+
+    return {
+      botId,
+      noteId,
+      normalizedTitle,
+      familyKey,
+      numberedStepsCount,
+      nextUpdateCount: updateCount,
+      nextPromoted: willPromoteRepeated || this.promotedTitleFamilies.has(familyKey),
+      delta: {
+        familyKey,
+        incrementUpdate: alreadySeen,
+        promoted: willPromoteRepeated,
+      },
+    };
+  }
+
+  private commitTitleFamily(
+    plan: ReturnType<BotMemoryStore["planSkillPromotion"]>,
+    dbCommitted?: {
+      readonly familyKey: string;
+      readonly updateCount: number;
+      readonly promoted: boolean;
+    },
+  ): SkillPromotionSuggestion | null {
+    const previouslyPromoted = this.promotedTitleFamilies.has(plan.familyKey);
+    this.seenTitleFamilies.add(plan.familyKey);
+    const effectiveUpdateCount = dbCommitted?.updateCount ?? plan.nextUpdateCount;
+    const effectivePromoted = dbCommitted?.promoted ?? plan.nextPromoted;
+    if (effectiveUpdateCount > 0) {
+      this.titleFamilyUpdates.set(plan.familyKey, effectiveUpdateCount);
+    }
+    if (effectivePromoted) {
+      this.promotedTitleFamilies.add(plan.familyKey);
     }
 
-    const numberedStepsCount = countNumberedSteps(body);
-    if (numberedStepsCount >= MEMORY_SKILL_PROMOTION_STEP_THRESHOLD) {
+    if (plan.numberedStepsCount >= MEMORY_SKILL_PROMOTION_STEP_THRESHOLD) {
       return Object.freeze({
-        botId,
-        noteId,
-        normalizedTitle,
+        botId: plan.botId,
+        noteId: plan.noteId,
+        normalizedTitle: plan.normalizedTitle,
         reason: "numbered_steps",
-        numberedStepsCount,
+        numberedStepsCount: plan.numberedStepsCount,
       });
     }
     if (
-      updateCount >= MEMORY_SKILL_PROMOTION_UPDATE_THRESHOLD &&
-      !this.promotedTitleFamilies.has(familyKey)
+      effectiveUpdateCount >= MEMORY_SKILL_PROMOTION_UPDATE_THRESHOLD &&
+      !previouslyPromoted &&
+      effectivePromoted
     ) {
-      this.promotedTitleFamilies.add(familyKey);
       return Object.freeze({
-        botId,
-        noteId,
-        normalizedTitle,
+        botId: plan.botId,
+        noteId: plan.noteId,
+        normalizedTitle: plan.normalizedTitle,
         reason: "repeated_title_updates",
-        titleUpdateCount: updateCount,
+        titleUpdateCount: effectiveUpdateCount,
       });
     }
     return null;
@@ -678,18 +980,19 @@ export class BotMemoryStore {
     });
   }
 
-  private nextId(prefix: string): string {
-    this.seqCounter += 1;
-    return `${prefix}_${this.seqCounter}`;
-  }
-
-  private nextNoteId(botId: string): string {
+  private allocateNoteId(botId: string): { readonly noteId: string; readonly nextSeq: number } {
+    let seq =
+      this.db !== null ? Math.max(this.seqCounter, readMemorySeqCounter(this.db)) : this.seqCounter;
     let candidate: string;
     do {
-      this.seqCounter += 1;
-      candidate = `mem_${this.seqCounter}`;
-    } while (this.notes.has(noteStorageKey(botId, candidate)));
-    return candidate;
+      seq += 1;
+      candidate = `mem_${seq}`;
+    } while (
+      this.notes.has(noteStorageKey(botId, candidate)) ||
+      this.tombstones.has(noteStorageKey(botId, candidate)) ||
+      (this.db !== null && noteExistsOrTombstonedInMemoryDb(this.db, botId, candidate))
+    );
+    return { noteId: candidate, nextSeq: seq };
   }
 }
 

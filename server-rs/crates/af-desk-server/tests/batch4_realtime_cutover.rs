@@ -299,7 +299,7 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(agui_sse.contains("event: STATE_SNAPSHOT"));
-    assert!(agui_sse.contains("event: run.started"));
+    assert!(agui_sse.contains("event: bot.run.started"));
 
     let (st, _, comp_sse) = http_req(
         port,

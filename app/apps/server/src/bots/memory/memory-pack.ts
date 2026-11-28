@@ -96,10 +96,14 @@ export function buildDeterministicMemoryPack(
   notes: Iterable<MutableMemoryNote>,
   botId: string,
   ts: number,
+  tokenCap: number | null = null,
 ): MemoryPackResult {
   const validBotId = assertMemoryId(botId, "botId");
   if (!Number.isFinite(ts) || !Number.isInteger(ts) || ts < 0) {
     throw new MemoryNoteError("invalid_input", "Timestamp must be non-negative integer");
+  }
+  if (tokenCap !== null && (!Number.isInteger(tokenCap) || tokenCap < 0)) {
+    throw new MemoryNoteError("invalid_input", "tokenCap must be a non-negative integer or null");
   }
 
   const bypassProvenance = process.env.VITEST === "true" && PACK_PROVENANCE_BYPASS_NOTES.has(notes);
@@ -147,11 +151,16 @@ export function buildDeterministicMemoryPack(
     }
     const formatted = formatMemoryPackEntry(note);
     const entryBytes = Buffer.byteLength(formatted, "utf8");
-    if (totalBytes + entryBytes > MEMORY_INJECT_MAX_BYTES) {
+    const nextTotalBytes = totalBytes + entryBytes;
+    if (nextTotalBytes > MEMORY_INJECT_MAX_BYTES) {
       skippedNoteIds.push(note.noteId);
       continue;
     }
-    totalBytes += entryBytes;
+    if (tokenCap !== null && Math.ceil(nextTotalBytes / 3) > tokenCap) {
+      skippedNoteIds.push(note.noteId);
+      continue;
+    }
+    totalBytes = nextTotalBytes;
     renderedParts.push(formatted);
     included.push(
       Object.freeze({

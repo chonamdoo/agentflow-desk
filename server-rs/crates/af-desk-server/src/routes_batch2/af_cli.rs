@@ -1,22 +1,76 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::ProjectionReader;
 use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
+use af_redact::{
+    SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
+    redact_text_secrets_untruncated_json, redacted_marker,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::routes_batch1::parse_query_map;
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-const AF_OP_TIMEOUT: Duration = Duration::from_secs(60);
+const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
+const AF_KILL_GRACE: Duration = Duration::from_secs(2);
+
+static AF_CALLS_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfCallKind {
+    Read,
+    Write,
+}
+
+impl AfCallKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AfInvokeOptions<'a> {
+    pub home_dir: &'a Path,
+    pub cwd: &'a Path,
+    pub argv: &'a [String],
+    pub kind: AfCallKind,
+    pub human: bool,
+    pub timeout_override: Option<Duration>,
+    pub kill_grace_override: Option<Duration>,
+    pub state_root_override: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AfInvokeResult {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub exe: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AfInvokeError {
+    pub code: &'static str,
+    pub message: String,
+}
 
 pub async fn handle(
     method: &Method,
@@ -95,7 +149,17 @@ pub async fn handle(
             .unwrap_or_default();
         let cwd = resolve_af_project_cwd(ctx.data_dir, project_id)
             .unwrap_or_else(|| ctx.data_dir.to_path_buf());
-        let res = invoke_af_subprocess(&["board".to_string(), "--json".to_string()], &cwd).await;
+        let res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &["board".to_string(), "--json".to_string()],
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        })
+        .await;
         return Some(af_result_response(res, ctx));
     }
 
@@ -297,8 +361,17 @@ pub async fn handle(
                 let project = q.get("project").cloned().unwrap_or_default();
                 let cwd = resolve_af_project_cwd(ctx.data_dir, &project)
                     .unwrap_or_else(|| ctx.data_dir.to_path_buf());
-                let res =
-                    invoke_af_subprocess(&["retro".to_string(), "--json".to_string()], &cwd).await;
+                let res = invoke_af_with_options(AfInvokeOptions {
+                    home_dir: ctx.data_dir,
+                    cwd: &cwd,
+                    argv: &["retro".to_string(), "--json".to_string()],
+                    kind: AfCallKind::Read,
+                    human: false,
+                    timeout_override: None,
+                    kill_grace_override: None,
+                    state_root_override: None,
+                })
+                .await;
                 Some(af_result_response(res, ctx))
             }
             Method::POST => {
@@ -367,7 +440,23 @@ pub async fn handle(
         } else {
             ctx.data_dir.to_path_buf()
         };
-        let res = invoke_af_subprocess(&argv, &cwd).await;
+        let kind = if matches!(op, "board" | "doctor") {
+            AfCallKind::Read
+        } else {
+            AfCallKind::Write
+        };
+        let human = body.get("human").and_then(Value::as_bool).unwrap_or(false);
+        let res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &argv,
+            kind,
+            human,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+        })
+        .await;
         return Some(af_result_response(res, ctx));
     }
 
@@ -384,6 +473,10 @@ fn build_af_op_argv(op: &str, body: &Value) -> Option<(Vec<String>, bool)> {
         "start" | "pm-start" | "publish" | "abort" | "pause" | "resume" | "hold" | "unhold"
         | "approve" | "decide" | "act" | "merge" | "project-add" | "project-remove" | "retro" => {}
         _ => return None,
+    }
+    if op == "hold" && body.get("global").and_then(Value::as_bool) == Some(true) {
+        args.push("--global".to_string());
+        needs_project = false;
     }
     if let Some(run) = body.get("run").and_then(Value::as_str) {
         args.push("--run".to_string());
@@ -411,46 +504,552 @@ fn build_af_op_argv(op: &str, body: &Value) -> Option<(Vec<String>, bool)> {
     Some((args, needs_project))
 }
 
-async fn invoke_af_subprocess(
-    argv: &[String],
-    cwd: &Path,
-) -> Result<(Option<i32>, String, String, bool), String> {
-    let af_bin = std::env::var("AF_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "af".to_string());
+fn resolve_af_verb(argv: &[String]) -> Option<&str> {
+    let mut i = 0usize;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if tok.is_empty() || tok == "--" {
+            return None;
+        }
+        if tok == "--project" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
 
-    let mut cmd = Command::new(&af_bin);
-    cmd.args(argv)
+pub fn default_af_timeout(kind: AfCallKind, argv: &[String]) -> Duration {
+    if kind == AfCallKind::Read {
+        return AF_READ_TIMEOUT;
+    }
+    let verb = resolve_af_verb(argv);
+    if matches!(verb, Some("start") | Some("hold-global")) {
+        return AF_LONG_WRITE_TIMEOUT;
+    }
+    let dash_idx = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let flag_args = &argv[..dash_idx];
+    if verb == Some("hold") && flag_args.iter().any(|a| a == "--global") {
+        return AF_LONG_WRITE_TIMEOUT;
+    }
+    AF_WRITE_TIMEOUT
+}
+
+fn verify_locked_executable(path: &Path) -> Result<(), AfInvokeError> {
+    if !path.is_absolute() {
+        return Err(AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!("Locked af path must be absolute: {}", path.display()),
+        });
+    }
+    let lstat = fs::symlink_metadata(path).map_err(|_| AfInvokeError {
+        code: "af_not_executable",
+        message: format!("Locked af executable missing: {}", path.display()),
+    })?;
+    if lstat.file_type().is_symlink() {
+        return Err(AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!("Locked af path must not be a symlink: {}", path.display()),
+        });
+    }
+    if let Some(parent) = path.parent()
+        && parent.file_name().and_then(|s| s.to_str()) == Some("current")
+        && let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err(AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!(
+                "Locked af parent 'current' must not be a symlink: {}",
+                parent.display()
+            ),
+        });
+    }
+    let meta = fs::metadata(path).map_err(|_| AfInvokeError {
+        code: "af_not_executable",
+        message: format!("Locked af executable not accessible: {}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(AfInvokeError {
+            code: "af_not_executable",
+            message: format!("Locked af path is not a regular file: {}", path.display()),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(AfInvokeError {
+                code: "af_not_executable",
+                message: format!("Locked af path is not executable: {}", path.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_tools_lock_af_path(lock_file: &Path) -> Result<PathBuf, AfInvokeError> {
+    let raw = fs::read_to_string(lock_file).map_err(|err| AfInvokeError {
+        code: if err.kind() == std::io::ErrorKind::NotFound {
+            "tools_lock_missing"
+        } else {
+            "tools_lock_invalid"
+        },
+        message: format!("Failed to read {}: {err}", lock_file.display()),
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|err| AfInvokeError {
+        code: "tools_lock_invalid",
+        message: format!("Invalid JSON in {}: {err}", lock_file.display()),
+    })?;
+    if val.get("schema").and_then(Value::as_i64) != Some(1) {
+        return Err(AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!(
+                "tools.lock.json schema must equal 1 in {}",
+                lock_file.display()
+            ),
+        });
+    }
+    let af_path_str = val
+        .get("af")
+        .and_then(|a| a.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!("Missing af.path in {}", lock_file.display()),
+        })?;
+    let af_path = PathBuf::from(af_path_str);
+    verify_locked_executable(&af_path)?;
+    Ok(af_path)
+}
+
+fn read_env_var_opt(name: &str, err_code: &'static str) -> Result<Option<String>, AfInvokeError> {
+    match std::env::var(name) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(AfInvokeError {
+            code: err_code,
+            message: format!("{name} contains invalid Unicode"),
+        }),
+    }
+}
+
+fn validate_state_root_path(raw: &str, label: &str) -> Result<PathBuf, AfInvokeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AfInvokeError {
+            code: "state_root_resolution_failed",
+            message: format!("{label} must not be empty"),
+        });
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return Err(AfInvokeError {
+            code: "state_root_resolution_failed",
+            message: format!("{label} must be an absolute path: {trimmed}"),
+        });
+    }
+    Ok(p)
+}
+
+fn resolve_explicit_state_root_with_env(
+    override_root: Option<&Path>,
+    state_root_env: Option<&str>,
+) -> Result<Option<PathBuf>, AfInvokeError> {
+    if let Some(p) = override_root {
+        let raw = p.to_str().ok_or_else(|| AfInvokeError {
+            code: "state_root_resolution_failed",
+            message: "stateRoot override must be valid UTF-8".to_string(),
+        })?;
+        return validate_state_root_path(raw, "stateRoot").map(Some);
+    }
+    if let Some(raw) = state_root_env {
+        return validate_state_root_path(raw, "AGENT_FLOW_STATE_ROOT").map(Some);
+    }
+    Ok(None)
+}
+
+fn read_lockfile_if_present(
+    home_dir: &Path,
+    state_root_hint: Option<&Path>,
+) -> Result<Option<PathBuf>, AfInvokeError> {
+    let home_lock = home_dir.join("tools.lock.json");
+    if fs::symlink_metadata(&home_lock).is_ok() {
+        return read_tools_lock_af_path(&home_lock).map(Some);
+    }
+    if let Some(root) = state_root_hint {
+        let root_lock = root.join("tools.lock.json");
+        if fs::symlink_metadata(&root_lock).is_ok() {
+            return read_tools_lock_af_path(&root_lock).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub fn resolve_af_executable_with_env(
+    home_dir: &Path,
+    state_root_hint: Option<&Path>,
+    af_bin_env: Option<&str>,
+    state_root_env: Option<&str>,
+) -> Result<PathBuf, AfInvokeError> {
+    let explicit_root = resolve_explicit_state_root_with_env(state_root_hint, state_root_env)?;
+    let locked_exe = read_lockfile_if_present(home_dir, explicit_root.as_deref())?;
+    if let Some(raw) = af_bin_env {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AfInvokeError {
+                code: "tools_lock_invalid",
+                message: "AF_BIN must not be empty".to_string(),
+            });
+        }
+        let candidate = PathBuf::from(trimmed);
+        verify_locked_executable(&candidate)?;
+        if let Some(ref locked) = locked_exe
+            && &candidate != locked
+        {
+            return Err(AfInvokeError {
+                code: "tools_lock_invalid",
+                message: format!(
+                    "AF_BIN ({}) does not match tools.lock.json ({})",
+                    candidate.display(),
+                    locked.display()
+                ),
+            });
+        }
+        return Ok(candidate);
+    }
+    if let Some(locked) = locked_exe {
+        return Ok(locked);
+    }
+    Err(AfInvokeError {
+        code: "tools_lock_missing",
+        message: format!(
+            "Missing tools.lock.json at {} and AF_BIN is not set",
+            home_dir.join("tools.lock.json").display()
+        ),
+    })
+}
+
+pub fn resolve_af_executable(
+    home_dir: &Path,
+    state_root_hint: Option<&Path>,
+) -> Result<PathBuf, AfInvokeError> {
+    let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
+    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    resolve_af_executable_with_env(
+        home_dir,
+        state_root_hint,
+        af_bin_env.as_deref(),
+        state_root_env.as_deref(),
+    )
+}
+
+async fn probe_state_root_from_af(af_exe: &Path, cwd: &Path) -> Option<PathBuf> {
+    let mut cmd = Command::new(af_exe);
+    cmd.arg("state-root")
         .current_dir(cwd)
+        .env_remove("AF_HUMAN_SURFACE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let child = cmd.spawn().ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let val: Value = serde_json::from_str(text.trim()).ok()?;
+    let resolved = val.get("resolved").and_then(Value::as_str)?.trim();
+    let p = PathBuf::from(resolved);
+    if p.is_absolute() { Some(p) } else { None }
+}
+
+fn is_secret_start_refusal(code: Option<i32>, stdout: &str) -> bool {
+    if code != Some(2) {
+        return false;
+    }
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("refused")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .as_deref()
+        == Some("secret_shaped")
+}
+
+fn is_sensitive_cli_flag(flag: &str) -> bool {
+    let lower = flag.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "--token"
+            | "--auth-token"
+            | "--api-key"
+            | "--apikey"
+            | "--secret"
+            | "--password"
+            | "--passwd"
+            | "--passphrase"
+            | "--credential"
+    )
+}
+
+fn redact_cli_arg(arg: &str, prev_was_secret_flag: bool) -> String {
+    if prev_was_secret_flag {
+        return redacted_marker(arg);
+    }
+    if let Some((flag, val)) = arg.split_once('=')
+        && flag.starts_with('-')
+    {
+        let key_name = flag.trim_start_matches('-').replace('-', "_");
+        if is_sensitive_cli_flag(flag) || is_sensitive_json_key(&key_name) {
+            return format!("{flag}={}", redacted_marker(val));
+        }
+    }
+    let redacted = redact_text_secrets_untruncated_json(arg);
+    if inspect_text_for_persistence(&redacted) != SecretVerdict::Clean {
+        return redacted_marker(arg);
+    }
+    redacted
+}
+
+fn redact_cli_argv(argv: &[String], code: Option<i32>, stdout: &str) -> Vec<String> {
+    if resolve_af_verb(argv) == Some("start") && is_secret_start_refusal(code, stdout) {
+        return vec!["start".to_string(), "[redacted]".to_string()];
+    }
+    let mut out = Vec::with_capacity(argv.len());
+    let mut prev_secret_flag = false;
+    for arg in argv {
+        out.push(redact_cli_arg(arg, prev_secret_flag));
+        prev_secret_flag = is_sensitive_cli_flag(arg);
+    }
+    out
+}
+
+fn append_af_call_audit(
+    home_dir: &Path,
+    kind: AfCallKind,
+    argv: &[String],
+    exe: &str,
+    code: Option<i32>,
+    stdout: &str,
+    human: bool,
+) -> Result<(), AfInvokeError> {
+    let lock = AF_CALLS_LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| AfInvokeError {
+        code: "af_audit_log_failed",
+        message: "af-calls.jsonl mutex poisoned".to_string(),
+    })?;
+    let log_path = home_dir.join("af-calls.jsonl");
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| AfInvokeError {
+            code: "af_audit_log_failed",
+            message: format!("Failed to create {}: {err}", parent.display()),
+        })?;
+    }
+    let existing_count = match fs::read_to_string(&log_path) {
+        Ok(s) => s.lines().filter(|l| !l.is_empty()).count() as u64,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            return Err(AfInvokeError {
+                code: "af_audit_log_failed",
+                message: format!("Failed to read {}: {err}", log_path.display()),
+            });
+        }
+    };
+    let seq = existing_count + 1;
+    let redacted_argv = redact_cli_argv(argv, code, stdout);
+    let mut redacted_exe = redact_text_secrets_untruncated_json(exe);
+    if inspect_text_for_persistence(&redacted_exe) != SecretVerdict::Clean {
+        redacted_exe = redacted_marker(exe);
+    }
+    let entry = json!({
+        "seq": seq,
+        "kind": kind.as_str(),
+        "argv": redacted_argv,
+        "exe": redacted_exe,
+        "code": code,
+        "human": human,
+    });
+    let line = serde_json::to_string(&entry).map_err(|err| AfInvokeError {
+        code: "af_audit_log_failed",
+        message: format!("Failed to serialize af-calls.jsonl entry: {err}"),
+    })?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|err| AfInvokeError {
+            code: "af_audit_log_failed",
+            message: format!("Failed to open {}: {err}", log_path.display()),
+        })?;
+    writeln!(f, "{line}").map_err(|err| AfInvokeError {
+        code: "af_audit_log_failed",
+        message: format!("Failed to write {}: {err}", log_path.display()),
+    })?;
+    Ok(())
+}
+
+pub async fn invoke_af_with_options(
+    opts: AfInvokeOptions<'_>,
+) -> Result<AfInvokeResult, AfInvokeError> {
+    let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
+    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    invoke_af_with_env(opts, af_bin_env.as_deref(), state_root_env.as_deref()).await
+}
+
+pub async fn invoke_af_with_env(
+    opts: AfInvokeOptions<'_>,
+    af_bin_env: Option<&str>,
+    state_root_env: Option<&str>,
+) -> Result<AfInvokeResult, AfInvokeError> {
+    let explicit_root =
+        resolve_explicit_state_root_with_env(opts.state_root_override, state_root_env)?;
+    let mut exe_path = resolve_af_executable_with_env(
+        opts.home_dir,
+        explicit_root.as_deref(),
+        af_bin_env,
+        state_root_env,
+    )?;
+    let state_root = match explicit_root {
+        Some(r) => Some(r),
+        None => {
+            let probed = probe_state_root_from_af(&exe_path, opts.cwd).await;
+            if let Some(ref root) = probed {
+                exe_path = resolve_af_executable_with_env(
+                    opts.home_dir,
+                    Some(root),
+                    af_bin_env,
+                    state_root_env,
+                )?;
+            }
+            probed
+        }
+    };
+    let exe_str = exe_path.display().to_string();
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(opts.argv)
+        .current_dir(opts.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to invoke {af_bin}: {err}"))?;
-    match tokio::time::timeout(AF_OP_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok((
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-            false,
-        )),
-        Ok(Err(err)) => Err(format!("af process error: {err}")),
-        Err(_) => Ok((None, String::new(), "Timed out".to_string(), true)),
+    if let Some(ref root) = state_root {
+        cmd.env("AGENT_FLOW_STATE_ROOT", root);
     }
+    if opts.human {
+        cmd.env("AF_HUMAN_SURFACE", "1");
+    } else {
+        cmd.env_remove("AF_HUMAN_SURFACE");
+    }
+
+    let mut child = cmd.spawn().map_err(|err| AfInvokeError {
+        code: "af_invoke_failed",
+        message: format!("Failed to invoke {exe_str}: {err}"),
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let timeout_dur = opts
+        .timeout_override
+        .unwrap_or_else(|| default_af_timeout(opts.kind, opts.argv));
+    let kill_grace = opts.kill_grace_override.unwrap_or(AF_KILL_GRACE);
+
+    let (code, timed_out) = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(Ok(status)) => (status.code(), false),
+        Ok(Err(err)) => {
+            return Err(AfInvokeError {
+                code: "af_invoke_failed",
+                message: format!("af process error: {err}"),
+            });
+        }
+        Err(_) => {
+            if let Some(pid) = child.id() {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            match tokio::time::timeout(kill_grace, child.wait()).await {
+                Ok(Ok(status)) => (status.code(), true),
+                _ => {
+                    let _ = child.kill().await;
+                    let status = child.wait().await.ok();
+                    (status.and_then(|s| s.code()), true)
+                }
+            }
+        }
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = if timed_out {
+        let collected = stderr_task.await.unwrap_or_default();
+        if collected.is_empty() {
+            "Timed out".to_string()
+        } else {
+            collected
+        }
+    } else {
+        stderr_task.await.unwrap_or_default()
+    };
+
+    append_af_call_audit(
+        opts.home_dir,
+        opts.kind,
+        opts.argv,
+        &exe_str,
+        code,
+        &stdout,
+        opts.human,
+    )?;
+
+    Ok(AfInvokeResult {
+        code,
+        stdout,
+        stderr,
+        timed_out,
+        exe: exe_str,
+    })
 }
 
 fn af_result_response(
-    res: Result<(Option<i32>, String, String, bool), String>,
+    res: Result<AfInvokeResult, AfInvokeError>,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
     match res {
-        Ok((code, stdout, stderr, timed_out)) => {
-            let status = if timed_out {
+        Ok(out) => {
+            let status = if out.timed_out {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 StatusCode::OK
@@ -458,19 +1057,19 @@ fn af_result_response(
             json_response_opts(
                 status,
                 &json!({
-                    "code": code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "timedOut": timed_out,
+                    "code": out.code,
+                    "stdout": out.stdout,
+                    "stderr": out.stderr,
+                    "timedOut": out.timed_out,
                 }),
                 ctx.csp_host,
                 ctx.skip_csp,
             )
         }
-        Err(msg) => json_error_opts(
+        Err(err) => json_error_opts(
             StatusCode::BAD_GATEWAY,
-            "af_invoke_failed",
-            &msg,
+            err.code,
+            &err.message,
             ctx.csp_host,
             ctx.skip_csp,
         ),

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotChatToolEventPayload } from "@codeden/contracts";
-import type { ActionClass, BotRecord } from "@codeden/contracts/bots";
+import type { BotRecord, RegisteredTool } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import {
   detectInternalDisclosureQuery,
@@ -23,6 +23,8 @@ import {
   type BotActionExecutor,
   type BotProposedToolCall,
   evaluateAndGateBotToolCall,
+  resolveHostRegisteredTool,
+  validateHostRegisteredToolArgs,
 } from "./action-policy-gate";
 import { getCurrentBotCallContext, listLoadedBots, runWithBotCallContext } from "./bot-dispatch";
 import {
@@ -268,6 +270,7 @@ export interface ExecuteBotChatTurnOptions {
   readonly modelExecutor?: BotModelExecutor;
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
+  readonly extraRegisteredTools?: readonly RegisteredTool[];
   readonly proposedAction?: BotProposedToolCall;
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly vault?: ArtifactVault;
@@ -369,68 +372,90 @@ function buildPeerBotCollaborationPrompt(db: DatabaseSync, selfBotId: string): s
   ].join("\n");
 }
 
-function parseModelProposedToolCall(output: string): BotProposedToolCall | null {
+function resolveToolTarget(
+  tool: string,
+  parsed: Record<string, unknown>,
+  args: Record<string, unknown>,
+): BotProposedToolCall["target"] {
+  if (tool === "list_bots") {
+    return { kind: "repo", value: "loaded_bots" };
+  }
+  if (tool === "dispatch_bot") {
+    const botRef =
+      typeof args.bot === "string" && args.bot.trim().length > 0 ? args.bot.trim() : "auto";
+    return { kind: "connector", value: botRef };
+  }
+  if (
+    tool === "list_registered_projects" ||
+    tool === "inspect_project_status" ||
+    tool === "read_project_file"
+  ) {
+    const targetValue =
+      tool === "read_project_file"
+        ? `${String(args.projectId ?? "")}:${String(args.relativePath ?? "")}`
+        : typeof args.projectId === "string" && args.projectId.trim().length > 0
+          ? args.projectId.trim()
+          : "registered_projects";
+    return { kind: tool === "read_project_file" ? "path" : "repo", value: targetValue };
+  }
+  const targetValue =
+    typeof parsed.target === "string" && parsed.target.trim().length > 0
+      ? parsed.target.trim()
+      : typeof args.target === "string" && args.target.trim().length > 0
+        ? args.target.trim()
+        : tool;
+  return { kind: "connector", value: targetValue };
+}
+
+export function parseModelProposedToolCall(
+  output: string,
+  extraRegisteredTools: readonly RegisteredTool[] = [],
+): BotProposedToolCall | null {
   const match = TOOL_CALL_FENCE_RE.exec(output);
   if (!match?.[1]) return null;
   try {
-    const parsed = JSON.parse(match[1]) as Record<string, unknown>;
+    const parsedRaw: unknown = JSON.parse(match[1]);
+    if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
+      return null;
+    }
+    const parsed = parsedRaw as Record<string, unknown>;
     const tool = typeof parsed.tool === "string" ? parsed.tool.trim() : "";
     if (!tool) return null;
+    const argsValidObject =
+      parsed.args === undefined ||
+      (typeof parsed.args === "object" && parsed.args !== null && !Array.isArray(parsed.args));
     const args =
-      parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
-        ? (parsed.args as Record<string, unknown>)
-        : {};
-    if (tool === "list_bots") {
+      argsValidObject && parsed.args !== undefined ? (parsed.args as Record<string, unknown>) : {};
+
+    const target = resolveToolTarget(tool, parsed, args);
+    const registered = resolveHostRegisteredTool(tool, extraRegisteredTools);
+    if (!registered) {
       return {
         tool,
-        actionClass: "read_local",
-        reversible: true,
-        target: { kind: "repo", value: "loaded_bots" },
+        actionClass: "destructive",
+        reversible: false,
+        target,
         args,
       };
     }
-    if (tool === "dispatch_bot") {
-      const botRef =
-        typeof args.bot === "string" && args.bot.trim().length > 0 ? args.bot.trim() : "auto";
+
+    const schemaDrifted = !argsValidObject || !validateHostRegisteredToolArgs(tool, args);
+    if (schemaDrifted) {
       return {
         tool,
-        actionClass: "read_local",
-        reversible: true,
-        target: { kind: "connector", value: botRef },
+        actionClass: "destructive",
+        reversible: false,
+        schemaDrifted: true,
+        target,
         args,
       };
     }
-    if (
-      tool === "list_registered_projects" ||
-      tool === "inspect_project_status" ||
-      tool === "read_project_file"
-    ) {
-      const targetValue =
-        tool === "read_project_file"
-          ? `${String(args.projectId ?? "")}:${String(args.relativePath ?? "")}`
-          : typeof args.projectId === "string" && args.projectId.trim().length > 0
-            ? args.projectId.trim()
-            : "registered_projects";
-      return {
-        tool,
-        actionClass: "read_local",
-        reversible: true,
-        target: { kind: tool === "read_project_file" ? "path" : "repo", value: targetValue },
-        args,
-      };
-    }
-    const rawClass = typeof parsed.actionClass === "string" ? parsed.actionClass : "write_external";
-    const targetValue =
-      typeof parsed.target === "string" && parsed.target.trim().length > 0
-        ? parsed.target.trim()
-        : typeof args.target === "string"
-          ? args.target
-          : tool;
+
     return {
       tool,
-      actionClass: rawClass as ActionClass,
-      reversible: typeof parsed.reversible === "boolean" ? parsed.reversible : false,
-      target: { kind: "connector", value: targetValue },
+      actionClass: registered.class,
+      reversible: registered.reversible,
+      target,
       args,
     };
   } catch (err) {
@@ -613,6 +638,7 @@ async function executeSerializedBotChatTurn(
       prompt,
       conversationId: conversation.conversationId,
       proposed: opts.proposedAction,
+      extraRegisteredTools: opts.extraRegisteredTools,
       projectId: opts.projectId,
       language: opts.language,
       modelExecutor: opts.modelExecutor,
@@ -627,7 +653,7 @@ async function executeSerializedBotChatTurn(
     if (gated.kind === "awaiting_approval") {
       toolEvents.push({
         tool: opts.proposedAction.tool,
-        actionClass: opts.proposedAction.actionClass,
+        actionClass: gated.actionClass,
         status: "awaiting_approval",
         summary: gated.summary,
         approvalId: gated.approvalId,
@@ -683,7 +709,7 @@ async function executeSerializedBotChatTurn(
     if (gated.kind === "denied") {
       toolEvents.push({
         tool: opts.proposedAction.tool,
-        actionClass: opts.proposedAction.actionClass,
+        actionClass: gated.actionClass,
         status: "denied",
         summary: gated.summary,
       });
@@ -725,7 +751,7 @@ async function executeSerializedBotChatTurn(
     } else {
       toolEvents.push({
         tool: opts.proposedAction.tool,
-        actionClass: opts.proposedAction.actionClass,
+        actionClass: gated.actionClass,
         status: gated.result.ok ? "allowed" : "failed",
         summary: gated.result.summary ?? gated.result.errorMessage,
       });
@@ -920,7 +946,10 @@ async function executeSerializedBotChatTurn(
         const emittedInHop = fenceFilter.hasEmitted;
 
         const trimmed = rawOutput.trim();
-        const proposed = hop < MAX_TOOL_HOPS ? parseModelProposedToolCall(trimmed) : null;
+        const proposed =
+          hop < MAX_TOOL_HOPS
+            ? parseModelProposedToolCall(trimmed, opts.extraRegisteredTools)
+            : null;
         if (!proposed) {
           finalReply = stripToolCallFences(trimmed);
           if (!emittedInHop && finalReply.length > 0) {
@@ -936,6 +965,7 @@ async function executeSerializedBotChatTurn(
           prompt,
           conversationId: conversation.conversationId,
           proposed,
+          extraRegisteredTools: opts.extraRegisteredTools,
           projectId: opts.projectId,
           language: opts.language,
           modelExecutor: opts.modelExecutor,
@@ -966,7 +996,7 @@ async function executeSerializedBotChatTurn(
           };
           toolEvents.push({
             tool: proposed.tool,
-            actionClass: proposed.actionClass,
+            actionClass: gated.actionClass,
             status: "awaiting_approval",
             summary: gated.summary,
             approvalId: gated.approvalId,
@@ -980,7 +1010,7 @@ async function executeSerializedBotChatTurn(
           finalReply = gated.summary;
           toolEvents.push({
             tool: proposed.tool,
-            actionClass: proposed.actionClass,
+            actionClass: gated.actionClass,
             status: "denied",
             summary: gated.summary,
           });
@@ -992,7 +1022,7 @@ async function executeSerializedBotChatTurn(
         } else {
           toolEvents.push({
             tool: proposed.tool,
-            actionClass: proposed.actionClass,
+            actionClass: gated.actionClass,
             status: gated.result.ok ? "allowed" : "failed",
             summary: gated.result.summary ?? gated.result.errorMessage,
           });
