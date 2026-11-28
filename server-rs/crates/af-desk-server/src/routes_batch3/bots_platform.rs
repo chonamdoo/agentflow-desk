@@ -1,7 +1,12 @@
 use std::fs;
 
+use af_desk_db::bot_policy::{ActionAmount, ActionTarget, TargetKind, ToolRoute};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
-use af_desk_db::write_bots::ConsumeBotApprovalInput;
+use af_desk_db::write_bots::{
+    AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
+    CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
+    RecordToolReceiptInput, UpdateMemoryNoteInput,
+};
 use bytes::Bytes;
 use http::header::CONTENT_SECURITY_POLICY;
 use http::{HeaderName, Method, StatusCode};
@@ -612,14 +617,44 @@ async fn handle_bot_subroute(
                 .get("channel")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let explicit_sha = body
+                .get("payloadSha256")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let reversible = body
+                .get("reversible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tainted = body.get("tainted").and_then(Value::as_bool).unwrap_or(true);
+            let ttl_sec = body.get("ttlSec").and_then(Value::as_u64);
             let res = run_db(ctx.db, move |db| {
-                db.create_bot_approval(
-                    &bot_id,
-                    &run_id,
-                    &step_id,
-                    &action_class,
-                    channel.as_deref(),
-                )
+                if let Some(sha) = explicit_sha.as_deref() {
+                    let default_ttl =
+                        if matches!(action_class.as_str(), "financial" | "destructive") {
+                            300
+                        } else {
+                            600
+                        };
+                    db.create_bot_approval_bound(CreateBotApprovalBoundInput {
+                        bot_id: &bot_id,
+                        run_id: &run_id,
+                        action_id: &step_id,
+                        action_class: &action_class,
+                        reversible,
+                        tainted,
+                        payload_sha256: sha,
+                        ttl_sec: ttl_sec.unwrap_or(default_ttl),
+                        channel: channel.as_deref(),
+                    })
+                } else {
+                    db.create_bot_approval(
+                        &bot_id,
+                        &run_id,
+                        &step_id,
+                        &action_class,
+                        channel.as_deref(),
+                    )
+                }
             })
             .await;
             return Some(match res {
@@ -886,16 +921,693 @@ async fn handle_bot_subroute(
         });
     }
 
-    if tail == "skills" && *method == Method::GET {
-        let bid = bot_id.clone();
-        let res = run_db(ctx.db, move |db| db.list_bot_skills(&bid)).await;
+    if tail == "binding" && matches!(*method, Method::PUT | Method::POST) {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let binding_id = body
+            .get("bindingId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let expected_gen = body
+            .get("expectedBindingGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if binding_id.trim().is_empty() || expected_gen < 1 {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "bindingId and positive expectedBindingGeneration are required",
+            ));
+        }
+        let res = run_db(ctx.db, move |db| {
+            db.switch_bot_binding(&bot_id, &binding_id, expected_gen)
+        })
+        .await;
         return Some(match res {
-            Ok(skills) => json_response_opts(
+            Ok(bot) => json_response_opts(
                 StatusCode::OK,
-                &json!({ "botId": bot_id, "skills": skills, "items": skills }),
+                &json!({ "bot": bot }),
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "memory" {
+        if *method == Method::GET {
+            let include_inactive = q
+                .get("includeInactive")
+                .is_some_and(|v| v == "1" || v == "true");
+            let as_pack = q.get("pack").is_some_and(|v| v == "1" || v == "true");
+            let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+            let bid = bot_id.clone();
+            if as_pack {
+                let res = run_db(ctx.db, move |db| {
+                    db.build_bot_memory_pack(&bid, None, token_cap)
+                })
+                .await;
+                return Some(match res {
+                    Ok(pack) => {
+                        json_response_opts(StatusCode::OK, &pack, ctx.csp_host, ctx.skip_csp)
+                    }
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            let res = run_db(ctx.db, move |db| {
+                let _ = db.get_bot(&bid)?;
+                db.list_bot_memory_notes(&bid, include_inactive)
+            })
+            .await;
+            return Some(match res {
+                Ok(notes) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "botId": bot_id, "notes": notes, "items": notes }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if *method == Method::POST {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let note_id = body
+                .get("noteId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(new_uuid);
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let note_body = body
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
+            let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+            let scope_ref = body
+                .get("scopeRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let res = run_db(ctx.db, move |db| {
+                db.append_bot_memory_note(AppendMemoryNoteInput {
+                    bot_id: &bot_id,
+                    note_id: &note_id,
+                    title: &title,
+                    body: &note_body,
+                    pinned,
+                    priority,
+                    expires_at,
+                    scope_ref: scope_ref.as_deref(),
+                })
+            })
+            .await;
+            return Some(match res {
+                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
+    if tail == "memory/pack" && *method == Method::GET {
+        let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            db.build_bot_memory_pack(&bid, None, token_cap)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "memory/propose" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let note_id = body
+            .get("noteId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let source_run_id = body
+            .get("sourceRunId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let title = body
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let note_body = body
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let source_taint = body.get("sourceTaint").and_then(Value::as_i64).unwrap_or(0);
+        let source_ref = body
+            .get("sourceRef")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let scope_ref = body
+            .get("scopeRef")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let res = run_db(ctx.db, move |db| {
+            db.propose_bot_memory_note(ProposeMemoryNoteInput {
+                bot_id: &bot_id,
+                note_id: note_id.as_deref(),
+                source_run_id: &source_run_id,
+                title: &title,
+                body: &note_body,
+                source_taint,
+                source_ref: source_ref.as_deref(),
+                scope_ref: scope_ref.as_deref(),
+            })
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "memory/expire" && *method == Method::POST {
+        let body = match ctx.parse_json_or_empty() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let now_ms = body.get("nowMs").and_then(Value::as_i64);
+        let res = run_db(ctx.db, move |db| {
+            db.expire_bot_memory_notes(&bot_id, now_ms)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(mem_rest) = tail.strip_prefix("memory/") {
+        if let Some(note_id) = mem_rest.strip_suffix("/approve")
+            && !note_id.is_empty()
+            && !note_id.contains('/')
+            && *method == Method::POST
+        {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let nid = note_id.to_string();
+            let expected_rev = body.get("expectedRev").and_then(Value::as_i64).unwrap_or(0);
+            let expected_sha = body
+                .get("expectedBodySha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let edited_title = body
+                .get("editedTitle")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let edited_body = body
+                .get("editedBody")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
+            let scope_ref = body
+                .get("scopeRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let res = run_db(ctx.db, move |db| {
+                db.approve_bot_memory_proposal(ApproveMemoryProposalInput {
+                    bot_id: &bot_id,
+                    note_id: &nid,
+                    expected_rev,
+                    expected_body_sha256: &expected_sha,
+                    edited_title: edited_title.as_deref(),
+                    edited_body: edited_body.as_deref(),
+                    pinned,
+                    priority,
+                    scope_ref: scope_ref.as_deref(),
+                })
+            })
+            .await;
+            return Some(match res {
+                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if !mem_rest.is_empty() && !mem_rest.contains('/') {
+            let nid = mem_rest.to_string();
+            if *method == Method::PATCH {
+                let body = match ctx.parse_json() {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let expected_rev = body.get("expectedRev").and_then(Value::as_i64).unwrap_or(0);
+                let title = body
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let note_body = body
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
+                let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+                let scope_ref = body
+                    .get("scopeRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let res = run_db(ctx.db, move |db| {
+                    db.update_bot_memory_note(UpdateMemoryNoteInput {
+                        bot_id: &bot_id,
+                        note_id: &nid,
+                        expected_rev,
+                        title: &title,
+                        body: &note_body,
+                        pinned,
+                        priority,
+                        expires_at,
+                        scope_ref: scope_ref.as_deref(),
+                    })
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+            if *method == Method::DELETE {
+                let body = match ctx.parse_json_or_empty() {
+                    Ok(v) => v,
+                    Err(r) => return Some(*r),
+                };
+                let expected_rev = q
+                    .get("expectedRev")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .or_else(|| body.get("expectedRev").and_then(Value::as_i64))
+                    .unwrap_or(0);
+                let res = run_db(ctx.db, move |db| {
+                    db.forget_bot_memory_note(&bot_id, &nid, expected_rev)
+                })
+                .await;
+                return Some(match res {
+                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Err(err) => db_error_response(err, &b1),
+                });
+            }
+        }
+    }
+
+    if tail == "tools/evaluate" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let turn_key = body
+            .get("turnKey")
+            .and_then(Value::as_str)
+            .unwrap_or("turn-default")
+            .to_string();
+        let slot = body.get("slot").and_then(Value::as_i64).unwrap_or(0);
+        let tool_name = body
+            .get("tool")
+            .or_else(|| body.get("toolName"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let caller_class = body
+            .get("actionClass")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let caller_rev = body.get("reversible").and_then(Value::as_bool);
+        let route = match body.get("route").and_then(Value::as_str).unwrap_or("host") {
+            "mcp_native" => ToolRoute::McpNative,
+            "local_shim" => ToolRoute::LocalShim,
+            "af_delegate" => ToolRoute::AfDelegate,
+            _ => ToolRoute::Host,
+        };
+        let target_val = body
+            .get("target")
+            .and_then(|t| t.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("workspace")
+            .to_string();
+        let target_kind = match body
+            .get("target")
+            .and_then(|t| t.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("path")
+        {
+            "origin" => TargetKind::Origin,
+            "connector" => TargetKind::Connector,
+            "recipient" => TargetKind::Recipient,
+            "bot" => TargetKind::Bot,
+            "repo" => TargetKind::Repo,
+            _ => TargetKind::Path,
+        };
+        let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+        let schema_sha = body
+            .get("schemaSha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let manifest_sha = body
+            .get("toolManifestSha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let cred_id = body
+            .get("credentialId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let amount = body.get("amount").and_then(|a| {
+            let cur = a.get("currency").and_then(Value::as_str)?;
+            let minor = a.get("minor").and_then(Value::as_u64)?;
+            let bytes: [u8; 3] = cur.as_bytes().try_into().ok()?;
+            Some(ActionAmount {
+                currency: bytes,
+                minor,
+            })
+        });
+        let tainted = body
+            .get("tainted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let run_id = body
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let step_id = body
+            .get("stepId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let channel = body
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let res = run_db(ctx.db, move |db| {
+            db.evaluate_and_gate_bot_tool_action(ProposeBotToolInput {
+                bot_id: &bot_id,
+                run_id: run_id.as_deref(),
+                step_id: step_id.as_deref(),
+                turn_key: &turn_key,
+                slot,
+                tool_name: &tool_name,
+                caller_action_class: caller_class.as_deref(),
+                caller_reversible: caller_rev,
+                route,
+                target: ActionTarget {
+                    kind: target_kind,
+                    value: target_val,
+                    url_sha256: None,
+                    element_sha256: None,
+                },
+                args: &args,
+                schema_sha256: schema_sha.as_deref(),
+                tool_manifest_sha256: manifest_sha.as_deref(),
+                credential_id: cred_id.as_deref(),
+                amount,
+                tainted,
+                in_room_handoff: None,
+                registered_tools: &[],
+                known_recipients: &[],
+                scoped_write_external_targets: &[],
+                allowed_repos: &[],
+                credential_grants: &[],
+                chain_authority_ceiling: None,
+                channel: channel.as_deref(),
+            })
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "tools/intents" && *method == Method::GET {
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            let _ = db.get_bot(&bid)?;
+            db.list_bot_tool_intents(&bid)
+        })
+        .await;
+        return Some(match res {
+            Ok(intents) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "botId": bot_id, "intents": intents }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "tools/receipts" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let call_id = body
+            .get("callId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let turn_key = body
+            .get("turnKey")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let slot = body.get("slot").and_then(Value::as_i64);
+        let expected_payload = body
+            .get("expectedPayloadSha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let outcome = body
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let result_sha = body
+            .get("resultSha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let result_ref = body
+            .get("resultRef")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let ext_ref = body
+            .get("externalEffectRef")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let res = run_db(ctx.db, move |db| {
+            db.record_bot_tool_receipt(RecordToolReceiptInput {
+                call_id: call_id.as_deref(),
+                bot_id: &bot_id,
+                turn_key: turn_key.as_deref(),
+                slot,
+                expected_payload_sha256: expected_payload.as_deref(),
+                outcome: &outcome,
+                result_sha256: &result_sha,
+                result_ref: result_ref.as_deref(),
+                external_effect_ref: ext_ref.as_deref(),
+            })
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => {
+                let status = if v.get("idempotent").and_then(Value::as_bool) == Some(true) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                };
+                json_response_opts(status, &v, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(call_id) = tail.strip_prefix("tools/receipts/")
+        && !call_id.is_empty()
+        && !call_id.contains('/')
+        && *method == Method::GET
+    {
+        let cid = call_id.to_string();
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            let _ = db.get_bot(&bid)?;
+            db.get_bot_tool_receipt(&cid)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(run_rest) = tail.strip_prefix("runs/")
+        && let Some(run_id) = run_rest.strip_suffix("/events/verify")
+        && !run_id.is_empty()
+        && !run_id.contains('/')
+        && *method == Method::GET
+    {
+        let rid = run_id.to_string();
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            let _ = db.get_bot(&bid)?;
+            db.verify_bot_run_event_chain(&rid)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "skills" {
+        if *method == Method::GET {
+            let bid = bot_id.clone();
+            let res = run_db(ctx.db, move |db| db.list_bot_skills(&bid)).await;
+            return Some(match res {
+                Ok(skills) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "botId": bot_id, "skills": skills, "items": skills }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if *method == Method::POST {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let skill_id = body
+                .get("skillId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let git_commit = body
+                .get("gitCommit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let tree_sha = body
+                .get("treeSha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&skill_id)
+                .to_string();
+            let description = body
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let triggers: Vec<String> = body
+                .get("triggers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let allowed_tools: Vec<String> = body
+                .get("allowedTools")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let version = body
+                .get("version")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let manifest = body.get("manifest").cloned().unwrap_or_else(|| json!([]));
+            let instructions_bytes = body
+                .get("instructionsBytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            let origin = body
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or("owner")
+                .to_string();
+            let res = run_db(ctx.db, move |db| {
+                db.pin_bot_skill(PinBotSkillInput {
+                    bot_id: &bot_id,
+                    skill_id: &skill_id,
+                    git_commit: &git_commit,
+                    tree_sha256: &tree_sha,
+                    name: &name,
+                    description: &description,
+                    triggers: &triggers,
+                    allowed_tools: &allowed_tools,
+                    version: version.as_deref(),
+                    manifest: &manifest,
+                    instructions_bytes,
+                    origin: &origin,
+                })
+            })
+            .await;
+            return Some(match res {
+                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
+    if tail == "skills/promotion-sources" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let staging_id = body
+            .get("stagingId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let step_ids: Vec<String> = body
+            .get("stepIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let res = run_db(ctx.db, move |db| {
+            let refs: Vec<&str> = step_ids.iter().map(String::as_str).collect();
+            db.record_bot_skill_promotion_sources(&bot_id, &staging_id, &refs)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }

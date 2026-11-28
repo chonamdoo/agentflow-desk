@@ -595,6 +595,12 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
                 params![bot_id, run_id, commit40, now_ms],
             )?;
             conn.execute(
+                "INSERT INTO bot_skills \
+                 (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                 VALUES (?1, 'skill-1', ?2, ?3, 'owner', ?4)",
+                params![bot_id, commit40, sha64, now_ms],
+            )?;
+            conn.execute(
                 "INSERT INTO bot_skill_catalog \
                  (bot_id, skill_id, git_commit, tree_sha256, name, description, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
                  VALUES (?1, 'skill-1', ?2, ?3, 'Skill One', 'Desc', '{}', 10, 'owner', 'owner', ?4)",

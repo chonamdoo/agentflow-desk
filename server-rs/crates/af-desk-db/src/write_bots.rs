@@ -1,8 +1,25 @@
+use std::collections::{BTreeMap, HashSet};
+
+use af_redact::{SecretVerdict, inspect_json_for_persistence, inspect_text_for_persistence};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::bot_policy::{
+    ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
+    BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC, GuardMode,
+    HIGH_RISK_APPROVAL_TTL_SEC, PolicySnapshot, RegisteredTool, ToolEnvelopeV1, ToolRoute, decide,
+};
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
+
+pub const GENESIS_EVENT_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+pub const MAX_BOT_RUN_EVENT_PAYLOAD_BYTES: usize = 8192;
+pub const MEMORY_TITLE_MAX_CHARS: usize = 120;
+pub const MEMORY_BODY_MAX_BYTES: usize = 2048;
+pub const MEMORY_MAX_PROPOSALS_PER_RUN: i64 = 10;
+pub const MEMORY_MAX_ACTIVE_PER_BOT: i64 = 200;
+pub const MEMORY_VERIFIED_TTL_MS: i64 = 90 * 86_400_000;
 
 fn valid_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -13,6 +30,154 @@ fn ensure_sha256(val: Option<&str>, seed: &str) -> String {
         Some(s) if valid_hex(s, 64) => s.to_string(),
         _ => sha256_lower_hex(seed.as_bytes()),
     }
+}
+
+pub fn canonical_json_string(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), v);
+            }
+            let mut out = String::from("{");
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let key_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                out.push_str(&key_json);
+                out.push(':');
+                out.push_str(&canonical_json_string(v));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => serde_json::to_string(val).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
+pub fn compute_bot_run_event_sha256(
+    prev_sha256: &str,
+    seq: i64,
+    event_type: &str,
+    payload_json: &str,
+    at: i64,
+) -> String {
+    let canonical = serde_json::to_string(&json!([prev_sha256, seq, event_type, payload_json, at]))
+        .unwrap_or_default();
+    sha256_lower_hex(canonical.as_bytes())
+}
+
+fn check_secret_verdict(verdict: SecretVerdict) -> Result<(), DbError> {
+    match verdict {
+        SecretVerdict::Clean => Ok(()),
+        SecretVerdict::Sensitive { reason } => Err(DbError::InvalidInput {
+            code: "secret_detected",
+            message: format!("Persistence rejected: {reason}"),
+        }),
+        SecretVerdict::Indeterminate { reason } => Err(DbError::InvalidInput {
+            code: "secret_inspection_indeterminate",
+            message: format!("Persistence inspection indeterminate: {reason}"),
+        }),
+    }
+}
+
+pub(crate) fn inspect_text_clean(text: &str) -> Result<(), DbError> {
+    check_secret_verdict(inspect_text_for_persistence(text))
+}
+
+fn inspect_opt_text_clean(opt: Option<&str>) -> Result<(), DbError> {
+    if let Some(s) = opt {
+        inspect_text_clean(s)?;
+    }
+    Ok(())
+}
+
+fn inspect_json_str_clean(raw: &str) -> Result<(), DbError> {
+    check_secret_verdict(inspect_json_for_persistence(raw))
+}
+
+fn inspect_json_value_clean(val: &Value) -> Result<(), DbError> {
+    let raw = serde_json::to_string(val)?;
+    inspect_json_str_clean(&raw)
+}
+
+fn is_canonical_bot_event_type(event_type: &str) -> bool {
+    event_type.starts_with("bot.") || event_type.starts_with("deliverable.")
+}
+
+pub fn append_bot_run_event_on_conn(
+    tx: &Connection,
+    run_id: &str,
+    event_type: &str,
+    payload: &Value,
+    at_override: Option<i64>,
+) -> Result<(i64, String), DbError> {
+    let clean_type = event_type.trim();
+    if !is_canonical_bot_event_type(clean_type) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_bot_event_type",
+            message: format!(
+                "Bot run event type must use bot.* or deliverable.* namespace: {clean_type}"
+            ),
+        });
+    }
+    let payload_str = serde_json::to_string(payload)?;
+    if payload_str.len() > MAX_BOT_RUN_EVENT_PAYLOAD_BYTES {
+        return Err(DbError::InvalidInput {
+            code: "event_payload_too_large",
+            message: format!("Event payload exceeds {MAX_BOT_RUN_EVENT_PAYLOAD_BYTES} bytes"),
+        });
+    }
+    inspect_json_str_clean(&payload_str)?;
+    let head: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, sha256 FROM bot_run_events WHERE run_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (seq, prev_sha256) = match head {
+        Some((s, h)) => (s + 1, h),
+        None => (1, GENESIS_EVENT_SHA256.to_string()),
+    };
+    let at = at_override.unwrap_or_else(now_millis);
+    if at < 0 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_event_timestamp",
+            message: "Event timestamp must be non-negative".to_string(),
+        });
+    }
+    let sha256 = compute_bot_run_event_sha256(&prev_sha256, seq, clean_type, &payload_str, at);
+    tx.execute(
+        "INSERT INTO bot_run_events (run_id, seq, type, payload_json, prev_sha256, sha256, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run_id,
+            seq,
+            clean_type,
+            payload_str,
+            prev_sha256,
+            sha256,
+            at
+        ],
+    )?;
+    tx.execute(
+        "UPDATE bot_runs SET last_event_seq = ?2, last_event_sha256 = ?3, updated_at = ?4 WHERE run_id = ?1",
+        params![run_id, seq, sha256, at],
+    )?;
+    Ok((seq, sha256))
 }
 
 fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
@@ -49,6 +214,594 @@ pub struct ConsumeBotApprovalInput<'a> {
     pub expected_policy_epoch: Option<i64>,
     pub channel: Option<&'a str>,
     pub actor: &'a str,
+}
+
+pub struct CreateBotApprovalBoundInput<'a> {
+    pub bot_id: &'a str,
+    pub run_id: &'a str,
+    pub action_id: &'a str,
+    pub action_class: &'a str,
+    pub reversible: bool,
+    pub tainted: bool,
+    pub payload_sha256: &'a str,
+    pub ttl_sec: u64,
+    pub channel: Option<&'a str>,
+}
+
+pub struct AppendMemoryNoteInput<'a> {
+    pub bot_id: &'a str,
+    pub note_id: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub pinned: bool,
+    pub priority: i64,
+    pub expires_at: Option<i64>,
+    pub scope_ref: Option<&'a str>,
+}
+
+pub struct ProposeMemoryNoteInput<'a> {
+    pub bot_id: &'a str,
+    pub note_id: Option<&'a str>,
+    pub source_run_id: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub source_taint: i64,
+    pub source_ref: Option<&'a str>,
+    pub scope_ref: Option<&'a str>,
+}
+
+pub struct UpdateMemoryNoteInput<'a> {
+    pub bot_id: &'a str,
+    pub note_id: &'a str,
+    pub expected_rev: i64,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub pinned: bool,
+    pub priority: i64,
+    pub expires_at: Option<i64>,
+    pub scope_ref: Option<&'a str>,
+}
+
+pub struct ApproveMemoryProposalInput<'a> {
+    pub bot_id: &'a str,
+    pub note_id: &'a str,
+    pub expected_rev: i64,
+    pub expected_body_sha256: &'a str,
+    pub edited_title: Option<&'a str>,
+    pub edited_body: Option<&'a str>,
+    pub pinned: bool,
+    pub priority: i64,
+    pub scope_ref: Option<&'a str>,
+}
+
+pub struct RecordToolIntentInput<'a> {
+    pub call_id: Option<&'a str>,
+    pub bot_id: &'a str,
+    pub turn_key: &'a str,
+    pub slot: i64,
+    pub step_id: Option<&'a str>,
+    pub tool_name: &'a str,
+    pub action_class: ActionClass,
+    pub route: ToolRoute,
+    pub schema_sha256: &'a str,
+    pub payload_sha256: &'a str,
+    pub policy_epoch: i64,
+    pub binding_generation: i64,
+}
+
+pub struct RecordToolReceiptInput<'a> {
+    pub call_id: Option<&'a str>,
+    pub bot_id: &'a str,
+    pub turn_key: Option<&'a str>,
+    pub slot: Option<i64>,
+    pub expected_payload_sha256: Option<&'a str>,
+    pub outcome: &'a str,
+    pub result_sha256: &'a str,
+    pub result_ref: Option<&'a str>,
+    pub external_effect_ref: Option<&'a str>,
+}
+
+pub struct ProposeBotToolInput<'a> {
+    pub bot_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub step_id: Option<&'a str>,
+    pub turn_key: &'a str,
+    pub slot: i64,
+    pub tool_name: &'a str,
+    pub caller_action_class: Option<&'a str>,
+    pub caller_reversible: Option<bool>,
+    pub route: ToolRoute,
+    pub target: ActionTarget,
+    pub args: &'a Value,
+    pub schema_sha256: Option<&'a str>,
+    pub tool_manifest_sha256: Option<&'a str>,
+    pub credential_id: Option<&'a str>,
+    pub amount: Option<ActionAmount>,
+    pub tainted: bool,
+    pub in_room_handoff: Option<bool>,
+    pub registered_tools: &'a [RegisteredTool],
+    pub known_recipients: &'a [String],
+    pub scoped_write_external_targets: &'a [String],
+    pub allowed_repos: &'a [String],
+    pub credential_grants: &'a [CredentialGrant],
+    pub chain_authority_ceiling: Option<AutonomyLevel>,
+    pub channel: Option<&'a str>,
+}
+
+pub struct PinBotSkillInput<'a> {
+    pub bot_id: &'a str,
+    pub skill_id: &'a str,
+    pub git_commit: &'a str,
+    pub tree_sha256: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub triggers: &'a [String],
+    pub allowed_tools: &'a [String],
+    pub version: Option<&'a str>,
+    pub manifest: &'a Value,
+    pub instructions_bytes: i64,
+    pub origin: &'a str,
+}
+
+fn is_side_effect_action_class(cls: ActionClass) -> bool {
+    matches!(
+        cls,
+        ActionClass::WriteScoped
+            | ActionClass::WriteExternal
+            | ActionClass::Send
+            | ActionClass::Financial
+            | ActionClass::Destructive
+            | ActionClass::BotContact
+            | ActionClass::CredentialFill
+            | ActionClass::AfDelegate
+    )
+}
+
+fn validate_memory_id(raw: &str, field: &str) -> Result<String, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_memory_id",
+            message: format!("Invalid {field}"),
+        });
+    }
+    inspect_text_clean(raw)?;
+    Ok(raw.to_string())
+}
+
+fn validate_memory_title(title: &str) -> Result<String, DbError> {
+    if title.trim().is_empty() || title.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_memory_title",
+            message: "Memory title must be non-empty without control characters".to_string(),
+        });
+    }
+    if title.chars().count() > MEMORY_TITLE_MAX_CHARS {
+        return Err(DbError::InvalidInput {
+            code: "title_too_long",
+            message: format!("Memory title exceeds {MEMORY_TITLE_MAX_CHARS} characters"),
+        });
+    }
+    inspect_text_clean(title)?;
+    Ok(title.to_string())
+}
+
+fn validate_memory_body(body: &str) -> Result<String, DbError> {
+    if body.trim().is_empty() || body.contains('\0') {
+        return Err(DbError::InvalidInput {
+            code: "invalid_memory_body",
+            message: "Memory body must be non-empty without NUL bytes".to_string(),
+        });
+    }
+    if body.len() > MEMORY_BODY_MAX_BYTES {
+        return Err(DbError::InvalidInput {
+            code: "body_too_large",
+            message: format!("Memory body exceeds {MEMORY_BODY_MAX_BYTES} UTF-8 bytes"),
+        });
+    }
+    inspect_text_clean(body)?;
+    Ok(body.to_string())
+}
+
+fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<String>, DbError> {
+    let Some(s) = val else {
+        return Ok(None);
+    };
+    if s.trim().is_empty() || s.contains('\0') {
+        return Err(DbError::InvalidInput {
+            code: "invalid_memory_ref",
+            message: format!("{field} must be non-empty without NUL bytes"),
+        });
+    }
+    inspect_text_clean(s)?;
+    Ok(Some(s.to_string()))
+}
+
+fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Result<i64, DbError> {
+    tx.execute(
+        "UPDATE bots SET memory_generation = memory_generation + 1, updated_at = ?2 WHERE bot_id = ?1",
+        params![bot_id, now],
+    )?;
+    let next_gen: i64 = tx.query_row(
+        "SELECT memory_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+        [bot_id],
+        |r| r.get(0),
+    )?;
+    Ok(next_gen)
+}
+
+fn row_to_memory_note_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "botId": r.get::<_, String>(0)?,
+        "noteId": r.get::<_, String>(1)?,
+        "rev": r.get::<_, i64>(2)?,
+        "title": r.get::<_, String>(3)?,
+        "body": r.get::<_, String>(4)?,
+        "bodySha256": r.get::<_, String>(5)?,
+        "provenance": r.get::<_, String>(6)?,
+        "status": r.get::<_, String>(7)?,
+        "sourceRunId": r.get::<_, Option<String>>(8)?,
+        "sourceTaint": r.get::<_, i64>(9)?,
+        "sourceRef": r.get::<_, Option<String>>(10)?,
+        "scopeRef": r.get::<_, Option<String>>(11)?,
+        "pinned": r.get::<_, i64>(12)? != 0,
+        "priority": r.get::<_, i64>(13)?,
+        "expiresAt": r.get::<_, Option<i64>>(14)?,
+        "createdAt": r.get::<_, i64>(15)?,
+        "updatedAt": r.get::<_, i64>(16)?,
+        "expiryNoticeEmitted": r.get::<_, i64>(17)? != 0
+    }))
+}
+
+fn fetch_memory_note_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    note_id: &str,
+) -> Result<Option<Value>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
+             source_run_id, source_taint, source_ref, scope_ref, pinned, priority, expires_at, \
+             created_at, updated_at, expiry_notice_emitted \
+             FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+            params![bot_id, note_id],
+            row_to_memory_note_json,
+        )
+        .optional()?)
+}
+
+fn insert_tool_intent_on_conn(
+    tx: &Connection,
+    spec: &RecordToolIntentInput<'_>,
+    now: i64,
+) -> Result<String, DbError> {
+    if spec.slot < 0 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tool_slot",
+            message: "slot must be >= 0".to_string(),
+        });
+    }
+    if spec.turn_key.trim().is_empty() || spec.tool_name.trim().is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tool_intent",
+            message: "turnKey and toolName must be non-empty".to_string(),
+        });
+    }
+    if !valid_hex(spec.schema_sha256, 64) || !valid_hex(spec.payload_sha256, 64) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tool_sha256",
+            message: "schemaSha256 and payloadSha256 must be 64 lowercase hex characters"
+                .to_string(),
+        });
+    }
+    if spec.policy_epoch < 1 || spec.binding_generation < 1 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_tool_generation",
+            message: "policyEpoch and bindingGeneration must be >= 1".to_string(),
+        });
+    }
+    if is_side_effect_action_class(spec.action_class) && spec.step_id.is_none() {
+        return Err(DbError::InvalidInput {
+            code: "side_effect_step_required",
+            message: "Side-effect tool intent requires stepId".to_string(),
+        });
+    }
+    struct ExistingIntent {
+        call_id: String,
+        tool_name: String,
+        action_class: String,
+        route: String,
+        schema_sha256: String,
+        payload_sha256: String,
+        step_id: Option<String>,
+    }
+    let existing: Option<ExistingIntent> = tx
+        .query_row(
+            "SELECT call_id, tool_name, action_class, route, schema_sha256, payload_sha256, step_id \
+             FROM bot_tool_intents WHERE bot_id = ?1 AND turn_key = ?2 AND slot = ?3 LIMIT 1",
+            params![spec.bot_id, spec.turn_key, spec.slot],
+            |r| {
+                Ok(ExistingIntent {
+                    call_id: r.get(0)?,
+                    tool_name: r.get(1)?,
+                    action_class: r.get(2)?,
+                    route: r.get(3)?,
+                    schema_sha256: r.get(4)?,
+                    payload_sha256: r.get(5)?,
+                    step_id: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ex) = existing {
+        if ex.tool_name == spec.tool_name
+            && ex.action_class == spec.action_class.as_str()
+            && ex.route == spec.route.as_str()
+            && ex.schema_sha256 == spec.schema_sha256
+            && ex.payload_sha256 == spec.payload_sha256
+            && ex.step_id.as_deref() == spec.step_id
+            && spec.call_id.is_none_or(|cid| cid == ex.call_id.as_str())
+        {
+            return Ok(ex.call_id);
+        }
+        return Err(DbError::Conflict {
+            code: "tool_intent_conflict",
+            message: format!(
+                "Conflicting tool intent for ({}, {}, {})",
+                spec.bot_id, spec.turn_key, spec.slot
+            ),
+        });
+    }
+    let call_id = spec
+        .call_id
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    if let Some(dup_payload) = tx
+        .query_row(
+            "SELECT payload_sha256 FROM bot_tool_intents WHERE call_id = ?1 LIMIT 1",
+            [&call_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        if dup_payload == spec.payload_sha256 {
+            return Ok(call_id);
+        }
+        return Err(DbError::Conflict {
+            code: "tool_intent_conflict",
+            message: format!("Conflicting payload for callId {call_id}"),
+        });
+    }
+    tx.execute(
+        "INSERT INTO bot_tool_intents \
+         (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route, \
+          schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            call_id,
+            spec.bot_id,
+            spec.turn_key,
+            spec.slot,
+            spec.step_id,
+            spec.tool_name,
+            spec.action_class.as_str(),
+            spec.route.as_str(),
+            spec.schema_sha256,
+            spec.payload_sha256,
+            spec.policy_epoch,
+            spec.binding_generation,
+            now
+        ],
+    )?;
+    Ok(call_id)
+}
+
+fn builtin_host_registered_tools() -> Vec<RegisteredTool> {
+    vec![
+        RegisteredTool {
+            tool: "list_bots".to_string(),
+            class: ActionClass::ReadLocal,
+            reversible: true,
+            route: Some(ToolRoute::Host),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+        RegisteredTool {
+            tool: "list_registered_projects".to_string(),
+            class: ActionClass::ReadLocal,
+            reversible: true,
+            route: Some(ToolRoute::Host),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+        RegisteredTool {
+            tool: "inspect_project_status".to_string(),
+            class: ActionClass::ReadLocal,
+            reversible: true,
+            route: Some(ToolRoute::Host),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+        RegisteredTool {
+            tool: "read_project_file".to_string(),
+            class: ActionClass::ReadLocal,
+            reversible: true,
+            route: Some(ToolRoute::Host),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+        RegisteredTool {
+            tool: "dispatch_bot".to_string(),
+            class: ActionClass::BotContact,
+            reversible: false,
+            route: Some(ToolRoute::Host),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+        RegisteredTool {
+            tool: "af_delegate".to_string(),
+            class: ActionClass::AfDelegate,
+            reversible: false,
+            route: Some(ToolRoute::AfDelegate),
+            schema_sha256: None,
+            connector_id: None,
+            guard_key: None,
+        },
+    ]
+}
+
+fn load_policy_snapshot_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    input: &ProposeBotToolInput<'_>,
+) -> Result<(PolicySnapshot, i64, i64), DbError> {
+    let bot_row: Option<(String, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT state, autonomy_level, policy_epoch, binding_generation \
+             FROM bots WHERE bot_id = ?1 LIMIT 1",
+            [bot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((state_str, autonomy_raw, policy_epoch, binding_generation)) = bot_row else {
+        return Err(DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bot_id} not found"),
+        });
+    };
+    let bot_state = match state_str.as_str() {
+        "active" => BotState::Active,
+        "paused" => BotState::Paused,
+        "estopped" => BotState::Estopped,
+        _ => BotState::Archived,
+    };
+    let autonomy_level =
+        AutonomyLevel::from_u8(autonomy_raw.clamp(0, 3) as u8).unwrap_or(AutonomyLevel::L0);
+    let estop = is_estop_on_conn(conn)?;
+
+    let mut capabilities = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?1")?;
+        let rows = stmt.query_map([bot_id], |r| {
+            Ok(BotCapability {
+                bot_id: bot_id.to_string(),
+                capability: r.get(0)?,
+                scope_json: r.get(1)?,
+            })
+        })?;
+        for r in rows {
+            capabilities.push(r?);
+        }
+    }
+
+    let mut connections = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT connector_id, tool_manifest_sha256, verified_read_only, vault_ref \
+             FROM bot_connections WHERE bot_id = ?1",
+        )?;
+        let rows = stmt.query_map([bot_id], |r| {
+            Ok(BotConnection {
+                bot_id: bot_id.to_string(),
+                connector_id: r.get(0)?,
+                tool_manifest_sha256: r.get(1)?,
+                verified_read_only: r.get::<_, i64>(2)? != 0,
+                vault_ref: r.get(3)?,
+            })
+        })?;
+        for r in rows {
+            connections.push(r?);
+        }
+    }
+
+    let mut guards = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT guard, mode, daily_cap, per_action_cap_minor, tz \
+             FROM bot_guards WHERE bot_id = ?1",
+        )?;
+        let rows = stmt.query_map([bot_id], |r| {
+            let mode_str: String = r.get(1)?;
+            let mode = match mode_str.as_str() {
+                "daily_allowance" => GuardMode::DailyAllowance,
+                "deny" => GuardMode::Deny,
+                _ => GuardMode::AskEveryTime,
+            };
+            let daily_cap = r
+                .get::<_, Option<i64>>(2)?
+                .and_then(|v| u64::try_from(v).ok());
+            let per_action_cap_minor = r
+                .get::<_, Option<i64>>(3)?
+                .and_then(|v| u64::try_from(v).ok());
+            Ok(BotGuard {
+                bot_id: bot_id.to_string(),
+                guard: r.get(0)?,
+                mode,
+                daily_cap,
+                per_action_cap_minor,
+                tz: r.get(4)?,
+            })
+        })?;
+        for r in rows {
+            guards.push(r?);
+        }
+    }
+
+    let mut guard_remaining_by_key = BTreeMap::new();
+    let day_key = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for g in &guards {
+        if g.mode != GuardMode::DailyAllowance {
+            continue;
+        }
+        let Some(cap) = g.daily_cap else {
+            continue;
+        };
+        let used: i64 = conn
+            .query_row(
+                "SELECT used FROM bot_guard_ledger WHERE bot_id = ?1 AND guard = ?2 AND day_key = ?3 LIMIT 1",
+                params![bot_id, g.guard, day_key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let remaining = cap.saturating_sub(used.max(0) as u64);
+        guard_remaining_by_key.insert(g.guard.clone(), remaining);
+    }
+
+    let mut registered_map: BTreeMap<String, RegisteredTool> = BTreeMap::new();
+    for t in builtin_host_registered_tools() {
+        registered_map.insert(t.tool.clone(), t);
+    }
+    for t in input.registered_tools {
+        registered_map.insert(t.tool.clone(), t.clone());
+    }
+
+    let snapshot = PolicySnapshot {
+        bot_id: bot_id.to_string(),
+        bot_state,
+        autonomy_level,
+        policy_epoch: policy_epoch as u64,
+        binding_generation: Some(binding_generation as u64),
+        estop,
+        chain_authority_ceiling: input.chain_authority_ceiling.unwrap_or(autonomy_level),
+        capabilities,
+        connections,
+        guards,
+        guard_remaining_by_key,
+        known_recipients: input.known_recipients.to_vec(),
+        scoped_write_external_targets: input.scoped_write_external_targets.to_vec(),
+        allowed_repos: input.allowed_repos.to_vec(),
+        credential_grants: input.credential_grants.to_vec(),
+        registered_tools: registered_map.into_values().collect(),
+    };
+    Ok((snapshot, policy_epoch, binding_generation))
 }
 
 impl DeskDb {
@@ -110,7 +863,8 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, \
                  exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, \
-                 created_at, updated_at, exec_host_id, origin_template_id, avatar_seed \
+                 created_at, updated_at, exec_host_id, origin_template_id, avatar_seed, \
+                 binding_generation, memory_generation, memory_token_cap \
                  FROM bots ORDER BY created_at DESC",
             )?;
             let rows = stmt
@@ -133,7 +887,10 @@ impl DeskDb {
                         "updatedAt": r.get::<_, i64>(14)?,
                         "execHostId": r.get::<_, Option<String>>(15)?,
                         "originTemplateId": r.get::<_, Option<String>>(16)?,
-                        "avatarSeed": r.get::<_, Option<String>>(17)?
+                        "avatarSeed": r.get::<_, Option<String>>(17)?,
+                        "bindingGeneration": r.get::<_, i64>(18)?,
+                        "memoryGeneration": r.get::<_, i64>(19)?,
+                        "memoryTokenCap": r.get::<_, Option<i64>>(20)?
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -148,7 +905,8 @@ impl DeskDb {
                 .query_row(
                     "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, \
                      exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, \
-                     created_at, updated_at, exec_host_id, origin_template_id, avatar_seed \
+                     created_at, updated_at, exec_host_id, origin_template_id, avatar_seed, \
+                     binding_generation, memory_generation, memory_token_cap \
                      FROM bots WHERE bot_id = ?1 OR slug = ?1 LIMIT 1",
                     [&bid],
                     |r| {
@@ -170,7 +928,10 @@ impl DeskDb {
                             "updatedAt": r.get::<_, i64>(14)?,
                             "execHostId": r.get::<_, Option<String>>(15)?,
                             "originTemplateId": r.get::<_, Option<String>>(16)?,
-                            "avatarSeed": r.get::<_, Option<String>>(17)?
+                            "avatarSeed": r.get::<_, Option<String>>(17)?,
+                            "bindingGeneration": r.get::<_, i64>(18)?,
+                            "memoryGeneration": r.get::<_, i64>(19)?,
+                            "memoryTokenCap": r.get::<_, Option<i64>>(20)?
                         }))
                     },
                 )
@@ -290,12 +1051,41 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(bot_id)
             .to_string();
+        if let Some(new_binding) = patch
+            .get("bindingId")
+            .or_else(|| patch.get("binding_id"))
+            .and_then(Value::as_str)
+        {
+            let expected_gen = patch
+                .get("expectedBindingGeneration")
+                .or_else(|| patch.get("expected_binding_generation"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "expected_binding_generation_required",
+                    message: "Switching binding requires expectedBindingGeneration".to_string(),
+                })?;
+            let _ = self.switch_bot_binding(&bid, new_binding, expected_gen)?;
+            if patch.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "bindingId"
+                            | "binding_id"
+                            | "expectedBindingGeneration"
+                            | "expected_binding_generation"
+                    )
+                })
+            }) {
+                return self.get_bot(&bid);
+            }
+        }
+        let refreshed = self.get_bot(&bid)?;
         let display_name = patch
             .get("displayName")
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .unwrap_or_else(|| {
-                current
+                refreshed
                     .get("displayName")
                     .and_then(Value::as_str)
                     .unwrap_or("Bot")
@@ -306,7 +1096,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .unwrap_or_else(|| {
-                current
+                refreshed
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("assistant")
@@ -317,7 +1107,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .filter(|s| matches!(*s, "active" | "paused" | "estopped" | "archived"))
             .unwrap_or_else(|| {
-                current
+                refreshed
                     .get("state")
                     .and_then(Value::as_str)
                     .unwrap_or("active")
@@ -327,7 +1117,7 @@ impl DeskDb {
             .get("autonomyLevel")
             .and_then(Value::as_i64)
             .unwrap_or_else(|| {
-                current
+                refreshed
                     .get("autonomyLevel")
                     .and_then(Value::as_i64)
                     .unwrap_or(0)
@@ -341,6 +1131,10 @@ impl DeskDb {
                      autonomy_level = ?5, policy_epoch = policy_epoch + 1, updated_at = ?6 \
                      WHERE bot_id = ?1",
                     params![bid, display_name, role, state, autonomy_level, now],
+                )?;
+                tx.execute(
+                    "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+                    [&bid],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -437,13 +1231,12 @@ impl DeskDb {
                     params![step_id, run_id, now],
                 )?;
                 let event_payload = json!({ "runId": run_id, "botId": bid, "stepId": step_id, "state": initial_state });
-                let payload_str = serde_json::to_string(&event_payload)?;
-                let prev = "0000000000000000000000000000000000000000000000000000000000000000";
-                let sha = sha256_lower_hex(payload_str.as_bytes());
-                tx.execute(
-                    "INSERT INTO bot_run_events (run_id, seq, type, payload_json, prev_sha256, sha256, at) \
-                     VALUES (?1, 1, 'run.started', ?2, ?3, ?4, ?5)",
-                    params![run_id, payload_str, prev, sha, now],
+                append_bot_run_event_on_conn(
+                    tx,
+                    &run_id,
+                    "bot.run.started",
+                    &event_payload,
+                    Some(now),
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
                 Ok(json!({
@@ -469,24 +1262,8 @@ impl DeskDb {
         action_class: &str,
         channel: Option<&str>,
     ) -> Result<Value, DbError> {
-        if channel.is_some_and(|ch| ch.eq_ignore_ascii_case("email")) {
-            return Err(DbError::Forbidden {
-                code: "email_approval_channel_forbidden",
-                message: "Email approval channel is forbidden".to_string(),
-            });
-        }
-        let bot = self.get_bot(bot_id)?;
-        let bid = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
-        let policy_epoch = bot.get("policyEpoch").and_then(Value::as_i64).unwrap_or(1);
-        let approval_id = new_uuid();
         let payload_sha =
-            sha256_lower_hex(format!("{bid}:{run_id}:{step_or_action_id}").as_bytes());
-        let now = now_millis();
-        let expires_at = now + 3_600_000;
+            sha256_lower_hex(format!("{bot_id}:{run_id}:{step_or_action_id}").as_bytes());
         let cls = match action_class {
             "read_local"
             | "read_remote_verified"
@@ -504,18 +1281,167 @@ impl DeskDb {
             | "resume_run" => action_class,
             _ => "write_external",
         };
+        let ttl_sec = if matches!(cls, "financial" | "destructive") {
+            HIGH_RISK_APPROVAL_TTL_SEC
+        } else {
+            GENERAL_APPROVAL_TTL_SEC
+        };
+        self.create_bot_approval_bound(CreateBotApprovalBoundInput {
+            bot_id,
+            run_id,
+            action_id: step_or_action_id,
+            action_class: cls,
+            reversible: false,
+            tainted: true,
+            payload_sha256: &payload_sha,
+            ttl_sec,
+            channel,
+        })
+    }
+
+    pub fn create_bot_approval_bound(
+        &self,
+        input: CreateBotApprovalBoundInput<'_>,
+    ) -> Result<Value, DbError> {
+        if input
+            .channel
+            .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+        {
+            return Err(DbError::Forbidden {
+                code: "email_approval_channel_forbidden",
+                message: "Email approval channel is forbidden".to_string(),
+            });
+        }
+        if !matches!(
+            input.action_class,
+            "read_local"
+                | "read_remote_verified"
+                | "read_remote"
+                | "draft_local"
+                | "write_scoped"
+                | "write_external"
+                | "send"
+                | "financial"
+                | "destructive"
+                | "bot_contact"
+                | "credential_fill"
+                | "af_delegate"
+                | "deliverable_signoff"
+                | "resume_run"
+        ) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_action_class",
+                message: format!("Invalid approval action class: {}", input.action_class),
+            });
+        }
+        if !valid_hex(input.payload_sha256, 64) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_payload_sha256",
+                message: "payloadSha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        let max_ttl = if matches!(input.action_class, "financial" | "destructive") {
+            HIGH_RISK_APPROVAL_TTL_SEC
+        } else {
+            GENERAL_APPROVAL_TTL_SEC
+        };
+        if input.ttl_sec == 0 || input.ttl_sec > max_ttl {
+            return Err(DbError::InvalidInput {
+                code: "invalid_approval_ttl",
+                message: format!(
+                    "Approval ttlSec ({}) must be in 1..={max_ttl} for {}",
+                    input.ttl_sec, input.action_class
+                ),
+            });
+        }
+        inspect_text_clean(input.action_id)?;
+        inspect_opt_text_clean(input.channel)?;
+
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
+        if bot_state != "active" {
+            return Err(DbError::Conflict {
+                code: "bot_not_active",
+                message: format!("Bot {bid} is not active (state={bot_state})"),
+            });
+        }
+        let approval_id = new_uuid();
+        let payload_sha = if bid != input.bot_id
+            && input.payload_sha256
+                == sha256_lower_hex(
+                    format!("{}:{}:{}", input.bot_id, input.run_id, input.action_id).as_bytes(),
+                ) {
+            sha256_lower_hex(format!("{bid}:{}:{}", input.run_id, input.action_id).as_bytes())
+        } else {
+            input.payload_sha256.to_string()
+        };
+        let now = now_millis();
+        let expires_at = now + (input.ttl_sec as i64) * 1000;
         let aid = approval_id.clone();
-        let rid = run_id.to_string();
-        let act_id = step_or_action_id.to_string();
-        let ch = channel.map(ToString::to_string);
+        let rid = input.run_id.to_string();
+        let act_id = input.action_id.to_string();
+        let cls = input.action_class.to_string();
+        let rev_i = i64::from(input.reversible);
+        let tainted_i = i64::from(input.tainted);
+        let ch = input.channel.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let (live_state, policy_epoch): (String, i64) = tx
+                    .query_row(
+                        "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&bid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {bid} not found"),
+                    })?;
+                if live_state != "active" {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {bid} is not active (state={live_state})"),
+                    });
+                }
+                let run_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                        [&rid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(owner) = run_owner
+                    && owner != bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "run_bot_mismatch",
+                        message: "Run does not belong to requested bot".to_string(),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
                      reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at, channel) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, 'pending', ?8, ?9, ?10)",
-                    params![aid, bid, rid, act_id, cls, payload_sha, policy_epoch, now, expires_at, ch],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12)",
+                    params![
+                        aid,
+                        bid,
+                        rid,
+                        act_id,
+                        cls,
+                        rev_i,
+                        tainted_i,
+                        payload_sha,
+                        policy_epoch,
+                        now,
+                        expires_at,
+                        ch
+                    ],
                 )?;
                 let _ = tx.execute(
                     "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
@@ -533,6 +1459,8 @@ impl DeskDb {
                     "runId": rid,
                     "actionId": act_id,
                     "actionClass": cls,
+                    "reversible": input.reversible,
+                    "tainted": input.tainted,
                     "payloadSha256": payload_sha,
                     "policyEpoch": policy_epoch,
                     "status": "pending",
@@ -545,6 +1473,14 @@ impl DeskDb {
     pub fn consume_bot_approval_cas(
         &self,
         input: ConsumeBotApprovalInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.consume_bot_approval_with_intent(input, None)
+    }
+
+    pub fn consume_bot_approval_with_intent(
+        &self,
+        input: ConsumeBotApprovalInput<'_>,
+        intent_spec: Option<RecordToolIntentInput<'_>>,
     ) -> Result<Value, DbError> {
         if input
             .channel
@@ -565,17 +1501,53 @@ impl DeskDb {
         let act_by = input.actor.to_string();
         let now = now_millis();
 
+        if let Some(ref spec) = intent_spec {
+            inspect_text_clean(spec.turn_key)?;
+            inspect_text_clean(spec.tool_name)?;
+        }
+
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
-                let existing: Option<(String, String, String, String, Option<String>)> = tx
+                struct ExistingApproval {
+                    bot_id: String,
+                    run_id: String,
+                    action_id: String,
+                    action_class: String,
+                    payload_sha256: String,
+                    policy_epoch: i64,
+                    status: String,
+                    channel: Option<String>,
+                }
+                let existing: Option<ExistingApproval> = tx
                     .query_row(
-                        "SELECT bot_id, run_id, action_id, status, channel FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        "SELECT bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, channel \
+                         FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
                         [&aid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| {
+                            Ok(ExistingApproval {
+                                bot_id: r.get(0)?,
+                                run_id: r.get(1)?,
+                                action_id: r.get(2)?,
+                                action_class: r.get(3)?,
+                                payload_sha256: r.get(4)?,
+                                policy_epoch: r.get(5)?,
+                                status: r.get(6)?,
+                                channel: r.get(7)?,
+                            })
+                        },
                     )
                     .optional()?;
-                let Some((row_bot_id, row_run_id, row_action_id, row_status, row_channel)) = existing
+                let Some(ExistingApproval {
+                    bot_id: row_bot_id,
+                    run_id: row_run_id,
+                    action_id: row_action_id,
+                    action_class: row_action_class,
+                    payload_sha256: row_payload_sha,
+                    policy_epoch: row_policy_epoch,
+                    status: row_status,
+                    channel: row_channel,
+                }) = existing
                 else {
                     return Err(DbError::NotFound {
                         code: "approval_not_found",
@@ -597,23 +1569,48 @@ impl DeskDb {
                         message: "Approval does not belong to requested bot".to_string(),
                     });
                 }
+                let (bot_state, live_epoch, live_binding_gen): (String, i64, i64) = tx
+                    .query_row(
+                        "SELECT state, policy_epoch, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&row_bot_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {row_bot_id} not found"),
+                    })?;
+                if bot_state != "active" {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: format!("Bot {row_bot_id} is not active (state={bot_state})"),
+                    });
+                }
+
                 if dec == "deny" {
                     let changed = tx.execute(
                         "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 \
                          WHERE approval_id = ?1 AND status = 'pending' \
-                         AND (?3 IS NULL OR payload_sha256 = ?3) \
-                         AND (?4 IS NULL OR policy_epoch = ?4)",
-                        params![aid, act_by, exp_sha, exp_epoch],
+                         AND policy_epoch = ?3 \
+                         AND (?4 IS NULL OR payload_sha256 = ?4) \
+                         AND (?5 IS NULL OR policy_epoch = ?5)",
+                        params![aid, act_by, live_epoch, exp_sha, exp_epoch],
                     )?;
                     if changed != 1 {
                         return Err(DbError::Conflict {
                             code: "approval_already_consumed",
-                            message: format!("Approval {aid} already decided or mismatched (status={row_status})"),
+                            message: format!(
+                                "Approval {aid} already decided or mismatched (status={row_status})"
+                            ),
                         });
                     }
                     let _ = tx.execute(
                         "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
                         params![row_run_id, now],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
+                        params![aid, now],
                     );
                     append_event_on_conn(
                         tx,
@@ -631,16 +1628,64 @@ impl DeskDb {
                     }));
                 }
 
+                if live_epoch != row_policy_epoch {
+                    return Err(DbError::Conflict {
+                        code: "approval_epoch_mismatch",
+                        message: format!(
+                            "Approval {aid} epoch {row_policy_epoch} does not match live bot epoch {live_epoch}"
+                        ),
+                    });
+                }
+
+                let bound_run_id = rid.as_deref().unwrap_or(&row_run_id);
+                let bound_action_id = sid.as_deref().unwrap_or(&row_action_id);
+                let bound_sha = exp_sha.as_deref().unwrap_or(&row_payload_sha);
+                let bound_epoch = exp_epoch.unwrap_or(live_epoch);
+
+                if let Some(ref spec) = intent_spec {
+                    if spec.bot_id != row_bot_id {
+                        return Err(DbError::Conflict {
+                            code: "tool_intent_bot_mismatch",
+                            message: "Tool intent botId mismatches approval".to_string(),
+                        });
+                    }
+                    if spec.action_class.as_str() != row_action_class {
+                        return Err(DbError::Conflict {
+                            code: "tool_intent_class_mismatch",
+                            message: "Tool intent actionClass mismatches approval".to_string(),
+                        });
+                    }
+                    if spec.payload_sha256 != row_payload_sha {
+                        return Err(DbError::Conflict {
+                            code: "tool_intent_payload_mismatch",
+                            message: "Tool intent payloadSha256 mismatches approval".to_string(),
+                        });
+                    }
+                    if spec.policy_epoch != live_epoch || spec.binding_generation != live_binding_gen {
+                        return Err(DbError::Conflict {
+                            code: "tool_intent_generation_mismatch",
+                            message: "Tool intent epoch or bindingGeneration is stale".to_string(),
+                        });
+                    }
+                }
+
                 let changed = tx.execute(
                     "UPDATE bot_approvals \
                      SET status = 'consumed', approved_at = COALESCE(approved_at, ?1), consumed_at = ?1, approved_by = ?2 \
-                     WHERE approval_id = ?3 AND status IN ('pending', 'approved') \
-                     AND expires_at > ?1 \
-                     AND (?4 IS NULL OR run_id = ?4) \
-                     AND (?5 IS NULL OR action_id = ?5) \
-                     AND (?6 IS NULL OR payload_sha256 = ?6) \
-                     AND (?7 IS NULL OR policy_epoch = ?7)",
-                    params![now, act_by, aid, rid, sid, exp_sha, exp_epoch],
+                     WHERE approval_id = ?3 AND bot_id = ?4 AND run_id = ?5 AND action_id = ?6 \
+                     AND action_class = ?7 AND payload_sha256 = ?8 AND policy_epoch = ?9 \
+                     AND status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at > ?1",
+                    params![
+                        now,
+                        act_by,
+                        aid,
+                        row_bot_id,
+                        bound_run_id,
+                        bound_action_id,
+                        row_action_class,
+                        bound_sha,
+                        bound_epoch
+                    ],
                 )?;
                 if changed != 1 {
                     return Err(DbError::Conflict {
@@ -650,6 +1695,59 @@ impl DeskDb {
                         ),
                     });
                 }
+
+                let recorded_call_id = if let Some(ref spec) = intent_spec {
+                    Some(insert_tool_intent_on_conn(tx, spec, now)?)
+                } else if let Some(cls) = ActionClass::parse(&row_action_class) {
+                    let pending_tool: Option<String> = tx
+                        .query_row(
+                            "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                            [&aid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let step_exists: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
+                            [bound_action_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .is_some();
+                    if step_exists || !is_side_effect_action_class(cls) {
+                        let tool_name = pending_tool.unwrap_or_else(|| row_action_id.clone());
+                        let schema_sha = sha256_lower_hex(tool_name.as_bytes());
+                        let turn_key = format!("apr:{aid}");
+                        let cid = insert_tool_intent_on_conn(
+                            tx,
+                            &RecordToolIntentInput {
+                                call_id: None,
+                                bot_id: &row_bot_id,
+                                turn_key: &turn_key,
+                                slot: 0,
+                                step_id: if step_exists { Some(bound_action_id) } else { None },
+                                tool_name: &tool_name,
+                                action_class: cls,
+                                route: ToolRoute::Host,
+                                schema_sha256: &schema_sha,
+                                payload_sha256: &row_payload_sha,
+                                policy_epoch: live_epoch,
+                                binding_generation: live_binding_gen,
+                            },
+                            now,
+                        )?;
+                        Some(cid)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let _ = tx.execute(
+                    "UPDATE bot_pending_actions SET status = 'executed', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
+                    params![aid, now],
+                );
                 let _ = tx.execute(
                     "UPDATE bot_runs SET state = 'RUNNING', updated_at = ?2 WHERE run_id = ?1 AND state = 'WAITING_APPROVAL'",
                     params![row_run_id, now],
@@ -662,7 +1760,8 @@ impl DeskDb {
                         "approvalId": aid,
                         "botId": row_bot_id,
                         "runId": row_run_id,
-                        "actionId": row_action_id
+                        "actionId": row_action_id,
+                        "callId": recorded_call_id
                     }),
                 )?;
                 Ok(json!({
@@ -672,6 +1771,11 @@ impl DeskDb {
                     "botId": row_bot_id,
                     "runId": row_run_id,
                     "actionId": row_action_id,
+                    "actionClass": row_action_class,
+                    "payloadSha256": row_payload_sha,
+                    "policyEpoch": live_epoch,
+                    "bindingGeneration": live_binding_gen,
+                    "callId": recorded_call_id,
                     "status": "consumed",
                     "consumedAt": now
                 }))
@@ -1035,32 +2139,388 @@ impl DeskDb {
         binding_id: &str,
         body: &Value,
     ) -> Result<Value, DbError> {
+        let bid = binding_id.trim();
+        if bid.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_binding_id",
+                message: "bindingId must be non-empty".to_string(),
+            });
+        }
+        inspect_text_clean(bid)?;
         let harness = body
             .get("harness")
             .and_then(Value::as_str)
+            .map(str::trim)
             .unwrap_or("codex")
             .to_string();
+        if !matches!(
+            harness.as_str(),
+            "claude-code"
+                | "codex"
+                | "agy"
+                | "opencode"
+                | "gemini"
+                | "grok"
+                | "ollama"
+                | "lmstudio"
+                | "acp"
+                | "openai-compat"
+                | "http-media"
+        ) {
+            return Err(DbError::InvalidInput {
+                code: "unsupported_harness",
+                message: format!("Harness '{harness}' is not supported"),
+            });
+        }
         let model = body
             .get("model")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("gpt-5")
             .to_string();
+        inspect_text_clean(&model)?;
         let auth_mode = body
             .get("authMode")
+            .or_else(|| body.get("auth_mode"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .unwrap_or("host_cli_login")
             .to_string();
+        if !matches!(auth_mode.as_str(), "host_cli_login" | "vault_ref" | "none") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_auth_mode",
+                message: format!("Invalid authMode '{auth_mode}'"),
+            });
+        }
+        if matches!(harness.as_str(), "openai-compat" | "http-media")
+            && auth_mode == "host_cli_login"
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_auth_mode",
+                message: format!("Harness '{harness}' cannot use host_cli_login"),
+            });
+        }
+        let vault_ref = body
+            .get("vaultRef")
+            .or_else(|| body.get("vault_ref"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if auth_mode == "vault_ref" {
+            let Some(vref) = vault_ref.as_deref() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_vault_ref",
+                    message: "authMode 'vault_ref' requires vaultRef".to_string(),
+                });
+            };
+            if !vref.starts_with("vault:") || vref.len() <= 6 {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_vault_ref",
+                    message: "vaultRef must start with 'vault:'".to_string(),
+                });
+            }
+        } else if vault_ref.is_some() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_vault_ref",
+                message: "vaultRef is only allowed when authMode is 'vault_ref'".to_string(),
+            });
+        }
+        let endpoint = body
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref ep) = endpoint {
+            if !matches!(
+                harness.as_str(),
+                "ollama" | "lmstudio" | "acp" | "openai-compat" | "http-media"
+            ) {
+                return Err(DbError::InvalidInput {
+                    code: "endpoint_not_allowed",
+                    message: format!("Harness '{harness}' does not accept endpoint"),
+                });
+            }
+            if !(ep.starts_with("http://") || ep.starts_with("https://"))
+                || ep.contains(['@', '?', '#'])
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_endpoint",
+                    message: "Endpoint must be http(s):// without userinfo, query, or fragment"
+                        .to_string(),
+                });
+            }
+            inspect_text_clean(ep)?;
+        } else if matches!(harness.as_str(), "openai-compat" | "http-media") {
+            return Err(DbError::InvalidInput {
+                code: "endpoint_required",
+                message: format!("Harness '{harness}' requires endpoint"),
+            });
+        }
+        let adapter = body
+            .get("adapter")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if harness == "http-media" {
+            let Some(ref ad) = adapter else {
+                return Err(DbError::InvalidInput {
+                    code: "adapter_required",
+                    message: "Harness 'http-media' requires adapter".to_string(),
+                });
+            };
+            let bytes = ad.as_bytes();
+            let valid_slug = (1..=63).contains(&bytes.len())
+                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid_slug {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_adapter",
+                    message: "Adapter must match ^[a-z0-9][a-z0-9-]{0,62}$".to_string(),
+                });
+            }
+            inspect_text_clean(ad)?;
+        } else if adapter.is_some() {
+            return Err(DbError::InvalidInput {
+                code: "adapter_not_allowed",
+                message: "adapter is only allowed for harness 'http-media'".to_string(),
+            });
+        }
+        let account_id = body
+            .get("accountId")
+            .or_else(|| body.get("account_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        inspect_opt_text_clean(account_id.as_deref())?;
+
+        let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if let Some(ref aid) = account_id {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                            [aid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        return Err(DbError::NotFound {
+                            code: "provider_account_not_found",
+                            message: format!("Provider account {aid} not found"),
+                        });
+                    }
+                }
+                struct PrevBinding {
+                    harness: String,
+                    model: String,
+                    auth_mode: String,
+                    vault_ref: Option<String>,
+                    endpoint: Option<String>,
+                    adapter: Option<String>,
+                    account_id: Option<String>,
+                }
+                let prev_row: Option<PrevBinding> = tx
+                    .query_row(
+                        "SELECT harness, model, auth_mode, vault_ref, endpoint, adapter, account_id \
+                         FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+                        [bid],
+                        |r| {
+                            Ok(PrevBinding {
+                                harness: r.get(0)?,
+                                model: r.get(1)?,
+                                auth_mode: r.get(2)?,
+                                vault_ref: r.get(3)?,
+                                endpoint: r.get(4)?,
+                                adapter: r.get(5)?,
+                                account_id: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let changed_existing = prev_row.as_ref().is_some_and(|old| {
+                    old.harness != harness
+                        || old.model != model
+                        || old.auth_mode != auth_mode
+                        || old.vault_ref != vault_ref
+                        || old.endpoint != endpoint
+                        || old.adapter != adapter
+                        || old.account_id != account_id
+                });
                 tx.execute(
-                    "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(binding_id) DO UPDATE SET harness = excluded.harness, model = excluded.model, auth_mode = excluded.auth_mode",
-                    params![binding_id, harness, model, auth_mode],
+                    "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT(binding_id) DO UPDATE SET \
+                     harness = excluded.harness, model = excluded.model, auth_mode = excluded.auth_mode, \
+                     vault_ref = excluded.vault_ref, endpoint = excluded.endpoint, adapter = excluded.adapter, \
+                     account_id = excluded.account_id",
+                    params![bid, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id],
                 )?;
-                Ok(json!({ "bindingId": binding_id, "harness": harness, "model": model, "authMode": auth_mode }))
+                let mut bumped_bots = Vec::new();
+                if changed_existing {
+                    let mut bot_ids = HashSet::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT bot_id FROM bots WHERE binding_id = ?1 AND state != 'archived'",
+                        )?;
+                        let rows = stmt.query_map([bid], |r| r.get::<_, String>(0))?;
+                        for r in rows {
+                            bot_ids.insert(r?);
+                        }
+                    }
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT DISTINCT brs.bot_id FROM bot_route_steps brs \
+                             INNER JOIN bots b ON b.bot_id = brs.bot_id \
+                             WHERE brs.binding_id = ?1 AND b.state != 'archived'",
+                        )?;
+                        let rows = stmt.query_map([bid], |r| r.get::<_, String>(0))?;
+                        for r in rows {
+                            bot_ids.insert(r?);
+                        }
+                    }
+                    let mut sorted_ids: Vec<String> = bot_ids.into_iter().collect();
+                    sorted_ids.sort();
+                    for affected_bot_id in sorted_ids {
+                        tx.execute(
+                            "UPDATE bots SET binding_generation = binding_generation + 1, \
+                             policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+                            params![affected_bot_id, now],
+                        )?;
+                        tx.execute(
+                            "UPDATE bot_approvals SET status = 'void' \
+                             WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+                            [&affected_bot_id],
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "bot.binding.changed",
+                            &json!({
+                                "botId": affected_bot_id,
+                                "bindingId": bid,
+                                "reason": "provider_binding_updated"
+                            }),
+                        )?;
+                        bumped_bots.push(affected_bot_id);
+                    }
+                }
+                Ok(json!({
+                    "bindingId": bid,
+                    "harness": harness,
+                    "model": model,
+                    "authMode": auth_mode,
+                    "vaultRef": vault_ref,
+                    "endpoint": endpoint,
+                    "adapter": adapter,
+                    "accountId": account_id,
+                    "affectedBots": bumped_bots
+                }))
             })
         })
+    }
+
+    pub fn switch_bot_binding(
+        &self,
+        bot_id: &str,
+        new_binding_id: &str,
+        expected_binding_generation: i64,
+    ) -> Result<Value, DbError> {
+        let target_binding = new_binding_id.trim();
+        if target_binding.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_binding_id",
+                message: "bindingId must be non-empty".to_string(),
+            });
+        }
+        if expected_binding_generation < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_binding_generation",
+                message: "expectedBindingGeneration must be >= 1".to_string(),
+            });
+        }
+        inspect_text_clean(target_binding)?;
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (state, current_gen): (String, i64) = tx
+                    .query_row(
+                        "SELECT state, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&bid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "bot_not_found",
+                        message: format!("Bot {bid} not found"),
+                    })?;
+                if state == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {bid} is archived"),
+                    });
+                }
+                let binding_exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+                        [target_binding],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if binding_exists.is_none() {
+                    return Err(DbError::NotFound {
+                        code: "binding_not_found",
+                        message: format!("Provider binding {target_binding} not found"),
+                    });
+                }
+                let changed = tx.execute(
+                    "UPDATE bots \
+                     SET binding_id = ?2, binding_generation = binding_generation + 1, \
+                     policy_epoch = policy_epoch + 1, updated_at = ?3 \
+                     WHERE bot_id = ?1 AND state != 'archived' AND binding_generation = ?4",
+                    params![bid, target_binding, now, expected_binding_generation],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "binding_generation_conflict",
+                        message: format!(
+                            "Expected bindingGeneration {expected_binding_generation}, actual {current_gen}"
+                        ),
+                    });
+                }
+                tx.execute(
+                    "UPDATE bot_approvals SET status = 'void' \
+                     WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+                    [&bid],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.binding.switched",
+                    &json!({
+                        "botId": bid,
+                        "bindingId": target_binding,
+                        "previousBindingGeneration": expected_binding_generation,
+                        "bindingGeneration": expected_binding_generation + 1
+                    }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_bot(&bid)
     }
 
     pub fn upsert_p4_room(&self, body: &Value) -> Result<Value, DbError> {
@@ -1922,4 +3382,1611 @@ impl DeskDb {
             })
         })
     }
+
+    pub fn append_bot_run_event(
+        &self,
+        run_id: &str,
+        event_type: &str,
+        payload: &Value,
+        at_override: Option<i64>,
+    ) -> Result<Value, DbError> {
+        let rid = run_id.trim().to_string();
+        if rid.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_run_id",
+                message: "runId must be non-empty".to_string(),
+            });
+        }
+        let clean_type = event_type.trim().to_string();
+        if !is_canonical_bot_event_type(&clean_type) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_bot_event_type",
+                message: format!(
+                    "Bot run event type must use bot.* or deliverable.* namespace: {clean_type}"
+                ),
+            });
+        }
+        let payload_str = serde_json::to_string(payload)?;
+        if payload_str.len() > MAX_BOT_RUN_EVENT_PAYLOAD_BYTES {
+            return Err(DbError::InvalidInput {
+                code: "event_payload_too_large",
+                message: format!("Event payload exceeds {MAX_BOT_RUN_EVENT_PAYLOAD_BYTES} bytes"),
+            });
+        }
+        inspect_json_str_clean(&payload_str)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                        [&rid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(DbError::NotFound {
+                        code: "run_not_found",
+                        message: format!("Bot run {rid} not found"),
+                    });
+                }
+                let (seq, sha) =
+                    append_bot_run_event_on_conn(tx, &rid, &clean_type, payload, at_override)?;
+                Ok(json!({
+                    "runId": rid,
+                    "seq": seq,
+                    "type": clean_type,
+                    "sha256": sha
+                }))
+            })
+        })
+    }
+
+    pub fn append_bot_memory_note(
+        &self,
+        input: AppendMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(input.bot_id, "botId")?;
+        let nid = validate_memory_id(input.note_id, "noteId")?;
+        let title = validate_memory_title(input.title)?;
+        let body = validate_memory_body(input.body)?;
+        let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
+        if input.expires_at.is_some_and(|ts| ts < 0) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expires_at",
+                message: "expiresAt must be non-negative".to_string(),
+            });
+        }
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let body_sha = sha256_lower_hex(body.as_bytes());
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tombstone_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(trev) = tombstone_rev {
+                    return Err(DbError::Conflict {
+                        code: "note_forgotten",
+                        message: format!(
+                            "Memory note ({resolved_bid}, {nid}) was forgotten at rev {trev}"
+                        ),
+                    });
+                }
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(cur_rev) = exists {
+                    return Err(DbError::Conflict {
+                        code: "note_already_exists",
+                        message: format!(
+                            "Memory note ({resolved_bid}, {nid}) already exists at rev {cur_rev}"
+                        ),
+                    });
+                }
+                let active_cnt: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM p4_bot_memory_notes WHERE bot_id = ?1 AND status = 'active'",
+                    [&resolved_bid],
+                    |r| r.get(0),
+                )?;
+                if active_cnt >= MEMORY_MAX_ACTIVE_PER_BOT {
+                    return Err(DbError::Conflict {
+                        code: "active_limit_exceeded",
+                        message: format!(
+                            "Bot {resolved_bid} reached active note limit ({MEMORY_MAX_ACTIVE_PER_BOT})"
+                        ),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO p4_bot_memory_notes \
+                     (bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
+                      source_run_id, source_taint, source_ref, scope_ref, pinned, priority, \
+                      expires_at, created_at, updated_at, expiry_notice_emitted) \
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'owner', 'active', NULL, 0, NULL, ?6, ?7, ?8, ?9, ?10, ?10, 0)",
+                    params![
+                        resolved_bid,
+                        nid,
+                        title,
+                        body,
+                        body_sha,
+                        scope_ref,
+                        i64::from(input.pinned),
+                        input.priority,
+                        input.expires_at,
+                        now
+                    ],
+                )?;
+                let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.memory.changed",
+                    &json!({
+                        "botId": resolved_bid,
+                        "noteId": nid,
+                        "rev": 1,
+                        "action": "append",
+                        "memoryGeneration": mem_gen
+                    }),
+                )?;
+                let note = fetch_memory_note_on_conn(tx, &resolved_bid, &nid)?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note {nid} not found"),
+                    })?;
+                Ok(json!({ "note": note, "memoryGeneration": mem_gen }))
+            })
+        })
+    }
+
+    pub fn propose_bot_memory_note(
+        &self,
+        input: ProposeMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(input.bot_id, "botId")?;
+        let source_run_id = validate_memory_id(input.source_run_id, "sourceRunId")?;
+        let title = validate_memory_title(input.title)?;
+        let body = validate_memory_body(input.body)?;
+        if input.source_taint != 0 && input.source_taint != 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_source_taint",
+                message: "sourceTaint must be 0 or 1".to_string(),
+            });
+        }
+        let source_ref = validate_opt_memory_ref(input.source_ref, "sourceRef")?;
+        if input.source_taint == 1 && source_ref.is_none() {
+            return Err(DbError::InvalidInput {
+                code: "source_ref_required",
+                message: "Tainted memory proposal requires non-empty sourceRef".to_string(),
+            });
+        }
+        let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
+        let nid = match input.note_id {
+            Some(s) => validate_memory_id(s, "noteId")?,
+            None => new_uuid(),
+        };
+
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let status = if input.source_taint == 1 {
+            "quarantined"
+        } else {
+            "pending"
+        };
+        let body_sha = sha256_lower_hex(body.as_bytes());
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tombstone_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(trev) = tombstone_rev {
+                    return Err(DbError::Conflict {
+                        code: "note_forgotten",
+                        message: format!(
+                            "Memory note ({resolved_bid}, {nid}) was forgotten at rev {trev}"
+                        ),
+                    });
+                }
+                let run_prop: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT bot_id, proposal_count FROM p4_bot_memory_run_proposals WHERE source_run_id = ?1 LIMIT 1",
+                        [&source_run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((prop_bot, cnt)) = run_prop {
+                    if prop_bot != resolved_bid {
+                        return Err(DbError::Conflict {
+                            code: "bot_mismatch",
+                            message: format!("Run {source_run_id} belongs to another bot"),
+                        });
+                    }
+                    if cnt >= MEMORY_MAX_PROPOSALS_PER_RUN {
+                        return Err(DbError::Conflict {
+                            code: "proposal_limit_exceeded",
+                            message: format!(
+                                "Run {source_run_id} exceeded max {MEMORY_MAX_PROPOSALS_PER_RUN} proposals"
+                            ),
+                        });
+                    }
+                }
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "note_already_exists",
+                        message: format!("Note ID already exists: {nid}"),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO p4_bot_memory_notes \
+                     (bot_id, note_id, rev, title, body, body_sha256, provenance, status, \
+                      source_run_id, source_taint, source_ref, scope_ref, pinned, priority, \
+                      expires_at, created_at, updated_at, expiry_notice_emitted) \
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 'bot_proposed', ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, ?11, ?11, 0)",
+                    params![
+                        resolved_bid,
+                        nid,
+                        title,
+                        body,
+                        body_sha,
+                        status,
+                        source_run_id,
+                        input.source_taint,
+                        source_ref,
+                        scope_ref,
+                        now
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO p4_bot_memory_run_proposals (source_run_id, bot_id, proposal_count) \
+                     VALUES (?1, ?2, 1) \
+                     ON CONFLICT(source_run_id) DO UPDATE SET proposal_count = proposal_count + 1",
+                    params![source_run_id, resolved_bid],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.memory.changed",
+                    &json!({
+                        "botId": resolved_bid,
+                        "noteId": nid,
+                        "rev": 1,
+                        "action": "propose",
+                        "status": status
+                    }),
+                )?;
+                let note = fetch_memory_note_on_conn(tx, &resolved_bid, &nid)?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note {nid} not found"),
+                    })?;
+                Ok(json!({ "note": note }))
+            })
+        })
+    }
+
+    pub fn update_bot_memory_note(
+        &self,
+        input: UpdateMemoryNoteInput<'_>,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(input.bot_id, "botId")?;
+        let nid = validate_memory_id(input.note_id, "noteId")?;
+        if input.expected_rev < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expected_rev",
+                message: "expectedRev must be >= 1".to_string(),
+            });
+        }
+        let title = validate_memory_title(input.title)?;
+        let body = validate_memory_body(input.body)?;
+        let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
+        if input.expires_at.is_some_and(|ts| ts < 0) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expires_at",
+                message: "expiresAt must be non-negative".to_string(),
+            });
+        }
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let body_sha = sha256_lower_hex(body.as_bytes());
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tombstone_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(trev) = tombstone_rev {
+                    return Err(DbError::Conflict {
+                        code: "note_forgotten",
+                        message: format!(
+                            "Memory note ({resolved_bid}, {nid}) was forgotten at rev {trev}"
+                        ),
+                    });
+                }
+                let existing: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT rev, status FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((cur_rev, cur_status)) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note ({resolved_bid}, {nid}) not found"),
+                    });
+                };
+                if cur_status == "pending" || cur_status == "quarantined" {
+                    return Err(DbError::Conflict {
+                        code: "invalid_note_status",
+                        message: "Use approve to activate pending or quarantined proposals"
+                            .to_string(),
+                    });
+                }
+                if cur_status != "active" {
+                    let active_cnt: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM p4_bot_memory_notes WHERE bot_id = ?1 AND status = 'active'",
+                        [&resolved_bid],
+                        |r| r.get(0),
+                    )?;
+                    if active_cnt >= MEMORY_MAX_ACTIVE_PER_BOT {
+                        return Err(DbError::Conflict {
+                            code: "active_limit_exceeded",
+                            message: format!(
+                                "Bot {resolved_bid} reached active note limit ({MEMORY_MAX_ACTIVE_PER_BOT})"
+                            ),
+                        });
+                    }
+                }
+                let changed = tx.execute(
+                    "UPDATE p4_bot_memory_notes \
+                     SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
+                     provenance = 'owner', status = 'active', source_run_id = NULL, \
+                     source_taint = 0, source_ref = NULL, scope_ref = ?7, pinned = ?8, \
+                     priority = ?9, expires_at = ?10, updated_at = ?11, expiry_notice_emitted = 0 \
+                     WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
+                    params![
+                        resolved_bid,
+                        nid,
+                        input.expected_rev,
+                        title,
+                        body,
+                        body_sha,
+                        scope_ref,
+                        i64::from(input.pinned),
+                        input.priority,
+                        input.expires_at,
+                        now
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "memory_revision_conflict",
+                        message: format!(
+                            "Expected rev {}, actual rev {cur_rev}",
+                            input.expected_rev
+                        ),
+                    });
+                }
+                let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.memory.changed",
+                    &json!({
+                        "botId": resolved_bid,
+                        "noteId": nid,
+                        "rev": input.expected_rev + 1,
+                        "action": "update",
+                        "memoryGeneration": mem_gen
+                    }),
+                )?;
+                let note = fetch_memory_note_on_conn(tx, &resolved_bid, &nid)?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note {nid} not found"),
+                    })?;
+                Ok(json!({ "note": note, "memoryGeneration": mem_gen }))
+            })
+        })
+    }
+
+    pub fn approve_bot_memory_proposal(
+        &self,
+        input: ApproveMemoryProposalInput<'_>,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(input.bot_id, "botId")?;
+        let nid = validate_memory_id(input.note_id, "noteId")?;
+        if input.expected_rev < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expected_rev",
+                message: "expectedRev must be >= 1".to_string(),
+            });
+        }
+        if !valid_hex(input.expected_body_sha256, 64) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_body_sha256",
+                message: "expectedBodySha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        let edited_title = input.edited_title.map(validate_memory_title).transpose()?;
+        let edited_body = input.edited_body.map(validate_memory_body).transpose()?;
+        let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tombstone_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(trev) = tombstone_rev {
+                    return Err(DbError::Conflict {
+                        code: "note_forgotten",
+                        message: format!(
+                            "Memory note ({resolved_bid}, {nid}) was forgotten at rev {trev}"
+                        ),
+                    });
+                }
+                let row: Option<(i64, String, String, String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT rev, status, title, body, body_sha256, scope_ref \
+                         FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((cur_rev, cur_status, cur_title, cur_body, cur_sha, cur_scope)) = row
+                else {
+                    return Err(DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note ({resolved_bid}, {nid}) not found"),
+                    });
+                };
+                if cur_rev != input.expected_rev {
+                    return Err(DbError::Conflict {
+                        code: "memory_revision_conflict",
+                        message: format!(
+                            "Expected rev {}, actual rev {cur_rev}",
+                            input.expected_rev
+                        ),
+                    });
+                }
+                if cur_status != "pending" && cur_status != "quarantined" {
+                    return Err(DbError::Conflict {
+                        code: "invalid_note_status",
+                        message: format!("Cannot approve note in status {cur_status}"),
+                    });
+                }
+                if cur_sha != input.expected_body_sha256 {
+                    return Err(DbError::Conflict {
+                        code: "body_hash_mismatch",
+                        message: "Approval body hash mismatch".to_string(),
+                    });
+                }
+                let active_cnt: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM p4_bot_memory_notes WHERE bot_id = ?1 AND status = 'active'",
+                    [&resolved_bid],
+                    |r| r.get(0),
+                )?;
+                if active_cnt >= MEMORY_MAX_ACTIVE_PER_BOT {
+                    return Err(DbError::Conflict {
+                        code: "active_limit_exceeded",
+                        message: format!(
+                            "Bot {resolved_bid} reached active note limit ({MEMORY_MAX_ACTIVE_PER_BOT})"
+                        ),
+                    });
+                }
+                let is_edited = edited_title.is_some() || edited_body.is_some();
+                let next_title = edited_title.unwrap_or(cur_title);
+                let next_body = edited_body.unwrap_or(cur_body);
+                inspect_text_clean(&next_title)?;
+                inspect_text_clean(&next_body)?;
+                let next_sha = sha256_lower_hex(next_body.as_bytes());
+                let next_provenance = if is_edited { "owner" } else { "verified" };
+                let next_expires_at = if is_edited {
+                    None
+                } else {
+                    Some(now + MEMORY_VERIFIED_TTL_MS)
+                };
+                let next_scope = scope_ref.or(cur_scope);
+                let changed = tx.execute(
+                    "UPDATE p4_bot_memory_notes \
+                     SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
+                     provenance = ?7, status = 'active', scope_ref = ?8, pinned = ?9, \
+                     priority = ?10, expires_at = ?11, updated_at = ?12, expiry_notice_emitted = 0 \
+                     WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
+                    params![
+                        resolved_bid,
+                        nid,
+                        input.expected_rev,
+                        next_title,
+                        next_body,
+                        next_sha,
+                        next_provenance,
+                        next_scope,
+                        i64::from(input.pinned),
+                        input.priority,
+                        next_expires_at,
+                        now
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "memory_revision_conflict",
+                        message: "Concurrent modification approving memory proposal".to_string(),
+                    });
+                }
+                let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.memory.changed",
+                    &json!({
+                        "botId": resolved_bid,
+                        "noteId": nid,
+                        "rev": input.expected_rev + 1,
+                        "action": "approve",
+                        "provenance": next_provenance,
+                        "memoryGeneration": mem_gen
+                    }),
+                )?;
+                let note = fetch_memory_note_on_conn(tx, &resolved_bid, &nid)?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note {nid} not found"),
+                    })?;
+                Ok(json!({ "note": note, "memoryGeneration": mem_gen }))
+            })
+        })
+    }
+
+    pub fn forget_bot_memory_note(
+        &self,
+        bot_id: &str,
+        note_id: &str,
+        expected_rev: i64,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(bot_id, "botId")?;
+        let nid = validate_memory_id(note_id, "noteId")?;
+        if expected_rev < 1 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_expected_rev",
+                message: "expectedRev must be >= 1".to_string(),
+            });
+        }
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let tombstone_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM bot_memory_tombstones WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let cur_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        params![resolved_bid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(actual_rev) = cur_rev else {
+                    if let Some(trev) = tombstone_rev {
+                        return Err(DbError::Conflict {
+                            code: "note_forgotten",
+                            message: format!(
+                                "Memory note ({resolved_bid}, {nid}) already forgotten at rev {trev}"
+                            ),
+                        });
+                    }
+                    return Err(DbError::NotFound {
+                        code: "note_not_found",
+                        message: format!("Memory note ({resolved_bid}, {nid}) not found"),
+                    });
+                };
+                if actual_rev != expected_rev {
+                    return Err(DbError::Conflict {
+                        code: "memory_revision_conflict",
+                        message: format!("Expected rev {expected_rev}, actual rev {actual_rev}"),
+                    });
+                }
+                let deleted = tx.execute(
+                    "DELETE FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 AND rev = ?3",
+                    params![resolved_bid, nid, expected_rev],
+                )?;
+                if deleted != 1 {
+                    return Err(DbError::Conflict {
+                        code: "memory_revision_conflict",
+                        message: "Concurrent modification forgetting memory note".to_string(),
+                    });
+                }
+                let next_tombstone_rev = tombstone_rev
+                    .map(|tr| tr.max(expected_rev) + 1)
+                    .unwrap_or(expected_rev + 1);
+                tx.execute(
+                    "INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(bot_id, note_id) DO UPDATE SET \
+                     rev = MAX(bot_memory_tombstones.rev, excluded.rev), \
+                     forgotten_at = excluded.forgotten_at",
+                    params![resolved_bid, nid, next_tombstone_rev, now],
+                )?;
+                let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.memory.forgotten",
+                    &json!({
+                        "botId": resolved_bid,
+                        "noteId": nid,
+                        "rev": next_tombstone_rev,
+                        "forgottenAt": now,
+                        "memoryGeneration": mem_gen
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "botId": resolved_bid,
+                    "noteId": nid,
+                    "tombstoneRev": next_tombstone_rev,
+                    "forgottenAt": now,
+                    "memoryGeneration": mem_gen
+                }))
+            })
+        })
+    }
+
+    pub fn expire_bot_memory_notes(
+        &self,
+        bot_id: &str,
+        now_override: Option<i64>,
+    ) -> Result<Value, DbError> {
+        let bid = validate_memory_id(bot_id, "botId")?;
+        let bot = self.get_bot(&bid)?;
+        let resolved_bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(&bid)
+            .to_string();
+        let now = now_override.unwrap_or_else(now_millis);
+        if now < 0 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_timestamp",
+                message: "Timestamp must be non-negative".to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut expired_ids = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT note_id FROM p4_bot_memory_notes \
+                         WHERE bot_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2 \
+                         ORDER BY note_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![resolved_bid, now], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        expired_ids.push(r?);
+                    }
+                }
+                let changed = tx.execute(
+                    "UPDATE p4_bot_memory_notes \
+                     SET status = 'expired', rev = rev + 1, updated_at = ?2 \
+                     WHERE bot_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2",
+                    params![resolved_bid, now],
+                )?;
+                let mem_gen = if changed > 0 {
+                    let g = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.memory.expired",
+                        &json!({
+                            "botId": resolved_bid,
+                            "expiredNoteIds": expired_ids,
+                            "memoryGeneration": g
+                        }),
+                    )?;
+                    g
+                } else {
+                    tx.query_row(
+                        "SELECT memory_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+                        [&resolved_bid],
+                        |r| r.get(0),
+                    )?
+                };
+                Ok(json!({
+                    "ok": true,
+                    "botId": resolved_bid,
+                    "expiredCount": changed,
+                    "expiredNoteIds": expired_ids,
+                    "memoryGeneration": mem_gen
+                }))
+            })
+        })
+    }
+
+    pub fn evaluate_and_gate_bot_tool_action(
+        &self,
+        input: ProposeBotToolInput<'_>,
+    ) -> Result<Value, DbError> {
+        if input
+            .channel
+            .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+        {
+            return Err(DbError::Forbidden {
+                code: "email_approval_channel_forbidden",
+                message: "Email approval channel is forbidden".to_string(),
+            });
+        }
+        inspect_text_clean(input.tool_name)?;
+        inspect_text_clean(input.turn_key)?;
+        inspect_text_clean(&input.target.value)?;
+        inspect_json_value_clean(input.args)?;
+        inspect_opt_text_clean(input.channel)?;
+        if input.slot < 0 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_tool_slot",
+                message: "slot must be >= 0".to_string(),
+            });
+        }
+        if let Some(cls) = input.caller_action_class
+            && ActionClass::parse(cls).is_none()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_action_class",
+                message: format!("Unknown actionClass: {cls}"),
+            });
+        }
+
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (snapshot, policy_epoch, binding_generation) =
+                    load_policy_snapshot_on_conn(tx, &bid, &input)?;
+                let registered_tool = snapshot
+                    .registered_tools
+                    .iter()
+                    .find(|t| t.tool == input.tool_name);
+                let host_class = registered_tool
+                    .map(|t| t.class)
+                    .unwrap_or(ActionClass::Destructive);
+                let host_reversible = registered_tool.is_some_and(|t| t.reversible);
+                let schema_sha = input
+                    .schema_sha256
+                    .filter(|s| valid_hex(s, 64))
+                    .map(ToString::to_string)
+                    .or_else(|| registered_tool.and_then(|t| t.schema_sha256.clone()))
+                    .unwrap_or_else(|| sha256_lower_hex(input.tool_name.as_bytes()));
+                let initial_payload_sha = sha256_lower_hex(
+                    canonical_json_string(&json!({
+                        "tool": input.tool_name,
+                        "actionClass": host_class.as_str(),
+                        "target": input.target,
+                        "args": input.args
+                    }))
+                    .as_bytes(),
+                );
+                let action_id = new_uuid();
+                let run_id = input
+                    .run_id
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(new_uuid);
+                let chain_id = new_uuid();
+                let envelope = ToolEnvelopeV1 {
+                    action_id: action_id.clone(),
+                    bot_id: bid.clone(),
+                    run_id: run_id.clone(),
+                    chain_id: chain_id.clone(),
+                    tool: input.tool_name.to_string(),
+                    class: host_class,
+                    route: input.route,
+                    reversible: Some(host_reversible),
+                    target: input.target.clone(),
+                    amount: input.amount,
+                    payload_sha256: initial_payload_sha.clone(),
+                    taint: input.tainted,
+                    policy_epoch: policy_epoch as u64,
+                    binding_generation: Some(binding_generation as u64),
+                    schema_sha256: input.schema_sha256.map(ToString::to_string),
+                    tool_manifest_sha256: input.tool_manifest_sha256.map(ToString::to_string),
+                    credential_id: input.credential_id.map(ToString::to_string),
+                    in_room_handoff: input.in_room_handoff,
+                };
+                let decision = decide(&envelope, &snapshot);
+                let eff_class = decision.effective_class;
+                let eff_reversible =
+                    registered_tool.is_some_and(|t| t.reversible && t.class == eff_class);
+                let payload_sha = sha256_lower_hex(
+                    canonical_json_string(&json!({
+                        "tool": input.tool_name,
+                        "actionClass": eff_class.as_str(),
+                        "target": input.target,
+                        "args": input.args
+                    }))
+                    .as_bytes(),
+                );
+
+                match decision.effect {
+                    DecisionEffect::Deny => Ok(json!({
+                        "effect": "deny",
+                        "reasonCode": decision.reason_code,
+                        "actionClass": eff_class.as_str(),
+                        "reversible": eff_reversible,
+                        "payloadSha256": payload_sha,
+                        "policyEpoch": policy_epoch,
+                        "bindingGeneration": binding_generation
+                    })),
+                    DecisionEffect::Allow => {
+                        let step_id_opt = if is_side_effect_action_class(eff_class) {
+                            Some(ensure_tool_step_on_conn(
+                                tx,
+                                EnsureToolStepSpec {
+                                    bot_id: &bid,
+                                    requested_run_id: input.run_id,
+                                    requested_step_id: input.step_id,
+                                    default_run_id: &run_id,
+                                    chain_id: &chain_id,
+                                    eff_class,
+                                    policy_epoch,
+                                    payload_sha: &payload_sha,
+                                    now,
+                                },
+                            )?)
+                        } else {
+                            input.step_id.map(ToString::to_string)
+                        };
+                        let call_id = insert_tool_intent_on_conn(
+                            tx,
+                            &RecordToolIntentInput {
+                                call_id: None,
+                                bot_id: &bid,
+                                turn_key: input.turn_key,
+                                slot: input.slot,
+                                step_id: step_id_opt.as_deref(),
+                                tool_name: input.tool_name,
+                                action_class: eff_class,
+                                route: input.route,
+                                schema_sha256: &schema_sha,
+                                payload_sha256: &payload_sha,
+                                policy_epoch,
+                                binding_generation,
+                            },
+                            now,
+                        )?;
+                        Ok(json!({
+                            "effect": "allow",
+                            "reasonCode": decision.reason_code,
+                            "actionClass": eff_class.as_str(),
+                            "reversible": eff_reversible,
+                            "callId": call_id,
+                            "stepId": step_id_opt,
+                            "schemaSha256": schema_sha,
+                            "payloadSha256": payload_sha,
+                            "policyEpoch": policy_epoch,
+                            "bindingGeneration": binding_generation
+                        }))
+                    }
+                    DecisionEffect::Ask => {
+                        ensure_not_estopped_on_conn(tx)?;
+                        let step_id = ensure_tool_step_on_conn(
+                            tx,
+                            EnsureToolStepSpec {
+                                bot_id: &bid,
+                                requested_run_id: input.run_id,
+                                requested_step_id: input.step_id,
+                                default_run_id: &run_id,
+                                chain_id: &chain_id,
+                                eff_class,
+                                policy_epoch,
+                                payload_sha: &payload_sha,
+                                now,
+                            },
+                        )?;
+                        let ttl_sec = decision
+                            .approval_ttl_sec
+                            .unwrap_or(GENERAL_APPROVAL_TTL_SEC);
+                        let approval_id = new_uuid();
+                        let expires_at = now + (ttl_sec as i64) * 1000;
+                        tx.execute(
+                            "INSERT INTO bot_approvals \
+                             (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, \
+                              payload_sha256, policy_epoch, status, created_at, expires_at, channel) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12)",
+                            params![
+                                approval_id,
+                                bid,
+                                run_id,
+                                step_id,
+                                eff_class.as_str(),
+                                i64::from(eff_reversible),
+                                i64::from(input.tainted),
+                                payload_sha,
+                                policy_epoch,
+                                now,
+                                expires_at,
+                                input.channel
+                            ],
+                        )?;
+                        let target_kind_str = serde_json::to_value(input.target.kind)?
+                            .as_str()
+                            .unwrap_or("path")
+                            .to_string();
+                        let args_json = serde_json::to_string(input.args)?;
+                        tx.execute(
+                            "INSERT INTO bot_pending_actions \
+                             (action_id, approval_id, bot_id, run_id, conversation_id, tool_name, \
+                              action_class, target_kind, target_value, args_json, payload_sha256, \
+                              policy_epoch, status, created_at, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'waiting', ?12, ?12)",
+                            params![
+                                action_id,
+                                approval_id,
+                                bid,
+                                run_id,
+                                input.tool_name,
+                                eff_class.as_str(),
+                                target_kind_str,
+                                input.target.value,
+                                args_json,
+                                payload_sha,
+                                policy_epoch,
+                                now
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE bot_runs SET state = 'WAITING_APPROVAL', updated_at = ?2 WHERE run_id = ?1",
+                            params![run_id, now],
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "bot.approval.created",
+                            &json!({
+                                "approvalId": approval_id,
+                                "botId": bid,
+                                "runId": run_id,
+                                "actionId": step_id,
+                                "actionClass": eff_class.as_str()
+                            }),
+                        )?;
+                        Ok(json!({
+                            "effect": "ask",
+                            "reasonCode": decision.reason_code,
+                            "actionClass": eff_class.as_str(),
+                            "reversible": eff_reversible,
+                            "approvalId": approval_id,
+                            "runId": run_id,
+                            "stepId": step_id,
+                            "actionId": step_id,
+                            "schemaSha256": schema_sha,
+                            "payloadSha256": payload_sha,
+                            "policyEpoch": policy_epoch,
+                            "bindingGeneration": binding_generation,
+                            "expiresAt": expires_at
+                        }))
+                    }
+                }
+            })
+        })
+    }
+
+    pub fn record_bot_tool_intent(
+        &self,
+        input: RecordToolIntentInput<'_>,
+    ) -> Result<Value, DbError> {
+        inspect_text_clean(input.turn_key)?;
+        inspect_text_clean(input.tool_name)?;
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let spec = RecordToolIntentInput {
+                    bot_id: &bid,
+                    ..input
+                };
+                let call_id = insert_tool_intent_on_conn(tx, &spec, now)?;
+                Ok(json!({
+                    "callId": call_id,
+                    "botId": bid,
+                    "turnKey": spec.turn_key,
+                    "slot": spec.slot,
+                    "stepId": spec.step_id,
+                    "toolName": spec.tool_name,
+                    "actionClass": spec.action_class.as_str(),
+                    "route": spec.route.as_str(),
+                    "schemaSha256": spec.schema_sha256,
+                    "payloadSha256": spec.payload_sha256,
+                    "policyEpoch": spec.policy_epoch,
+                    "bindingGeneration": spec.binding_generation
+                }))
+            })
+        })
+    }
+
+    pub fn record_bot_tool_receipt(
+        &self,
+        input: RecordToolReceiptInput<'_>,
+    ) -> Result<Value, DbError> {
+        if !matches!(input.outcome, "succeeded" | "denied" | "failed") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_receipt_outcome",
+                message: format!("Invalid tool receipt outcome: {}", input.outcome),
+            });
+        }
+        if !valid_hex(input.result_sha256, 64) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_result_sha256",
+                message: "resultSha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        if let Some(exp) = input.expected_payload_sha256
+            && !valid_hex(exp, 64)
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_payload_sha256",
+                message: "expectedPayloadSha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        inspect_opt_text_clean(input.result_ref)?;
+        inspect_opt_text_clean(input.external_effect_ref)?;
+
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let intent_row: Option<(String, String)> = if let Some(cid) = input.call_id {
+                    tx.query_row(
+                        "SELECT call_id, payload_sha256 FROM bot_tool_intents \
+                         WHERE call_id = ?1 AND bot_id = ?2 LIMIT 1",
+                        params![cid, bid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                } else if let (Some(tk), Some(sl)) = (input.turn_key, input.slot) {
+                    tx.query_row(
+                        "SELECT call_id, payload_sha256 FROM bot_tool_intents \
+                         WHERE bot_id = ?1 AND turn_key = ?2 AND slot = ?3 LIMIT 1",
+                        params![bid, tk, sl],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                } else {
+                    return Err(DbError::InvalidInput {
+                        code: "missing_tool_intent_key",
+                        message: "Provide callId or (turnKey, slot)".to_string(),
+                    });
+                };
+                let Some((call_id, intent_payload_sha)) = intent_row else {
+                    return Err(DbError::NotFound {
+                        code: "tool_intent_not_found",
+                        message: "Matching bot_tool_intents record not found".to_string(),
+                    });
+                };
+                if let Some(exp) = input.expected_payload_sha256
+                    && intent_payload_sha != exp
+                {
+                    return Err(DbError::Conflict {
+                        code: "tool_intent_payload_conflict",
+                        message: "Provided payloadSha256 conflicts with recorded intent"
+                            .to_string(),
+                    });
+                }
+
+                struct ExistingReceipt {
+                    outcome: String,
+                    result_sha256: String,
+                    result_ref: Option<String>,
+                    external_effect_ref: Option<String>,
+                    recorded_at: i64,
+                }
+                let existing_receipt: Option<ExistingReceipt> = tx
+                    .query_row(
+                        "SELECT outcome, result_sha256, result_ref, external_effect_ref, recorded_at \
+                         FROM bot_tool_receipts WHERE call_id = ?1 LIMIT 1",
+                        [&call_id],
+                        |r| {
+                            Ok(ExistingReceipt {
+                                outcome: r.get(0)?,
+                                result_sha256: r.get(1)?,
+                                result_ref: r.get(2)?,
+                                external_effect_ref: r.get(3)?,
+                                recorded_at: r.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(ExistingReceipt {
+                    outcome: ex_out,
+                    result_sha256: ex_sha,
+                    result_ref: ex_ref,
+                    external_effect_ref: ex_ext,
+                    recorded_at: ex_at,
+                }) = existing_receipt
+                {
+                    if ex_out == input.outcome
+                        && ex_sha == input.result_sha256
+                        && ex_ref.as_deref() == input.result_ref
+                        && ex_ext.as_deref() == input.external_effect_ref
+                    {
+                        return Ok(json!({
+                            "callId": call_id,
+                            "botId": bid,
+                            "outcome": ex_out,
+                            "resultSha256": ex_sha,
+                            "resultRef": ex_ref,
+                            "externalEffectRef": ex_ext,
+                            "recordedAt": ex_at,
+                            "idempotent": true
+                        }));
+                    }
+                    return Err(DbError::Conflict {
+                        code: "tool_receipt_conflict",
+                        message: format!(
+                            "Tool receipt for callId {call_id} already recorded with different payload"
+                        ),
+                    });
+                }
+
+                tx.execute(
+                    "INSERT INTO bot_tool_receipts \
+                     (call_id, outcome, result_sha256, result_ref, external_effect_ref, recorded_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        call_id,
+                        input.outcome,
+                        input.result_sha256,
+                        input.result_ref,
+                        input.external_effect_ref,
+                        now
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.tool.recorded",
+                    &json!({
+                        "callId": call_id,
+                        "botId": bid,
+                        "outcome": input.outcome,
+                        "resultSha256": input.result_sha256
+                    }),
+                )?;
+                Ok(json!({
+                    "callId": call_id,
+                    "botId": bid,
+                    "outcome": input.outcome,
+                    "resultSha256": input.result_sha256,
+                    "resultRef": input.result_ref,
+                    "externalEffectRef": input.external_effect_ref,
+                    "recordedAt": now,
+                    "idempotent": false
+                }))
+            })
+        })
+    }
+
+    pub fn pin_bot_skill(&self, input: PinBotSkillInput<'_>) -> Result<Value, DbError> {
+        let skill_id = input.skill_id.trim();
+        if skill_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_skill_id",
+                message: "skillId must be non-empty".to_string(),
+            });
+        }
+        if !valid_hex(input.git_commit, 40) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_git_commit",
+                message: "gitCommit must be 40 lowercase hex characters".to_string(),
+            });
+        }
+        if !valid_hex(input.tree_sha256, 64) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_tree_sha256",
+                message: "treeSha256 must be 64 lowercase hex characters".to_string(),
+            });
+        }
+        if !matches!(input.origin, "owner" | "imported" | "plugin") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_skill_origin",
+                message: "origin must be owner, imported, or plugin".to_string(),
+            });
+        }
+        if !(1..=32_768).contains(&input.instructions_bytes) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_instructions_bytes",
+                message: "instructionsBytes must be in 1..=32768".to_string(),
+            });
+        }
+        inspect_text_clean(skill_id)?;
+        inspect_text_clean(input.name)?;
+        inspect_text_clean(input.description)?;
+        for t in input.triggers {
+            inspect_text_clean(t)?;
+        }
+        for tool in input.allowed_tools {
+            inspect_text_clean(tool)?;
+        }
+        inspect_opt_text_clean(input.version)?;
+        inspect_json_value_clean(input.manifest)?;
+
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let triggers_json = serde_json::to_string(input.triggers)?;
+        let tools_json = serde_json::to_string(input.allowed_tools)?;
+        let manifest_json = serde_json::to_string(input.manifest)?;
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing_pin: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT git_commit, tree_sha256 FROM bot_skills WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
+                        params![bid, skill_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let existing_cat: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT git_commit, tree_sha256 FROM bot_skill_catalog WHERE bot_id = ?1 AND skill_id = ?2 LIMIT 1",
+                        params![bid, skill_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let (Some((pc, pt)), Some((cc, ct))) = (&existing_pin, &existing_cat)
+                    && (pc != cc || pt != ct)
+                {
+                    return Err(DbError::Conflict {
+                        code: "skill_pin_conflict",
+                        message: format!(
+                            "Conflicting pins between bot_skills and bot_skill_catalog for ({bid}, {skill_id})"
+                        ),
+                    });
+                }
+                if existing_pin.is_none() && existing_cat.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "skill_pin_conflict",
+                        message: format!(
+                            "Catalog entry exists without authoritative pin in bot_skills for ({bid}, {skill_id})"
+                        ),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'owner', ?5) \
+                     ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
+                     git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
+                     pinned_by = 'owner', pinned_at = excluded.pinned_at",
+                    params![bid, skill_id, input.git_commit, input.tree_sha256, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_skill_catalog \
+                     (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, \
+                      allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'owner', ?13) \
+                     ON CONFLICT(bot_id, skill_id) DO UPDATE SET \
+                     git_commit = excluded.git_commit, tree_sha256 = excluded.tree_sha256, \
+                     name = excluded.name, description = excluded.description, \
+                     triggers_json = excluded.triggers_json, allowed_tools_json = excluded.allowed_tools_json, \
+                     version = excluded.version, manifest_json = excluded.manifest_json, \
+                     instructions_bytes = excluded.instructions_bytes, origin = excluded.origin, \
+                     pinned_by = 'owner', pinned_at = excluded.pinned_at",
+                    params![
+                        bid,
+                        skill_id,
+                        input.git_commit,
+                        input.tree_sha256,
+                        input.name,
+                        input.description,
+                        triggers_json,
+                        tools_json,
+                        input.version,
+                        manifest_json,
+                        input.instructions_bytes,
+                        input.origin,
+                        now
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+                    params![bid, now],
+                )?;
+                tx.execute(
+                    "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+                    [&bid],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.skill.pinned",
+                    &json!({
+                        "botId": bid,
+                        "skillId": skill_id,
+                        "gitCommit": input.git_commit,
+                        "treeSha256": input.tree_sha256
+                    }),
+                )?;
+                Ok(json!({
+                    "botId": bid,
+                    "skillId": skill_id,
+                    "gitCommit": input.git_commit,
+                    "treeSha256": input.tree_sha256,
+                    "pinnedBy": "owner",
+                    "pinnedAt": now
+                }))
+            })
+        })
+    }
+
+    pub fn record_bot_skill_promotion_sources(
+        &self,
+        bot_id: &str,
+        staging_id: &str,
+        step_ids: &[&str],
+    ) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        if staging_id.trim().is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_staging_id",
+                message: "stagingId must be non-empty".to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let staging_bot: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_skill_staging WHERE staging_id = ?1 LIMIT 1",
+                        [staging_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(owner_bot) = staging_bot else {
+                    return Err(DbError::NotFound {
+                        code: "staging_not_found",
+                        message: format!("Skill staging {staging_id} not found"),
+                    });
+                };
+                if owner_bot != bid {
+                    return Err(DbError::Conflict {
+                        code: "staging_bot_mismatch",
+                        message: "Skill staging belongs to another bot".to_string(),
+                    });
+                }
+                let mut inserted = 0usize;
+                for step_id in step_ids {
+                    let step_owner: Option<String> = tx
+                        .query_row(
+                            "SELECT r.bot_id FROM bot_run_steps s \
+                             INNER JOIN bot_runs r ON r.run_id = s.run_id \
+                             WHERE s.step_id = ?1 LIMIT 1",
+                            [step_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(sbot) = step_owner else {
+                        return Err(DbError::NotFound {
+                            code: "step_not_found",
+                            message: format!("Bot run step {step_id} not found"),
+                        });
+                    };
+                    if sbot != bid {
+                        return Err(DbError::Conflict {
+                            code: "step_bot_mismatch",
+                            message: format!("Step {step_id} belongs to another bot"),
+                        });
+                    }
+                    let ch = tx.execute(
+                        "INSERT OR IGNORE INTO bot_skill_promotion_sources (staging_id, step_id) VALUES (?1, ?2)",
+                        params![staging_id, step_id],
+                    )?;
+                    inserted += ch;
+                }
+                let total: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM bot_skill_promotion_sources WHERE staging_id = ?1",
+                    [staging_id],
+                    |r| r.get(0),
+                )?;
+                Ok(json!({
+                    "stagingId": staging_id,
+                    "botId": bid,
+                    "insertedCount": inserted,
+                    "totalSources": total
+                }))
+            })
+        })
+    }
+}
+
+struct EnsureToolStepSpec<'a> {
+    bot_id: &'a str,
+    requested_run_id: Option<&'a str>,
+    requested_step_id: Option<&'a str>,
+    default_run_id: &'a str,
+    chain_id: &'a str,
+    eff_class: ActionClass,
+    policy_epoch: i64,
+    payload_sha: &'a str,
+    now: i64,
+}
+
+fn ensure_tool_step_on_conn(
+    tx: &Connection,
+    spec: EnsureToolStepSpec<'_>,
+) -> Result<String, DbError> {
+    let run_id = spec
+        .requested_run_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(spec.default_run_id);
+    let existing_run_bot: Option<String> = tx
+        .query_row(
+            "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing_run_bot {
+        Some(owner) if owner != spec.bot_id => {
+            return Err(DbError::Conflict {
+                code: "run_bot_mismatch",
+                message: "Run does not belong to requested bot".to_string(),
+            });
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO bot_runs \
+                 (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, \
+                  policy_epoch, state, token_budget, created_at, updated_at) \
+                 VALUES (?1, ?2, 'custom', ?3, 'owner', 0, 1, ?4, 'RUNNING', 100000, ?5, ?5)",
+                params![
+                    run_id,
+                    spec.bot_id,
+                    spec.chain_id,
+                    spec.policy_epoch,
+                    spec.now
+                ],
+            )?;
+        }
+        Some(_) => {}
+    }
+    let requested_sid = spec.requested_step_id.filter(|s| !s.trim().is_empty());
+    if let Some(sid) = requested_sid {
+        let existing_step_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM bot_run_steps WHERE step_id = ?1 LIMIT 1",
+                [sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(srun) = existing_step_run {
+            if srun != run_id {
+                return Err(DbError::Conflict {
+                    code: "step_run_mismatch",
+                    message: "Step does not belong to requested run".to_string(),
+                });
+            }
+            return Ok(sid.to_string());
+        }
+    }
+    let sid = requested_sid
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_run_steps WHERE run_id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    let kind = if spec.eff_class == ActionClass::AfDelegate {
+        "af_delegate"
+    } else {
+        "tool"
+    };
+    tx.execute(
+        "INSERT INTO bot_run_steps \
+         (step_id, run_id, seq, kind, action_class, side_effect, state, input_sha256, started_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'gated', ?7, ?8)",
+        params![
+            sid,
+            run_id,
+            next_seq,
+            kind,
+            spec.eff_class.as_str(),
+            i64::from(is_side_effect_action_class(spec.eff_class)),
+            spec.payload_sha,
+            spec.now
+        ],
+    )?;
+    Ok(sid)
 }
