@@ -351,7 +351,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "ops_incident",
         canonical_role: "ops_incident",
         title: "운영·장애 분류 봇",
-        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 봇을 거쳐 검증 작업으로 맡깁니다.",
+        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩을 거쳐 검증 작업으로 맡깁니다.",
         starters: [
             "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
             "장애 보고서 초안을 작성하고 코드 수정 요청서를 정리해 주세요.",
@@ -370,7 +370,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     BuiltinPackCopy {
         pack_id: "coding_coordinator",
         canonical_role: "coding",
-        title: "코딩 봇",
+        title: "코딩",
         summary: "등록된 저장소를 읽기 전용으로 살펴보고, 필요한 코드 수정 작업을 맡깁니다. 완료는 검증 결과가 확인될 때만 인정합니다.",
         starters: [
             "등록된 저장소를 읽기 전용으로 점검하고 수정 작업 요약과 수락 기준을 작성해 주세요.",
@@ -399,7 +399,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     },
 ];
 
-const FALLBACK_ALIASES: [(&str, &str); 19] = [
+const FALLBACK_ALIASES: [(&str, &str); 20] = [
     ("research & watch bot", "research_watch"),
     ("자료 조사·모니터링 봇", "research_watch"),
     ("content studio bot", "content_studio"),
@@ -412,6 +412,7 @@ const FALLBACK_ALIASES: [(&str, &str); 19] = [
     ("data analyst bot", "data_analyst"),
     ("데이터 분석 봇", "data_analyst"),
     ("coding coordinator bot", "coding_coordinator"),
+    ("코딩", "coding_coordinator"),
     ("코딩 봇", "coding_coordinator"),
     ("코딩 조정 봇", "coding_coordinator"),
     ("tinkerbot (inert tool spec builder)", "tinkerbot"),
@@ -9299,7 +9300,7 @@ mod tests {
             ("inbox_triage", "받은편지함·일정 초안 봇"),
             ("ops_incident", "운영·장애 분류 봇"),
             ("data_analyst", "데이터 분석 봇"),
-            ("coding_coordinator", "코딩 봇"),
+            ("coding_coordinator", "코딩"),
             ("tinkerbot", "도구 명세 도우미 봇"),
             ("eggbot", "루틴·사용량 자동 점검 봇"),
         ];
@@ -9361,7 +9362,7 @@ mod tests {
         );
         assert_eq!(resolve_builtin_pack_copy(&colliding_custom), None);
 
-        let missing_role_custom = sample_bot("custom-2", "코딩 봇", "", None, "active");
+        let missing_role_custom = sample_bot("custom-2", "코딩", "", None, "active");
         assert_eq!(resolve_builtin_pack_copy(&missing_role_custom), None);
 
         let explicit_custom_template = sample_bot(

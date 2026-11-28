@@ -1401,7 +1401,7 @@ mod tests {
                 "approvalId": "needs_you:run_c99b",
                 "kind": "question",
                 "botId": "bot-1",
-                "botName": "코딩 봇",
+                "botName": "코딩",
                 "runId": "run_c99b",
                 "payloadSha256": "a".repeat(64),
                 "policyEpoch": 1,

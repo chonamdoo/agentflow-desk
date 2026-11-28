@@ -36,7 +36,7 @@ pub struct BotQuickPreset {
 pub const BOT_QUICK_PRESETS: [BotQuickPreset; 7] = [
     BotQuickPreset {
         slug_base: "coding-lead",
-        display_name: "코딩 봇",
+        display_name: "코딩",
         role: "등록된 저장소를 점검하고 수정 계획과 작업 맡기기를 돕습니다.",
     },
     BotQuickPreset {

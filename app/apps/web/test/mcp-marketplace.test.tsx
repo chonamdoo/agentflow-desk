@@ -168,7 +168,7 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
   it("enforces masked write-only secrets and 2-step CAS owner confirmation before install", async () => {
     const { client, previewSpy, installSpy } = setupMockClient();
     renderWithClient(
-      <McpMarketplaceView bots={[{ botId: "bot-1", name: "코딩 봇" }]} />,
+      <McpMarketplaceView bots={[{ botId: "bot-1", name: "코딩" }]} />,
       client,
     );
 
