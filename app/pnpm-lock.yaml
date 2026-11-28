@@ -159,6 +159,18 @@ importers:
         specifier: ^4.23.15
         version: 4.23.15
 
+  apps/skills-mcp:
+    dependencies:
+      '@codeden/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@codeden/skill-bundle':
+        specifier: workspace:*
+        version: link:../../packages/skill-bundle
+      '@modelcontextprotocol/server':
+        specifier: 2.4.0
+        version: 2.4.0
+
   apps/web:
     dependencies:
       '@codeden/contracts':
