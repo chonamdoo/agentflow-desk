@@ -5,13 +5,19 @@ import {
   type QaAttempt,
   type QaJobResult,
   type QaPlatform,
+  type QaPlatformSummary,
   type QaRequest,
   type QaRequestListResponse,
+  type QaRequestSummary,
+  QaRequestSummarySchema,
   type QaResultEvent,
+  type QaSummaryIntegrity,
+  type QaSummaryTests,
   type QaTestResult,
   type QaVerdict,
+  selectLatestQaAttemptsByPlatform,
 } from "@codeden/contracts";
-import { and, asc, desc, eq, isNull, max } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, max, sql } from "drizzle-orm";
 import type { ProjectionDb } from "../af/projection-db";
 import type { Db } from "../db/client";
 import { qaArtifacts, qaAttempts, qaRequests } from "../db/schema-qa";
@@ -32,6 +38,10 @@ import {
 
 const GIT_COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SUMMARY_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const SUMMARY_TEST_ID_RE = /^[A-Za-z0-9_.:/-]{1,120}$/;
+const MAX_FAILED_REQUIRED_IDS = 10;
 
 export type QaActorKind =
   | "desktop_owner"
@@ -95,6 +105,21 @@ export interface ReportQaAttemptResult {
   readonly attempt: QaAttempt;
 }
 
+export interface ScopedQaRequestSummaryInput {
+  readonly requestId: string;
+  readonly readableProjectIds: readonly string[];
+}
+
+export interface QaSummaryReadPort {
+  getScopedRequestSummary(input: ScopedQaRequestSummaryInput): QaRequestSummary | null;
+}
+
+export function createQaSummaryReadPort(service: QaService): QaSummaryReadPort {
+  return {
+    getScopedRequestSummary: (input) => service.getScopedRequestSummary(input),
+  };
+}
+
 function isHumanOwner(actor: QaActor): boolean {
   return actor.kind === "desktop_owner" || actor.kind === "mobile_owner";
 }
@@ -122,10 +147,127 @@ function assertDraftCreator(actor: QaActor): void {
   }
 }
 
-function assertSafeId(value: string, label: string): void {
+function assertSafeId(value: string, label: string, code = "bad_request"): void {
   if (!SAFE_ID_RE.test(value) || value.includes("..")) {
-    throw badRequest(`Invalid ${label}`);
+    throw badRequest(`Invalid ${label}`, code);
   }
+}
+
+function safeParseJsonArray<T>(raw: string | null): T[] {
+  if (!raw) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    console.error("qa-service: invalid JSON array column", err);
+    return [];
+  }
+  return Array.isArray(parsed) ? (parsed as T[]) : [];
+}
+
+function sanitizeSummaryCode(rawCode: string | null): string | null {
+  if (typeof rawCode !== "string") return null;
+  return SUMMARY_CODE_RE.test(rawCode) ? rawCode : null;
+}
+
+function emptySummaryTests(): QaSummaryTests {
+  return {
+    total: 0,
+    pass: 0,
+    fail: 0,
+    blocked: 0,
+    unknown: 0,
+    failedRequiredIds: [],
+    omittedFailedCount: 0,
+  };
+}
+
+function buildSummaryTests(
+  requiredTestIdsJson: string | null,
+  testsJson: string | null,
+): QaSummaryTests {
+  const requiredSet = new Set(
+    safeParseJsonArray<unknown>(requiredTestIdsJson).filter(
+      (id): id is string => typeof id === "string",
+    ),
+  );
+  const rawTests = safeParseJsonArray<unknown>(testsJson);
+  let total = 0;
+  let pass = 0;
+  let fail = 0;
+  let blocked = 0;
+  let unknown = 0;
+  const failedRequiredIds: string[] = [];
+  const seenFailedIds = new Set<string>();
+  let omittedFailedCount = 0;
+
+  for (const item of rawTests) {
+    if (typeof item !== "object" || item === null) continue;
+    const candidate = item as { readonly id?: unknown; readonly status?: unknown };
+    const status = candidate.status;
+    total += 1;
+    if (status === "PASS") {
+      pass += 1;
+      continue;
+    }
+    if (status === "FAIL") {
+      fail += 1;
+    } else if (status === "BLOCKED") {
+      blocked += 1;
+    } else {
+      unknown += 1;
+      continue;
+    }
+
+    const id = candidate.id;
+    if (
+      typeof id === "string" &&
+      requiredSet.has(id) &&
+      SUMMARY_TEST_ID_RE.test(id) &&
+      !seenFailedIds.has(id) &&
+      failedRequiredIds.length < MAX_FAILED_REQUIRED_IDS
+    ) {
+      seenFailedIds.add(id);
+      failedRequiredIds.push(id);
+    } else {
+      omittedFailedCount += 1;
+    }
+  }
+
+  return {
+    total,
+    pass,
+    fail,
+    blocked,
+    unknown,
+    failedRequiredIds,
+    omittedFailedCount,
+  };
+}
+
+function evaluateAttemptIntegrity(
+  state: QaAttempt["state"],
+  verdict: QaVerdict | null,
+  resultSha256: string | null,
+): { readonly integrity: QaSummaryIntegrity; readonly effectiveVerdict: QaVerdict | null } {
+  const hasFullResult = verdict !== null && resultSha256 !== null;
+  const hasAnyResult = verdict !== null || resultSha256 !== null;
+
+  if (state === "reported") {
+    if (!hasFullResult) {
+      return { integrity: "state_result_conflict", effectiveVerdict: null };
+    }
+    return { integrity: "ok", effectiveVerdict: verdict };
+  }
+
+  if (state === "unknown") {
+    return { integrity: "ok", effectiveVerdict: null };
+  }
+
+  if (hasAnyResult) {
+    return { integrity: "state_result_conflict", effectiveVerdict: null };
+  }
+  return { integrity: "ok", effectiveVerdict: null };
 }
 
 function parseJsonArray<T>(raw: string | null): T[] {
@@ -197,6 +339,141 @@ export class QaService {
 
   getOverallVerdict(request: QaRequest): QaVerdict | "queued" {
     return computeQaOverallVerdict(request.requiredPlatforms, request.attempts);
+  }
+
+  getScopedRequestSummary(input: ScopedQaRequestSummaryInput): QaRequestSummary | null {
+    assertSafeId(input.requestId, "requestId", "invalid_request_id");
+
+    const projectIds = [...new Set(input.readableProjectIds)];
+    const projectFilter =
+      projectIds.length > 0 ? inArray(qaRequests.projectId, projectIds) : sql`1 = 0`;
+
+    const requestRow = this.db
+      .select({
+        requestId: qaRequests.requestId,
+        commitSha: qaRequests.commitSha,
+        suiteId: qaRequests.suiteId,
+        suiteVersion: qaRequests.suiteVersion,
+        requiredPlatformsJson: qaRequests.requiredPlatformsJson,
+        state: qaRequests.state,
+        approvedAt: qaRequests.approvedAt,
+      })
+      .from(qaRequests)
+      .where(and(eq(qaRequests.requestId, input.requestId), projectFilter))
+      .get();
+
+    if (!requestRow) return null;
+
+    const requiredPlatforms = parseJsonArray<QaPlatform>(requestRow.requiredPlatformsJson);
+    const requiredPlatformSet = new Set<QaPlatform>(requiredPlatforms);
+
+    const attemptRows = this.db
+      .select({
+        platform: qaAttempts.platform,
+        attempt: qaAttempts.attempt,
+        state: qaAttempts.state,
+        verdict: qaAttempts.verdict,
+        code: qaAttempts.code,
+        builtCommitSha: qaAttempts.builtCommitSha,
+        requiredTestIdsJson: qaAttempts.requiredTestIdsJson,
+        testsJson: qaAttempts.testsJson,
+        resultSha256: qaAttempts.resultSha256,
+        failedStep: qaAttempts.failedStep,
+      })
+      .from(qaAttempts)
+      .where(eq(qaAttempts.requestId, requestRow.requestId))
+      .orderBy(asc(qaAttempts.platform), asc(qaAttempts.attempt))
+      .all();
+
+    const requiredAttemptRows = attemptRows.filter((row) => requiredPlatformSet.has(row.platform));
+    const latestByPlatform = selectLatestQaAttemptsByPlatform(requiredAttemptRows);
+
+    const platforms: QaPlatformSummary[] = [];
+    const latestForOverall: Array<Pick<QaAttempt, "platform" | "attempt" | "state" | "result">> =
+      [];
+
+    for (const platform of requiredPlatforms) {
+      const latest = latestByPlatform.get(platform);
+      if (!latest) {
+        platforms.push({
+          platform,
+          attempt: null,
+          state: "none",
+          verdict: null,
+          integrity: "ok",
+          code: null,
+          hasFailedStep: false,
+          tests: emptySummaryTests(),
+          evidence: {
+            resultSha256: null,
+            builtCommitSha: null,
+          },
+        });
+        continue;
+      }
+
+      const { integrity, effectiveVerdict } = evaluateAttemptIntegrity(
+        latest.state,
+        latest.verdict,
+        latest.resultSha256,
+      );
+
+      platforms.push({
+        platform,
+        attempt: latest.attempt,
+        state: latest.state,
+        verdict: effectiveVerdict,
+        integrity,
+        code: sanitizeSummaryCode(latest.code),
+        hasFailedStep: typeof latest.failedStep === "string" && latest.failedStep.length > 0,
+        tests: buildSummaryTests(latest.requiredTestIdsJson, latest.testsJson),
+        evidence: {
+          resultSha256:
+            latest.resultSha256 && SHA256_HEX_RE.test(latest.resultSha256)
+              ? latest.resultSha256
+              : null,
+          builtCommitSha:
+            latest.builtCommitSha && GIT_COMMIT_SHA_RE.test(latest.builtCommitSha)
+              ? latest.builtCommitSha
+              : null,
+        },
+      });
+
+      latestForOverall.push({
+        platform: latest.platform,
+        attempt: latest.attempt,
+        state: latest.state,
+        result:
+          integrity === "ok" && latest.state === "reported" && effectiveVerdict !== null
+            ? ({ status: effectiveVerdict } as QaJobResult)
+            : null,
+      });
+    }
+
+    const hasIntegrityError = platforms.some((p) => p.integrity === "state_result_conflict");
+    const overallVerdict = hasIntegrityError
+      ? "integrity_error"
+      : computeQaOverallVerdict(requiredPlatforms, latestForOverall);
+
+    const undeterminedPlatforms = platforms
+      .filter((p) => p.verdict !== "PASS" && p.verdict !== "FAIL" && p.verdict !== "BLOCKED")
+      .map((p) => p.platform);
+
+    return QaRequestSummarySchema.parse({
+      requestId: requestRow.requestId,
+      commitSha: requestRow.commitSha,
+      suiteId: requestRow.suiteId,
+      suiteVersion: requestRow.suiteVersion,
+      requiredPlatforms,
+      requestState: requestRow.state,
+      executionApproved: requestRow.approvedAt !== null,
+      platforms,
+      overall: {
+        verdict: overallVerdict,
+        undeterminedPlatforms,
+      },
+      isAfRunDone: false,
+    });
   }
 
   /**
