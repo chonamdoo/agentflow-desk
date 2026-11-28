@@ -1,12 +1,11 @@
-import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCard,
-  type AfCompositionItem,
-  type AfPresetSummary,
-  type AfStartRefusalDiagnostic,
-  type ReasoningEffort,
+import type {
+  AfCard,
+  AfCompositionItem,
+  AfPresetSummary,
+  AfStartRefusalDiagnostic,
+  ReasoningEffort,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -28,8 +27,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
+import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
 import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
 import {
   formatDispositionLabel,
@@ -47,27 +47,7 @@ export interface AfStartRefusalState {
   readonly diagnostic?: AfStartRefusalDiagnostic;
 }
 
-const FALLBACK_COMPOSITIONS: readonly AfCompositionItem[] = AF_BUILTIN_COMPOSITION_SEEDS.map(
-  (seed) => ({
-    id: seed.id,
-    selector: seed.id,
-    source: "builtin",
-    readOnly: true,
-    cloneable: seed.cloneable,
-    label: seed.label,
-    summary: seed.summary,
-    disposition: seed.disposition,
-    relPath: null,
-    yaml: seed.yaml,
-    sha256: null,
-    valid: true,
-    errors: [],
-    nodes: [...seed.nodes],
-    edges: [...seed.edges],
-    nodesSummary: seed.nodes.map((n) => ({ name: n.name, kind: n.kind, collector: n.collector })),
-    hasActiveRun: false,
-  }),
-);
+const FALLBACK_COMPOSITIONS: readonly AfCompositionItem[] = buildBuiltinCompositionItems();
 
 const FALLBACK_MODELS_BY_PROVIDER: Readonly<
   Record<
@@ -96,12 +76,12 @@ const FALLBACK_MODELS_BY_PROVIDER: Readonly<
 };
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
-  minimal: "최소 (minimal)",
-  low: "낮음 (low)",
-  medium: "보통 (medium)",
-  high: "높음 (high)",
-  xhigh: "매우 높음 (xhigh)",
-  max: "최대 (max)",
+  minimal: "최소",
+  low: "낮음",
+  medium: "보통",
+  high: "높음",
+  xhigh: "매우 높음",
+  max: "최대",
 };
 
 export function AfStartDialog({
@@ -132,7 +112,6 @@ export function AfStartDialog({
   executeAf: ExecuteAf;
 }) {
   const client = useClient();
-  const queryClient = useQueryClient();
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
 
   const compositionsQuery = useQuery({
@@ -194,21 +173,7 @@ export function AfStartDialog({
     return ["low", "medium", "high", "xhigh", "max"] as const;
   }, [modelOptions, selectedModel]);
 
-  const upgradeKitMutation = useMutation({
-    mutationFn: () => client.afOp("install", { project: projectId }),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] }),
-        queryClient.invalidateQueries({ queryKey: snapshotKey }),
-      ]);
-      toast.success("프로젝트 엔진 업데이트가 완료되었습니다.");
-    },
-    onError: (err) => {
-      toast.error("프로젝트 엔진 업데이트 실패", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    },
-  });
+  const upgradeKitMutation = useAfKitUpgrade(projectId);
 
   const normalizedTitle = startTitle.trim().toLowerCase();
   const duplicateCard = activeCards.find(
@@ -541,7 +506,7 @@ export function AfStartDialog({
                 <option value="">기본값 사용</option>
                 {modelOptions.map((model) => (
                   <option key={model.id} value={model.id}>
-                    {model.label} ({model.id})
+                    {model.label}
                   </option>
                 ))}
               </select>

@@ -8071,7 +8071,7 @@ impl DeskApp {
                     .child("남음 |"),
             );
         }
-        for (idx, meter) in meters.into_iter().take(8).enumerate() {
+        for (idx, meter) in meters.into_iter().enumerate() {
             let pct_color = if meter.is_limited {
                 palette.failed
             } else if meter.is_warning {

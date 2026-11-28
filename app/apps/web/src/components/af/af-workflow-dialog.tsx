@@ -1,5 +1,4 @@
 import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
   type AfCheckCompositionResponse,
   type AfCompositionDisposition,
   type AfCompositionFinding,
@@ -48,8 +47,9 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiRequestError, useClient } from "@/lib/api";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
 import {
   AF_OUTCOME_KEY_OPTIONS,
   AF_STAGE_KIND_OPTIONS,
@@ -78,27 +78,7 @@ export interface AfWorkflowDialogProps {
 
 const FALLBACK_SETTINGS = defaultSettings();
 
-const FALLBACK_BUILTINS: readonly AfCompositionItem[] = AF_BUILTIN_COMPOSITION_SEEDS.map(
-  (seed) => ({
-    id: seed.id,
-    selector: seed.id,
-    source: "builtin",
-    readOnly: true,
-    cloneable: seed.cloneable,
-    label: seed.label,
-    summary: seed.summary,
-    disposition: seed.disposition,
-    relPath: null,
-    yaml: seed.yaml,
-    sha256: null,
-    valid: true,
-    errors: [],
-    nodes: [...seed.nodes],
-    edges: [...seed.edges],
-    nodesSummary: seed.nodes.map((n) => ({ name: n.name, kind: n.kind, collector: n.collector })),
-    hasActiveRun: false,
-  }),
-);
+const FALLBACK_BUILTINS: readonly AfCompositionItem[] = buildBuiltinCompositionItems();
 
 interface DraftState {
   readonly id: string;
@@ -125,6 +105,7 @@ function draftFromItem(item: AfCompositionItem): DraftState {
 function updateYamlIdPreservingDocument(yaml: string, nextId: string): string {
   const parsed = parseAfWorkflowYaml(yaml);
   if (parsed.ok) {
+    if (parsed.doc.id === nextId) return yaml;
     return serializeAfWorkflowYaml({ ...parsed.doc, id: nextId });
   }
   if (/^id\s*:/m.test(yaml)) {
@@ -145,6 +126,10 @@ export function AfWorkflowDialog({
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
   const presets = useSnapshotData((s) => s.af?.presets, []);
+  const projectDisplayName = useSnapshotData(
+    (s) => s.projects.find((p) => p.id === projectId)?.name,
+    undefined,
+  );
 
   const compositionsQuery = useQuery({
     queryKey: ["af-compositions", projectId],
@@ -234,21 +219,7 @@ export function AfWorkflowDialog({
     }
   }, [selectedStage]);
 
-  const installMutation = useMutation({
-    mutationFn: () => client.afOp("install", { project: projectId }),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] }),
-        queryClient.invalidateQueries({ queryKey: snapshotKey }),
-      ]);
-      toast.success("프로젝트 엔진 업데이트가 완료되었습니다.");
-    },
-    onError: (err) => {
-      toast.error("프로젝트 엔진 업데이트 실패", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    },
-  });
+  const installMutation = useAfKitUpgrade(projectId);
 
   const checkMutation = useMutation({
     mutationFn: (yaml: string) => client.checkAfComposition(projectId, yaml),
@@ -555,7 +526,9 @@ export function AfWorkflowDialog({
           <DialogTitle className="flex items-center gap-2">
             <GitBranch className="size-4 text-[var(--ember)]" />
             <span>코딩 작업 흐름 편집</span>
-            <span className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]">{projectId}</span>
+            {projectDisplayName && (
+              <span className="chip t-3xs py-0.5 text-[var(--fg3)]">{projectDisplayName}</span>
+            )}
           </DialogTitle>
           <DialogDescription className="text-[var(--fg3)]">
             단계 순서와 분기 조건을 확인하거나 내장 흐름을 복제해 저장소 전용 작업 흐름을 만듭니다.
@@ -1086,8 +1059,8 @@ export function AfWorkflowDialog({
                                 </label>
                               </div>
                               {typeof selectedStage.roundsMax === "string" ? (
-                                <div className="font-mono text-[11px] text-[var(--fg3)]">
-                                  정책 기본값 사용 ({selectedStage.roundsMax})
+                                <div className="text-[11px] text-[var(--fg3)]">
+                                  정책 기본값 사용
                                 </div>
                               ) : (
                                 <Input
@@ -1267,7 +1240,7 @@ export function AfWorkflowDialog({
                                   >
                                     {AF_OUTCOME_KEY_OPTIONS.map((opt) => (
                                       <option key={opt.key} value={opt.key}>
-                                        {opt.label} ({opt.key})
+                                        {opt.label}
                                       </option>
                                     ))}
                                   </select>

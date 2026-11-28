@@ -1,5 +1,4 @@
 import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
   AF_COMPOSITION_MAX_BYTES,
   type AfCheckCompositionResponse,
   type AfCompositionDetailResponse,
@@ -14,6 +13,7 @@ import {
   isBuiltinAfCompositionId,
   utf8ByteLength,
 } from "@codeden/contracts";
+import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
 import { formatDispositionLabel, parseAfWorkflowYaml } from "@/components/af/af-workflow-codec";
 import type { AfCompositionsApi } from "../feature-apis";
 import { ApiRequestError } from "../http";
@@ -151,29 +151,7 @@ function validateDraftInMock(yaml: string): AfCheckCompositionResponse {
 }
 
 function toBuiltinItems(hasActiveRun: boolean): AfCompositionItem[] {
-  return AF_BUILTIN_COMPOSITION_SEEDS.map((seed) => ({
-    id: seed.id,
-    selector: seed.id,
-    source: "builtin",
-    readOnly: true,
-    cloneable: seed.cloneable,
-    label: seed.label,
-    summary: seed.summary,
-    disposition: seed.disposition,
-    relPath: null,
-    yaml: seed.yaml,
-    sha256: deterministicHex64(seed.yaml),
-    valid: true,
-    errors: [],
-    nodes: [...seed.nodes],
-    edges: [...seed.edges],
-    nodesSummary: seed.nodes.map((node) => ({
-      name: node.name,
-      kind: node.kind,
-      collector: node.collector,
-    })),
-    hasActiveRun,
-  }));
+  return buildBuiltinCompositionItems({ sha256Fn: deterministicHex64, hasActiveRun });
 }
 
 function toCustomItem(

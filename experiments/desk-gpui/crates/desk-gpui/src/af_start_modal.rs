@@ -166,13 +166,16 @@ impl AfStartModalState {
     }
 
     pub fn available_efforts(&self) -> Vec<String> {
+        let Some(selected_model) = self.selected_model.as_deref() else {
+            return Vec::new();
+        };
         let Some(provider) = self.resolved_provider() else {
             return Vec::new();
         };
-        if clamp_effort_for_model(provider, self.selected_model.as_deref(), None).is_none() {
+        if clamp_effort_for_model(provider, Some(selected_model), None).is_none() {
             return Vec::new();
         }
-        resolve_selected_model(provider, self.selected_model.as_deref())
+        resolve_selected_model(provider, Some(selected_model))
             .map(|m| m.efforts.clone())
             .unwrap_or_default()
     }
@@ -187,6 +190,10 @@ impl AfStartModalState {
 
     pub fn select_model(&mut self, model_id: Option<String>) {
         self.selected_model = model_id;
+        if self.selected_model.is_none() {
+            self.selected_effort = None;
+            return;
+        }
         if let Some(current_effort) = self.selected_effort.as_deref() {
             self.selected_effort = self.resolved_provider().and_then(|provider| {
                 clamp_effort_for_model(provider, self.selected_model.as_deref(), Some(current_effort))
@@ -274,6 +281,15 @@ impl AfStartModalState {
         } else {
             self.selected_selector.trim().to_string()
         };
+        let model = self
+            .selected_model
+            .as_deref()
+            .map(|m| format!("worker={m}"));
+        let effort = model
+            .as_ref()
+            .and(self.selected_effort.as_deref())
+            .map(|e| format!("worker={e}"));
+        let managed = model.as_ref().map(|_| true);
         Ok(AfStartRunRequest {
             project: self.project_id.clone(),
             title,
@@ -282,10 +298,9 @@ impl AfStartModalState {
                 .resolve_wire_provider(&self.default_provider),
             task: task_text,
             composition: Some(composition),
-            model: self.selected_model.clone(),
-            effort: self.selected_effort.as_ref().map(|e| format!("worker={e}")),
-            managed: (self.selected_model.is_some() || self.selected_effort.is_some())
-                .then_some(true),
+            model,
+            effort,
+            managed,
             allow_dirty: None,
             reuse_existing_worktree: None,
             no_approval: None,
@@ -1607,17 +1622,32 @@ mod tests {
         state.set_picker_providers(providers);
         state.title_composer.replace_text_in_range(None, "모델 지정 테스트");
 
+        assert!(state.available_efforts().is_empty());
+
         state.select_model(Some("opus".to_string()));
+        assert!(!state.available_efforts().is_empty());
         state.selected_effort = Some("high".to_string());
 
         let req = state.build_request().expect("valid request with model+effort");
         assert_eq!(req.provider, "claude");
-        assert_eq!(req.model.as_deref(), Some("opus"));
+        assert_eq!(req.model.as_deref(), Some("worker=opus"));
         assert_eq!(req.effort.as_deref(), Some("worker=high"));
         assert_eq!(req.managed, Some(true));
 
         state.select_model(Some("sonnet".to_string()));
         assert_eq!(state.selected_effort.as_deref(), Some("medium"));
+
+        state.select_model(None);
+        assert_eq!(state.selected_effort, None);
+        assert!(state.available_efforts().is_empty());
+
+        state.selected_effort = Some("medium".to_string());
+        let req_cleared = state
+            .build_request()
+            .expect("valid request without model omits stale effort");
+        assert_eq!(req_cleared.model, None);
+        assert_eq!(req_cleared.effort, None);
+        assert_eq!(req_cleared.managed, None);
 
         state.select_provider(AfStartProviderChoice::Codex);
         assert_eq!(state.selected_model, None);

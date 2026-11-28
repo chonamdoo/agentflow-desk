@@ -8,7 +8,7 @@ use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Corner, Div, ElementId, ElementInputHandler,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
@@ -32,6 +32,7 @@ use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
 use crate::model_picker::{
     ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::selectable_text::{
@@ -2561,20 +2562,9 @@ impl Render for ThreadPane {
                                                     .and_then(|g| *g)
                                                     .is_none(),
                                             |wrap| {
-                                                wrap.child(
-                                                    deferred(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(36.0))
-                                                            .right_0()
-                                                            .child(
-                                                                self.build_model_picker_popover(
-                                                                    palette, cx,
-                                                                ),
-                                                            ),
-                                                    )
-                                                    .with_priority(2),
-                                                )
+                                                wrap.child(render_model_picker_fallback_overlay(
+                                                    self.build_model_picker_popover(palette, cx),
+                                                ))
                                             },
                                         ),
                                 )
@@ -2977,16 +2967,10 @@ impl Render for ThreadPane {
             && !self.picker_providers.is_empty()
             && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
         {
-            out = out.child(
-                deferred(
-                    anchored()
-                        .anchor(Corner::BottomRight)
-                        .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(self.build_model_picker_popover(palette, cx)),
-                )
-                .with_priority(2),
-            );
+            out = out.child(render_model_picker_anchored_overlay(
+                bounds,
+                self.build_model_picker_popover(palette, cx),
+            ));
         }
 
         out

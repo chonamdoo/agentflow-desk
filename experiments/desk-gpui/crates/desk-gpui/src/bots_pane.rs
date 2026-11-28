@@ -15,7 +15,7 @@ use desk_protocol::{
     read_firing,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText,
@@ -40,6 +40,7 @@ use crate::genui_view::{
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{
     ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::selectable_text::{
@@ -4018,16 +4019,7 @@ impl Render for BotsPane {
             && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
         {
             let popover = self.build_model_picker_popover(&bot.bot_id, palette, cx);
-            root = root.child(
-                deferred(
-                    anchored()
-                        .anchor(Corner::BottomRight)
-                        .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(popover),
-                )
-                .with_priority(2),
-            );
+            root = root.child(render_model_picker_anchored_overlay(bounds, popover));
         }
 
         root
@@ -5544,16 +5536,9 @@ impl BotsPane {
                                                     palette,
                                                     cx,
                                                 );
-                                                wrap.child(
-                                                    deferred(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(36.0))
-                                                            .right_0()
-                                                            .child(popover),
-                                                    )
-                                                    .with_priority(2),
-                                                )
+                                                wrap.child(render_model_picker_fallback_overlay(
+                                                    popover,
+                                                ))
                                             },
                                         ),
                                 )

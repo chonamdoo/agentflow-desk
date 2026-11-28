@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::ProviderInfo;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, canvas, div, px,
-    rgb, rgba,
+    AnyElement, Bounds, ClickEvent, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, anchored, canvas,
+    deferred, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -560,6 +560,7 @@ pub fn render_model_picker_popover(
             card = card.child(
                 div()
                     .id((id_prefix, 1usize))
+                    .block()
                     .w_full()
                     .max_h(px(220.0))
                     .overflow_y_scroll()
@@ -663,6 +664,33 @@ pub fn render_model_picker_popover(
     }
 
     card.into_any_element()
+}
+
+pub fn render_model_picker_anchored_overlay(
+    bounds: Bounds<Pixels>,
+    popover: AnyElement,
+) -> AnyElement {
+    deferred(
+        anchored()
+            .anchor(Corner::BottomRight)
+            .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
+            .snap_to_window_with_margin(px(8.0))
+            .child(popover),
+    )
+    .with_priority(2)
+    .into_any_element()
+}
+
+pub fn render_model_picker_fallback_overlay(popover: AnyElement) -> AnyElement {
+    deferred(
+        div()
+            .absolute()
+            .bottom(px(36.0))
+            .right_0()
+            .child(popover),
+    )
+    .with_priority(2)
+    .into_any_element()
 }
 
 #[cfg(test)]
