@@ -7,6 +7,7 @@ pub mod read;
 pub mod settings;
 pub mod write;
 pub mod write_bots;
+pub mod write_realtime;
 pub mod write_sessions;
 
 pub use migrate::{DbError, DeskDb};

@@ -21,8 +21,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, authorize_request, decode_hono_path, first_host_header,
-    forbidden_network_response, has_upgrade_header, is_loopback_ip, joined_host_header,
+    AuthConfig, AuthDecision, authorize_request, authorize_request_with_ticket, decode_hono_path,
+    first_host_header, forbidden_network_response, has_upgrade_header, is_loopback_ip,
+    joined_host_header,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
@@ -41,6 +42,10 @@ use crate::proxy::{
 use crate::routes_batch1::{Batch1Context, try_handle_batch1};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
+use crate::routes_batch4::{
+    Batch4HttpContext, Batch4HttpOutcome, Batch4State, Batch4WsParams, NativeWsFuture,
+    infer_publish_from_api_mutation, try_handle_batch4_http, try_handle_batch4_ws,
+};
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
     try_handle_wave0,
@@ -67,6 +72,7 @@ pub struct ServerState {
     pub web_dir: Option<PathBuf>,
     pub batch2_state: Arc<Batch2State>,
     pub batch3_state: Arc<Batch3State>,
+    pub batch4_state: Arc<Batch4State>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -128,6 +134,7 @@ impl ServerState {
             web_dir,
             batch2_state: Arc::new(Batch2State::default()),
             batch3_state: Arc::new(Batch3State::default()),
+            batch4_state: Arc::new(Batch4State::default()),
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -939,6 +946,7 @@ struct ConnCtx {
     framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
+    native_ws_tx: mpsc::UnboundedSender<NativeWsFuture>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
     lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
@@ -974,6 +982,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         Arc::clone(&framing_active),
     );
     let (ws_tunnel_tx, mut ws_tunnel_rx) = mpsc::unbounded_channel();
+    let (native_ws_tx, mut native_ws_rx) = mpsc::unbounded_channel();
     let (body_drain_tx, mut body_drain_rx) = mpsc::unbounded_channel();
     let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel::<LifecycleCall>();
     let req_seq = Arc::new(AtomicU64::new(0));
@@ -999,6 +1008,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             framing_active: Arc::clone(&framing_active),
             pre_response_1xx: Arc::clone(&pre_response_1xx),
             ws_tunnel_tx: ws_tunnel_tx.clone(),
+            native_ws_tx: native_ws_tx.clone(),
             body_drain_tx: body_drain_tx.clone(),
             lifecycle_tx: lifecycle_tx.clone(),
             req_seq: Arc::clone(&req_seq),
@@ -1073,6 +1083,13 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     {
         tokio::select! {
             _ = tunnel.run() => {}
+            _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
+        }
+    } else if let Ok(ws_fut) = native_ws_rx.try_recv()
+        && !*shutdown_rx.borrow()
+    {
+        tokio::select! {
+            _ = ws_fut => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
         }
     }
@@ -1265,8 +1282,20 @@ async fn handle_http_request(
         return Ok(with_close_header(finalize_local_response(resp, is_head)));
     }
 
-    let auth_parts = match authorize_request(&parts, peer_ip, &state.auth, state.upstream.is_some())
-    {
+    let ticket_check = |ticket: &str| state.batch2_state.take_ws_ticket(ticket);
+    let ticket_verifier: Option<&dyn Fn(&str) -> bool> =
+        if state.upstream.is_none() && state.db.is_some() {
+            Some(&ticket_check)
+        } else {
+            None
+        };
+    let auth_parts = match authorize_request_with_ticket(
+        &parts,
+        peer_ip,
+        &state.auth,
+        state.upstream.is_some(),
+        ticket_verifier,
+    ) {
         AuthDecision::Allow {
             set_cookie,
             strip_query_token,
@@ -1516,6 +1545,23 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        if let Some(db) = state.db.as_ref()
+            && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                parts: &parts,
+                decoded_path: &auth_parts.decoded_path,
+                set_cookie: auth_parts.set_cookie.as_deref(),
+                csp_host,
+                skip_csp,
+                db,
+                realtime: &state.batch4_state,
+                on_upgrade,
+            })
+        {
+            if let Some(fut) = fut_opt {
+                let _ = ctx.native_ws_tx.send(fut);
+            }
+            return Ok(resp);
+        }
         let resp = boxed_response(attach_cookie(
             not_found_response(csp_host, skip_csp),
             auth_parts.set_cookie,
@@ -1675,6 +1721,34 @@ async fn dispatch_authenticated(
 
     if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())
     {
+        if state.upstream.is_none() {
+            let batch4_ctx = Batch4HttpContext {
+                db,
+                realtime: &state.batch4_state,
+                install_token: &state.auth.token,
+                version: &state.config.version,
+                csp_host: csp_host_ref,
+                skip_csp,
+                raw_query: parts.uri.query(),
+                headers: &parts.headers,
+                body: &body_bytes,
+            };
+            if let Some(outcome) =
+                try_handle_batch4_http(&parts.method, &decoded_path, &batch4_ctx).await
+            {
+                match outcome {
+                    Batch4HttpOutcome::Buffered(resp) => {
+                        return Ok(finalize_local_response(
+                            attach_cookie(resp, set_cookie),
+                            parts.method == Method::HEAD,
+                        ));
+                    }
+                    Batch4HttpOutcome::Streaming(resp) => {
+                        return Ok(attach_cookie(resp, set_cookie));
+                    }
+                }
+            }
+        }
         let batch1_ctx = Batch1Context {
             db,
             data_dir,
@@ -1706,6 +1780,12 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
+            infer_publish_from_api_mutation(
+                &parts.method,
+                &decoded_path,
+                resp.status(),
+                &state.batch4_state,
+            );
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,
@@ -1726,6 +1806,12 @@ async fn dispatch_authenticated(
             body: &body_bytes,
         };
         if let Some(resp) = try_handle_batch3(&parts.method, &decoded_path, &batch3_ctx).await {
+            infer_publish_from_api_mutation(
+                &parts.method,
+                &decoded_path,
+                resp.status(),
+                &state.batch4_state,
+            );
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,

@@ -195,6 +195,16 @@ pub fn authorize_request(
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
+    authorize_request_with_ticket(parts, peer_ip, config, has_upstream, None)
+}
+
+pub fn authorize_request_with_ticket(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+    ticket_verifier: Option<&dyn Fn(&str) -> bool>,
+) -> AuthDecision {
     let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
     let raw_host_owned = if is_ws_upgrade {
         first_host_header(&parts.headers)
@@ -270,11 +280,21 @@ pub fn authorize_request(
         BearerHeader::Present(Some(ref bearer)) if bearer.starts_with("cds_")
     );
 
-    if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
+    if decoded_path == "/ws"
+        && let Some(ticket) = extract_query_param(parts.uri.query(), "ticket")
+    {
         if has_upstream {
             return AuthDecision::ProxyOnly {
                 strip_query_token: has_query_token,
                 resolved_path,
+            };
+        }
+        if ticket_verifier.is_some_and(|verify| verify(&ticket)) {
+            return AuthDecision::Allow {
+                set_cookie: None,
+                strip_query_token: true,
+                resolved_path,
+                decoded_path,
             };
         }
         return AuthDecision::Respond(json_error_opts(

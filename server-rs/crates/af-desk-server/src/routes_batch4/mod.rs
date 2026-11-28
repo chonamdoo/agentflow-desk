@@ -1,0 +1,244 @@
+pub mod mcp_endpoint;
+pub mod runner_hub;
+pub mod sse_streams;
+pub mod ws_hub;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use af_desk_db::DeskDb;
+use bytes::Bytes;
+use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SET_COOKIE, UPGRADE};
+use http::{HeaderValue, Method, Response, StatusCode};
+use http_body_util::Full;
+use hyper::upgrade::OnUpgrade;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+use crate::http1::{BoxBody, empty_status_response};
+use crate::routes_wave0::json_error_opts;
+
+pub type NativeWsFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Debug, Clone)]
+pub struct RealtimeEvent {
+    pub seq: i64,
+    pub event_type: String,
+    pub bot_id: Option<String>,
+    pub session_id: Option<String>,
+    pub payload: Value,
+}
+
+pub struct Batch4State {
+    pub events_tx: broadcast::Sender<RealtimeEvent>,
+    pub browser_relay_tx: broadcast::Sender<String>,
+    pub next_seq: AtomicU64,
+}
+
+impl Default for Batch4State {
+    fn default() -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        let (browser_relay_tx, _) = broadcast::channel(128);
+        Self {
+            events_tx,
+            browser_relay_tx,
+            next_seq: AtomicU64::new(1),
+        }
+    }
+}
+
+impl Batch4State {
+    pub fn publish(
+        &self,
+        event_type: &str,
+        bot_id: Option<String>,
+        session_id: Option<String>,
+        payload: Value,
+    ) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) as i64;
+        let _ = self.events_tx.send(RealtimeEvent {
+            seq,
+            event_type: event_type.to_string(),
+            bot_id,
+            session_id,
+            payload,
+        });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<RealtimeEvent> {
+        self.events_tx.subscribe()
+    }
+}
+
+pub struct Batch4HttpContext<'a> {
+    pub db: &'a Arc<DeskDb>,
+    pub realtime: &'a Arc<Batch4State>,
+    pub install_token: &'a str,
+    pub version: &'a str,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub raw_query: Option<&'a str>,
+    pub headers: &'a http::HeaderMap,
+    pub body: &'a [u8],
+}
+
+pub enum Batch4HttpOutcome {
+    Buffered(Response<Full<Bytes>>),
+    Streaming(Response<BoxBody>),
+}
+
+pub async fn try_handle_batch4_http(
+    method: &Method,
+    decoded_path: &str,
+    ctx: &Batch4HttpContext<'_>,
+) -> Option<Batch4HttpOutcome> {
+    if decoded_path == "/mcp" {
+        return Some(Batch4HttpOutcome::Buffered(
+            mcp_endpoint::handle(method, ctx).await,
+        ));
+    }
+    if decoded_path == "/runner/status" && *method == Method::GET {
+        return Some(Batch4HttpOutcome::Buffered(
+            runner_hub::handle_status(ctx).await,
+        ));
+    }
+    if *method == Method::GET {
+        if let Some(rest) = decoded_path.strip_prefix("/api/ag-ui/bots/")
+            && let Some(bot_id) = rest.strip_suffix("/stream")
+            && !bot_id.is_empty()
+        {
+            return Some(sse_streams::handle_ag_ui_stream(bot_id, ctx).await);
+        }
+        if let Some(rest) = decoded_path.strip_prefix("/api/bots/")
+            && let Some(bot_id) = rest.strip_suffix("/computer/stream")
+            && !bot_id.is_empty()
+        {
+            return Some(sse_streams::handle_computer_stream(bot_id, ctx).await);
+        }
+    }
+    None
+}
+
+pub struct Batch4WsParams<'a> {
+    pub parts: &'a http::request::Parts,
+    pub decoded_path: &'a str,
+    pub set_cookie: Option<&'a str>,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+    pub db: &'a Arc<DeskDb>,
+    pub realtime: &'a Arc<Batch4State>,
+    pub on_upgrade: Option<OnUpgrade>,
+}
+
+pub fn try_handle_batch4_ws(
+    params: Batch4WsParams<'_>,
+) -> Option<(Response<BoxBody>, Option<NativeWsFuture>)> {
+    if !matches!(
+        params.decoded_path,
+        "/ws" | "/ws/pty" | "/ws/browser" | "/ws/browser-host" | "/runner"
+    ) {
+        return None;
+    }
+
+    let ws_key = params
+        .parts
+        .headers
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(key) = ws_key else {
+        let resp = json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_websocket_upgrade",
+            "Missing Sec-WebSocket-Key header",
+            params.csp_host,
+            params.skip_csp,
+        );
+        return Some((crate::http1::boxed_response(resp), None));
+    };
+
+    let Some(on_upgrade) = params.on_upgrade else {
+        let resp = json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_websocket_upgrade",
+            "WebSocket upgrade handle unavailable",
+            params.csp_host,
+            params.skip_csp,
+        );
+        return Some((crate::http1::boxed_response(resp), None));
+    };
+
+    let accept = derive_accept_key(key.as_bytes());
+    let mut builder = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, "websocket")
+        .header(CONNECTION, "Upgrade")
+        .header(SEC_WEBSOCKET_ACCEPT, accept);
+    if let Some(cookie) = params.set_cookie
+        && let Ok(val) = HeaderValue::from_str(cookie)
+    {
+        builder = builder.header(SET_COOKIE, val);
+    }
+    let resp = builder
+        .body(empty_status_response(StatusCode::SWITCHING_PROTOCOLS).into_body())
+        .unwrap_or_else(|_| empty_status_response(StatusCode::INTERNAL_SERVER_ERROR));
+
+    let path = params.decoded_path.to_string();
+    let db = Arc::clone(params.db);
+    let realtime = Arc::clone(params.realtime);
+    let fut: NativeWsFuture = Box::pin(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        if path == "/runner" {
+            runner_hub::serve_runner_ws(upgraded, db, realtime).await;
+        } else {
+            ws_hub::serve_socket(path, upgraded, db, realtime).await;
+        }
+    });
+    Some((resp, Some(fut)))
+}
+
+pub fn infer_publish_from_api_mutation(
+    method: &Method,
+    decoded_path: &str,
+    status: StatusCode,
+    realtime: &Batch4State,
+) {
+    if !matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) || !status.is_success()
+    {
+        return;
+    }
+    let Some(trimmed) = decoded_path.strip_prefix("/api/") else {
+        return;
+    };
+    let bot_id = trimmed
+        .strip_prefix("bots/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|seg| !seg.is_empty())
+        .map(ToString::to_string);
+    let session_id = trimmed
+        .strip_prefix("sessions/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|seg| !seg.is_empty())
+        .map(ToString::to_string);
+    let event_type = format!("api.{}.{trimmed}", method.as_str().to_lowercase());
+    realtime.publish(
+        &event_type,
+        bot_id,
+        session_id,
+        serde_json::json!({
+            "path": decoded_path,
+            "method": method.as_str(),
+            "status": status.as_u16()
+        }),
+    );
+}
