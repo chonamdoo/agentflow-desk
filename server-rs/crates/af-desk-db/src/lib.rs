@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_turn_context;
 pub mod migrate;
