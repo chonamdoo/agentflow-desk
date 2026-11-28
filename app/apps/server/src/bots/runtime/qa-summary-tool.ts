@@ -107,7 +107,7 @@ export interface SkillReleaseBinding {
   readonly toolPolicy: readonly string[];
 }
 
-function haveSameToolSet(a: readonly string[], b: readonly string[]): boolean {
+export function haveSameToolSet(a: readonly string[], b: readonly string[]): boolean {
   const setA = new Set(a);
   const setB = new Set(b);
   if (setA.size !== setB.size) return false;

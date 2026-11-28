@@ -71,7 +71,7 @@ function resolveConfiguredRelease(
             if (!match) {
               throw new Error(`Skill '${id}' is not listed in materialize.config.json`);
             }
-            return version ? { id, version } : match;
+            return match;
           })()
         : parseReleaseSpec(config.releases[0] ?? "");
 

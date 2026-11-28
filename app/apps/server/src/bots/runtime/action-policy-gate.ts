@@ -64,6 +64,7 @@ import {
 import {
   executeGetQaRequest,
   getHostReservedTool,
+  haveSameToolSet,
   isHostReservedTool,
   type SkillReleaseBinding,
   verifyDeskReleaseBinding,
@@ -244,16 +245,6 @@ function computeProposedActionPayloadSha256(input: {
       args: input.args,
     }),
   );
-}
-
-function haveSameToolSet(a: readonly string[], b: readonly string[]): boolean {
-  const setA = new Set(a);
-  const setB = new Set(b);
-  if (setA.size !== setB.size) return false;
-  for (const item of setA) {
-    if (!setB.has(item)) return false;
-  }
-  return true;
 }
 
 function buildBotPolicySnapshotFromDb(
