@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::write_bots::canonical_json_string;
@@ -119,15 +119,22 @@ pub fn build_turn_cancel_frame(frame: &TurnCancelFrame<'_>) -> Value {
     Value::Object(map)
 }
 
+const MAX_TRACKED_HUBS: usize = 64;
+const MAX_TRACKED_RUNNERS_PER_HUB: usize = 256;
+const MAX_TRACKED_EPOCHS_PER_RUNNER: usize = 16;
+const MAX_TRACKED_SEQS_PER_EPOCH: usize = 4096;
+
 #[derive(Default)]
 struct EpochSeqState {
     last_seq: i64,
     accepted_hashes: HashMap<i64, String>,
+    seq_order: VecDeque<i64>,
 }
 
 #[derive(Default)]
 struct RunnerEventTracker {
     epochs: HashMap<i64, EpochSeqState>,
+    epoch_order: VecDeque<i64>,
 }
 
 impl RunnerEventTracker {
@@ -157,17 +164,106 @@ impl RunnerEventTracker {
         SeqDecision::Proceed
     }
 
-    fn note_rejected(&mut self, stream_epoch: i64, seq: i64) {
-        let state = self.epochs.entry(stream_epoch).or_default();
-        if seq == state.last_seq + 1 {
-            state.last_seq = seq;
-        }
-    }
-
     fn note_accepted(&mut self, stream_epoch: i64, seq: i64, payload_sha: String) {
+        if !self.epochs.contains_key(&stream_epoch) {
+            while self.epoch_order.len() >= MAX_TRACKED_EPOCHS_PER_RUNNER {
+                if let Some(evicted_epoch) = self.epoch_order.pop_front() {
+                    self.epochs.remove(&evicted_epoch);
+                }
+            }
+            self.epoch_order.push_back(stream_epoch);
+        }
         let state = self.epochs.entry(stream_epoch).or_default();
+        if !state.accepted_hashes.contains_key(&seq) {
+            while state.seq_order.len() >= MAX_TRACKED_SEQS_PER_EPOCH {
+                if let Some(evicted_seq) = state.seq_order.pop_front() {
+                    state.accepted_hashes.remove(&evicted_seq);
+                }
+            }
+            state.seq_order.push_back(seq);
+        }
         state.accepted_hashes.insert(seq, payload_sha);
         state.last_seq = state.last_seq.max(seq);
+    }
+}
+
+#[derive(Default)]
+struct HubRunnerTrackers {
+    runners: HashMap<String, RunnerEventTracker>,
+    runner_order: VecDeque<String>,
+}
+
+impl HubRunnerTrackers {
+    fn get_or_insert(&mut self, runner_id: &str) -> &mut RunnerEventTracker {
+        if !self.runners.contains_key(runner_id) {
+            while self.runner_order.len() >= MAX_TRACKED_RUNNERS_PER_HUB {
+                if let Some(evicted) = self.runner_order.pop_front() {
+                    self.runners.remove(&evicted);
+                }
+            }
+            self.runner_order.push_back(runner_id.to_string());
+        }
+        self.runners.entry(runner_id.to_string()).or_default()
+    }
+}
+
+#[derive(Default)]
+struct SharedRunnerTrackerStore {
+    hubs: HashMap<usize, HubRunnerTrackers>,
+    hub_order: VecDeque<usize>,
+}
+
+impl SharedRunnerTrackerStore {
+    fn hub_mut(&mut self, hub_key: usize) -> &mut HubRunnerTrackers {
+        if !self.hubs.contains_key(&hub_key) {
+            while self.hub_order.len() >= MAX_TRACKED_HUBS {
+                if let Some(evicted) = self.hub_order.pop_front() {
+                    self.hubs.remove(&evicted);
+                }
+            }
+            self.hub_order.push_back(hub_key);
+        }
+        self.hubs.entry(hub_key).or_default()
+    }
+}
+
+fn shared_runner_trackers() -> &'static Mutex<SharedRunnerTrackerStore> {
+    static STORE: OnceLock<Mutex<SharedRunnerTrackerStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(SharedRunnerTrackerStore::default()))
+}
+
+fn hub_tracker_key(realtime: &Arc<Batch4State>) -> usize {
+    Arc::as_ptr(realtime) as usize
+}
+
+fn check_shared_sequence(
+    hub_key: usize,
+    runner_id: &str,
+    stream_epoch: i64,
+    seq: i64,
+    payload_sha: &str,
+) -> SeqDecision {
+    let Ok(mut store) = shared_runner_trackers().lock() else {
+        return SeqDecision::Proceed;
+    };
+    store
+        .hub_mut(hub_key)
+        .get_or_insert(runner_id)
+        .check_sequence(stream_epoch, seq, payload_sha)
+}
+
+fn record_shared_accepted(
+    hub_key: usize,
+    runner_id: &str,
+    stream_epoch: i64,
+    seq: i64,
+    payload_sha: String,
+) {
+    if let Ok(mut store) = shared_runner_trackers().lock() {
+        store
+            .hub_mut(hub_key)
+            .get_or_insert(runner_id)
+            .note_accepted(stream_epoch, seq, payload_sha);
     }
 }
 
@@ -218,7 +314,6 @@ async fn handle_structured_bot_event(
     raw_txt: &str,
     msg: Value,
     active_runner_id: &str,
-    tracker: &mut RunnerEventTracker,
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
 ) -> Value {
@@ -239,8 +334,10 @@ async fn handle_structured_bot_event(
         );
     };
 
+    let runner_id = msg_str_field(&msg, "runnerId").unwrap_or(active_runner_id);
+    let hub_key = hub_tracker_key(realtime);
     let payload_sha = sha256_lower_hex(canonical_json_string(&msg).as_bytes());
-    match tracker.check_sequence(stream_epoch, seq, &payload_sha) {
+    match check_shared_sequence(hub_key, runner_id, stream_epoch, seq, &payload_sha) {
         SeqDecision::Duplicate => {
             return json!({
                 "type": "event_ack",
@@ -271,7 +368,6 @@ async fn handle_structured_bot_event(
     match inspect_json_for_persistence(raw_txt) {
         SecretVerdict::Clean => {}
         SecretVerdict::Sensitive { reason } => {
-            tracker.note_rejected(stream_epoch, seq);
             return reject_frame(
                 "secret_detected",
                 Some(stream_epoch),
@@ -280,7 +376,6 @@ async fn handle_structured_bot_event(
             );
         }
         SecretVerdict::Indeterminate { reason } => {
-            tracker.note_rejected(stream_epoch, seq);
             return reject_frame(
                 "secret_inspection_indeterminate",
                 Some(stream_epoch),
@@ -291,11 +386,9 @@ async fn handle_structured_bot_event(
     }
 
     let Some(bot_id_raw) = msg_str_field(&msg, "botId") else {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame("missing_bot_id", Some(stream_epoch), Some(seq), None);
     };
     let Some(binding_gen) = msg_i64_field(&msg, "bindingGeneration") else {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame(
             "missing_binding_generation",
             Some(stream_epoch),
@@ -304,7 +397,6 @@ async fn handle_structured_bot_event(
         );
     };
     let Some(policy_epoch) = msg_i64_field(&msg, "policyEpoch") else {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame("missing_policy_epoch", Some(stream_epoch), Some(seq), None);
     };
 
@@ -312,7 +404,6 @@ async fn handle_structured_bot_event(
     let bot = match run_db(db, move |d| d.get_bot(&bot_lookup_id)).await {
         Ok(b) => b,
         Err(DbError::NotFound { .. }) => {
-            tracker.note_rejected(stream_epoch, seq);
             return reject_frame("bot_not_found", Some(stream_epoch), Some(seq), None);
         }
         Err(_) => {
@@ -325,7 +416,6 @@ async fn handle_structured_bot_event(
         .and_then(Value::as_i64)
         .unwrap_or(1);
     if binding_gen != current_binding_gen {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame(
             "stale_binding_generation",
             Some(stream_epoch),
@@ -336,17 +426,14 @@ async fn handle_structured_bot_event(
 
     let current_policy_epoch = bot.get("policyEpoch").and_then(Value::as_i64).unwrap_or(1);
     if policy_epoch != current_policy_epoch {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame("stale_policy_epoch", Some(stream_epoch), Some(seq), None);
     }
 
     let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
     if bot_state == "estopped" {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame("estop_active", Some(stream_epoch), Some(seq), None);
     }
     if bot_state == "archived" {
-        tracker.note_rejected(stream_epoch, seq);
         return reject_frame("bot_archived", Some(stream_epoch), Some(seq), None);
     }
 
@@ -357,7 +444,7 @@ async fn handle_structured_bot_event(
         .to_string();
     let event_type = format!("runner.{kind}");
     let persist_payload = json!({
-        "runnerId": active_runner_id,
+        "runnerId": runner_id,
         "streamEpoch": stream_epoch,
         "seq": seq,
         "botId": canonical_bot_id,
@@ -380,7 +467,7 @@ async fn handle_structured_bot_event(
         }
     };
 
-    tracker.note_accepted(stream_epoch, seq, payload_sha);
+    record_shared_accepted(hub_key, runner_id, stream_epoch, seq, payload_sha);
     realtime.publish_event(
         db_seq,
         &event_type,
@@ -420,7 +507,6 @@ pub async fn handle_status(ctx: &Batch4HttpContext<'_>) -> Response<Full<Bytes>>
 pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<Batch4State>) {
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     let mut active_runner_id = "home-runner".to_string();
-    let mut tracker = RunnerEventTracker::default();
 
     while let Some(incoming) = ws.next().await {
         match incoming {
@@ -524,7 +610,6 @@ pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<
                             &txt,
                             msg,
                             &active_runner_id,
-                            &mut tracker,
                             &db,
                             &realtime,
                         )
