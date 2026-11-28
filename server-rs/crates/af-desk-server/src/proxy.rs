@@ -29,6 +29,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
+const MAX_PRE_RESPONSE_1XX_COUNT: usize = 16;
+const MAX_PRE_RESPONSE_1XX_BYTES: usize = 64 * 1024;
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -486,35 +488,51 @@ fn format_informational_response(
     Bytes::from(raw)
 }
 
+pub enum ForwardOutcome {
+    Response(Response<BoxBody>),
+    ClientDisconnected,
+}
+
 pub async fn forward_request(
     upstream: &UpstreamTarget,
     req: Request<Bytes>,
     opts: ProxyForwardOpts<'_>,
 ) -> Response<BoxBody> {
+    match forward_request_outcome(upstream, req, opts).await {
+        ForwardOutcome::Response(resp) => resp,
+        ForwardOutcome::ClientDisconnected => empty_status_response(StatusCode::BAD_GATEWAY),
+    }
+}
+
+pub async fn forward_request_outcome(
+    upstream: &UpstreamTarget,
+    req: Request<Bytes>,
+    opts: ProxyForwardOpts<'_>,
+) -> ForwardOutcome {
     if opts.peer_closed.as_ref().is_some_and(|rx| *rx.borrow()) {
-        return empty_status_response(StatusCode::BAD_GATEWAY);
+        return ForwardOutcome::ClientDisconnected;
     }
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
     let stream =
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                return boxed_response(json_error_opts(
+                return ForwardOutcome::Response(boxed_response(json_error_opts(
                     StatusCode::BAD_GATEWAY,
                     "bad_gateway",
                     &format!("Failed to connect to legacy upstream: {err}"),
                     opts.csp_host,
                     opts.skip_csp,
-                ));
+                )));
             }
             Err(_) => {
-                return boxed_response(json_error_opts(
+                return ForwardOutcome::Response(boxed_response(json_error_opts(
                     StatusCode::GATEWAY_TIMEOUT,
                     "gateway_timeout",
                     "Timed out connecting to legacy upstream",
                     opts.csp_host,
                     opts.skip_csp,
-                ));
+                )));
             }
         };
 
@@ -526,13 +544,13 @@ pub async fn forward_request(
     {
         Ok(pair) => pair,
         Err(err) => {
-            return boxed_response(json_error_opts(
+            return ForwardOutcome::Response(boxed_response(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Upstream HTTP handshake failed: {err}"),
                 opts.csp_host,
                 opts.skip_csp,
-            ));
+            )));
         }
     };
     let mut pinned_conn = Box::pin(conn);
@@ -543,13 +561,13 @@ pub async fn forward_request(
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            return boxed_response(json_error_opts(
+            return ForwardOutcome::Response(boxed_response(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 &format!("Invalid target URI: {err}"),
                 opts.csp_host,
                 opts.skip_csp,
-            ));
+            )));
         }
     };
 
@@ -567,13 +585,13 @@ pub async fn forward_request(
     let outbound_req = match builder.body(proxy_body) {
         Ok(req) => req,
         Err(err) => {
-            return boxed_response(json_error_opts(
+            return ForwardOutcome::Response(boxed_response(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Failed to build upstream request: {err}"),
                 opts.csp_host,
                 opts.skip_csp,
-            ));
+            )));
         }
     };
 
@@ -601,25 +619,25 @@ pub async fn forward_request(
     let upstream_res = match send_res {
         Ok(Some(Ok(res))) => res,
         Ok(None) => {
-            return empty_status_response(StatusCode::BAD_GATEWAY);
+            return ForwardOutcome::ClientDisconnected;
         }
         Ok(Some(Err(err))) => {
-            return boxed_response(json_error_opts(
+            return ForwardOutcome::Response(boxed_response(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 &format!("Upstream request failed: {err}"),
                 opts.csp_host,
                 opts.skip_csp,
-            ));
+            )));
         }
         Err(_) => {
-            return boxed_response(json_error_opts(
+            return ForwardOutcome::Response(boxed_response(json_error_opts(
                 StatusCode::GATEWAY_TIMEOUT,
                 "gateway_timeout",
                 "Upstream response timed out",
                 opts.csp_host,
                 opts.skip_csp,
-            ));
+            )));
         }
     };
 
@@ -654,11 +672,11 @@ pub async fn forward_request(
         peer_closed: peer_closed_fut,
     });
     let rebuilt = Response::from_parts(res_parts, stream_body);
-    if omit_csp || opts.skip_csp {
+    ForwardOutcome::Response(if omit_csp || opts.skip_csp {
         rebuilt
     } else {
         with_csp_header(rebuilt, opts.csp_host)
-    }
+    })
 }
 
 pub async fn forward_websocket_upgrade(
@@ -807,7 +825,12 @@ pub async fn forward_websocket_upgrade(
                 },
             );
             if let Ok(mut guard) = queue.lock() {
-                guard.push_back(raw);
+                let queued_bytes: usize = guard.iter().map(Bytes::len).sum();
+                if guard.len() < MAX_PRE_RESPONSE_1XX_COUNT
+                    && queued_bytes.saturating_add(raw.len()) <= MAX_PRE_RESPONSE_1XX_BYTES
+                {
+                    guard.push_back(raw);
+                }
             }
         });
     }

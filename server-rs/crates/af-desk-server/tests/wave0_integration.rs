@@ -7654,12 +7654,43 @@ async fn round2_hyper_server_regressions() {
         "expected 200 OK for >100 headers (limit 2000), got: {many_resp}"
     );
 
+    let obs_chunk_req = [
+        format!(
+            "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nX-Obs: "
+        )
+        .as_bytes(),
+        b"\x80\xff",
+        b"\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\n",
+    ]
+    .concat();
+    let obs_chunk_resp = send_raw_http(port, &obs_chunk_req).await;
+    assert!(
+        obs_chunk_resp.starts_with("HTTP/1.1 413"),
+        "expected immediate 413 on obs-text header + 64 MiB chunk declaration, got: {obs_chunk_resp}"
+    );
+
+    let ext_pad = "a".repeat(320);
+    let long_ext_req = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n4000001;ext={ext_pad}\r\n"
+    );
+    let long_ext_resp = send_raw_http(port, long_ext_req.as_bytes()).await;
+    assert!(
+        long_ext_resp.starts_with("HTTP/1.1 413"),
+        "expected immediate 413 on >300-byte chunk extension + 64 MiB chunk declaration, got: {long_ext_resp}"
+    );
+
     let mut sse_stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect pipelined sse");
-    let pipelined_sse_req = format!(
-        "GET /api/sse-disc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    let mut pipelined_sse_req = format!(
+        "GET /api/sse-disc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
     );
+    let followup = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    while pipelined_sse_req.len() < 32 * 1024 {
+        pipelined_sse_req.push_str(&followup);
+    }
     sse_stream
         .write_all(pipelined_sse_req.as_bytes())
         .await
@@ -7681,7 +7712,7 @@ async fn round2_hyper_server_regressions() {
     drop(sse_stream);
     tokio::time::timeout(Duration::from_secs(2), sse_disconnected.notified())
         .await
-        .expect("upstream SSE should disconnect promptly when pipelined client drops");
+        .expect("upstream SSE should disconnect promptly when >24 KiB pipelined client drops");
 
     server.shutdown().await;
 

@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -34,8 +33,8 @@ use crate::http1::{
 };
 use crate::lock::DeskServerLock;
 use crate::proxy::{
-    ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts, forward_request,
-    forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
+    ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
+    forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
@@ -45,6 +44,7 @@ use crate::shadow_log::ShadowLogger;
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PIPELINED_READAHEAD: usize = 256 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 
 pub struct ServerState {
@@ -414,14 +414,16 @@ struct WireFramingTracker {
     state: FramingState,
     next_req_id: u64,
     chunk_sizes: Arc<Mutex<ChunkSizeTracker>>,
+    framing_active: Arc<AtomicBool>,
 }
 
 impl WireFramingTracker {
-    fn new(chunk_sizes: Arc<Mutex<ChunkSizeTracker>>) -> Self {
+    fn new(chunk_sizes: Arc<Mutex<ChunkSizeTracker>>, framing_active: Arc<AtomicBool>) -> Self {
         Self {
             state: FramingState::Head { buf: Vec::new() },
             next_req_id: 0,
             chunk_sizes,
+            framing_active,
         }
     }
 
@@ -434,7 +436,7 @@ impl WireFramingTracker {
     fn feed(&mut self, input: &[u8]) -> bool {
         let mut cursor = 0usize;
         let mut changed = false;
-        while cursor < input.len() {
+        while cursor < input.len() && self.framing_active.load(Ordering::Relaxed) {
             match &mut self.state {
                 FramingState::Disabled => break,
                 FramingState::SkipFixed { remaining } => {
@@ -481,7 +483,7 @@ impl WireFramingTracker {
                 }
                 FramingState::ChunkSizeLine { req_id, line, acc } => {
                     if let Some(nl_rel) = input[cursor..].iter().position(|&b| b == b'\n') {
-                        if line.len().saturating_add(nl_rel) > 256 {
+                        if line.len().saturating_add(nl_rel) > MAX_HEADER_BYTES {
                             self.state = FramingState::Disabled;
                             continue;
                         }
@@ -519,7 +521,7 @@ impl WireFramingTracker {
                         }
                     } else {
                         let rem = input.len() - cursor;
-                        if line.len().saturating_add(rem) > 256 {
+                        if line.len().saturating_add(rem) > MAX_HEADER_BYTES {
                             self.state = FramingState::Disabled;
                         } else {
                             line.extend_from_slice(&input[cursor..]);
@@ -534,17 +536,22 @@ impl WireFramingTracker {
                         .min(input.len() - cursor);
                     buf.extend_from_slice(&input[cursor..cursor + take]);
                     cursor += take;
-                    while buf.starts_with(b"\r\n") {
-                        buf.drain(..2);
+                    let mut crlf_skip = 0usize;
+                    while buf[crlf_skip..].starts_with(b"\r\n") {
+                        crlf_skip += 2;
                     }
-                    let search_start = prev_len.saturating_sub(3);
+                    if crlf_skip > 0 {
+                        buf.drain(..crlf_skip);
+                    }
+                    let search_start = prev_len.saturating_sub(crlf_skip + 3);
                     if let Some(rel) = buf[search_start..]
                         .windows(4)
                         .position(|w| w == b"\r\n\r\n")
                     {
                         let head_end = search_start + rel + 4;
-                        let leftover = buf[head_end..].to_vec();
+                        let tail_len = buf.len() - head_end;
                         let (is_chunked, cl) = parse_wire_head_framing(&buf[..head_end - 4]);
+                        cursor -= tail_len;
                         let req_id = self.next_req_id;
                         self.next_req_id += 1;
                         if is_chunked {
@@ -560,9 +567,6 @@ impl WireFramingTracker {
                         } else {
                             self.state = FramingState::Head { buf: Vec::new() };
                         }
-                        if !leftover.is_empty() && self.feed(&leftover) {
-                            changed = true;
-                        }
                     } else if buf.len() > MAX_HEADER_BYTES {
                         self.state = FramingState::Disabled;
                     }
@@ -573,24 +577,46 @@ impl WireFramingTracker {
     }
 }
 
+fn trim_ascii_ows(mut slice: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = slice.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = slice.split_last() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
 fn parse_wire_head_framing(head: &[u8]) -> (bool, Option<usize>) {
-    let Ok(text) = std::str::from_utf8(head) else {
-        return (false, None);
-    };
-    let mut lines = text.split("\r\n");
+    let mut lines = head.split(|&b| b == b'\n');
     let _ = lines.next();
     let mut is_chunked = false;
     let mut content_length = None;
-    for line in lines {
-        let Some((name, val)) = line.split_once(':') else {
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
-        } else if name.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(n) = val.trim().parse::<usize>()
+        let name = trim_ascii_ows(&line[..colon]);
+        let val = trim_ascii_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if val
+                .split(|&b| b == b',')
+                .any(|tok| trim_ascii_ows(tok).eq_ignore_ascii_case(b"chunked"))
+            {
+                is_chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length")
+            && let Ok(s) = std::str::from_utf8(val)
+            && let Ok(n) = s.parse::<usize>()
         {
             content_length = Some(n);
         }
@@ -611,37 +637,96 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
     fn new(
         stream: S,
         pre_response_1xx: PreResponse1xx,
+        framing_active: Arc<AtomicBool>,
     ) -> (Self, watch::Receiver<bool>, ChunkSizeWatch) {
         let (mut read_half, write_half) = tokio::io::split(stream);
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
         let (peer_closed_tx, peer_closed_rx) = watch::channel(false);
         let (chunk_watch_tx, chunk_watch_rx) = watch::channel(0u64);
         let chunk_sizes = Arc::new(Mutex::new(ChunkSizeTracker::default()));
-        let tracker = WireFramingTracker::new(Arc::clone(&chunk_sizes));
+        let tracker = WireFramingTracker::new(Arc::clone(&chunk_sizes), framing_active);
         let reader_task = tokio::spawn(async move {
             let mut tracker = tracker;
+            let mut readahead: VecDeque<Bytes> = VecDeque::new();
+            let mut readahead_bytes = 0usize;
+            let mut eof_or_err: Option<Option<std::io::Error>> = None;
             loop {
+                if let Some(done) = eof_or_err.as_ref()
+                    && readahead.is_empty()
+                {
+                    if let Some(err) = done.as_ref() {
+                        let cloned = std::io::Error::new(err.kind(), err.to_string());
+                        let _ = tx.send(Err(cloned)).await;
+                    }
+                    break;
+                }
+                let can_read_more =
+                    eof_or_err.is_none() && readahead_bytes < MAX_PIPELINED_READAHEAD;
+                if readahead.is_empty() && can_read_more {
+                    let mut buf = vec![0u8; 4096];
+                    match read_half.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = peer_closed_tx.send(true);
+                            eof_or_err = Some(None);
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            let chunk = Bytes::from(buf);
+                            if tracker.feed(&chunk) {
+                                let next = chunk_watch_tx.borrow().wrapping_add(1);
+                                let _ = chunk_watch_tx.send(next);
+                            }
+                            match tx.try_send(Ok(chunk)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(Ok(chunk))) => {
+                                    readahead_bytes += chunk.len();
+                                    readahead.push_back(chunk);
+                                }
+                                Err(mpsc::error::TrySendError::Full(Err(_)))
+                                | Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
+                        Err(err) => {
+                            let _ = peer_closed_tx.send(true);
+                            eof_or_err = Some(Some(err));
+                        }
+                    }
+                    continue;
+                }
                 let mut buf = vec![0u8; 4096];
-                match read_half.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = peer_closed_tx.send(true);
-                        break;
-                    }
-                    Ok(n) => {
-                        buf.truncate(n);
-                        let chunk = Bytes::from(buf);
-                        if tracker.feed(&chunk) {
-                            let next = chunk_watch_tx.borrow().wrapping_add(1);
-                            let _ = chunk_watch_tx.send(next);
-                        }
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
+                tokio::select! {
+                    permit_res = tx.reserve(), if !readahead.is_empty() => {
+                        match permit_res {
+                            Ok(permit) => {
+                                if let Some(chunk) = readahead.pop_front() {
+                                    readahead_bytes -= chunk.len();
+                                    permit.send(Ok(chunk));
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Err(err) => {
-                        let _ = peer_closed_tx.send(true);
-                        let _ = tx.send(Err(err)).await;
-                        break;
+                    read_res = read_half.read(&mut buf), if can_read_more => {
+                        match read_res {
+                            Ok(0) => {
+                                let _ = peer_closed_tx.send(true);
+                                eof_or_err = Some(None);
+                            }
+                            Ok(n) => {
+                                buf.truncate(n);
+                                let chunk = Bytes::from(buf);
+                                if tracker.feed(&chunk) {
+                                    let next = chunk_watch_tx.borrow().wrapping_add(1);
+                                    let _ = chunk_watch_tx.send(next);
+                                }
+                                readahead_bytes += chunk.len();
+                                readahead.push_back(chunk);
+                            }
+                            Err(err) => {
+                                let _ = peer_closed_tx.send(true);
+                                eof_or_err = Some(Some(err));
+                            }
+                        }
                     }
                 }
             }
@@ -753,14 +838,83 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for ProxyStr
     }
 }
 
+struct LifecycleCall {
+    parts: http::request::Parts,
+    body: Incoming,
+    req_id: u64,
+    chunk_watch: ChunkSizeWatch,
+    max_body_bytes: usize,
+    decoded_path: String,
+    set_cookie: Option<String>,
+    strip_query_token: bool,
+    proxy_only: bool,
+    csp_host: Option<String>,
+    skip_csp: bool,
+    is_resume_call: bool,
+    is_shutdown_call: bool,
+    reply_tx: oneshot::Sender<Result<Response<BoxBody>, std::io::Error>>,
+}
+
+async fn run_lifecycle_call(
+    call: LifecycleCall,
+    state: &ServerState,
+) -> Result<Response<BoxBody>, std::io::Error> {
+    let csp_host_ref = call.csp_host.as_deref();
+    let body_bytes = match read_bounded_body(
+        &call.parts.headers,
+        call.body,
+        call.max_body_bytes,
+        csp_host_ref,
+        call.skip_csp,
+        Some((call.req_id, &call.chunk_watch)),
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err_resp) => {
+            call.chunk_watch.prune_before(call.req_id + 1);
+            return Ok(*err_resp);
+        }
+    };
+    call.chunk_watch.prune_before(call.req_id + 1);
+    if !call.proxy_only
+        && let Some(logger) = &state.shadow_logger
+    {
+        logger
+            .log_request(
+                call.parts.method.as_str(),
+                &call.parts.uri,
+                &call.parts.headers,
+                &body_bytes,
+            )
+            .await;
+    }
+    let args = OwnedDispatchArgs {
+        parts: call.parts,
+        body_bytes,
+        decoded_path: call.decoded_path,
+        set_cookie: call.set_cookie,
+        strip_query_token: call.strip_query_token,
+        proxy_only: call.proxy_only,
+        csp_host: call.csp_host,
+        skip_csp: call.skip_csp,
+        is_resume_call: call.is_resume_call,
+        is_shutdown_call: call.is_shutdown_call,
+        peer_closed: None,
+    };
+    dispatch_and_apply_lifecycle(args, state).await
+}
+
 struct ConnCtx {
     state: Arc<ServerState>,
     peer_ip: IpAddr,
     peer_closed: watch::Receiver<bool>,
     chunk_watch: ChunkSizeWatch,
+    framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
+    lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -787,10 +941,15 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     }
 
     let pre_response_1xx: PreResponse1xx = Arc::new(Mutex::new(VecDeque::new()));
-    let (proxy_stream, peer_closed, chunk_watch) =
-        ProxyStream::new(stream, Arc::clone(&pre_response_1xx));
+    let framing_active = Arc::new(AtomicBool::new(true));
+    let (proxy_stream, peer_closed, chunk_watch) = ProxyStream::new(
+        stream,
+        Arc::clone(&pre_response_1xx),
+        Arc::clone(&framing_active),
+    );
     let (ws_tunnel_tx, mut ws_tunnel_rx) = mpsc::unbounded_channel();
     let (body_drain_tx, mut body_drain_rx) = mpsc::unbounded_channel();
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel::<LifecycleCall>();
     let req_seq = Arc::new(AtomicU64::new(0));
 
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -799,24 +958,26 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         .max_header_size(MAX_HEADER_BYTES)
         .max_headers(MAX_HEADERS)
         .header_read_timeout(HEADER_READ_TIMEOUT)
-        .half_close(true)
         .preserve_header_case(true)
         .keep_alive(true)
         .timer(TokioTimer::new());
 
+    let service_state = Arc::clone(&state);
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
         let ctx = ConnCtx {
-            state: Arc::clone(&state),
+            state: Arc::clone(&service_state),
             peer_ip,
             peer_closed: peer_closed.clone(),
             chunk_watch: chunk_watch.clone(),
+            framing_active: Arc::clone(&framing_active),
             pre_response_1xx: Arc::clone(&pre_response_1xx),
             ws_tunnel_tx: ws_tunnel_tx.clone(),
             body_drain_tx: body_drain_tx.clone(),
+            lifecycle_tx: lifecycle_tx.clone(),
             req_seq: Arc::clone(&req_seq),
         };
-        handle_http_request(req, req_id, ctx)
+        dispatch_service_request(req, req_id, ctx)
     });
     let conn = builder
         .serve_connection(TokioIo::new(proxy_stream), service)
@@ -824,6 +985,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     tokio::pin!(conn);
 
     let mut active_drain: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+    let mut active_lifecycle: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
     let mut graceful_sent = false;
     loop {
         if *shutdown_rx.borrow() && !graceful_sent {
@@ -846,6 +1008,22 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             }, if active_drain.is_some() => {
                 active_drain = None;
             }
+            Some(mut call) = lifecycle_rx.recv() => {
+                let lc_state = Arc::clone(&state);
+                active_lifecycle = Some(Box::pin(async move {
+                    let reply_tx = std::mem::replace(&mut call.reply_tx, oneshot::channel().0);
+                    let resp = run_lifecycle_call(call, &lc_state).await;
+                    let _ = reply_tx.send(resp);
+                }));
+            }
+            _ = async {
+                match active_lifecycle.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if active_lifecycle.is_some() => {
+                active_lifecycle = None;
+            }
             changed = shutdown_rx.changed(), if !graceful_sent => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     conn.as_mut().graceful_shutdown();
@@ -853,6 +1031,15 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                 }
             }
         }
+    }
+
+    if let Some(fut) = active_lifecycle.take() {
+        fut.await;
+    }
+    while let Ok(mut call) = lifecycle_rx.try_recv() {
+        let reply_tx = std::mem::replace(&mut call.reply_tx, oneshot::channel().0);
+        let resp = run_lifecycle_call(call, &state).await;
+        let _ = reply_tx.send(resp);
     }
 
     if let Ok(tunnel) = ws_tunnel_rx.try_recv()
@@ -903,11 +1090,121 @@ fn ws_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Response<BoxB
     with_close_header(out)
 }
 
+fn dispatch_service_request(
+    req: Request<Incoming>,
+    req_id: u64,
+    ctx: ConnCtx,
+) -> Pin<Box<dyn Future<Output = Result<Response<BoxBody>, std::io::Error>> + Send>> {
+    if req.method() != Method::POST
+        || is_websocket_upgrade(req.headers())
+        || has_unsupported_transfer_encoding(req.headers())
+    {
+        return Box::pin(handle_http_request(req, req_id, ctx));
+    }
+    let (parts, body) = req.into_parts();
+    if !has_valid_host_headers(&parts, false) {
+        return Box::pin(handle_http_request(
+            Request::from_parts(parts, body),
+            req_id,
+            ctx,
+        ));
+    }
+    let raw_host = joined_host_header(&parts.headers);
+    let skip_csp = has_upgrade_header(&parts);
+    let auth_parts = match authorize_request(
+        &parts,
+        ctx.peer_ip,
+        &ctx.state.auth,
+        ctx.state.upstream.is_some(),
+    ) {
+        AuthDecision::Allow {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+        } => AuthParts {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+            proxy_only: false,
+        },
+        AuthDecision::ProxyOnly {
+            strip_query_token,
+            resolved_path,
+        } => AuthParts {
+            set_cookie: None,
+            strip_query_token,
+            decoded_path: decode_hono_path(&resolved_path),
+            resolved_path,
+            proxy_only: true,
+        },
+        AuthDecision::Respond(_) => {
+            return Box::pin(handle_http_request(
+                Request::from_parts(parts, body),
+                req_id,
+                ctx,
+            ));
+        }
+    };
+    let is_resume_call = auth_parts.decoded_path == "/api/host/resume";
+    let is_shutdown_call =
+        ctx.state.upstream.is_some() && auth_parts.decoded_path == "/api/shutdown";
+    if !(is_resume_call || is_shutdown_call) {
+        return Box::pin(handle_http_request(
+            Request::from_parts(parts, body),
+            req_id,
+            ctx,
+        ));
+    }
+    let max_body_bytes = if auth_parts.proxy_only && ctx.state.upstream.is_some() {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    } else if auth_parts.decoded_path == "/api" || auth_parts.decoded_path.starts_with("/api/") {
+        resolve_api_body_limit(&parts.method, &auth_parts.resolved_path)
+    } else {
+        ATTACHMENT_API_BODY_LIMIT_BYTES
+    };
+    let cl_over = parse_content_length_header(&parts.headers).is_some_and(|cl| cl > max_body_bytes)
+        || body
+            .size_hint()
+            .exact()
+            .is_some_and(|exact| exact > max_body_bytes as u64);
+    if cl_over {
+        return Box::pin(handle_http_request(
+            Request::from_parts(parts, body),
+            req_id,
+            ctx,
+        ));
+    }
+    let (reply_tx, resp_rx) = oneshot::channel();
+    let _ = ctx.lifecycle_tx.send(LifecycleCall {
+        parts,
+        body,
+        req_id,
+        chunk_watch: ctx.chunk_watch.clone(),
+        max_body_bytes,
+        decoded_path: auth_parts.decoded_path,
+        set_cookie: auth_parts.set_cookie,
+        strip_query_token: auth_parts.strip_query_token,
+        proxy_only: auth_parts.proxy_only,
+        csp_host: raw_host,
+        skip_csp,
+        is_resume_call,
+        is_shutdown_call,
+        reply_tx,
+    });
+    Box::pin(async move {
+        resp_rx
+            .await
+            .unwrap_or_else(|_| Ok(empty_status_response(StatusCode::INTERNAL_SERVER_ERROR)))
+    })
+}
+
 async fn handle_http_request(
     mut req: Request<Incoming>,
     req_id: u64,
     ctx: ConnCtx,
-) -> Result<Response<BoxBody>, Infallible> {
+) -> Result<Response<BoxBody>, std::io::Error> {
     let state = ctx.state;
     let peer_ip = ctx.peer_ip;
     let is_ws_upgrade = is_websocket_upgrade(req.headers());
@@ -1055,6 +1352,35 @@ async fn handle_http_request(
         && auth_parts.decoded_path == "/api/shutdown";
     let cancel_on_disconnect = !(is_resume_call || is_shutdown_call);
 
+    if is_resume_call || is_shutdown_call {
+        let (reply_tx, resp_rx) = oneshot::channel();
+        if ctx
+            .lifecycle_tx
+            .send(LifecycleCall {
+                parts,
+                body,
+                req_id,
+                chunk_watch: ctx.chunk_watch.clone(),
+                max_body_bytes,
+                decoded_path: auth_parts.decoded_path,
+                set_cookie: auth_parts.set_cookie,
+                strip_query_token: auth_parts.strip_query_token,
+                proxy_only: auth_parts.proxy_only,
+                csp_host: raw_host,
+                skip_csp,
+                is_resume_call,
+                is_shutdown_call,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(empty_status_response(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        return resp_rx
+            .await
+            .unwrap_or_else(|_| Ok(empty_status_response(StatusCode::INTERNAL_SERVER_ERROR)));
+    }
+
     let body_bytes = if is_ws_upgrade {
         match read_bounded_body(
             &parts.headers,
@@ -1128,6 +1454,10 @@ async fn handle_http_request(
     let _ = &ctx.req_seq;
 
     if is_ws_upgrade {
+        ctx.framing_active.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = ctx.chunk_watch.tracker.lock() {
+            guard.declared_chunks.clear();
+        }
         if !auth_parts.proxy_only
             && let Some(logger) = &state.shadow_logger
         {
@@ -1194,7 +1524,7 @@ async fn handle_http_request(
         peer_closed: cancel_on_disconnect.then_some(ctx.peer_closed),
     };
 
-    Ok(dispatch_and_apply_lifecycle(args, &state).await)
+    dispatch_and_apply_lifecycle(args, &state).await
 }
 
 struct OwnedDispatchArgs {
@@ -1214,10 +1544,10 @@ struct OwnedDispatchArgs {
 async fn dispatch_and_apply_lifecycle(
     args: OwnedDispatchArgs,
     state: &ServerState,
-) -> Response<BoxBody> {
+) -> Result<Response<BoxBody>, std::io::Error> {
     let is_resume_call = args.is_resume_call;
     let is_shutdown_call = args.is_shutdown_call;
-    let resp = dispatch_authenticated(args, state).await;
+    let resp = dispatch_authenticated(args, state).await?;
     let status_is_ok = resp.status() == StatusCode::OK;
     let resume_succeeded = is_resume_call && status_is_ok;
     let shutdown_triggered = resume_succeeded || (is_shutdown_call && status_is_ok);
@@ -1233,9 +1563,9 @@ async fn dispatch_and_apply_lifecycle(
                 true
             }
         });
-        return with_close_header(resp);
+        return Ok(with_close_header(resp));
     }
-    resp
+    Ok(resp)
 }
 
 fn is_boot_hold_blocked(
@@ -1255,7 +1585,10 @@ fn is_native_wave0_path(method: &Method, decoded_path: &str) -> bool {
         && matches!(decoded_path, "/api/health" | "/api/host/status")
 }
 
-async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) -> Response<BoxBody> {
+async fn dispatch_authenticated(
+    args: OwnedDispatchArgs,
+    state: &ServerState,
+) -> Result<Response<BoxBody>, std::io::Error> {
     let OwnedDispatchArgs {
         parts,
         body_bytes,
@@ -1271,10 +1604,10 @@ async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) ->
     let csp_host_ref = csp_host.as_deref();
 
     if is_boot_hold_blocked(state, &parts.method, &decoded_path, proxy_only) {
-        return boxed_response(attach_cookie(
+        return Ok(boxed_response(attach_cookie(
             boot_hold_response(csp_host_ref, skip_csp),
             set_cookie,
-        ));
+        )));
     }
 
     let wave0_ctx = Wave0Context {
@@ -1290,17 +1623,17 @@ async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) ->
         has_upstream: state.upstream.is_some(),
     };
     if let Some(resp) = try_handle_wave0(&parts.method, &decoded_path, &wave0_ctx).await {
-        return finalize_local_response(
+        return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,
-        );
+        ));
     }
 
     match &state.upstream {
         Some(upstream) => {
             let dedup_set_cookie = set_cookie.is_some();
             let reconstructed = Request::from_parts(parts, body_bytes);
-            let resp = forward_request(
+            match forward_request_outcome(
                 upstream,
                 reconstructed,
                 ProxyForwardOpts {
@@ -1312,10 +1645,16 @@ async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) ->
                     peer_closed,
                 },
             )
-            .await;
-            attach_cookie(resp, set_cookie)
+            .await
+            {
+                ForwardOutcome::Response(resp) => Ok(attach_cookie(resp, set_cookie)),
+                ForwardOutcome::ClientDisconnected => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                )),
+            }
         }
-        None if proxy_only => finalize_local_response(
+        None if proxy_only => Ok(finalize_local_response(
             json_error_opts(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1324,11 +1663,11 @@ async fn dispatch_authenticated(args: OwnedDispatchArgs, state: &ServerState) ->
                 skip_csp,
             ),
             parts.method == Method::HEAD,
-        ),
-        None => finalize_local_response(
+        )),
+        None => Ok(finalize_local_response(
             attach_cookie(not_found_response(csp_host_ref, skip_csp), set_cookie),
             parts.method == Method::HEAD,
-        ),
+        )),
     }
 }
 
