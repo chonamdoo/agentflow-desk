@@ -66,7 +66,7 @@ import { archivedSessionCounts, snapshotSessions } from "../services/sessions/ar
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { createStudioRoutes } from "../studios/studio-routes";
 import { generateToken } from "../token";
-import { type AfRouteDeps, afRoutes } from "./af";
+import { afCompositionsRoutes, type AfRouteDeps, afRoutes } from "./af";
 import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { afIncidentsRoutes } from "./af-incidents";
 import { afRetroRoutes } from "./af-retro";
@@ -320,6 +320,10 @@ export function createApi(ctx: ApiContext) {
         const pdb = getProjectionDb();
         return pdb?.isInitialized() ? pdb.getRun(project, run) : null;
       },
+      getRuns: async (project) => {
+        const pdb = getProjectionDb();
+        return pdb?.isInitialized() ? pdb.getRuns(project) : [];
+      },
     },
     resolveProjectPath: async (idOrPath: string) => {
       const view = projectView();
@@ -456,6 +460,7 @@ export function createApi(ctx: ApiContext) {
           incidentTrackingStore,
         }),
       )
+      .route("/af/compositions", afCompositionsRoutes(afDeps))
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();

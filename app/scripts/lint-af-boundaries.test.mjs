@@ -10,6 +10,7 @@ import {
   scanLowValueComments,
   scanTestHygieneAst,
 } from "./lint-af-boundaries.mjs";
+import { scanSourceForSingleCore } from "./lint-single-core.mjs";
 
 const tempDirs = [];
 
@@ -129,6 +130,68 @@ describe("lint-af-boundaries AST and boundary guards", () => {
       "}",
     ].join("\n");
     expect(scanDirectAfLedgerWrites(cleanSource, "apps/server/src/clean.ts")).toEqual([]);
+  });
+
+  it("AST guard: allows .agent-flow/compositions writes only in af/compositions.ts while blocking ledgers and other files", () => {
+    const validCompositionsSource = [
+      'import { mkdir, rename, unlink, writeFile } from "node:fs/promises";',
+      'import { join } from "node:path";',
+      "export async function save(root: string, id: string, yaml: string) {",
+      '  const dir = join(root, ".agent-flow", "compositions");',
+      "  await mkdir(dir, { recursive: true });",
+      '  const tmp = join(dir, `.${id}.tmp`);',
+      '  const dst = join(dir, `${id}.yaml`);',
+      '  await writeFile(tmp, yaml, "utf8");',
+      "  await rename(tmp, dst);",
+      "  await unlink(dst);",
+      "}",
+    ].join("\n");
+
+    expect(
+      scanDirectAfLedgerWrites(validCompositionsSource, "apps/server/src/af/compositions.ts"),
+    ).toEqual([]);
+    expect(
+      scanSourceForSingleCore(validCompositionsSource, "apps/server/src/af/compositions.ts"),
+    ).toEqual([]);
+
+    const otherFileBoundaryHits = scanDirectAfLedgerWrites(
+      validCompositionsSource,
+      "apps/server/src/af/other.ts",
+    );
+    expect(otherFileBoundaryHits.length).toBeGreaterThanOrEqual(3);
+    expect(otherFileBoundaryHits.every((v) => v.rule === "no-direct-af-ledger-write")).toBe(true);
+
+    const otherFileSingleCoreHits = scanSourceForSingleCore(
+      validCompositionsSource,
+      "apps/server/src/af/other.ts",
+    );
+    expect(otherFileSingleCoreHits.length).toBeGreaterThanOrEqual(4);
+    expect(otherFileSingleCoreHits.every((v) => v.rule === "no-agent-flow-write")).toBe(true);
+
+    const ledgerWriteInCompositions = [
+      'import { writeFile } from "node:fs/promises";',
+      'import { join } from "node:path";',
+      "export async function bad(root: string) {",
+      '  await writeFile(join(root, ".agent-flow", "runs", "r1", "ledger.jsonl"), "x");',
+      '  await writeFile(join(root, ".agent-flow", "compositions", "ledger.jsonl"), "x");',
+      '  await writeFile(join(root, ".agent-flow", "abort.intent"), "x");',
+      '  await writeFile(join(root, ".agent-flow", "other.yaml"), "x");',
+      "}",
+    ].join("\n");
+
+    const ledgerBoundaryHits = scanDirectAfLedgerWrites(
+      ledgerWriteInCompositions,
+      "apps/server/src/af/compositions.ts",
+    );
+    expect(ledgerBoundaryHits).toHaveLength(4);
+    expect(ledgerBoundaryHits.every((v) => v.rule === "no-direct-af-ledger-write")).toBe(true);
+
+    const ledgerSingleCoreHits = scanSourceForSingleCore(
+      ledgerWriteInCompositions,
+      "apps/server/src/af/compositions.ts",
+    );
+    expect(ledgerSingleCoreHits).toHaveLength(4);
+    expect(ledgerSingleCoreHits.every((v) => v.rule === "no-agent-flow-write")).toBe(true);
   });
 
   it("AST guard: flags focused and unreasoned skipped/todo tests while allowing reasoned Playwright skip and string literals", () => {

@@ -126,6 +126,11 @@ const AF_LEDGER_EXACT_TOKENS = new Set([
 const AF_LEDGER_FRAGMENT_RE =
   /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
 
+const AF_COMPOSITIONS_WRITE_FILE = "apps/server/src/af/compositions.ts";
+const AF_COMPOSITIONS_FRAGMENT_RE = /(?:^|[\\/])(?:\.agent-flow[\\/])?compositions(?:$|[\\/])/i;
+const AF_PROTECTED_STATE_FRAGMENT_RE =
+  /(?:^|[\\/])(?:runs|kit|project\.json|ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
+
 const SHELL_PREFIX_WORDS = new Set([
   "exec",
   "command",
@@ -352,7 +357,29 @@ function collectStringFragments(rawNode, constBindings, out, depth = 0) {
   }
 }
 
-function fragmentsReferenceAfLedger(fragments) {
+function isAllowedCompositionsWrite(relPosix, fragments) {
+  if (relPosix !== AF_COMPOSITIONS_WRITE_FILE) return false;
+  let hasCompositions = false;
+  for (const raw of fragments) {
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) continue;
+    if (
+      (normalized !== ".agent-flow" &&
+        normalized !== "agent-flow" &&
+        AF_LEDGER_EXACT_TOKENS.has(normalized)) ||
+      AF_PROTECTED_STATE_FRAGMENT_RE.test(normalized)
+    ) {
+      return false;
+    }
+    if (AF_COMPOSITIONS_FRAGMENT_RE.test(normalized)) {
+      hasCompositions = true;
+    }
+  }
+  return hasCompositions;
+}
+
+function fragmentsReferenceAfLedger(fragments, relPosix = "") {
+  if (isAllowedCompositionsWrite(relPosix, fragments)) return false;
   for (const raw of fragments) {
     const normalized = raw.trim().toLowerCase();
     if (!normalized) continue;
@@ -992,7 +1019,7 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
         for (const arg of pathArgs) {
           collectStringFragments(arg, constBindings, fragments);
         }
-        if (fragmentsReferenceAfLedger(fragments)) {
+        if (fragmentsReferenceAfLedger(fragments, relPosix)) {
           violations.push({
             rule: "no-agent-flow-write",
             file: relPosix,

@@ -3,6 +3,7 @@
  * Everything that crosses a process or network boundary is defined here first.
  */
 export * from "./a2ui";
+export * from "./af-compositions";
 export * from "./af-diagnostics";
 export * from "./af-incidents";
 export * from "./ag-ui";

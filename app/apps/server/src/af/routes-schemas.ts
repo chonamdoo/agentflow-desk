@@ -91,6 +91,7 @@ export const StartBaseObject = z
     spec: SafeNonFlagTextSchema.optional(),
     profile: SafeNonFlagTextSchema.optional(),
     model: z.union([SafeNonFlagTextSchema, z.array(SafeNonFlagTextSchema)]).optional(),
+    effort: z.union([SafeNonFlagTextSchema, z.array(SafeNonFlagTextSchema)]).optional(),
     allowDirty: z.boolean().optional(),
     reuseExistingWorktree: z.boolean().optional(),
     noApproval: z.boolean().optional(),

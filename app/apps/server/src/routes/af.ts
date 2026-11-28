@@ -1,9 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { type AfOperationResult, AfStartReceipt } from "@codeden/contracts";
+import {
+  AF_COMPOSITION_MAX_BYTES,
+  AfCheckCompositionRequest,
+  AfCompositionProjectId,
+  type AfOperationResult,
+  AfSaveCompositionRequest,
+  AfStartReceipt,
+  utf8ByteLength,
+} from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
+import {
+  checkCompositionDraft,
+  CompositionConflictError,
+  deleteCustomComposition,
+  getProjectComposition,
+  listProjectCompositions,
+  saveCustomComposition,
+} from "../af/compositions";
 import type { AfDiagnosticsTracker } from "../af/diagnostics";
 import { canonicalPath } from "../af/legacy-guard";
+import type { AfBoardKit } from "../af/projection-types";
 import { UuidSchema } from "../af/routes-schemas";
 import {
   AF_ROUTES,
@@ -16,6 +33,7 @@ import {
   type AfResponseMode,
   type AfStartTarget,
   extractRunActions,
+  type ProjectedRun,
   type ProjectionReader,
   toAfInvokeFn,
 } from "../af/routes-table";
@@ -311,6 +329,145 @@ export const RESPONSE_EXECUTORS: Readonly<
     return invokeUntilRequestedLine(invoke, call, expected, onBackgroundFailure);
   },
 });
+
+async function resolveProjectContext(
+  projectParam: string | undefined,
+  deps: AfRouteDeps,
+): Promise<{
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly projectedKit: AfBoardKit | null | undefined;
+  readonly projectedRuns: readonly ProjectedRun[] | null | undefined;
+}> {
+  const parsedProject = AfCompositionProjectId.safeParse(projectParam);
+  if (!parsedProject.success) {
+    throw badRequest("Missing or invalid project parameter");
+  }
+  const project = parsedProject.data;
+  const ready = await deps.projection.isReady?.();
+  if (ready === "pending") throw notFound(`Unknown project: ${project}`, "project_not_found");
+  if (ready === false) {
+    throw new ServiceError(503, "projection_unavailable", "af board projection is unavailable");
+  }
+  const projects = await deps.projection.getProjects();
+  const matched =
+    projects.find((item) => item.id === project) ??
+    projects.find((item) => canonicalPath(item.path) === canonicalPath(project));
+  if (matched) {
+    const projectedRuns = deps.projection.getRuns
+      ? await deps.projection.getRuns(matched.id)
+      : undefined;
+    return {
+      projectId: matched.id,
+      projectRoot: matched.path,
+      projectedKit: matched.kit,
+      projectedRuns,
+    };
+  }
+  const fallback = deps.resolveProjectPath ? await deps.resolveProjectPath(project) : undefined;
+  if (fallback) {
+    const ownedByAnother = projects.some(
+      (item) => canonicalPath(item.path) === canonicalPath(fallback),
+    );
+    if (ownedByAnother) {
+      throw notFound(`Unknown project: ${project}`, "project_not_found");
+    }
+    return {
+      projectId: project,
+      projectRoot: fallback,
+      projectedKit: undefined,
+      projectedRuns: undefined,
+    };
+  }
+  throw notFound(`Unknown project: ${project}`, "project_not_found");
+}
+
+function assertRawYamlSize(rawBody: Record<string, unknown>): void {
+  if (typeof rawBody.yaml === "string" && utf8ByteLength(rawBody.yaml) > AF_COMPOSITION_MAX_BYTES) {
+    throw new ServiceError(
+      413,
+      "composition_too_large",
+      `Composition YAML exceeds maximum size of ${AF_COMPOSITION_MAX_BYTES} bytes`,
+    );
+  }
+}
+
+export function afCompositionsRoutes(deps: AfRouteDeps) {
+  const invokeFn = toAfInvokeFn(deps.af);
+  const logFn = deps.log ? (message: string) => writeLog(deps.log, message) : undefined;
+
+  return new Hono()
+    .onError((error, c) => errorResponse(error, c, logFn))
+    .get("/", async (c) => {
+      const target = await resolveProjectContext(c.req.query("project"), deps);
+      const list = await listProjectCompositions({ ...target, invoke: invokeFn });
+      return c.json(list, 200);
+    })
+    .post("/check", async (c) => {
+      const rawBody: unknown = await c.req.json().catch(() => undefined);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        throw badRequest("Expected a JSON object");
+      }
+      assertRawYamlSize(rawBody as Record<string, unknown>);
+      const parsed = AfCheckCompositionRequest.safeParse(rawBody);
+      if (!parsed.success) {
+        throw badRequest(z.prettifyError(parsed.error));
+      }
+      const target = await resolveProjectContext(parsed.data.project, deps);
+      const checked = await checkCompositionDraft({
+        projectRoot: target.projectRoot,
+        yaml: parsed.data.yaml,
+        invoke: invokeFn,
+      });
+      return c.json(checked, 200);
+    })
+    .get("/:id", async (c) => {
+      const target = await resolveProjectContext(c.req.query("project"), deps);
+      const detail = await getProjectComposition({ ...target, invoke: invokeFn }, c.req.param("id"));
+      return c.json(detail, 200);
+    })
+    .put("/:id", async (c) => {
+      const rawBody: unknown = await c.req.json().catch(() => undefined);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        throw badRequest("Expected a JSON object");
+      }
+      assertRawYamlSize(rawBody as Record<string, unknown>);
+      const parsed = AfSaveCompositionRequest.safeParse(rawBody);
+      if (!parsed.success) {
+        throw badRequest(z.prettifyError(parsed.error));
+      }
+      const target = await resolveProjectContext(parsed.data.project, deps);
+      try {
+        const saved = await saveCustomComposition({
+          projectRoot: target.projectRoot,
+          id: c.req.param("id"),
+          yaml: parsed.data.yaml,
+          expectedSha256: parsed.data.expectedSha256,
+          invoke: invokeFn,
+        });
+        return c.json(saved, 200);
+      } catch (error) {
+        if (error instanceof CompositionConflictError) {
+          return c.json(
+            {
+              error: { code: error.code, message: error.message },
+              currentSha256: error.currentSha256,
+            },
+            409,
+          );
+        }
+        throw error;
+      }
+    })
+    .delete("/:id", async (c) => {
+      const target = await resolveProjectContext(c.req.query("project"), deps);
+      const deleted = await deleteCustomComposition({
+        projectRoot: target.projectRoot,
+        id: c.req.param("id"),
+      });
+      return c.json(deleted, 200);
+    });
+}
 
 export function afRoutes(deps: AfRouteDeps) {
   const invokeFn = toAfInvokeFn(deps.af);

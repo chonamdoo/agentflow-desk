@@ -11,6 +11,7 @@ import { isAfdeskBOff } from "../afdesk-flags";
 import { badRequest, conflict, ServiceError } from "../services/errors";
 import type { DiagnosticTargetRef } from "./diagnostics";
 import { resolveStartProvider } from "./presets";
+import type { AfBoardKit } from "./projection-types";
 import {
   type ActInput,
   ActSchema,
@@ -66,6 +67,7 @@ export function invokeAf(invoker: AfInvokerLike, call: AfCall): Promise<AfResult
 export interface ProjectedProject {
   id: string;
   path: string;
+  kit?: AfBoardKit | null;
 }
 
 export interface BoardActionChoice {
@@ -104,6 +106,7 @@ export interface ProjectionReader {
     projectId: string,
     runId: string,
   ): ProjectedRun | null | undefined | Promise<ProjectedRun | null | undefined>;
+  getRuns?(projectId?: string): readonly ProjectedRun[] | Promise<readonly ProjectedRun[]>;
 }
 
 export type AfCwdScope = "project" | "home";
@@ -171,6 +174,24 @@ function buildStartS2Args(input: StartInput | PmStartInput): string[] {
         );
       }
       args.push("--model", model);
+    }
+  }
+  if (input.effort !== undefined) {
+    if (input.managed !== true || input.model === undefined) {
+      throw badRequest(
+        "Direct effort requires managed mode and --model; configure worker effort via a preset in presets.json",
+        "af_effort_requires_model",
+      );
+    }
+    const efforts = Array.isArray(input.effort) ? input.effort : [input.effort];
+    for (const effort of efforts) {
+      if (!effort.includes("=")) {
+        throw badRequest(
+          "Bare --effort is not supported; use worker=<level> with --model worker=<model>",
+          "af_effort_requires_model",
+        );
+      }
+      args.push("--effort", effort);
     }
   }
   if (input.allowDirty === true) args.push("--allow-dirty");
