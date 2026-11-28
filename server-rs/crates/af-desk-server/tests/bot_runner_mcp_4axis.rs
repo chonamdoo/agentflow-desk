@@ -131,6 +131,8 @@ fn runner_outbound_frame_builders_carry_required_4axis_fields() {
         run_id: Some("run-1"),
         memory_pack_sha256: Some(&pack_sha),
         token_budget: Some(4096),
+        tool_mode: None,
+        required_capabilities: &[],
         input: &json!({ "text": "hello" }),
     });
     assert_eq!(open_frame["type"], "turn.open");

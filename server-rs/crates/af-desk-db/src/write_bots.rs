@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use af_redact::{SecretVerdict, inspect_json_for_persistence, inspect_text_for_persistence};
+use af_skill_bundle::qa_summary::assert_safe_qa_request_id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -10,6 +11,7 @@ use crate::bot_policy::{
     HIGH_RISK_APPROVAL_TTL_SEC, PolicySnapshot, RegisteredTool, ToolEnvelopeV1, ToolRoute, decide,
 };
 use crate::migrate::{DbError, DeskDb};
+use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 
 pub const GENESIS_EVENT_SHA256: &str =
@@ -326,6 +328,17 @@ pub struct ProposeBotToolInput<'a> {
     pub credential_grants: &'a [CredentialGrant],
     pub chain_authority_ceiling: Option<AutonomyLevel>,
     pub channel: Option<&'a str>,
+    pub skill_binding: Option<&'a SkillReleaseBinding>,
+}
+
+pub struct HostChatTurnInput<'a> {
+    pub bot_id: &'a str,
+    pub conversation_id: &'a str,
+    pub client_message_id: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub user_content: &'a str,
+    pub assistant_content: &'a str,
+    pub tool_events: &'a [Value],
 }
 
 pub struct PinBotSkillInput<'a> {
@@ -781,6 +794,20 @@ fn load_policy_snapshot_on_conn(
     }
     for t in input.registered_tools {
         registered_map.insert(t.tool.clone(), t.clone());
+    }
+    if let Some(reserved) = lookup_reserved_host_tool(input.tool_name) {
+        registered_map.insert(
+            reserved.tool.to_string(),
+            RegisteredTool {
+                tool: reserved.tool.to_string(),
+                class: reserved.class,
+                reversible: reserved.reversible,
+                route: Some(ToolRoute::Host),
+                schema_sha256: None,
+                connector_id: None,
+                guard_key: None,
+            },
+        );
     }
 
     let snapshot = PolicySnapshot {
@@ -1554,6 +1581,38 @@ impl DeskDb {
                         message: format!("Approval {aid} not found"),
                     });
                 };
+                if !bid_input.is_empty() && row_bot_id != bid_input {
+                    return Err(DbError::Conflict {
+                        code: "approval_bot_mismatch",
+                        message: "Approval does not belong to requested bot".to_string(),
+                    });
+                }
+                let pending_tool: Option<String> = tx
+                    .query_row(
+                        "SELECT tool_name FROM bot_pending_actions WHERE approval_id = ?1 LIMIT 1",
+                        [&aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let reserved_match = pending_tool
+                    .as_deref()
+                    .and_then(lookup_reserved_host_tool)
+                    .or_else(|| lookup_reserved_host_tool(&row_action_id));
+                if reserved_match.is_some() {
+                    let _ = tx.execute(
+                        "UPDATE bot_approvals SET status = 'denied', approved_by = ?2 WHERE approval_id = ?1",
+                        params![aid, act_by],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1",
+                        params![aid, now],
+                    );
+                    return Ok(Err(DbError::Conflict {
+                        code: "reserved_tool_not_parkable",
+                        message: "Reserved host tools cannot be parked or executed via approvals"
+                            .to_string(),
+                    }));
+                }
                 if row_channel
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("email"))
@@ -1561,12 +1620,6 @@ impl DeskDb {
                     return Err(DbError::Forbidden {
                         code: "email_approval_channel_forbidden",
                         message: "Approvals over email channel are forbidden".to_string(),
-                    });
-                }
-                if !bid_input.is_empty() && row_bot_id != bid_input {
-                    return Err(DbError::Conflict {
-                        code: "approval_bot_mismatch",
-                        message: "Approval does not belong to requested bot".to_string(),
                     });
                 }
                 let (bot_state, live_epoch, live_binding_gen): (String, i64, i64) = tx
@@ -1618,14 +1671,14 @@ impl DeskDb {
                         "bot.approval.denied",
                         &json!({ "approvalId": aid, "botId": row_bot_id, "runId": row_run_id }),
                     )?;
-                    return Ok(json!({
+                    return Ok(Ok(json!({
                         "ok": true,
                         "approvalId": aid,
                         "botId": row_bot_id,
                         "runId": row_run_id,
                         "actionId": row_action_id,
                         "status": "denied"
-                    }));
+                    })));
                 }
 
                 if live_epoch != row_policy_epoch {
@@ -1773,7 +1826,7 @@ impl DeskDb {
                         "callId": recorded_call_id
                     }),
                 )?;
-                Ok(json!({
+                Ok(Ok(json!({
                     "ok": true,
                     "seq": seq,
                     "approvalId": aid,
@@ -1787,8 +1840,8 @@ impl DeskDb {
                     "callId": recorded_call_id,
                     "status": "consumed",
                     "consumedAt": now
-                }))
-            })
+                })))
+            })?
         })
     }
 
@@ -4216,6 +4269,59 @@ impl DeskDb {
             });
         }
 
+        if let Some(binding) = input.skill_binding
+            && !binding.tool_policy.iter().any(|t| t == input.tool_name)
+        {
+            return Ok(json!({
+                "effect": "deny",
+                "reasonCode": "skill_tool_scope_denied",
+                "actionClass": "destructive",
+                "reversible": false
+            }));
+        }
+
+        let reserved_tool = lookup_reserved_host_tool(input.tool_name);
+        if let Some(reserved) = reserved_tool {
+            let has_matching_binding = input
+                .skill_binding
+                .is_some_and(|b| b.release_id == reserved.requires_binding);
+            if !has_matching_binding {
+                return Ok(json!({
+                    "effect": "deny",
+                    "reasonCode": "tool_requires_skill_binding",
+                    "actionClass": reserved.class.as_str(),
+                    "reversible": reserved.reversible
+                }));
+            }
+            if reserved.tool == "get_qa_request" {
+                let Some(args_obj) = input.args.as_object() else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_args",
+                        message: "get_qa_request arguments must be an object with requestId"
+                            .to_string(),
+                    });
+                };
+                if args_obj.len() != 1 || !args_obj.contains_key("requestId") {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_args",
+                        message: "get_qa_request accepts only { requestId }".to_string(),
+                    });
+                }
+                let Some(req_id) = args_obj.get("requestId").and_then(Value::as_str) else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_args",
+                        message: "requestId must be a string".to_string(),
+                    });
+                };
+                if let Err(code) = assert_safe_qa_request_id(req_id) {
+                    return Err(DbError::InvalidInput {
+                        code,
+                        message: "Invalid QA request identifier".to_string(),
+                    });
+                }
+            }
+        }
+
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
             .get("botId")
@@ -4232,10 +4338,18 @@ impl DeskDb {
                     .registered_tools
                     .iter()
                     .find(|t| t.tool == input.tool_name);
-                let host_class = registered_tool
-                    .map(|t| t.class)
+                let host_class = reserved_tool
+                    .map(|r| r.class)
+                    .or_else(|| registered_tool.map(|t| t.class))
                     .unwrap_or(ActionClass::Destructive);
-                let host_reversible = registered_tool.is_some_and(|t| t.reversible);
+                let host_reversible = reserved_tool
+                    .map(|r| r.reversible)
+                    .unwrap_or_else(|| registered_tool.is_some_and(|t| t.reversible));
+                let effective_route = if reserved_tool.is_some() {
+                    ToolRoute::Host
+                } else {
+                    input.route
+                };
                 let schema_sha = input
                     .schema_sha256
                     .filter(|s| valid_hex(s, 64))
@@ -4265,7 +4379,7 @@ impl DeskDb {
                     chain_id: chain_id.clone(),
                     tool: input.tool_name.to_string(),
                     class: host_class,
-                    route: input.route,
+                    route: effective_route,
                     reversible: Some(host_reversible),
                     target: input.target.clone(),
                     amount: input.amount,
@@ -4291,6 +4405,25 @@ impl DeskDb {
                     }))
                     .as_bytes(),
                 );
+
+                let reserved_ask_every_time = reserved_tool.is_some_and(|r| !r.parkable)
+                    && decision.effect == DecisionEffect::Allow
+                    && snapshot.guards.iter().any(|g| {
+                        (g.guard == input.tool_name || g.guard == eff_class.as_str())
+                            && g.mode == GuardMode::AskEveryTime
+                    });
+
+                if reserved_ask_every_time {
+                    return Ok(json!({
+                        "effect": "deny",
+                        "reasonCode": "qa_lookup_not_permitted",
+                        "actionClass": eff_class.as_str(),
+                        "reversible": eff_reversible,
+                        "payloadSha256": payload_sha,
+                        "policyEpoch": policy_epoch,
+                        "bindingGeneration": binding_generation
+                    }));
+                }
 
                 match decision.effect {
                     DecisionEffect::Deny => Ok(json!({
@@ -4331,7 +4464,7 @@ impl DeskDb {
                                 step_id: step_id_opt.as_deref(),
                                 tool_name: input.tool_name,
                                 action_class: eff_class,
-                                route: input.route,
+                                route: effective_route,
                                 schema_sha256: &schema_sha,
                                 payload_sha256: &payload_sha,
                                 policy_epoch,
@@ -4347,6 +4480,17 @@ impl DeskDb {
                             "callId": call_id,
                             "stepId": step_id_opt,
                             "schemaSha256": schema_sha,
+                            "payloadSha256": payload_sha,
+                            "policyEpoch": policy_epoch,
+                            "bindingGeneration": binding_generation
+                        }))
+                    }
+                    DecisionEffect::Ask if reserved_tool.is_some_and(|r| !r.parkable) => {
+                        Ok(json!({
+                            "effect": "deny",
+                            "reasonCode": "qa_lookup_not_permitted",
+                            "actionClass": eff_class.as_str(),
+                            "reversible": eff_reversible,
                             "payloadSha256": payload_sha,
                             "policyEpoch": policy_epoch,
                             "bindingGeneration": binding_generation
@@ -4896,6 +5040,311 @@ impl DeskDb {
                     "botId": bid,
                     "insertedCount": inserted,
                     "totalSources": total
+                }))
+            })
+        })
+    }
+
+    pub fn list_bot_capabilities(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?1 ORDER BY capability ASC",
+            )?;
+            let rows = stmt.query_map([&bid], |r| {
+                let cap: String = r.get(0)?;
+                let scope_raw: String = r.get(1)?;
+                let scope: Value = serde_json::from_str(&scope_raw).unwrap_or(Value::Null);
+                Ok(json!({
+                    "botId": bid,
+                    "capability": cap,
+                    "scope": scope
+                }))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_bot_capability(
+        &self,
+        bot_id: &str,
+        capability: &str,
+        scope: &Value,
+    ) -> Result<Value, DbError> {
+        let cap_trimmed = capability.trim();
+        if cap_trimmed.is_empty() || cap_trimmed.len() > 128 {
+            return Err(DbError::InvalidInput {
+                code: "invalid_capability",
+                message: "capability must be 1..=128 characters".to_string(),
+            });
+        }
+        inspect_text_clean(cap_trimmed)?;
+        if !scope.is_object() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_capability_scope",
+                message: "capability scope must be a JSON object".to_string(),
+            });
+        }
+        inspect_json_value_clean(scope)?;
+        let scope_json = serde_json::to_string(scope)?;
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(bot_id, capability) DO UPDATE SET scope_json = excluded.scope_json",
+                    params![bid, cap_trimmed, scope_json],
+                )?;
+                tx.execute(
+                    "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+                    params![bid, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.capability.updated",
+                    &json!({ "botId": bid, "capability": cap_trimmed }),
+                )?;
+                Ok(json!({
+                    "botId": bid,
+                    "capability": cap_trimmed,
+                    "scope": scope
+                }))
+            })
+        })
+    }
+
+    pub fn delete_bot_capability(&self, bot_id: &str, capability: &str) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        let cap_trimmed = capability.trim().to_string();
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let deleted = tx.execute(
+                    "DELETE FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2",
+                    params![bid, cap_trimmed],
+                )?;
+                if deleted > 0 {
+                    tx.execute(
+                        "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",
+                        params![bid, now],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.capability.deleted",
+                        &json!({ "botId": bid, "capability": cap_trimmed }),
+                    )?;
+                }
+                Ok(json!({
+                    "ok": true,
+                    "botId": bid,
+                    "capability": cap_trimmed,
+                    "deleted": deleted > 0
+                }))
+            })
+        })
+    }
+
+    pub fn lookup_bot_chat_turn_duplicate(
+        &self,
+        bot_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        self.with_conn(|conn| {
+            let dup: Option<(String, String, i64, String)> = conn
+                .query_row(
+                    "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
+                     WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
+                    params![bid, client_message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((mid, stored_conv, user_seq, stored_content)) = dup else {
+                return Ok(None);
+            };
+            let stored_reply: Option<(String, i64, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
+                     WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
+                     ORDER BY seq ASC LIMIT 1",
+                    params![stored_conv, user_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let (reply_id, reply_seq, reply_content, tool_events) = match stored_reply {
+                Some((id, seq, content, ev_raw)) => {
+                    let evs = ev_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                        .unwrap_or_default();
+                    (id, seq, content, evs)
+                }
+                None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+            };
+            Ok(Some(json!({
+                "ok": true,
+                "conversationId": stored_conv,
+                "duplicate": true,
+                "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                "assistantMessage": {
+                    "messageId": reply_id,
+                    "role": "assistant",
+                    "content": reply_content,
+                    "seq": reply_seq,
+                    "toolEvents": tool_events
+                },
+                "pendingApprovals": []
+            })))
+        })
+    }
+
+    pub fn persist_host_controlled_chat_turn(
+        &self,
+        input: HostChatTurnInput<'_>,
+    ) -> Result<Value, DbError> {
+        let bot = self.get_bot(input.bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(input.bot_id)
+            .to_string();
+        let conversation_id = input.conversation_id;
+        let client_message_id = input.client_message_id;
+        let title = input.title;
+        let user_content = input.user_content;
+        let assistant_content = input.assistant_content;
+        let tool_events = input.tool_events;
+        inspect_text_clean(conversation_id)?;
+        inspect_opt_text_clean(client_message_id)?;
+        inspect_text_clean(user_content)?;
+        inspect_text_clean(assistant_content)?;
+        inspect_opt_text_clean(title)?;
+        let tool_events_json = serde_json::to_string(tool_events)?;
+        inspect_text_clean(&tool_events_json)?;
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                if let Some(cmid) = client_message_id {
+                    let dup: Option<(String, String, i64, String)> = tx
+                        .query_row(
+                            "SELECT message_id, conversation_id, seq, content FROM bot_chat_messages \
+                             WHERE bot_id = ?1 AND client_message_id = ?2 LIMIT 1",
+                            params![bid, cmid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((mid, stored_conv, user_seq, stored_content)) = dup {
+                        let stored_reply: Option<(String, i64, String, Option<String>)> = tx
+                            .query_row(
+                                "SELECT message_id, seq, content, tool_events_json FROM bot_chat_messages \
+                                 WHERE conversation_id = ?1 AND seq > ?2 AND role = 'assistant' \
+                                 ORDER BY seq ASC LIMIT 1",
+                                params![stored_conv, user_seq],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .optional()?;
+                        let (reply_id, reply_seq, reply_content, stored_evs) = match stored_reply {
+                            Some((id, seq, content, ev_raw)) => {
+                                let evs = ev_raw
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                                    .unwrap_or_default();
+                                (id, seq, content, evs)
+                            }
+                            None => (format!("{mid}-reply"), user_seq + 1, String::new(), Vec::new()),
+                        };
+                        return Ok(json!({
+                            "ok": true,
+                            "conversationId": stored_conv,
+                            "duplicate": true,
+                            "userMessage": { "messageId": mid, "role": "user", "content": stored_content, "seq": user_seq },
+                            "assistantMessage": {
+                                "messageId": reply_id,
+                                "role": "assistant",
+                                "content": reply_content,
+                                "seq": reply_seq,
+                                "toolEvents": stored_evs
+                            },
+                            "toolEvents": stored_evs,
+                            "pendingApprovals": []
+                        }));
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?4) \
+                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
+                    params![conversation_id, bid, title, now],
+                )?;
+                let next_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
+                    [conversation_id],
+                    |r| r.get(0),
+                )?;
+                let user_mid = new_uuid();
+                let assistant_mid = new_uuid();
+                tx.execute(
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, client_message_id, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?6, ?7)",
+                    params![user_mid, conversation_id, bid, next_seq, user_content, client_message_id, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7)",
+                    params![assistant_mid, conversation_id, bid, next_seq + 1, assistant_content, tool_events_json, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.chat.message",
+                    &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "conversationId": conversation_id,
+                    "duplicate": false,
+                    "userMessage": { "messageId": user_mid, "role": "user", "content": user_content, "seq": next_seq },
+                    "assistantMessage": {
+                        "messageId": assistant_mid,
+                        "role": "assistant",
+                        "content": assistant_content,
+                        "seq": next_seq + 1,
+                        "toolEvents": tool_events
+                    },
+                    "toolEvents": tool_events,
+                    "pendingApprovals": []
                 }))
             })
         })

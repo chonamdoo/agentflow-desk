@@ -17,6 +17,11 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
+use crate::routes_batch3::qa_summary_turn::{
+    QaSummaryTurnParams, UnwiredModelExecutor, execute_qa_summary_turn,
+    gate_unbound_proposed_action, is_non_chat_mode, parse_proposed_action,
+    parse_turn_skill_selection,
+};
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
 
@@ -750,6 +755,66 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let prompt_text = body
+                .get("prompt")
+                .or_else(|| body.get("content"))
+                .or_else(|| body.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let selected_skill = match parse_turn_skill_selection(&body, prompt_text) {
+                Ok(sel) => sel,
+                Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+            };
+            if let Some(skill_name) = selected_skill {
+                let bots_root = ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+                let bid = bot_id.clone();
+                let resolved = match run_db(ctx.db, move |db| {
+                    db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, &skill_name)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if let Some(binding) = resolved.release_binding {
+                    if is_non_chat_mode(true, &body, prompt_text) {
+                        return Some(ctx.err(
+                            StatusCode::CONFLICT,
+                            "skill_requires_chat_mode",
+                            "This skill release can execute only in chat mode",
+                        ));
+                    }
+                    let db = std::sync::Arc::clone(ctx.db);
+                    let bots_root = db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+                    let bid_turn = bot_id.clone();
+                    let prompt_owned = prompt_text.to_string();
+                    let body_owned = body.clone();
+                    let turn_res = tokio::task::spawn_blocking(move || {
+                        execute_qa_summary_turn(QaSummaryTurnParams {
+                            db: &db,
+                            bots_root: &bots_root,
+                            bot_id: &bid_turn,
+                            body: &body_owned,
+                            content: &prompt_owned,
+                            binding: &binding,
+                            executor: &UnwiredModelExecutor,
+                            override_targets: None,
+                        })
+                    })
+                    .await;
+                    return Some(match turn_res {
+                        Ok(Ok(v)) => {
+                            json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Ok(Err(err)) => db_error_response(err, &b1),
+                        Err(err) => ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            &err.to_string(),
+                        ),
+                    });
+                }
+            }
             let res = run_db(ctx.db, move |db| db.create_bot_run(&bot_id, &body)).await;
             return Some(match res {
                 Ok(v) => json_response_opts(
@@ -918,6 +983,14 @@ async fn handle_bot_subroute(
         .await;
         return Some(match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(af_desk_db::DbError::Conflict {
+                code: "approval_bot_mismatch",
+                ..
+            }) => ctx.err(
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                "Approval not found",
+            ),
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -953,6 +1026,96 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let content_text = body
+                .get("content")
+                .or_else(|| body.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let selected_skill = match parse_turn_skill_selection(&body, content_text) {
+                Ok(sel) => sel,
+                Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+            };
+            if let Some(skill_name) = selected_skill {
+                let bots_root = ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+                let bid = bot_id.clone();
+                let resolved = match run_db(ctx.db, move |db| {
+                    db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, &skill_name)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if let Some(binding) = resolved.release_binding {
+                    if is_non_chat_mode(false, &body, content_text) {
+                        return Some(ctx.err(
+                            StatusCode::CONFLICT,
+                            "skill_requires_chat_mode",
+                            "This skill release can execute only in chat mode",
+                        ));
+                    }
+                    let db = std::sync::Arc::clone(ctx.db);
+                    let bots_root = db.data_dir().unwrap_or(ctx.data_dir).join("bots");
+                    let bid_turn = bot_id.clone();
+                    let content_owned = content_text.to_string();
+                    let body_owned = body.clone();
+                    let turn_res = tokio::task::spawn_blocking(move || {
+                        execute_qa_summary_turn(QaSummaryTurnParams {
+                            db: &db,
+                            bots_root: &bots_root,
+                            bot_id: &bid_turn,
+                            body: &body_owned,
+                            content: &content_owned,
+                            binding: &binding,
+                            executor: &UnwiredModelExecutor,
+                            override_targets: None,
+                        })
+                    })
+                    .await;
+                    return Some(match turn_res {
+                        Ok(Ok(v)) => {
+                            let status =
+                                if v.get("duplicate").and_then(Value::as_bool) == Some(true) {
+                                    StatusCode::OK
+                                } else {
+                                    StatusCode::CREATED
+                                };
+                            json_response_opts(status, &v, ctx.csp_host, ctx.skip_csp)
+                        }
+                        Ok(Err(err)) => db_error_response(err, &b1),
+                        Err(err) => ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            &err.to_string(),
+                        ),
+                    });
+                }
+            } else if let Some(call) = parse_proposed_action(&body) {
+                let bid = bot_id.clone();
+                let ch = body
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let gated = match run_db(ctx.db, move |db| {
+                    gate_unbound_proposed_action(db, &bid, &call, ch.as_deref())
+                })
+                .await
+                {
+                    Ok(Some(v)) => v,
+                    Ok(None) => json!({}),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if gated.get("effect").and_then(Value::as_str) == Some("deny")
+                    && gated.get("reasonCode").and_then(Value::as_str)
+                        == Some("tool_requires_skill_binding")
+                {
+                    return Some(ctx.err(
+                        StatusCode::FORBIDDEN,
+                        "tool_requires_skill_binding",
+                        "Reserved host tool requires an active verified skill release binding",
+                    ));
+                }
+            }
             let res = run_db(ctx.db, move |db| db.upsert_bot_chat_turn(&bot_id, &body)).await;
             return Some(match res {
                 Ok(v) => {
@@ -1558,6 +1721,7 @@ async fn handle_bot_subroute(
                 credential_grants: &[],
                 chain_authority_ceiling: None,
                 channel: channel.as_deref(),
+                skill_binding: None,
             })
         })
         .await;
@@ -1785,6 +1949,109 @@ async fn handle_bot_subroute(
                 Err(err) => db_error_response(err, &b1),
             });
         }
+    }
+
+    if tail == "skills/install-release" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let release_id = body
+            .get("id")
+            .or_else(|| body.get("skillId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let version = body
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let expected_tree_sha256 = body
+            .get("expectedTreeSha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let (Some(rid), Some(ver), Some(tree)) = (release_id, version, expected_tree_sha256) else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "id, version, and expectedTreeSha256 are required",
+            ));
+        };
+        let (_, canon_root) = match desk_storage_root(ctx) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+        };
+        let bots_root = canon_root.join("bots");
+        let res = run_db(ctx.db, move |db| {
+            db.install_bot_skill_release(&bot_id, &bots_root, &rid, &ver, &tree)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "capabilities" {
+        if *method == Method::GET {
+            let bid = bot_id.clone();
+            let res = run_db(ctx.db, move |db| db.list_bot_capabilities(&bid)).await;
+            return Some(match res {
+                Ok(caps) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "botId": bot_id, "capabilities": caps }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if matches!(*method, Method::PUT | Method::POST) {
+            let body = match ctx.parse_json() {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let capability = body
+                .get("capability")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let scope = body.get("scope").cloned().unwrap_or_else(|| json!({}));
+            let Some(cap) = capability else {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_capability",
+                    "capability is required",
+                ));
+            };
+            let res = run_db(ctx.db, move |db| {
+                db.upsert_bot_capability(&bot_id, &cap, &scope)
+            })
+            .await;
+            return Some(match res {
+                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+    }
+
+    if let Some(cap_name) = tail.strip_prefix("capabilities/")
+        && !cap_name.is_empty()
+        && !cap_name.contains('/')
+        && *method == Method::DELETE
+    {
+        let cap = cap_name.to_string();
+        let res = run_db(ctx.db, move |db| db.delete_bot_capability(&bot_id, &cap)).await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
     }
 
     if tail == "skills/promotion-sources" && *method == Method::POST {

@@ -1,5 +1,6 @@
 pub mod bots_platform;
 pub mod channels_connectors;
+pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
 

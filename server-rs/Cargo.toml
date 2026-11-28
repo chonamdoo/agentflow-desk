@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/af-redact",
     "crates/af-shadow-verifier",
+    "crates/af-skill-bundle",
+    "crates/af-skills-mcp",
     "crates/af-desk-db",
     "crates/af-desk-server",
 ]
