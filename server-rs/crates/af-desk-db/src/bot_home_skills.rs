@@ -4,8 +4,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use af_redact::{
-    SecretVerdict, inspect_text_for_persistence, redact_text_secrets_untruncated_json,
-    redacted_marker,
+    SecretVerdict, inspect_json_for_persistence, inspect_text_for_persistence,
+    redact_text_secrets_untruncated_json, redacted_marker,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -36,6 +36,53 @@ pub struct SkillTreeFile {
     pub bytes: u64,
     pub sha256: String,
     pub executable: bool,
+}
+
+fn inspect_json_clean(raw: &str) -> Result<(), DbError> {
+    match inspect_json_for_persistence(raw) {
+        SecretVerdict::Clean => Ok(()),
+        SecretVerdict::Sensitive { reason } => Err(DbError::InvalidInput {
+            code: "secret_detected",
+            message: format!("Persistence rejected: {reason}"),
+        }),
+        SecretVerdict::Indeterminate { reason } => Err(DbError::InvalidInput {
+            code: "secret_inspection_indeterminate",
+            message: format!("Persistence inspection indeterminate: {reason}"),
+        }),
+    }
+}
+
+fn validate_string_array_field(val: Option<&Value>, field: &str) -> Result<String, DbError> {
+    let Some(raw) = val else {
+        return Ok("[]".to_string());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_skill_metadata",
+            message: format!("{field} must be an array of non-empty strings"),
+        });
+    };
+    let mut cleaned = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_skill_metadata",
+                message: format!("{field} entries must be strings"),
+            });
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_skill_metadata",
+                message: format!("{field} entries must be non-empty without control characters"),
+            });
+        }
+        inspect_text_clean(s)?;
+        cleaned.push(s.to_string());
+    }
+    let serialized = serde_json::to_string(&cleaned)?;
+    inspect_json_clean(&serialized)?;
+    Ok(serialized)
 }
 
 fn valid_hex(s: &str, expected_len: usize) -> bool {
@@ -801,6 +848,7 @@ struct IntentRow {
     call_id: String,
     turn_key: String,
     slot: i64,
+    created_at: i64,
     step_id: Option<String>,
     run_id: Option<String>,
     tool_name: String,
@@ -838,7 +886,7 @@ impl DeskDb {
 
         let rows = self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT i.call_id, i.turn_key, i.slot, i.step_id, s.run_id, \
+                "SELECT i.call_id, i.turn_key, i.slot, i.created_at, i.step_id, s.run_id, \
                  i.tool_name, i.route, i.schema_sha256, i.payload_sha256 \
                  FROM bot_tool_intents i \
                  INNER JOIN bot_tool_receipts r ON r.call_id = i.call_id \
@@ -852,12 +900,13 @@ impl DeskDb {
                         call_id: r.get(0)?,
                         turn_key: r.get(1)?,
                         slot: r.get(2)?,
-                        step_id: r.get(3)?,
-                        run_id: r.get(4)?,
-                        tool_name: r.get(5)?,
-                        route: r.get(6)?,
-                        schema_sha256: r.get(7)?,
-                        payload_sha256: r.get(8)?,
+                        created_at: r.get(3)?,
+                        step_id: r.get(4)?,
+                        run_id: r.get(5)?,
+                        tool_name: r.get(6)?,
+                        route: r.get(7)?,
+                        schema_sha256: r.get(8)?,
+                        payload_sha256: r.get(9)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -882,7 +931,7 @@ impl DeskDb {
         let mut seen_call_ids = HashSet::new();
         let mut seen_step_ids = HashSet::new();
         let mut seen_run_dedup_keys = HashSet::new();
-        let mut steps_by_run: BTreeMap<String, Vec<(i64, IntentRow)>> = BTreeMap::new();
+        let mut steps_by_run: BTreeMap<String, Vec<IntentRow>> = BTreeMap::new();
 
         for row in rows {
             if !seen_call_ids.insert(row.call_id.clone()) {
@@ -908,19 +957,24 @@ impl DeskDb {
             if !seen_run_dedup_keys.insert(dedup_key) {
                 continue;
             }
-            let slot = row.slot;
-            steps_by_run.entry(run_key).or_default().push((slot, row));
+            steps_by_run.entry(run_key).or_default().push(row);
         }
 
         let mut groups: BTreeMap<String, ProcedureGroup> = BTreeMap::new();
         for (run_key, mut run_items) in steps_by_run {
-            run_items.sort_by_key(|(slot, _)| *slot);
+            run_items.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.turn_key.cmp(&b.turn_key))
+                    .then_with(|| a.slot.cmp(&b.slot))
+                    .then_with(|| a.call_id.cmp(&b.call_id))
+            });
             if run_items.is_empty() {
                 continue;
             }
             let sig: Vec<ProcedureStepSig> = run_items
                 .iter()
-                .map(|(_, item)| {
+                .map(|item| {
                     (
                         item.tool_name.clone(),
                         item.route.clone(),
@@ -937,7 +991,7 @@ impl DeskDb {
                 call_ids: BTreeSet::new(),
             });
             entry.distinct_runs.insert(run_key);
-            for (_, item) in run_items {
+            for item in run_items {
                 entry.call_ids.insert(item.call_id);
                 if let Some(sid) = item.step_id {
                     entry.step_ids.insert(sid);
@@ -1214,6 +1268,19 @@ impl DeskDb {
         if let Some(ref ver) = catalog_version {
             inspect_text_clean(ver)?;
         }
+        let triggers_json = validate_string_array_field(input.get("triggers"), "triggers")?;
+        let tools_json = validate_string_array_field(
+            input
+                .get("allowedTools")
+                .or_else(|| input.get("allowed_tools")),
+            "allowedTools",
+        )?;
+        let manifest_json = input
+            .get("manifest")
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_else(|| "[]".to_string());
+        inspect_json_clean(&manifest_json)?;
 
         let bot = self.get_bot(bot_id)?;
         let resolved_bot_id = bot
@@ -1451,22 +1518,6 @@ impl DeskDb {
                      pinned_by = 'owner', pinned_at = excluded.pinned_at",
                     params![resolved_bot_id, skill_id, git_commit, tree_sha256, now],
                 )?;
-
-                let manifest_json = input
-                    .get("manifest")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let triggers_json = input
-                    .get("triggers")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let tools_json = input
-                    .get("allowedTools")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
 
                 tx.execute(
                     "INSERT INTO bot_skill_catalog \
