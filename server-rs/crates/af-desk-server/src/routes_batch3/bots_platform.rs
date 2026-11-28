@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::bot_policy::{ActionAmount, ActionTarget, TargetKind, ToolRoute};
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
@@ -17,6 +19,210 @@ use serde_json::{Value, json};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::json_response_opts;
+
+const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
+
+type PathGuardError = (StatusCode, &'static str, String);
+
+fn normalize_lexical_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn validate_raw_path_text(raw: &str, empty_code: &'static str) -> Result<(), PathGuardError> {
+    if raw.is_empty() || raw.contains('\0') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            empty_code,
+            "Path must be a non-empty valid path".to_string(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "path_escape",
+            "Backslashes are forbidden in path".to_string(),
+        ));
+    }
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::ParentDir => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "path_escape",
+                    "Parent directory traversal is forbidden".to_string(),
+                ));
+            }
+            Component::Normal(seg) => {
+                if let Some(s) = seg.to_str()
+                    && FORBIDDEN_SKILL_PATH_SEGMENTS
+                        .iter()
+                        .any(|f| s.eq_ignore_ascii_case(f))
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "forbidden_path_segment",
+                        format!("Forbidden path segment '{s}'"),
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_existing_dir_no_symlink(path: &Path) -> Result<bool, PathGuardError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "symlink_rejected",
+                    format!("Symlink is forbidden in path: {}", path.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "not_a_directory",
+                    format!("Expected directory: {}", path.display()),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err((StatusCode::BAD_REQUEST, "invalid_path", err.to_string())),
+    }
+}
+
+fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), PathGuardError> {
+    let root = ctx.db.data_dir().unwrap_or(ctx.data_dir);
+    if !check_existing_dir_no_symlink(root)? {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "desk_root_missing",
+            format!("Desk root directory not found: {}", root.display()),
+        ));
+    }
+    let canon = fs::canonicalize(root).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            "desk_root_invalid",
+            err.to_string(),
+        )
+    })?;
+    Ok((root.to_path_buf(), canon))
+}
+
+fn resolve_strict_dir_under(
+    lex_root: &Path,
+    canon_root: &Path,
+    raw: &str,
+    empty_code: &'static str,
+    allow_equal: bool,
+    must_exist_dir: bool,
+) -> Result<PathBuf, PathGuardError> {
+    validate_raw_path_text(raw, empty_code)?;
+    let candidate = Path::new(raw);
+    let rel = if candidate.is_relative() {
+        normalize_lexical_components(candidate)
+    } else {
+        let norm_cand = normalize_lexical_components(candidate);
+        let norm_lex = normalize_lexical_components(lex_root);
+        let norm_canon = normalize_lexical_components(canon_root);
+        if let Ok(r) = norm_cand.strip_prefix(&norm_lex) {
+            r.to_path_buf()
+        } else if let Ok(r) = norm_cand.strip_prefix(&norm_canon) {
+            r.to_path_buf()
+        } else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "Path is outside allowed Desk root".to_string(),
+            ));
+        }
+    };
+
+    let mut cur = canon_root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        empty_code,
+                        "Path must be valid UTF-8".to_string(),
+                    ));
+                };
+                if FORBIDDEN_SKILL_PATH_SEGMENTS
+                    .iter()
+                    .any(|f| seg_str.eq_ignore_ascii_case(f))
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "forbidden_path_segment",
+                        format!("Forbidden path segment '{seg_str}'"),
+                    ));
+                }
+                depth += 1;
+                cur.push(seg);
+                let exists = check_existing_dir_no_symlink(&cur)?;
+                if !exists && must_exist_dir {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        empty_code,
+                        format!("Directory does not exist: {}", cur.display()),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "path_escape",
+                    "Path escapes allowed Desk root".to_string(),
+                ));
+            }
+        }
+    }
+
+    if !allow_equal && depth == 0 {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "path_escape",
+            "Path cannot equal allowed Desk root".to_string(),
+        ));
+    }
+
+    if check_existing_dir_no_symlink(&cur)? {
+        let resolved = fs::canonicalize(&cur)
+            .map_err(|err| (StatusCode::BAD_REQUEST, empty_code, err.to_string()))?;
+        if !resolved.starts_with(canon_root) || (!allow_equal && resolved == canon_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path_escape",
+                "Canonical path escapes allowed Desk root".to_string(),
+            ));
+        }
+        Ok(resolved)
+    } else if must_exist_dir {
+        Err((
+            StatusCode::BAD_REQUEST,
+            empty_code,
+            format!("Directory does not exist: {}", cur.display()),
+        ))
+    } else {
+        Ok(cur)
+    }
+}
 
 fn with_page_bundle_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp.headers_mut().insert(
@@ -2067,6 +2273,304 @@ async fn handle_bot_subroute(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "turns/prepare" && *method == Method::POST {
+        let body = match ctx.parse_json_or_empty() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let res = run_db(ctx.db, move |db| {
+            db.prepare_bot_turn_context(&bot_id, &body)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "turns/contexts" && *method == Method::GET {
+        let turn_key = q
+            .get("turnKey")
+            .or_else(|| q.get("turn_key"))
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            db.list_bot_turn_contexts(&bid, turn_key.as_deref())
+        })
+        .await;
+        return Some(match res {
+            Ok(contexts) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "botId": bot_id, "contexts": contexts, "items": contexts }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "turns/validate-generation" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let binding_generation = body
+            .get("bindingGeneration")
+            .or_else(|| body.get("binding_generation"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let policy_epoch = body
+            .get("policyEpoch")
+            .or_else(|| body.get("policy_epoch"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let in_flight_call_id = body
+            .get("inFlightCallId")
+            .or_else(|| body.get("in_flight_call_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let res = run_db(ctx.db, move |db| {
+            db.validate_turn_observation_generation(
+                &bot_id,
+                binding_generation,
+                policy_epoch,
+                in_flight_call_id.as_deref(),
+            )
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "skills/detect-candidates" && *method == Method::POST {
+        let body = match ctx.parse_json_or_empty() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let min_distinct_runs = match body
+            .get("minDistinctRuns")
+            .or_else(|| body.get("min_distinct_runs"))
+        {
+            None | Some(Value::Null) => 0usize,
+            Some(v) => {
+                let Some(n) = v.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_min_distinct_runs",
+                        "minDistinctRuns must be a non-negative integer",
+                    ));
+                };
+                n
+            }
+        };
+        let bid = bot_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            db.detect_skill_promotion_candidates(&bid, min_distinct_runs)
+        })
+        .await;
+        return Some(match res {
+            Ok(candidates) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "botId": bot_id, "candidates": candidates, "items": candidates }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "skills/promote" && *method == Method::POST {
+        let body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let res = run_db(ctx.db, move |db| {
+            db.promote_staged_bot_skill(&bot_id, &body)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "skills/activate" && *method == Method::POST {
+        let mut body = match ctx.parse_json() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(raw_skill_dir) = body
+            .get("skillDir")
+            .or_else(|| body.get("skill_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_skill_dir",
+                "skillDir is required",
+            ));
+        };
+        let (lex_root, canon_root) = match desk_storage_root(ctx) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+        };
+        let resolved_skill_dir = match resolve_strict_dir_under(
+            &lex_root,
+            &canon_root,
+            &raw_skill_dir,
+            "invalid_skill_dir",
+            false,
+            true,
+        ) {
+            Ok(p) => p,
+            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("skill_dir");
+            obj.insert(
+                "skillDir".to_string(),
+                Value::String(resolved_skill_dir.to_string_lossy().into_owned()),
+            );
+        }
+        let res = run_db(ctx.db, move |db| {
+            db.activate_bot_skill_for_run(&bot_id, &body)
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if tail == "home/materialize" && *method == Method::POST {
+        let body = match ctx.parse_json_or_empty() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let (lex_root, canon_root) = match desk_storage_root(ctx) {
+            Ok(pair) => pair,
+            Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+        };
+        let bots_base = lex_root.join("bots");
+        let canon_bots_base = canon_root.join("bots");
+        if let Err((status, code, msg)) = check_existing_dir_no_symlink(&canon_bots_base) {
+            return Some(ctx.err(status, code, &msg));
+        }
+
+        let bots_root = match body.get("botsRoot").or_else(|| body.get("bots_root")) {
+            None | Some(Value::Null) => canon_bots_base.clone(),
+            Some(Value::String(raw)) => match resolve_strict_dir_under(
+                &bots_base,
+                &canon_bots_base,
+                raw.trim(),
+                "invalid_bots_root",
+                true,
+                false,
+            ) {
+                Ok(p) => p,
+                Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+            },
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_bots_root",
+                    "botsRoot must be a string",
+                ));
+            }
+        };
+
+        let session_dir = match body.get("sessionDir").or_else(|| body.get("session_dir")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                match resolve_strict_dir_under(
+                    &lex_root,
+                    &canon_root,
+                    raw.trim(),
+                    "invalid_session_dir",
+                    false,
+                    false,
+                ) {
+                    Ok(p) => {
+                        if p == canon_bots_base {
+                            return Some(ctx.err(
+                                StatusCode::FORBIDDEN,
+                                "path_escape",
+                                "sessionDir cannot equal botsRoot",
+                            ));
+                        }
+                        Some(p)
+                    }
+                    Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+                }
+            }
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_session_dir",
+                    "sessionDir must be a string",
+                ));
+            }
+        };
+
+        let mut approved_skill_sources = BTreeMap::new();
+        match body
+            .get("approvedSkillSources")
+            .or_else(|| body.get("approved_skill_sources"))
+        {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for (skill_id, path_val) in map {
+                    let Some(raw_path) = path_val.as_str().map(str::trim) else {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_approved_skill_sources",
+                            "approvedSkillSources entries must be strings",
+                        ));
+                    };
+                    let resolved = match resolve_strict_dir_under(
+                        &lex_root,
+                        &canon_root,
+                        raw_path,
+                        "invalid_approved_skill_sources",
+                        false,
+                        true,
+                    ) {
+                        Ok(p) => p,
+                        Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
+                    };
+                    approved_skill_sources.insert(skill_id.clone(), resolved);
+                }
+            }
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_approved_skill_sources",
+                    "approvedSkillSources must be an object",
+                ));
+            }
+        }
+
+        let res = run_db(ctx.db, move |db| {
+            db.materialize_bot_home_views(
+                &bot_id,
+                &bots_root,
+                session_dir.as_deref(),
+                &approved_skill_sources,
+            )
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }

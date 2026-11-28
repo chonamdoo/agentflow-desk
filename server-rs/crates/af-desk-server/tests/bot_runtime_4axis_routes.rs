@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::bot_home_skills::{
+    compute_skill_promote_binding_sha256, compute_skill_tree_sha256,
+};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::routes_batch2::af_cli::{
@@ -630,5 +633,713 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     .expect_err("af-calls.jsonl write failure must propagate");
     assert_eq!(audit_err.code, "af_audit_log_failed");
 
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn phase2_turns_skills_and_materialize_http_end_to_end() {
+    let temp = unique_temp_dir("phase2-e2e");
+    let lock_home = temp.join("lock");
+    let data_dir = temp.join("data");
+    let outside_dir = temp.join("outside");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&outside_dir).expect("outside dir");
+
+    let token = "4axis-phase2-token-0123456789abcdef";
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "4axis-p2".to_string(),
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(config, None).await.expect("spawn server");
+    let base = srv.port();
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PUT,
+        "/api/bots/provider-bindings/bind-a",
+        Some(json!({ "harness": "claude-code", "model": "claude-sonnet-4-5", "authMode": "host_cli_login" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PUT,
+        "/api/bots/provider-bindings/bind-b",
+        Some(json!({ "harness": "codex", "model": "gpt-5", "authMode": "host_cli_login" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bot_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-p2",
+            "slug": "bot-p2",
+            "displayName": "Phase2 Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "bindingId": "bind-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(bot_resp["bot"]["bindingGeneration"], 1);
+    assert_eq!(bot_resp["bot"]["policyEpoch"], 1);
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/messages",
+        Some(json!({
+            "conversationId": "conv-p2",
+            "clientMessageId": "cm-p2-1",
+            "content": "Summarize release checklist"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/memory",
+        Some(json!({
+            "noteId": "n-p2-1",
+            "title": "Checklist Rule",
+            "body": "Always verify checksums before activation",
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let tools_a = json!([
+        { "tool": "read_project_file", "schemaSha256": sha256_lower_hex(b"read-schema") },
+        { "tool": "list_bots", "schemaSha256": sha256_lower_hex(b"list-schema") }
+    ]);
+    let tools_b = json!([
+        { "tool": "list_bots", "schemaSha256": sha256_lower_hex(b"list-schema") },
+        { "tool": "read_project_file", "schemaSha256": sha256_lower_hex(b"read-schema") }
+    ]);
+
+    let (st, prep1) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/prepare",
+        Some(json!({
+            "conversationId": "conv-p2",
+            "turnKey": "tk-p2-1",
+            "tools": tools_a
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prep1["cacheHit"], false);
+    assert_eq!(prep1["cacheMissReason"], "no_cached_key");
+    assert_eq!(prep1["attempt"], 1);
+    assert_eq!(prep1["binding"]["model"], "claude-sonnet-4-5");
+    assert_eq!(prep1["reconstructedMessages"].as_array().unwrap().len(), 2);
+
+    let (st, prep2) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/prepare",
+        Some(json!({
+            "conversationId": "conv-p2",
+            "turnKey": "tk-p2-1",
+            "tools": tools_b,
+            "cachedKey": prep1["cacheKey"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prep2["cacheHit"], true);
+    assert_eq!(prep2["attempt"], 2);
+    assert!(
+        prep2["reconstructedMessages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::PUT,
+        "/api/bots/bot-p2/binding",
+        Some(json!({ "bindingId": "bind-b", "expectedBindingGeneration": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, prep_swap) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/prepare",
+        Some(json!({
+            "conversationId": "conv-p2",
+            "turnKey": "tk-p2-2",
+            "tools": tools_a,
+            "cachedKey": prep1["cacheKey"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prep_swap["cacheHit"], false);
+    assert_eq!(prep_swap["cacheMissReason"], "binding_generation_changed");
+    assert_eq!(prep_swap["binding"]["harness"], "codex");
+    assert_eq!(prep_swap["binding"]["model"], "gpt-5");
+    assert_eq!(prep_swap["bindingGeneration"], 2);
+    assert_eq!(prep_swap["policyEpoch"], 2);
+    assert_eq!(prep_swap["memoryPackSha256"], prep1["memoryPackSha256"]);
+    assert_eq!(
+        prep_swap["reconstructedMessages"].as_array().unwrap().len(),
+        2
+    );
+
+    let (st, contexts_all) = http_req(
+        base,
+        token,
+        Method::GET,
+        "/api/bots/bot-p2/turns/contexts",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(contexts_all["contexts"].as_array().unwrap().len(), 3);
+
+    let (st, contexts_filtered) = http_req(
+        base,
+        token,
+        Method::GET,
+        "/api/bots/bot-p2/turns/contexts?turnKey=tk-p2-2",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(contexts_filtered["contexts"].as_array().unwrap().len(), 1);
+    assert_eq!(contexts_filtered["contexts"][0]["turnKey"], "tk-p2-2");
+
+    let (st, stale_bg) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/validate-generation",
+        Some(json!({ "bindingGeneration": 1, "policyEpoch": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stale_bg["error"]["code"], "stale_binding_generation");
+
+    let (st, stale_ep) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/validate-generation",
+        Some(json!({ "bindingGeneration": 2, "policyEpoch": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stale_ep["error"]["code"], "stale_policy_epoch");
+
+    let (st, live_gen) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/turns/validate-generation",
+        Some(json!({ "bindingGeneration": 2, "policyEpoch": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(live_gen["valid"], true);
+    assert_eq!(live_gen["uncertain"], false);
+
+    let mut run_ids = Vec::new();
+    let tool_schema_sha = sha256_lower_hex(b"list-bots-schema");
+    for idx in 1..=3 {
+        let (st, run_resp) = http_req(
+            base,
+            token,
+            Method::POST,
+            "/api/bots/bot-p2/runs",
+            Some(json!({ "domain": "custom" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let run_id = run_resp["runId"].as_str().expect("runId").to_string();
+        let step_id = run_resp["stepId"].as_str().expect("stepId").to_string();
+
+        let (st, eval_resp) = http_req(
+            base,
+            token,
+            Method::POST,
+            "/api/bots/bot-p2/tools/evaluate",
+            Some(json!({
+                "runId": run_id,
+                "stepId": step_id,
+                "tool": "list_bots",
+                "turnKey": format!("tk-promo-{idx}"),
+                "slot": 0,
+                "schemaSha256": tool_schema_sha,
+                "target": { "kind": "path", "value": "bots" },
+                "args": { "idx": idx }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let call_id = eval_resp["callId"].as_str().expect("callId").to_string();
+
+        if idx == 1 {
+            let (st, inflight_obs) = http_req(
+                base,
+                token,
+                Method::POST,
+                "/api/bots/bot-p2/turns/validate-generation",
+                Some(json!({
+                    "bindingGeneration": 2,
+                    "policyEpoch": 2,
+                    "inFlightCallId": call_id
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(inflight_obs["uncertain"], true);
+            assert_eq!(inflight_obs["reconcileOnly"], true);
+            assert_eq!(inflight_obs["redispatchAllowed"], false);
+        }
+
+        let (st, rcpt_resp) = http_req(
+            base,
+            token,
+            Method::POST,
+            "/api/bots/bot-p2/tools/receipts",
+            Some(json!({
+                "callId": call_id,
+                "outcome": "succeeded",
+                "resultSha256": sha256_lower_hex(b"ok")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(rcpt_resp["outcome"], "succeeded");
+        run_ids.push(run_id);
+    }
+
+    let (st, cands_resp) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/skills/detect-candidates",
+        Some(json!({ "minDistinctRuns": 3 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cands = cands_resp["candidates"].as_array().expect("candidates");
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0]["distinctRunCount"], 3);
+    assert_eq!(cands[0]["status"], "staged");
+    let staging_id = cands[0]["stagingId"].as_str().unwrap().to_string();
+    let manifest_sha = cands[0]["manifestSha256"].as_str().unwrap().to_string();
+    let tree_sha = cands[0]["treeSha256"].as_str().unwrap().to_string();
+    let git_commit = "0123456789abcdef0123456789abcdef01234567";
+    let promoted_skill_id = "list-bots-procedure";
+
+    let promo_binding_sha = compute_skill_promote_binding_sha256(
+        "bot-p2",
+        promoted_skill_id,
+        &manifest_sha,
+        &tree_sha,
+        git_commit,
+        2,
+    );
+    let (st, promo_apr) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/approvals",
+        Some(json!({
+            "runId": run_ids[2],
+            "stepId": promoted_skill_id,
+            "actionClass": "write_scoped",
+            "reversible": false,
+            "tainted": false,
+            "payloadSha256": promo_binding_sha,
+            "channel": "desktop",
+            "ttlSec": 300
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_apr_id = promo_apr["approvalId"].as_str().unwrap().to_string();
+
+    let (st, promo_ok) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/skills/promote",
+        Some(json!({
+            "stagingId": staging_id,
+            "skillId": promoted_skill_id,
+            "gitCommit": git_commit,
+            "treeSha256": tree_sha,
+            "manifestSha256": manifest_sha,
+            "approvalId": promo_apr_id,
+            "expectedPolicyEpoch": 2,
+            "name": "List Bots Procedure",
+            "description": "Promoted across 3 runs"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(promo_ok["ok"], true);
+    assert_eq!(promo_ok["pinnedBy"], "owner");
+
+    let (st, promo_replay) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-p2/skills/promote",
+        Some(json!({
+            "stagingId": staging_id,
+            "skillId": promoted_skill_id,
+            "gitCommit": git_commit,
+            "treeSha256": tree_sha,
+            "manifestSha256": manifest_sha,
+            "approvalId": promo_apr_id,
+            "expectedPolicyEpoch": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(promo_replay["error"]["code"], "invalid_staging_status");
+
+    let (st, approvals_after) =
+        http_req(base, token, Method::GET, "/api/bots/bot-p2/approvals", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let promo_apr_row = approvals_after["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["approvalId"] == promo_apr_id)
+        .expect("approval row present");
+    assert_eq!(promo_apr_row["status"], "consumed");
+
+    let (st, listed_skills) =
+        http_req(base, token, Method::GET, "/api/bots/bot-p2/skills", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed_skills["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_skills["skills"][0]["skillId"], promoted_skill_id);
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-disk",
+            "slug": "bot-disk",
+            "displayName": "Disk Skill Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "bindingId": "bind-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, disk_run) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/runs",
+        Some(json!({ "domain": "custom" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let disk_run_id = disk_run["runId"].as_str().unwrap().to_string();
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/memory",
+        Some(json!({
+            "noteId": "n-disk-1",
+            "title": "Materialize Note",
+            "body": "Keep projections read-only",
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let skill_src = data_dir.join("skill-sources/ops-check");
+    fs::create_dir_all(skill_src.join("references")).expect("create skill refs");
+    fs::write(
+        skill_src.join("SKILL.md"),
+        "# Ops Check\n\nVerify readiness.\n",
+    )
+    .expect("SKILL.md");
+    fs::write(skill_src.join("references/guide.md"), "Guide v1\n").expect("guide.md");
+    let (disk_tree_sha, disk_files) = compute_skill_tree_sha256(&skill_src).expect("tree sha");
+
+    let (st, _) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills",
+        Some(json!({
+            "skillId": "ops-check",
+            "gitCommit": git_commit,
+            "treeSha256": disk_tree_sha,
+            "name": "Ops Check",
+            "description": "Read-only ops checklist",
+            "manifest": disk_files,
+            "instructionsBytes": 32,
+            "origin": "owner"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let outside_skill = outside_dir.join("evil-skill");
+    fs::create_dir_all(&outside_skill).expect("outside skill");
+    fs::write(outside_skill.join("SKILL.md"), "# Evil\n").expect("evil skill md");
+    let sym_skill_link = data_dir.join("skill-sources/sym-ops-check");
+    symlink(&outside_skill, &sym_skill_link).expect("symlink skill");
+
+    let (st, outside_act) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": outside_skill.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(outside_act["error"]["code"], "path_escape");
+
+    let (st, traversal_act) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": format!("{}/skill-sources/../outside/evil-skill", data_dir.display())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(traversal_act["error"]["code"], "path_escape");
+
+    let (st, sym_act) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": sym_skill_link.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(sym_act["error"]["code"], "symlink_rejected");
+
+    fs::write(skill_src.join("references/guide.md"), "Guide v2\n").expect("1-byte tamper");
+    let (st, tamper_act) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": skill_src.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(tamper_act["error"]["code"], "skill_tree_tampered");
+    fs::write(skill_src.join("references/guide.md"), "Guide v1\n").expect("restore guide.md");
+
+    let (st, act_ok) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": skill_src.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(act_ok["ok"], true);
+    assert_eq!(act_ok["alreadyActive"], false);
+    assert_eq!(act_ok["seq"], 1);
+    assert_eq!(act_ok["treeSha256"], disk_tree_sha);
+
+    let (st, bad_bots_root) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "botsRoot": outside_dir.join("bots").to_string_lossy(),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(bad_bots_root["error"]["code"], "path_escape");
+
+    let (st, non_bots_subdir) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "botsRoot": data_dir.join("not-bots").to_string_lossy(),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(non_bots_subdir["error"]["code"], "path_escape");
+
+    let (st, bad_session_dir) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "sessionDir": format!("{}/sessions/../../escape", data_dir.display()),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(bad_session_dir["error"]["code"], "path_escape");
+
+    let (st, bad_source_sym) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "approvedSkillSources": { "ops-check": sym_skill_link.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(bad_source_sym["error"]["code"], "symlink_rejected");
+
+    let session_dir = data_dir.join("sessions/sess-p2");
+    let (st, mat_ok) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "botsRoot": data_dir.join("bots").to_string_lossy(),
+            "sessionDir": session_dir.to_string_lossy(),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mat_ok["botId"], "bot-disk");
+    assert_eq!(mat_ok["skills"][0]["skillId"], "ops-check");
+    assert_eq!(mat_ok["skills"][0]["treeSha256"], disk_tree_sha);
+
+    let materialized_skill_dir = mat_ok["skills"][0]["botSkillDir"]
+        .as_str()
+        .expect("botSkillDir");
+    let (st, act_materialized) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/skills/activate",
+        Some(json!({
+            "runId": disk_run_id,
+            "skillId": "ops-check",
+            "skillDir": materialized_skill_dir
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(act_materialized["alreadyActive"], true);
+    assert_eq!(act_materialized["treeSha256"], disk_tree_sha);
+
+    let home_guide = data_dir.join("bots/bot-disk/skills/ops-check/references/guide.md");
+    let claude_guide = session_dir.join(".claude/skills/ops-check/references/guide.md");
+    let agents_guide = session_dir.join(".agents/skills/ops-check/references/guide.md");
+    assert_eq!(
+        fs::read_to_string(&home_guide).expect("home guide"),
+        "Guide v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&claude_guide).expect("claude guide"),
+        "Guide v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&agents_guide).expect("agents guide"),
+        "Guide v1\n"
+    );
+    assert!(
+        fs::metadata(&home_guide)
+            .expect("home guide meta")
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        fs::metadata(&claude_guide)
+            .expect("claude guide meta")
+            .permissions()
+            .readonly()
+    );
+    assert!(
+        fs::metadata(&agents_guide)
+            .expect("agents guide meta")
+            .permissions()
+            .readonly()
+    );
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
