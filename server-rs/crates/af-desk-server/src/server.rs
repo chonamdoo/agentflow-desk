@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
 use std::future::Future;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +59,7 @@ const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PIPELINED_READAHEAD: usize = 256 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 512;
+static SERVER_JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct ServerState {
     pub config: Config,
@@ -118,6 +121,11 @@ impl ServerState {
         let host_state = HostRuntimeState::new(config.host_mode);
         let effective_resume_handler =
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
+        if config.legacy_upstream.is_none()
+            && let Some(dir) = &data_dir
+        {
+            write_server_json_atomic(dir, bound_port, &config.version)?;
+        }
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
         Ok(Self {
@@ -141,6 +149,11 @@ impl ServerState {
     }
 
     pub fn release_lock(&self) {
+        if self.config.legacy_upstream.is_none()
+            && let Some(dir) = &self.data_dir
+        {
+            remove_owned_server_json(dir);
+        }
         if let Some(db) = &self.db {
             let _ = db.close();
         }
@@ -149,6 +162,70 @@ impl ServerState {
         {
             lock.release();
         }
+    }
+}
+
+fn write_server_json_atomic(dir: &Path, port: u16, version: &str) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let payload = serde_json::json!({
+        "pid": pid,
+        "port": port,
+        "version": version,
+        "startedAt": started_at,
+        "runtime": "af-desk-server"
+    });
+    let encoded = serde_json::to_vec_pretty(&payload)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let seq = SERVER_JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("server.json.tmp-{pid}-{seq}"));
+    let final_path = dir.join("server.json");
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = options.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn remove_owned_server_json(dir: &Path) {
+    let server_json_path = dir.join("server.json");
+    let Ok(meta) = fs::symlink_metadata(&server_json_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&server_json_path) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if parsed.get("pid").and_then(serde_json::Value::as_u64) == Some(u64::from(std::process::id()))
+    {
+        let _ = fs::remove_file(&server_json_path);
     }
 }
 

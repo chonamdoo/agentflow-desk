@@ -934,4 +934,439 @@ impl DeskDb {
             })
         })
     }
+
+    pub fn get_factory_item(&self, project_id: &str, item_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let row: Option<(String, String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT id, project_id, stage, work_key, item, created_at, updated_at \
+                     FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                    params![item_id, project_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, stage, work_key, raw_item, created_at, updated_at)) = row else {
+                return Err(DbError::NotFound {
+                    code: "item_not_found",
+                    message: format!("Factory item {item_id} not found"),
+                });
+            };
+            let item: Value = serde_json::from_str(&raw_item).unwrap_or(Value::String(raw_item));
+            Ok(json!({
+                "id": id,
+                "projectId": project_id,
+                "stage": stage,
+                "workKey": work_key,
+                "item": item,
+                "createdAt": created_at,
+                "updatedAt": updated_at
+            }))
+        })
+    }
+
+    pub fn update_factory_item_stage(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        stage: &str,
+        patch: &Value,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        let st = stage.to_string();
+        let patch_val = patch.clone();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT work_key, item FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                        params![iid, pid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((work_key, raw_item)) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "item_not_found",
+                        message: format!("Factory item {iid} not found"),
+                    });
+                };
+                let mut item_obj: Value =
+                    serde_json::from_str(&raw_item).unwrap_or_else(|_| json!({}));
+                if let (Some(dst), Some(src)) = (item_obj.as_object_mut(), patch_val.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                    dst.insert("stage".to_string(), Value::String(st.clone()));
+                }
+                let encoded = serde_json::to_string(&item_obj)?;
+                tx.execute(
+                    "UPDATE factory_items SET stage = ?3, item = ?4, updated_at = ?5 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![iid, pid, st, encoded, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": pid, "itemId": iid, "stage": st }),
+                )?;
+                Ok(json!({
+                    "id": iid,
+                    "projectId": pid,
+                    "stage": st,
+                    "workKey": work_key,
+                    "item": item_obj,
+                    "updatedAt": now
+                }))
+            })
+        })
+    }
+
+    pub fn create_factory_digest(&self, project_id: &str, body: &Value) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let id = new_uuid();
+        let now = now_iso();
+        let day = body
+            .get("day")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| now.get(..10).unwrap_or(&now).to_string());
+        let body_clone = body.clone();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT id, stage, work_key, item FROM factory_items WHERE project_id = ?1",
+                )?;
+                let rows = stmt
+                    .query_map([&pid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut shipped = Vec::new();
+                let mut rejected = Vec::new();
+                let mut waiting = Vec::new();
+                for (iid, stage, work_key, raw) in &rows {
+                    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+                    let title = parsed
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(work_key)
+                        .to_string();
+                    match stage.as_str() {
+                        "merged" | "shipped" => {
+                            shipped.push(json!({ "itemId": iid, "title": title }))
+                        }
+                        "rejected" | "failed" => {
+                            rejected.push(json!({ "itemId": iid, "title": title, "stage": stage }))
+                        }
+                        _ => waiting.push(json!({ "itemId": iid, "title": title, "stage": stage })),
+                    }
+                }
+                let text = format!(
+                    "Factory digest ({day}): {} shipped, {} rejected, {} waiting",
+                    shipped.len(),
+                    rejected.len(),
+                    waiting.len()
+                );
+                let mut digest_val = json!({
+                    "id": id,
+                    "projectId": pid,
+                    "day": day,
+                    "shipped": shipped,
+                    "rejected": rejected,
+                    "waiting": waiting,
+                    "totalItems": rows.len(),
+                    "text": text,
+                    "createdAt": now
+                });
+                if let (Some(dst), Some(src)) = (digest_val.as_object_mut(), body_clone.as_object())
+                {
+                    for (k, v) in src {
+                        if k != "id" && k != "projectId" {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                let encoded = serde_json::to_string(&digest_val)?;
+                tx.execute(
+                    "INSERT INTO factory_digests (id, project_id, day, digest, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, pid, day, encoded, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.digest.created",
+                    &json!({ "projectId": pid, "digestId": id, "day": day }),
+                )?;
+                Ok(json!({
+                    "id": id,
+                    "projectId": pid,
+                    "day": day,
+                    "digest": digest_val,
+                    "createdAt": now
+                }))
+            })
+        })
+    }
+
+    pub fn factory_scorecard(&self, project_id: &str, days: i64) -> Result<Value, DbError> {
+        let clamped_days = days.clamp(1, 365);
+        let since = (chrono::Utc::now() - chrono::Duration::days(clamped_days)).to_rfc3339();
+        self.with_conn(|conn| {
+            let mut item_stmt = conn.prepare(
+                "SELECT id, stage, item, updated_at FROM factory_items WHERE project_id = ?1",
+            )?;
+            let rows = item_stmt
+                .query_map([project_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let cost_usd: f64 = conn.query_row(
+                "SELECT COALESCE(SUM(reported_cost_usd), 0.0) FROM usage_ledger \
+                 WHERE project_id = ?1 AND ts >= ?2",
+                params![project_id, since],
+                |r| r.get(0),
+            )?;
+
+            let mut merged_count = 0i64;
+            let mut failed_count = 0i64;
+            let mut first_pass = 0i64;
+            let mut revise_rounds = 0i64;
+            let mut reverted_count = 0i64;
+            let mut spot_checked = 0i64;
+            let mut spot_problems = 0i64;
+            let mut builders: std::collections::BTreeMap<String, (i64, i64, i64)> =
+                std::collections::BTreeMap::new();
+            let mut reviewers: std::collections::BTreeMap<String, (i64, i64, i64)> =
+                std::collections::BTreeMap::new();
+
+            for (_, stage, raw, updated_at) in &rows {
+                if updated_at < &since {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+                let attempts = parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0);
+                let builder = parsed
+                    .get("builderProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unassigned")
+                    .to_string();
+                let reviewer = parsed
+                    .get("reviewerProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unassigned")
+                    .to_string();
+                let spot_state = parsed
+                    .get("spotCheck")
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str);
+                if matches!(spot_state, Some("looks_good" | "problem")) {
+                    spot_checked += 1;
+                }
+                if spot_state == Some("problem") {
+                    spot_problems += 1;
+                }
+                if stage == "reverted" {
+                    reverted_count += 1;
+                }
+                let is_merged = stage == "merged" || stage == "shipped";
+                let is_failed = stage == "failed" || stage == "rejected";
+                if is_merged || is_failed {
+                    revise_rounds += attempts;
+                    let b_entry = builders.entry(builder).or_insert((0, 0, 0));
+                    let r_entry = reviewers.entry(reviewer).or_insert((0, 0, 0));
+                    b_entry.0 += 1;
+                    r_entry.0 += 1;
+                    if is_merged {
+                        merged_count += 1;
+                        b_entry.1 += 1;
+                        r_entry.1 += 1;
+                        if attempts == 0 {
+                            first_pass += 1;
+                        }
+                    } else {
+                        failed_count += 1;
+                        b_entry.2 += 1;
+                        r_entry.2 += 1;
+                    }
+                }
+            }
+
+            let builder_rows: Vec<Value> = builders
+                .into_iter()
+                .map(|(provider, (fin, m, f))| {
+                    json!({
+                        "key": provider,
+                        "builder": { "provider": provider, "model": Value::Null },
+                        "finished": fin,
+                        "merged": m,
+                        "failed": f
+                    })
+                })
+                .collect();
+            let reviewer_rows: Vec<Value> = reviewers
+                .into_iter()
+                .map(|(provider, (fin, m, f))| {
+                    json!({
+                        "key": provider,
+                        "reviewer": { "provider": provider, "model": Value::Null },
+                        "finished": fin,
+                        "merged": m,
+                        "failed": f
+                    })
+                })
+                .collect();
+
+            let finished = merged_count + failed_count;
+            Ok(json!({
+                "projectId": project_id,
+                "days": clamped_days,
+                "since": since,
+                "finished": finished,
+                "merged": merged_count,
+                "failed": failed_count,
+                "firstPass": first_pass,
+                "reviseRounds": revise_rounds,
+                "reverted": reverted_count,
+                "spotChecked": spot_checked,
+                "spotProblems": spot_problems,
+                "costUsd": cost_usd,
+                "builders": builder_rows,
+                "reviewers": reviewer_rows,
+                "pairs": [],
+                "scorecard": {
+                    "finished": finished,
+                    "merged": merged_count,
+                    "failed": failed_count,
+                    "firstPass": first_pass,
+                    "reviseRounds": revise_rounds,
+                    "reverted": reverted_count,
+                    "spotChecked": spot_checked,
+                    "spotProblems": spot_problems,
+                    "costUsd": cost_usd,
+                    "builders": builder_rows,
+                    "reviewers": reviewer_rows
+                }
+            }))
+        })
+    }
+
+    pub fn create_qa_evidence(&self, body: &Value, submitted_by: &str) -> Result<Value, DbError> {
+        let evidence_id = body
+            .get("evidenceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("qa-{}", new_uuid()));
+        let project_id = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        let run_id = body
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let layer = body
+            .get("layer")
+            .and_then(Value::as_str)
+            .unwrap_or("release_build")
+            .to_string();
+        let host_cli = body
+            .get("hostCli")
+            .and_then(Value::as_str)
+            .unwrap_or("af-desk-server")
+            .to_string();
+        let ext_handoff = body
+            .get("externalManualHandoff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let submitted_at = now_iso();
+        let verdict_status = body
+            .get("verdict")
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("recorded")
+            .to_string();
+        let mut record = body.clone();
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("id".to_string(), Value::String(evidence_id.clone()));
+            obj.insert("evidenceId".to_string(), Value::String(evidence_id.clone()));
+            obj.insert("projectId".to_string(), Value::String(project_id.clone()));
+            obj.insert("layer".to_string(), Value::String(layer.clone()));
+            obj.insert(
+                "submittedBy".to_string(),
+                Value::String(submitted_by.to_string()),
+            );
+            obj.insert(
+                "submittedAt".to_string(),
+                Value::String(submitted_at.clone()),
+            );
+            obj.entry("artifacts".to_string())
+                .or_insert_with(|| json!([]));
+        }
+        let record_json = serde_json::to_string(&record)?;
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let next_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(created_seq), 0) + 1 FROM qa_evidence_records",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO qa_evidence_records \
+                     (evidence_id, project_id, run_id, layer, host_cli, external_manual_handoff, \
+                      submitted_by, submitted_at, verdict_status, record_json, created_seq) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        evidence_id,
+                        project_id,
+                        run_id,
+                        layer,
+                        host_cli,
+                        i64::from(ext_handoff),
+                        submitted_by,
+                        submitted_at,
+                        verdict_status,
+                        record_json,
+                        next_seq
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "qa.evidence.submitted",
+                    &json!({ "evidenceId": evidence_id, "projectId": project_id, "layer": layer }),
+                )?;
+                Ok(record)
+            })
+        })
+    }
 }

@@ -33,20 +33,66 @@ pub async fn handle(
         return handle_qa(method, path, ctx).await;
     }
     if path == "/usage/breakdown" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
         let group_by = body
             .get("groupBy")
             .and_then(Value::as_str)
-            .unwrap_or("provider");
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "groupBy": group_by, "buckets": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+            .unwrap_or("provider")
+            .to_string();
+        let now = chrono::Utc::now();
+        let from = body
+            .get("from")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                (now - chrono::Duration::days(30))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let to = body
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
+        let project_id = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let b1 = ctx.as_batch1();
+        let res = run_db(ctx.db, move |db| {
+            db.usage_report(&from, &to, project_id.as_deref())
+        })
+        .await;
+        return Some(match res {
+            Ok(report) => {
+                let buckets = match group_by.as_str() {
+                    "provider" | "by_provider" => report.by_provider.clone(),
+                    "model" | "by_model" => report.by_model.clone(),
+                    "project" | "by_project" => report.by_project.clone(),
+                    "day" | "by_day" => report.by_day.clone(),
+                    _ => Vec::new(),
+                };
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "groupBy": group_by,
+                        "from": report.from,
+                        "to": report.to,
+                        "totals": report.totals,
+                        "buckets": buckets
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
     }
     if path == "/usage/settings" && *method == Method::PUT {
         let body = match parse_json_body(ctx.body, ctx) {

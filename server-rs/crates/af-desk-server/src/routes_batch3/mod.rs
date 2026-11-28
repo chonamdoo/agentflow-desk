@@ -5,6 +5,7 @@ pub mod studios_workbench_factory;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::DeskDb;
@@ -33,6 +34,7 @@ pub struct Batch3State {
     pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,
     pub global_kill_switch: Mutex<bool>,
+    pub studios_loaded: AtomicBool,
 }
 
 pub struct Batch3Context<'a> {
