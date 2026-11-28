@@ -1,0 +1,938 @@
+use std::collections::HashSet;
+use std::net::IpAddr;
+
+use bytes::Bytes;
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE, UPGRADE,
+};
+use http::request::Parts;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use subtle::ConstantTimeEq;
+
+use crate::routes_wave0::json_error_opts;
+
+const FORBIDDEN_LOCAL_PROXY_HEADERS: &[&str] = &[
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+];
+
+const PUBLIC_PATHS: &[&str] = &["/api/health", "/mcp", "/.well-known/afdesk/environment"];
+
+const PWA_FILES: &[&str] = &[
+    "/manifest.webmanifest",
+    "/favicon.svg",
+    "/apple-touch-icon.png",
+    "/icons/icon-192.png",
+    "/icons/icon-512.png",
+    "/icons/maskable-192.png",
+    "/icons/maskable-512.png",
+];
+
+const AUTH_PATHS: &[&str] = &[
+    "/api/auth/status",
+    "/api/auth/sign-in",
+    "/api/auth/sign-out",
+];
+
+const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>AgentFlow</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
+
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub token: String,
+    pub port: u16,
+    pub allowed_origins: HashSet<String>,
+}
+
+impl AuthConfig {
+    pub fn new(token: String, port: u16, extra_origins: &[String]) -> Self {
+        let mut allowed_origins: HashSet<String> = [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ]
+        .into_iter()
+        .collect();
+        if port == 80 {
+            allowed_origins.insert("http://127.0.0.1".to_string());
+            allowed_origins.insert("http://localhost".to_string());
+            allowed_origins.insert("http://[::1]".to_string());
+        }
+        for origin in extra_origins {
+            let trimmed = origin.trim();
+            if !trimmed.is_empty() {
+                allowed_origins.insert(trimmed.to_string());
+            }
+        }
+        Self {
+            token,
+            port,
+            allowed_origins,
+        }
+    }
+
+    pub fn cookie_name(&self) -> String {
+        format!("codeden_token_{}", self.port)
+    }
+}
+
+pub enum AuthDecision {
+    Allow {
+        set_cookie: Option<String>,
+        strip_query_token: bool,
+        resolved_path: String,
+        decoded_path: String,
+    },
+    ProxyOnly {
+        strip_query_token: bool,
+        resolved_path: String,
+    },
+    Respond(Response<Full<Bytes>>),
+}
+
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+pub fn is_valid_csp_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+}
+
+pub fn ui_content_security_policy(host: Option<&str>) -> String {
+    let sockets = match host {
+        Some(h) if is_valid_csp_host(h) => format!(" ws://{h} wss://{h}"),
+        _ => String::new(),
+    };
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'{sockets}; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
+}
+
+pub fn with_csp_header<B>(mut response: Response<B>, raw_host: Option<&str>) -> Response<B> {
+    let csp_name = HeaderName::from_static("content-security-policy");
+    if !response.headers().contains_key(&csp_name) {
+        let csp = ui_content_security_policy(raw_host);
+        if let Ok(val) = HeaderValue::from_str(&csp) {
+            response.headers_mut().insert(csp_name, val);
+        }
+    }
+    response
+}
+
+pub fn has_non_empty_upgrade_bytes(val: &[u8]) -> bool {
+    val.iter().any(|b| !b.is_ascii_whitespace())
+}
+
+pub fn has_upgrade_header_values<'a, I>(values: I) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut count = 0usize;
+    for val in values {
+        count += 1;
+        if count >= 2 || has_non_empty_upgrade_bytes(val) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_upgrade_header(parts: &Parts) -> bool {
+    has_upgrade_header_values(
+        parts
+            .headers
+            .get_all(UPGRADE)
+            .iter()
+            .map(HeaderValue::as_bytes),
+    )
+}
+
+fn trim_http_header_ws(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+pub fn first_host_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(HOST)
+        .and_then(|val| val.to_str().ok())
+        .map(|raw| trim_http_header_ws(raw).to_string())
+}
+
+pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
+    let mut values = Vec::new();
+    for val in headers.get_all(HOST) {
+        let Ok(raw) = val.to_str() else {
+            return None;
+        };
+        values.push(trim_http_header_ws(raw));
+    }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(", "))
+    }
+}
+
+pub fn authorize_request(
+    parts: &Parts,
+    peer_ip: IpAddr,
+    config: &AuthConfig,
+    has_upstream: bool,
+) -> AuthDecision {
+    let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
+    let raw_host_owned = if is_ws_upgrade {
+        first_host_header(&parts.headers)
+    } else {
+        joined_host_header(&parts.headers)
+    };
+    let raw_host_header = raw_host_owned.as_deref();
+    let skip_csp = has_upgrade_header(parts);
+
+    if !is_loopback_ip(peer_ip) {
+        return AuthDecision::Respond(text_response(
+            StatusCode::FORBIDDEN,
+            "Network access is off",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    for name in FORBIDDEN_LOCAL_PROXY_HEADERS {
+        if parts.headers.contains_key(*name) {
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden proxy header",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+    }
+
+    let raw_host = raw_host_header.unwrap_or("");
+    let normalized_host = normalize_host_header(raw_host);
+    let host_name = hostname_of(&normalized_host);
+    if normalized_host.is_empty() || !is_loopback_host(&host_name) {
+        return AuthDecision::Respond(text_response(
+            StatusCode::FORBIDDEN,
+            "Forbidden host",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    let mut origin_values = Vec::new();
+    for origin_val in parts.headers.get_all(ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden origin",
+                raw_host_header,
+                skip_csp,
+            ));
+        };
+        origin_values.push(origin);
+    }
+    if !origin_values.is_empty() {
+        let joined = origin_values.join(", ");
+        if !joined.is_empty() && !config.allowed_origins.contains(&joined) {
+            return AuthDecision::Respond(text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden origin",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+    }
+
+    let resolved_path = resolve_pathname(parts.uri.path());
+    let decoded_path = decode_hono_path(&resolved_path);
+    let has_query_token = extract_query_param(parts.uri.query(), "token").is_some();
+
+    let bearer_header = extract_bearer_header(parts, is_ws_upgrade);
+    let is_cds_bearer = matches!(
+        bearer_header,
+        BearerHeader::Present(Some(ref bearer)) if bearer.starts_with("cds_")
+    );
+
+    if decoded_path == "/ws" && extract_query_param(parts.uri.query(), "ticket").is_some() {
+        if has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: has_query_token,
+                resolved_path,
+            };
+        }
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            "sign_in_required",
+            "Missing or invalid WebSocket ticket.",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
+    if PUBLIC_PATHS.contains(&decoded_path.as_str())
+        || PWA_FILES.contains(&decoded_path.as_str())
+        || AUTH_PATHS.contains(&decoded_path.as_str())
+    {
+        if is_cds_bearer && has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: has_query_token,
+                resolved_path,
+            };
+        }
+        return AuthDecision::Allow {
+            set_cookie: None,
+            strip_query_token: false,
+            resolved_path,
+            decoded_path,
+        };
+    }
+
+    if let Some(query_token) = extract_query_param(parts.uri.query(), "token") {
+        if !tokens_equal(&query_token, &config.token) {
+            return AuthDecision::Respond(text_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid token",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        let cookie_header = format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Strict",
+            config.cookie_name(),
+            encode_uri_component(&config.token)
+        );
+        if parts.method == Method::GET
+            && !decoded_path.starts_with("/api/")
+            && decoded_path != "/ws"
+        {
+            let location = strip_query_param(&resolved_path, parts.uri.query(), "token");
+            let builder = Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, location)
+                .header(SET_COOKIE, cookie_header);
+            if let Ok(resp) = builder.body(Full::new(Bytes::new())) {
+                return AuthDecision::Respond(if skip_csp {
+                    resp
+                } else {
+                    with_csp_header(resp, raw_host_header)
+                });
+            }
+            return AuthDecision::Respond(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        return AuthDecision::Allow {
+            set_cookie: Some(cookie_header),
+            strip_query_token: false,
+            resolved_path,
+            decoded_path,
+        };
+    }
+
+    if is_cds_bearer {
+        if has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: false,
+                resolved_path,
+            };
+        }
+        return AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp));
+    }
+
+    match bearer_header {
+        BearerHeader::Present(Some(bearer)) => {
+            if tokens_equal(&bearer, &config.token) {
+                return AuthDecision::Allow {
+                    set_cookie: None,
+                    strip_query_token: false,
+                    resolved_path,
+                    decoded_path,
+                };
+            }
+        }
+        BearerHeader::Present(None) => {}
+        BearerHeader::Absent => {
+            if let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
+                && tokens_equal(&cookie_token, &config.token)
+            {
+                return AuthDecision::Allow {
+                    set_cookie: None,
+                    strip_query_token: false,
+                    resolved_path,
+                    decoded_path,
+                };
+            }
+        }
+    }
+
+    AuthDecision::Respond(unauthorized_response(parts, raw_host_header, skip_csp))
+}
+
+fn unauthorized_response(
+    parts: &Parts,
+    raw_host_header: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    if parts.headers.get_all(ACCEPT).iter().any(|v| {
+        v.as_bytes()
+            .windows(b"text/html".len())
+            .any(|w| w == b"text/html")
+    }) {
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            UNAUTHORIZED_PAGE,
+            raw_host_header,
+            skip_csp,
+        );
+    }
+
+    json_error_opts(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Missing or invalid token",
+        raw_host_header,
+        skip_csp,
+    )
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host,
+        "127.0.0.1" | "localhost" | "[::1]" | "::1" | "10.0.2.2"
+    )
+}
+
+fn normalize_host_header(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let (host_part, mut port_part) = if trimmed.starts_with('[') {
+        let Some(close) = trimmed.find(']') else {
+            return trimmed;
+        };
+        let host = &trimmed[..=close];
+        let rest = &trimmed[close + 1..];
+        if let Some(port) = rest.strip_prefix(':') {
+            (host.to_string(), port.to_string())
+        } else if !rest.is_empty() {
+            return trimmed;
+        } else {
+            (host.to_string(), String::new())
+        }
+    } else {
+        match (trimmed.find(':'), trimmed.rfind(':')) {
+            (None, _) => (trimmed, String::new()),
+            (Some(first), Some(last)) if first != last => (format!("[{trimmed}]"), String::new()),
+            (Some(colon), _) => (
+                trimmed[..colon].to_string(),
+                trimmed[colon + 1..].to_string(),
+            ),
+        }
+    };
+
+    if port_part == "80" {
+        port_part.clear();
+    }
+
+    if port_part.is_empty() {
+        host_part
+    } else {
+        format!("{host_part}:{port_part}")
+    }
+}
+
+fn hostname_of(host: &str) -> String {
+    if host.starts_with('[') {
+        return match host.find(']') {
+            Some(close) => host[..=close].to_string(),
+            None => host.to_string(),
+        };
+    }
+    match (host.find(':'), host.rfind(':')) {
+        (None, _) => host.to_string(),
+        (Some(first), Some(last)) if first != last => format!("[{host}]"),
+        (Some(_), Some(last)) => host[..last].to_string(),
+        _ => host.to_string(),
+    }
+}
+
+enum BearerHeader {
+    Absent,
+    Present(Option<String>),
+}
+
+pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn extract_bearer_header(parts: &Parts, is_ws_upgrade: bool) -> BearerHeader {
+    let mut joined = Vec::new();
+    if is_ws_upgrade {
+        let Some(val) = parts.headers.get(AUTHORIZATION) else {
+            return BearerHeader::Absent;
+        };
+        joined.extend_from_slice(trim_http_header_bytes(val.as_bytes()));
+    } else {
+        let mut any = false;
+        for val in parts.headers.get_all(AUTHORIZATION) {
+            if any {
+                joined.extend_from_slice(b", ");
+            }
+            any = true;
+            joined.extend_from_slice(trim_http_header_bytes(val.as_bytes()));
+        }
+        if !any {
+            return BearerHeader::Absent;
+        }
+    }
+    let decoded: String = joined.iter().map(|&b| char::from(b)).collect();
+    if decoded.len() < 7 || !decoded.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+        return BearerHeader::Absent;
+    }
+    BearerHeader::Present(Some(
+        crate::config::trim_ecma_whitespace(&decoded[7..]).to_string(),
+    ))
+}
+
+pub(crate) fn trim_ascii_cookie_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn is_valid_hono_cookie_value(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| {
+        b == 0x20
+            || b == 0x21
+            || (0x23..=0x3a).contains(&b)
+            || (0x3c..=0x5b).contains(&b)
+            || (0x5d..=0x7e).contains(&b)
+    })
+}
+
+fn extract_cookie_token(parts: &Parts, cookie_name: &str) -> Option<String> {
+    for value in parts.headers.get_all(COOKIE) {
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let trimmed = trim_ascii_cookie_bytes(pair);
+            let Some(eq_idx) = trimmed.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let name = trim_ascii_cookie_bytes(&trimmed[..eq_idx]);
+            if name != cookie_name.as_bytes() {
+                continue;
+            }
+            let raw_val_bytes = trim_ascii_cookie_bytes(&trimmed[eq_idx + 1..]);
+            let unquoted_bytes =
+                if raw_val_bytes.starts_with(b"\"") && raw_val_bytes.ends_with(b"\"") {
+                    if raw_val_bytes.len() <= 1 {
+                        b""
+                    } else {
+                        &raw_val_bytes[1..raw_val_bytes.len() - 1]
+                    }
+                } else {
+                    raw_val_bytes
+                };
+            if !is_valid_hono_cookie_value(unquoted_bytes) {
+                continue;
+            }
+            if let Ok(unquoted) = std::str::from_utf8(unquoted_bytes) {
+                return Some(try_decode_uri_component(unquoted));
+            }
+        }
+    }
+    None
+}
+
+fn try_decode_query_component(input: &str) -> String {
+    if input.contains('+') {
+        let replaced = input.replace('+', " ");
+        try_decode_uri_component(&replaced)
+    } else {
+        try_decode_uri_component(input)
+    }
+}
+
+fn extract_query_param(query: Option<&str>, target_key: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if try_decode_query_component(key) == target_key {
+            return Some(try_decode_query_component(val));
+        }
+    }
+    None
+}
+
+pub fn strip_query_param(path: &str, query: Option<&str>, target_key: &str) -> String {
+    let Some(query) = query else {
+        return path.to_string();
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode(raw_key);
+        if decoded_key == target_key {
+            continue;
+        }
+        let decoded_val = percent_decode(raw_val);
+        kept.push(format!(
+            "{}={}",
+            form_urlencode(&decoded_key),
+            form_urlencode(&decoded_val)
+        ));
+    }
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+fn push_percent_encoded_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
+}
+
+pub fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            other => push_percent_encoded_byte(&mut out, other),
+        }
+    }
+    out
+}
+
+fn form_urlencode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => push_percent_encoded_byte(&mut out, other),
+        }
+    }
+    out
+}
+
+pub(crate) fn is_single_dot(seg: &str) -> bool {
+    seg == "." || seg.eq_ignore_ascii_case("%2e")
+}
+
+pub(crate) fn is_double_dot(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+pub fn resolve_pathname(raw: &str) -> String {
+    let last_seg = raw.rsplit('/').next().unwrap_or("");
+    let ends_with_dot = is_single_dot(last_seg) || is_double_dot(last_seg);
+
+    let mut stack: Vec<&str> = Vec::new();
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    for seg in trimmed.split('/') {
+        if is_single_dot(seg) {
+            continue;
+        }
+        if is_double_dot(seg) {
+            stack.pop();
+            continue;
+        }
+        stack.push(seg);
+    }
+
+    if stack.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = format!("/{}", stack.join("/"));
+    if ends_with_dot {
+        out.push('/');
+    }
+    out
+}
+
+pub fn decode_hono_path(resolved: &str) -> String {
+    if !resolved.contains('%') {
+        return resolved.to_string();
+    }
+    let segments: Vec<String> = resolved.split('/').map(decode_uri_segment).collect();
+    segments.join("/")
+}
+
+fn decode_percent_run(bytes: &[u8]) -> Result<String, ()> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if is_uri_reserved(decoded) {
+                out.extend_from_slice(&bytes[idx..idx + 3]);
+            } else {
+                out.push(decoded);
+            }
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn decode_uri_segment(seg: &str) -> String {
+    if !seg.contains('%') {
+        return seg.to_string();
+    }
+    let expanded = if seg.contains("%25") {
+        std::borrow::Cow::Owned(seg.replace("%25", "%2525"))
+    } else {
+        std::borrow::Cow::Borrowed(seg)
+    };
+    let bytes = expanded.as_bytes();
+    if let Ok(valid) = decode_percent_run(bytes) {
+        return valid;
+    }
+    let mut out = String::with_capacity(expanded.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && hex_val(bytes[idx + 1]).is_some()
+            && hex_val(bytes[idx + 2]).is_some()
+        {
+            let run_start = idx;
+            while idx + 2 < bytes.len()
+                && bytes[idx] == b'%'
+                && hex_val(bytes[idx + 1]).is_some()
+                && hex_val(bytes[idx + 2]).is_some()
+            {
+                idx += 3;
+            }
+            match decode_percent_run(&bytes[run_start..idx]) {
+                Ok(decoded) => out.push_str(&decoded),
+                Err(()) => out.push_str(&expanded[run_start..idx]),
+            }
+            continue;
+        }
+        let ch = expanded[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn is_uri_reserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+    )
+}
+
+pub fn percent_decode(input: &str) -> String {
+    decode_percent_bytes(input, true)
+}
+
+pub fn percent_decode_strict(input: &str) -> String {
+    decode_percent_bytes(input, false)
+}
+
+fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+            {
+                out.push((hi << 4) | lo);
+                idx += 3;
+                continue;
+            }
+            return Err(());
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+pub fn try_decode_uri_component(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    if let Ok(decoded) = decode_uri_component_strict(bytes) {
+        return decoded;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && hex_val(bytes[idx + 1]).is_some()
+            && hex_val(bytes[idx + 2]).is_some()
+        {
+            let run_start = idx;
+            while idx + 2 < bytes.len()
+                && bytes[idx] == b'%'
+                && hex_val(bytes[idx + 1]).is_some()
+                && hex_val(bytes[idx + 2]).is_some()
+            {
+                idx += 3;
+            }
+            match decode_uri_component_strict(&bytes[run_start..idx]) {
+                Ok(decoded) => out.push_str(&decoded),
+                Err(()) => out.push_str(&input[run_start..idx]),
+            }
+            continue;
+        }
+        let ch = input[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_percent_bytes(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        if plus_as_space && bytes[idx] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[idx]);
+        }
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn tokens_equal(candidate: &str, expected: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = expected.as_bytes();
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}
+
+pub fn forbidden_network_response() -> Response<Full<Bytes>> {
+    text_response(StatusCode::FORBIDDEN, "Network access is off", None, false)
+}
+
+fn text_response(
+    status: StatusCode,
+    body: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=UTF-8")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
+    if skip_csp {
+        resp
+    } else {
+        with_csp_header(resp, csp_host)
+    }
+}
+
+fn html_response(
+    status: StatusCode,
+    body: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    let resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/html; charset=UTF-8")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(body.to_string()))));
+    if skip_csp {
+        resp
+    } else {
+        with_csp_header(resp, csp_host)
+    }
+}

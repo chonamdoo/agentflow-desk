@@ -56,6 +56,7 @@ const SERVER_PROCESS_TESTS = [
   "test/restart-recovery.test.ts",
   "test/browser.test.ts",
   "test/browser-native.test.ts",
+  "test/rust-api-shadow-wave0.test.ts",
 ];
 const DESKTOP_PROCESS_TESTS = ["test/relay-chromium.test.ts"];
 

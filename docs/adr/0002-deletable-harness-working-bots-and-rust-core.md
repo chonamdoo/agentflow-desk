@@ -59,6 +59,7 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 
 - **외부 에이전트 CLI를 확장 RPC 워커로 spawn하는 안:** 설치 의존성, 2차 프로세스 수명 관리, 우회 실행 경로를 만들므로 폐기한다.
 - **두 번째 Rust 크레이트(`af-harness-rt`) 신설 또는 Rust 내 SQLite 상태 기계:** 1 MiB·0 의존성 예산과 단일 코어 경계를 훼손하므로 폐기한다.
+  > 부분 대체([`ADR-0006`](./0006-end-codeden-upstream-and-strangler-rust-api-migration.md)): 격리된 `server-rs/` 워크스페이스에 한해 Strangler Fig API 이관용 Rust 서버·검증 크레이트를 허용한다(루트 `Cargo.toml` 및 `crates/af-provider-exec` 불변식은 유지).
 - **로컬 승인과 원격 `tasks/update` 네트워크 송신을 한 SQLite 트랜잭션에 묶는 안:** 네트워크 송신은 트랜잭션 원자성 밖에 있어 ACK 유실·중복 전송을 유발하므로 `send_intent` + 재조정 FSM으로 분리한다.
 - **전역 `task_id` 단일 PK 및 `bot_run_skill_ref_reads`에 미승인 스킬 저장:** 서버 간 task ID 충돌과 기존 `references/%` SQLite CHECK 위반을 유발하므로 `(server_id, task_id)` 복합 PK와 `bot_skill_staging`을 채택한다.
 - **발동 0회만으로 자동 삭제 PR 병합:** 트래픽 0과 모델 역량 내재화를 구분하지 못하므로 노출 게이트와 사람 승인을 유지한다.
