@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use http::HeaderMap;
@@ -26,16 +26,6 @@ const SENSITIVE_HEADERS: &[&str] = &[
 ];
 
 const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "file"];
-
-const SENSITIVE_QUERY_TOKENS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "ticket",
-    "key",
-    "authorization",
-    "code",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MarkerStyle {
@@ -319,34 +309,34 @@ fn find_special_scheme_authority_at_colon(text: &str, colon_idx: usize) -> Optio
     Some(pos)
 }
 
-fn find_authority_start_monotonic(cleaned: &str, pos: usize) -> Option<usize> {
+fn find_authority_start_monotonic(cleaned: &str, pos: usize) -> Option<(usize, bool)> {
     let bytes = cleaned.as_bytes();
     if matches!(bytes[pos], b'/' | b'\\') && matches!(bytes.get(pos + 1), Some(b'/' | b'\\')) {
         let mut auth = pos + 2;
         while auth < bytes.len() && matches!(bytes[auth], b'/' | b'\\') {
             auth += 1;
         }
-        return Some(auth);
+        return Some((auth, true));
     }
     if bytes[pos] == b':' {
-        return find_special_scheme_authority_at_colon(cleaned, pos);
+        return find_special_scheme_authority_at_colon(cleaned, pos).map(|auth| (auth, false));
     }
     None
 }
 
 fn is_authority_terminator(ch: char) -> bool {
-    ch.is_whitespace()
-        || ch.is_control()
-        || matches!(
-            ch,
-            '/' | '\\' | '?' | '#' | '"' | '<' | '>' | '`' | '{' | '}' | '[' | ']'
-        )
+    ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '"' | '<' | '>' | '`')
 }
 
-fn redact_url_userinfo_with_style(text: &str, style: MarkerStyle) -> String {
-    if (!text.contains('@') && !text.contains("%40"))
-        || (!text.contains(':') && !text.contains('/') && !text.contains('\\'))
-    {
+fn redact_url_userinfo_with_options(
+    text: &str,
+    style: MarkerStyle,
+    allow_multiline_space: bool,
+) -> String {
+    let has_at = text.contains('@') || text.contains("%40");
+    let has_scheme_or_slash =
+        text.contains(':') || text.contains('/') || text.contains('\\') || text.contains('%');
+    if !has_at || !has_scheme_or_slash {
         return text.to_string();
     }
     let has_ws = text.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n'));
@@ -367,7 +357,15 @@ fn redact_url_userinfo_with_style(text: &str, style: MarkerStyle) -> String {
             pos += mlen;
             continue;
         }
-        if let Some(auth_start) = find_authority_start_monotonic(cleaned, pos) {
+        if let Some((auth_start, from_bare_slashes)) = find_authority_start_monotonic(cleaned, pos)
+        {
+            if from_bare_slashes
+                && cleaned.as_bytes().get(auth_start) == Some(&b' ')
+                && (pos == 0 || !matches!(bytes[pos - 1], b':' | b'/' | b'\\'))
+            {
+                pos = (pos + 2).max(pos + 1);
+                continue;
+            }
             let mut k = auth_start;
             let mut last_at: Option<(usize, usize)> = None;
             while k < bytes.len() {
@@ -400,11 +398,21 @@ fn redact_url_userinfo_with_style(text: &str, style: MarkerStyle) -> String {
                 && at_pos > auth_start
             {
                 let userinfo = &cleaned[auth_start..at_pos];
-                if userinfo != "[REDACTED]" && !is_exact_redacted_marker(userinfo) {
-                    let (orig_start, orig_end) = match offsets {
-                        Some(map) => (map[auth_start], map[at_pos + sep_len]),
-                        None => (auth_start, at_pos + sep_len),
-                    };
+                let (orig_start, orig_end) = match offsets {
+                    Some(map) => (map[auth_start], map[at_pos + sep_len]),
+                    None => (auth_start, at_pos + sep_len),
+                };
+                let orig_userinfo = match offsets {
+                    Some(map) => &text[orig_start..map[at_pos]],
+                    None => userinfo,
+                };
+                let skip_multiline_prose = !allow_multiline_space
+                    && orig_userinfo.contains(['\n', '\r'])
+                    && orig_userinfo.contains(' ');
+                if !skip_multiline_prose
+                    && userinfo != "[REDACTED]"
+                    && !is_exact_redacted_marker(userinfo)
+                {
                     replacements.push((
                         orig_start,
                         orig_end,
@@ -434,8 +442,88 @@ fn redact_url_userinfo_with_style(text: &str, style: MarkerStyle) -> String {
     out
 }
 
+fn is_pct_url_token_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '<' | '>' | '"' | '\'' | ',' | ';' | '&' | '=' | '(' | ')' | '`'
+        )
+}
+
+fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle) -> String {
+    if !tok.contains('%') {
+        return tok.to_string();
+    }
+    let mut cur = Cow::Borrowed(tok);
+    for _ in 0..MAX_REDACT_DEPTH {
+        if !cur.contains('%') {
+            break;
+        }
+        let decoded = percent_decode_preserving_plus(&cur);
+        if decoded == cur {
+            break;
+        }
+        let redacted = redact_url_userinfo_with_options(&decoded, style, true);
+        if redacted != decoded {
+            let after_query =
+                redact_embedded_queries_with_depth(&redacted, is_plain_query_boundary, style, 1);
+            return redact_remote_image_paths_with_depth(&after_query, 1);
+        }
+        cur = Cow::Owned(decoded);
+    }
+    tok.to_string()
+}
+
+fn redact_url_userinfo_deep(text: &str, style: MarkerStyle, allow_multiline_space: bool) -> String {
+    let first = redact_url_userinfo_with_options(text, style, allow_multiline_space);
+    if !first.contains('%') {
+        return first;
+    }
+    let bytes = first.as_bytes();
+    let mut out = String::with_capacity(first.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(&first, i) {
+            out.push_str(&first[i..i + mlen]);
+            i += mlen;
+            continue;
+        }
+        let Some(ch) = first[i..].chars().next() else {
+            break;
+        };
+        if is_pct_url_token_boundary(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if let Some(mlen) = marker_len_at(&first, i) {
+                i += mlen;
+                continue;
+            }
+            let Some(cur_ch) = first[i..].chars().next() else {
+                break;
+            };
+            if is_pct_url_token_boundary(cur_ch) {
+                break;
+            }
+            i += cur_ch.len_utf8();
+        }
+        let tok = &first[start..i];
+        let rep = redact_percent_encoded_url_token(tok, style);
+        if rep != tok {
+            changed = true;
+        }
+        out.push_str(&rep);
+    }
+    if changed { out } else { first }
+}
+
 pub fn redact_url_userinfo(text: &str) -> String {
-    redact_url_userinfo_with_style(text, MarkerStyle::Sha256)
+    redact_url_userinfo_deep(text, MarkerStyle::Sha256, false)
 }
 
 fn is_key_token_byte(b: u8) -> bool {
@@ -457,9 +545,13 @@ fn token_matches_sensitive_query(token: &str) -> bool {
                 | "api_key"
                 | "access_token"
                 | "code"
-        ) || SENSITIVE_QUERY_TOKENS
-            .iter()
-            .any(|needle| lower == *needle || lower.contains(needle)))
+        ) || lower.ends_with("_key")
+            || lower.ends_with("_code")
+            || lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("ticket")
+            || lower.contains("authorization"))
 }
 
 fn is_sensitive_query_param(decoded_k: &str) -> bool {
@@ -579,6 +671,10 @@ fn redact_subsegment(
         let plus_as_space = style == MarkerStyle::Sha256;
         let decoded = percent_decode_bytes(seg, plus_as_space);
         if decoded != seg && contains_assignment_hint(&decoded) {
+            let decoded_userinfo = redact_url_userinfo_with_options(&decoded, style, true);
+            if decoded_userinfo != decoded {
+                return style.format(&decoded);
+            }
             let redacted_decoded = if style == MarkerStyle::Static {
                 redact_subsegment(&decoded, is_boundary, style, depth + 1)
             } else {
@@ -591,6 +687,8 @@ fn redact_subsegment(
     }
     if style == MarkerStyle::Static {
         redact_path_portion_fail_closed(seg, style, depth + 1)
+    } else if seg.contains('%') {
+        redact_percent_encoded_url_token(seg, style)
     } else {
         seg.to_string()
     }
@@ -1138,7 +1236,7 @@ fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn redact_remote_image_token(raw: &str, depth: usize) -> String {
+fn redact_remote_image_token_with_style(raw: &str, style: MarkerStyle, depth: usize) -> String {
     let cleaned = strip_whatwg_ascii_ws(raw);
     if !cleaned.contains('%') && !ascii_contains_ignore_case(&cleaned, "remote-image") {
         return raw.to_string();
@@ -1156,10 +1254,10 @@ fn redact_remote_image_token(raw: &str, depth: usize) -> String {
         if decoded == raw_probe {
             break;
         }
-        raw_probe = decoded;
+        raw_probe = redact_url_userinfo_with_options(&decoded, style, true);
         let (dec_out, dec_changed, dec_grants) = redact_path_and_collect_grants(&raw_probe, depth);
         all_grants.extend(dec_grants);
-        if dec_changed && first_dec_out.is_none() {
+        if (dec_changed || raw_probe != decoded) && first_dec_out.is_none() {
             first_dec_out = Some(dec_out);
         }
     }
@@ -1170,7 +1268,8 @@ fn redact_remote_image_token(raw: &str, depth: usize) -> String {
     } else {
         return raw.to_string();
     };
-    mask_segments_matching_grants(&out, &all_grants)
+    let masked = mask_segments_matching_grants(&out, &all_grants);
+    redact_url_userinfo_deep(&masked, style, true)
 }
 
 fn is_remote_image_token_boundary(ch: char) -> bool {
@@ -1179,7 +1278,7 @@ fn is_remote_image_token_boundary(ch: char) -> bool {
         || matches!(ch, '"' | '<' | '>' | '{' | '}' | '?' | '#')
 }
 
-fn redact_remote_image_paths_with_depth(text: &str, depth: usize) -> String {
+fn redact_remote_image_paths_with_style(text: &str, style: MarkerStyle, depth: usize) -> String {
     if depth >= MAX_REDACT_DEPTH {
         return text.to_string();
     }
@@ -1218,9 +1317,17 @@ fn redact_remote_image_paths_with_depth(text: &str, depth: usize) -> String {
             }
             i += cur_ch.len_utf8();
         }
-        out.push_str(&redact_remote_image_token(&text[start..i], depth));
+        out.push_str(&redact_remote_image_token_with_style(
+            &text[start..i],
+            style,
+            depth,
+        ));
     }
     out
+}
+
+fn redact_remote_image_paths_with_depth(text: &str, depth: usize) -> String {
+    redact_remote_image_paths_with_style(text, MarkerStyle::Sha256, depth)
 }
 
 pub fn redact_remote_image_paths(text: &str) -> String {
@@ -1234,8 +1341,8 @@ fn redact_path_portion_fail_closed(raw: &str, style: MarkerStyle, depth: usize) 
     if raw.contains('#') {
         return redact_url_value_with_depth(raw, style, depth + 1);
     }
-    let userinfo_redacted = redact_url_userinfo_with_style(raw, style);
-    let mut cur = redact_remote_image_token(&userinfo_redacted, depth);
+    let userinfo_redacted = redact_url_userinfo_deep(raw, style, true);
+    let mut cur = redact_remote_image_token_with_style(&userinfo_redacted, style, depth);
     let mut any_changed = cur != raw;
     if !cur.contains('%') {
         return cur;
@@ -1254,8 +1361,8 @@ fn redact_path_portion_fail_closed(raw: &str, style: MarkerStyle, depth: usize) 
         let next = if decoded.contains('#') || decoded.contains('?') {
             redact_url_value_with_depth(&decoded, style, depth + 1)
         } else {
-            let u = redact_url_userinfo_with_style(&decoded, style);
-            redact_remote_image_token(&u, depth)
+            let u = redact_url_userinfo_deep(&decoded, style, true);
+            redact_remote_image_token_with_style(&u, style, depth)
         };
         if next != decoded {
             any_changed = true;
@@ -1324,20 +1431,23 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
         let lower = name.as_str().to_ascii_lowercase();
         let val = if is_sensitive_header_name(&lower) {
             "[REDACTED]".to_string()
-        } else {
-            let raw = String::from_utf8_lossy(value.as_bytes());
-            if contains_bearer_or_cookie_token(&raw) {
+        } else if let Ok(raw) = value.to_str() {
+            if contains_bearer_or_cookie_token(raw) {
                 "[REDACTED]".to_string()
+            } else if trim_json_prefix(raw).starts_with(['{', '[']) {
+                redact_json_like_fail_closed_with_style(raw, MarkerStyle::Static, 0)
             } else {
-                let u = redact_url_userinfo_with_style(&raw, MarkerStyle::Static);
+                let u = redact_url_userinfo_deep(raw, MarkerStyle::Static, true);
                 let q = redact_embedded_queries_with_depth(
                     &u,
                     is_plain_query_boundary,
                     MarkerStyle::Static,
                     0,
                 );
-                redact_remote_image_paths(&q)
+                redact_remote_image_paths_with_style(&q, MarkerStyle::Static, 0)
             }
+        } else {
+            "[REDACTED]".to_string()
         };
         map.entry(lower)
             .and_modify(|existing: &mut String| {
@@ -1352,6 +1462,46 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
 }
 
 const MAX_PLAIN_KEY_SCAN_BYTES: usize = 256;
+
+fn decode_plain_escape_char(
+    text: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    decoded: &mut String,
+) -> Option<()> {
+    let esc = text[*i..].chars().next()?;
+    *i += esc.len_utf8();
+    match esc {
+        '"' => decoded.push('"'),
+        '\\' => decoded.push('\\'),
+        '/' => decoded.push('/'),
+        'b' => decoded.push('\u{0008}'),
+        'f' => decoded.push('\u{000c}'),
+        'n' => decoded.push('\n'),
+        'r' => decoded.push('\r'),
+        't' => decoded.push('\t'),
+        'u' => {
+            if let Some(code) = bytes.get(*i..*i + 4).and_then(parse_hex4_bytes) {
+                *i += 4;
+                if (0xD800..=0xDBFF).contains(&code)
+                    && bytes.get(*i..*i + 2) == Some(b"\\u")
+                    && let Some(low) = bytes.get(*i + 2..*i + 6).and_then(parse_hex4_bytes)
+                    && (0xDC00..=0xDFFF).contains(&low)
+                {
+                    *i += 6;
+                    let cp = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                    decoded.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                } else {
+                    decoded.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                }
+            } else {
+                decoded.push('u');
+            }
+        }
+        other => decoded.push(other),
+    }
+    Some(())
+}
 
 fn scan_plain_quoted_key(text: &str, quote_pos: usize, escaped: bool) -> Option<(usize, String)> {
     let bytes = text.as_bytes();
@@ -1381,17 +1531,7 @@ fn scan_plain_quoted_key(text: &str, quote_pos: usize, escaped: bool) -> Option<
         }
         if b == b'\\' {
             i += 1;
-            let esc = text[i..].chars().next()?;
-            i += esc.len_utf8();
-            match esc {
-                '"' => decoded.push('"'),
-                '\\' => decoded.push('\\'),
-                '/' => decoded.push('/'),
-                'n' => decoded.push('\n'),
-                'r' => decoded.push('\r'),
-                't' => decoded.push('\t'),
-                other => decoded.push(other),
-            }
+            decode_plain_escape_char(text, bytes, &mut i, &mut decoded)?;
             continue;
         }
         let ch = text[i..].chars().next()?;
@@ -1401,8 +1541,107 @@ fn scan_plain_quoted_key(text: &str, quote_pos: usize, escaped: bool) -> Option<
     None
 }
 
+fn scan_plain_structured_value_end(
+    text: &str,
+    val_start: usize,
+    escaped_quote_mode: bool,
+) -> usize {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = val_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                        if let Some(ch) = text[i..].chars().next() {
+                            i += ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        return i;
+                    }
+                    let Some(ch) = text[i..].chars().next() else {
+                        break;
+                    };
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            i += 1;
+            if let Some(ch) = text[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'"' {
+            if escaped_quote_mode {
+                return i;
+            }
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if let Some(ch) = text[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                let Some(ch) = text[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'{' => {
+                stack.push(b'}');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b']');
+                i += 1;
+            }
+            b'}' | b']' => {
+                if stack.last() == Some(&b) {
+                    stack.pop();
+                    i += 1;
+                    if stack.is_empty() {
+                        return i;
+                    }
+                } else {
+                    return bytes.len();
+                }
+            }
+            _ => {
+                let Some(ch) = text[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+            }
+        }
+    }
+    bytes.len()
+}
+
 fn scan_plain_value_end(text: &str, val_start: usize, escaped_quote_mode: bool) -> usize {
     let bytes = text.as_bytes();
+    if matches!(bytes.get(val_start), Some(b'{' | b'[')) {
+        return scan_plain_structured_value_end(text, val_start, escaped_quote_mode);
+    }
     if bytes.get(val_start) == Some(&b'"') {
         let mut i = val_start + 1;
         while i < bytes.len() {
@@ -1455,7 +1694,7 @@ fn scan_plain_value_end(text: &str, val_start: usize, escaped_quote_mode: bool) 
     i
 }
 
-fn redact_plain_text_quoted_secrets(text: &str) -> String {
+fn redact_plain_text_quoted_secrets(text: &str, style: MarkerStyle) -> String {
     if !text.contains('"') || !text.contains(':') {
         return text.to_string();
     }
@@ -1481,7 +1720,7 @@ fn redact_plain_text_quoted_secrets(text: &str) -> String {
                 if val_end > val_start {
                     out.push_str(&text[i..val_start]);
                     let val_slice = &text[val_start..val_end];
-                    let marker = redacted_marker(val_slice);
+                    let marker = style.format(val_slice);
                     if is_escaped_quote {
                         let _ = write!(out, "\\\"{marker}\\\"");
                     } else {
@@ -1501,35 +1740,98 @@ fn redact_plain_text_quoted_secrets(text: &str) -> String {
     out
 }
 
-fn redact_json_value(val: Value, depth: usize) -> Value {
+fn trim_json_prefix(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn trim_json_both(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn find_prefixed_json_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(mlen) = marker_len_at(text, i) {
+            i += mlen;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'{' {
+            let before = &text[..i];
+            let before_trimmed =
+                before.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let after_raw = &text[i + 1..];
+            let after = trim_json_prefix(after_raw);
+            let after_is_unescaped_json = after.starts_with(['"', '{', '}']);
+            let prefixed_kv =
+                before_trimmed.ends_with([':', '=']) && !after_raw.starts_with("\\\"");
+            if (after_is_unescaped_json || prefixed_kv)
+                && (i == 0
+                    || before.ends_with(|c: char| {
+                        c.is_whitespace() || c == '\u{feff}' || matches!(c, ':' | '=' | '(' | ',')
+                    }))
+            {
+                return Some(i);
+            }
+        } else if b == b'[' {
+            let before = &text[..i];
+            let before_trimmed =
+                before.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let after = trim_json_prefix(&text[i + 1..]);
+            let after_is_json_arr = after.starts_with(['"', '{', '}', '[', ']'])
+                || after.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                || after.starts_with("true")
+                || after.starts_with("false")
+                || after.starts_with("null");
+            if after_is_json_arr
+                && (before_trimmed.is_empty() || before_trimmed.ends_with([':', '=']))
+            {
+                return Some(i);
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn redact_json_value_with_style(val: Value, style: MarkerStyle, depth: usize) -> Value {
     if depth >= MAX_REDACT_DEPTH {
         let serialized = serde_json::to_string(&val).unwrap_or_default();
-        return Value::String(redacted_marker(&serialized));
+        return Value::String(style.format(&serialized));
     }
     match val {
         Value::Object(map) => {
             let mut out = Map::new();
+            let mut next_suffix: HashMap<String, usize> = HashMap::new();
             for (k, v) in map {
                 let mut safe_key = redact_json_key_for_display_with_depth(&k, depth + 1);
                 if out.contains_key(&safe_key) {
                     let base = safe_key;
-                    let mut suffix = 2usize;
-                    while out.contains_key(&format!("{base}#{suffix}")) {
-                        suffix += 1;
+                    let counter = next_suffix.entry(base.clone()).or_insert(2);
+                    loop {
+                        let candidate = format!("{base}#{}", *counter);
+                        *counter += 1;
+                        if !out.contains_key(&candidate) {
+                            safe_key = candidate;
+                            break;
+                        }
                     }
-                    safe_key = format!("{base}#{suffix}");
                 }
                 if is_sensitive_json_key(&k) {
                     if let Value::String(ref s) = v
-                        && is_exact_redacted_marker(s)
+                        && (s == "[REDACTED]" || is_exact_redacted_marker(s))
                     {
                         out.insert(safe_key, v);
                     } else {
                         let serialized = serde_json::to_string(&v).unwrap_or_default();
-                        out.insert(safe_key, Value::String(redacted_marker(&serialized)));
+                        out.insert(safe_key, Value::String(style.format(&serialized)));
                     }
                 } else {
-                    out.insert(safe_key, redact_json_value(v, depth + 1));
+                    out.insert(safe_key, redact_json_value_with_style(v, style, depth + 1));
                 }
             }
             Value::Object(out)
@@ -1537,30 +1839,82 @@ fn redact_json_value(val: Value, depth: usize) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| redact_json_value(item, depth + 1))
+                .map(|item| redact_json_value_with_style(item, style, depth + 1))
                 .collect(),
         ),
-        Value::String(s) => Value::String(redact_text_secrets_untruncated_with_depth(
+        Value::String(s) => Value::String(redact_text_secrets_untruncated_with_style(
             &s,
             is_json_string_query_boundary,
+            style,
             depth + 1,
         )),
         other => other,
     }
 }
 
-fn redact_json_like_fail_closed(text: &str, depth: usize) -> String {
+fn redact_json_like_fail_closed_with_style(text: &str, style: MarkerStyle, depth: usize) -> String {
     if depth >= MAX_REDACT_DEPTH {
-        return redacted_marker(text);
+        return style.format(text);
     }
-    let trimmed = text.trim();
+    let trimmed = trim_json_both(text);
     match serde_json::from_str::<Value>(trimmed) {
         Ok(val) => {
-            let redacted = redact_json_value(val, depth);
-            serde_json::to_string(&redacted).unwrap_or_else(|_| redacted_marker(text))
+            let redacted = redact_json_value_with_style(val, style, depth);
+            serde_json::to_string(&redacted).unwrap_or_else(|_| style.format(text))
         }
-        Err(_) => redacted_marker(text),
+        Err(_) => style.format(text),
     }
+}
+
+fn redact_text_secrets_untruncated_with_style(
+    text: &str,
+    is_boundary: fn(char) -> bool,
+    style: MarkerStyle,
+    depth: usize,
+) -> String {
+    if depth >= MAX_REDACT_DEPTH {
+        return style.format(text);
+    }
+    if contains_bearer_scheme(text) || text.to_ascii_lowercase().contains("codeden_token_") {
+        return style.format(text);
+    }
+    let trimmed_start = trim_json_prefix(text);
+    if marker_len_at(trimmed_start, 0) == Some(trimmed_start.trim_end().len()) {
+        return text.to_string();
+    }
+    if trimmed_start.starts_with(['{', '[']) {
+        return redact_json_like_fail_closed_with_style(text, style, depth);
+    }
+    if let Some(json_start) = find_prefixed_json_start(text) {
+        let json_slice = trim_json_both(&text[json_start..]);
+        if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+            let prefix_redacted = redact_plain_segments_with_style(
+                &text[..json_start],
+                is_boundary,
+                style,
+                depth + 1,
+            );
+            let redacted_val = redact_json_value_with_style(val, style, depth + 1);
+            if let Ok(serialized) = serde_json::to_string(&redacted_val) {
+                return format!("{prefix_redacted}{serialized}");
+            }
+        }
+        return style.format(text);
+    }
+    redact_plain_segments_with_style(text, is_boundary, style, depth)
+}
+
+fn redact_plain_segments_with_style(
+    text: &str,
+    is_boundary: fn(char) -> bool,
+    style: MarkerStyle,
+    depth: usize,
+) -> String {
+    let quoted_redacted = redact_plain_text_quoted_secrets(text, style);
+    let userinfo_redacted = redact_url_userinfo_deep(&quoted_redacted, style, false);
+    let query_redacted =
+        redact_embedded_queries_with_depth(&userinfo_redacted, is_boundary, style, depth);
+    redact_remote_image_paths_with_style(&query_redacted, style, depth)
 }
 
 fn redact_text_secrets_untruncated_with_depth(
@@ -1568,24 +1922,7 @@ fn redact_text_secrets_untruncated_with_depth(
     is_boundary: fn(char) -> bool,
     depth: usize,
 ) -> String {
-    if depth >= MAX_REDACT_DEPTH {
-        return redacted_marker(text);
-    }
-    if contains_bearer_scheme(text) || text.to_ascii_lowercase().contains("codeden_token_") {
-        return redacted_marker(text);
-    }
-    if text.trim_start().starts_with(['{', '[']) {
-        return redact_json_like_fail_closed(text, depth);
-    }
-    let quoted_redacted = redact_plain_text_quoted_secrets(text);
-    let userinfo_redacted = redact_url_userinfo_with_style(&quoted_redacted, MarkerStyle::Sha256);
-    let query_redacted = redact_embedded_queries_with_depth(
-        &userinfo_redacted,
-        is_boundary,
-        MarkerStyle::Sha256,
-        depth,
-    );
-    redact_remote_image_paths_with_depth(&query_redacted, depth)
+    redact_text_secrets_untruncated_with_style(text, is_boundary, MarkerStyle::Sha256, depth)
 }
 
 pub fn redact_text_secrets_untruncated_json(text: &str) -> String {
@@ -1594,10 +1931,26 @@ pub fn redact_text_secrets_untruncated_json(text: &str) -> String {
 
 pub fn redact_location_preview(raw: &str) -> String {
     let cleaned = raw.replace('\0', "");
-    truncate_preview(
-        &redact_text_secrets_untruncated_with_depth(&cleaned, is_plain_query_boundary, 0),
-        DEFAULT_PREVIEW_LIMIT,
-    )
+    let trimmed = trim_json_prefix(&cleaned);
+    let out = if trimmed.starts_with(['{', '[']) || find_prefixed_json_start(&cleaned).is_some() {
+        redact_text_secrets_untruncated_with_depth(&cleaned, is_plain_query_boundary, 0)
+    } else if contains_bearer_scheme(&cleaned)
+        || cleaned.to_ascii_lowercase().contains("codeden_token_")
+    {
+        redacted_marker(&cleaned)
+    } else {
+        let quoted_redacted = redact_plain_text_quoted_secrets(&cleaned, MarkerStyle::Sha256);
+        let userinfo_redacted =
+            redact_url_userinfo_deep(&quoted_redacted, MarkerStyle::Sha256, true);
+        let query_redacted = redact_embedded_queries_with_depth(
+            &userinfo_redacted,
+            is_plain_query_boundary,
+            MarkerStyle::Sha256,
+            0,
+        );
+        redact_remote_image_paths_with_depth(&query_redacted, 0)
+    };
+    truncate_preview(&out, DEFAULT_PREVIEW_LIMIT)
 }
 
 pub fn redact_sensitive_text(text: &str) -> String {
@@ -1888,7 +2241,13 @@ pub fn redact_json_path_for_display(path: &str) -> String {
                 out.push(']');
             } else {
                 let candidate = inner.unwrap_or(raw);
-                out.push_str(&redact_json_key_for_display(raw));
+                if let Some(inner_text) = inner {
+                    out.push('[');
+                    out.push_str(&redact_json_key_for_display(inner_text));
+                    out.push(']');
+                } else {
+                    out.push_str(&redact_json_key_for_display(raw));
+                }
                 if segment_marks_children_sensitive(candidate) {
                     under_sensitive = true;
                 }
@@ -1915,4 +2274,882 @@ pub fn format_raw_number_preview_str(path: &str, raw: &str) -> String {
         return redacted_marker(raw);
     }
     truncate_preview(raw, DEFAULT_PREVIEW_LIMIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use http::header::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn redacts_percent_encoded_and_case_insensitive_location_params() {
+        let raw = "/callback?safe=ok&%74oken=RAW_TOK&Code=AUTH_CODE&Ticket=WS_TKT&PASSWORD=PW&Secret=SEC&Key=K";
+        let preview = redact_location_preview(raw);
+        for secret in ["RAW_TOK", "AUTH_CODE", "WS_TKT", "PW", "SEC", "=K"] {
+            assert!(!preview.contains(secret), "leaked {secret} in {preview}");
+        }
+        assert!(preview.contains("safe=ok"));
+        assert!(preview.contains("[REDACTED sha256:"));
+    }
+
+    #[test]
+    fn redacts_percent_encoded_secret_queries_in_plain_text_and_json_strings() {
+        let plain = "redirect to https://cb.example/hook?ok=1&%68ub.verify_token=WA_VERIFY&%61ccess_token=ACC_TOK&api_key=AK_1&authorization=AUTH_1";
+        let redacted_plain = redact_sensitive_text(plain);
+        for secret in ["WA_VERIFY", "ACC_TOK", "AK_1", "AUTH_1"] {
+            assert!(
+                !redacted_plain.contains(secret),
+                "leaked {secret} in {redacted_plain}"
+            );
+        }
+        assert!(redacted_plain.contains("ok=1"));
+
+        let json_payload = r#"{
+            "a_safe": "visible",
+            "message": "check /ws?%74icket=TKT_VAL&%70assword=PW_VAL",
+            "apiKey": "ak_1",
+            "token": "tok_1",
+            "secret": "sec_1",
+            "password": "pw_1",
+            "ticket": "tkt_1",
+            "value": "val_1",
+            "key": "k_1"
+        }"#;
+        let preview = redact_sensitive_text(json_payload);
+        for secret in [
+            "TKT_VAL", "PW_VAL", "ak_1", "tok_1", "sec_1", "pw_1", "tkt_1", "val_1", "k_1",
+        ] {
+            assert!(!preview.contains(secret), "leaked {secret} in {preview}");
+        }
+        assert!(preview.contains("visible"));
+    }
+
+    #[test]
+    fn redacts_query_values_containing_parens_brackets_braces_and_apostrophes() {
+        let plain = "https://cb.example/hook?token=sec)ret]val}tail&ok=1";
+        let redacted_plain = redact_sensitive_text(plain);
+        for leak in ["sec)", "ret]", "val}", "tail"] {
+            assert!(
+                !redacted_plain.contains(leak),
+                "leaked {leak} in {redacted_plain}"
+            );
+        }
+        assert!(redacted_plain.contains("ok=1"));
+
+        let apos_plain = "https://cb.example/hook?token=sec'ret_tail&ok=1";
+        let redacted_apos = redact_sensitive_text(apos_plain);
+        for leak in ["sec'", "ret_tail"] {
+            assert!(
+                !redacted_apos.contains(leak),
+                "leaked {leak} in {redacted_apos}"
+            );
+        }
+        assert!(redacted_apos.contains("ok=1"));
+    }
+
+    #[test]
+    fn redacts_single_quoted_keys_urls_and_fragment_queries() {
+        for input in [
+            "err: 'key=mysecret'",
+            "url: 'https://host/cb?key=mysecret'",
+            "https://host/cb?token=sec'ret_tail&ok=1",
+            "https://host/cb?a=1#ticket=mysecret",
+        ] {
+            let out = redact_sensitive_text(input);
+            for leak in ["mysecret", "sec'ret_tail", "ret_tail"] {
+                assert!(!out.contains(leak), "leaked {leak} in {out} from {input}");
+            }
+            assert!(
+                out.contains("[REDACTED sha256:"),
+                "missing redaction marker in {out} from {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_nested_queries_encoded_keys_commas_and_delimiters() {
+        let cases = [
+            (
+                "https://host/cb?key%20=SECRET_SPACE&ok=1",
+                &["SECRET_SPACE"][..],
+            ),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=SECRET_NESTED&ok=1",
+                &["SECRET_NESTED"][..],
+            ),
+            (
+                "https://host/cb?redirect=https%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET_ENC",
+                &["SECRET_ENC"][..],
+            ),
+            (
+                "api_key=part_secret,tail_secret",
+                &["part_secret", "tail_secret"][..],
+            ),
+            (
+                "https://host/cb?a=1;token=sec_semi_url",
+                &["sec_semi_url"][..],
+            ),
+            (
+                "https://host/cb?a=1,code=sec_comma_url",
+                &["sec_comma_url"][..],
+            ),
+            ("a=1;key=sec_semi_bare", &["sec_semi_bare"][..]),
+            ("a=1,code=sec_comma_bare", &["sec_comma_bare"][..]),
+            (
+                "https://host/cb?token=part_q?tail_q&ok=1",
+                &["part_q", "tail_q"][..],
+            ),
+            (
+                "https://host/cb?a=1#ticket=mysecret_frag",
+                &["mysecret_frag"][..],
+            ),
+            ("`key=sec_bt`", &["sec_bt"][..]),
+            ("<key=sec_lt", &["sec_lt"][..]),
+            ("err:key=sec_colon", &["sec_colon"][..]),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_nested_comma_semicolon_values_and_deep_nesting_fail_closed() {
+        let cases = [
+            (
+                "https://host/cb?a=1,token=part_c,tail_c",
+                &["part_c", "tail_c"][..],
+            ),
+            (
+                "https://host/cb?a=1;token=part_s;tail_s",
+                &["part_s", "tail_s"][..],
+            ),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=part_r,tail_r",
+                &["part_r", "tail_r"][..],
+            ),
+            (
+                "https://host/cb?redirect=https://example.test/cb?token=SECRET_RN,next=1",
+                &["SECRET_RN"][..],
+            ),
+            (
+                "https://h/cb?a=1?b=1?c=1?d=1?e=1?f=1?g=1?h=1?i=1?token=SECRET_DEEP",
+                &["SECRET_DEEP"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_bracketed_non_ascii_and_multi_encoded_queries() {
+        let cases = [
+            (
+                "https://example.test/?token[]=SECRET_BRK",
+                &["SECRET_BRK"][..],
+            ),
+            (
+                "https://example.test/?user[token]=SECRET_UT",
+                &["SECRET_UT"][..],
+            ),
+            (
+                "https://example.test/?user[key]=SECRET_UK",
+                &["SECRET_UK"][..],
+            ),
+            ("https://example.test/?key[]=SECRET_KB", &["SECRET_KB"][..]),
+            ("https://example.test/?code[]=SECRET_CB", &["SECRET_CB"][..]),
+            (
+                "https://example.test/?token%5B%5D=SECRET_PCT",
+                &["SECRET_PCT"][..],
+            ),
+            (
+                "https://example.test/?tokenü=SECRET_UML",
+                &["SECRET_UML"][..],
+            ),
+            (
+                "https://example.test/?token%3DSECRET_EQ",
+                &["SECRET_EQ"][..],
+            ),
+            (
+                "https://example.test/?redirect=https%253A%252F%252Fh%252Fcb%253Ftoken%253DSECRET_2X",
+                &["SECRET_2X"][..],
+            ),
+            (
+                "https://example.test/?redirect=https%2525252525252525253A%2525252525252525252F%2525252525252525252Fh%2525252525252525252Fcb%2525252525252525253Ftoken%2525252525252525253DSECRET_10X",
+                &["SECRET_10X"][..],
+            ),
+            (
+                "https://example.test/?token%2525252525252525253DSECRET_10X_DIR",
+                &["SECRET_10X_DIR"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+        }
+
+        assert_eq!(
+            redact_sensitive_text("https://example.test/?monkey=VISIBLE&ok=1"),
+            "https://example.test/?monkey=VISIBLE&ok=1"
+        );
+        assert_eq!(redact_sensitive_text("100%25 ok"), "100%25 ok");
+        assert_eq!(
+            redact_sensitive_text("https://example.test/?a=1,b=100%25"),
+            "https://example.test/?a=1,b=100%25"
+        );
+    }
+
+    #[test]
+    fn redacts_delimited_percent_values_and_encoded_assignments_in_keys() {
+        let cases = [
+            (
+                "https://example.test/?a=1,token=part,100%25",
+                &["part", "100%25"][..],
+            ),
+            (
+                "https://example.test/?a=1;token=part;100%25",
+                &["part", "100%25"][..],
+            ),
+            (
+                "https://example.test/?redirect%3Dhttps%3A%2F%2Fexample.test%2Fcb%3Ftoken%3DSECRET=ignored",
+                &["SECRET", "redirect%3D"][..],
+            ),
+            (
+                "https://example.test/?token%3DSEC1=SEC2",
+                &["SEC1", "SEC2"][..],
+            ),
+            (
+                "https://example.test/?%2563ode%253DSEC1=SEC2",
+                &["SEC1", "SEC2"][..],
+            ),
+            (
+                "https://example.test/?a=1,token=part,%252525252525252525tail",
+                &["part", "tail", "%25"][..],
+            ),
+            (
+                "https://example.test/?a=1,%252525252525252525tail",
+                &["tail", "%25"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let plain_out = redact_sensitive_text(input);
+            for leak in forbidden {
+                assert!(
+                    !plain_out.contains(leak),
+                    "plain leaked {leak} in {plain_out} from {input}"
+                );
+            }
+            assert!(
+                plain_out.contains("[REDACTED sha256:"),
+                "plain missing redaction marker in {plain_out} from {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_fail_closed_json_prefixed_bom_and_plain_vectors() {
+        let deep = format!(
+            "{{\"token\":1e400,\"nested\":{}1{}}}",
+            "[".repeat(140),
+            "]".repeat(140)
+        );
+        let fail_closed_cases = [
+            (deep.as_str(), &["1e400"][..]),
+            (r#"{"token":"S3CRET","s":"\ud800"}"#, &["S3CRET"][..]),
+            (r#"{"token":12345,"s":"\ud800"}"#, &["12345"][..]),
+            (r#"{"secret":987654,}"#, &["987654"][..]),
+            (r#"{"token":"UNCLOSED_SECRET"#, &["UNCLOSED_SECRET"][..]),
+            (r#"{"tok\u0065n":987654,"s":"\ud800"}"#, &["987654"][..]),
+            (
+                r#"{"msg":"{\"token\":\"NESTED_S3CRET\"}","s":"\ud800"}"#,
+                &["NESTED_S3CRET"][..],
+            ),
+            (
+                r#"{"msg":"{\"token\":\"UNCLOSED_NEST_S3CRET\""#,
+                &["UNCLOSED_NEST_S3CRET"][..],
+            ),
+            (
+                r#"{"{\"code\":\"KEY_S3CRET\"}":1,"s":"\ud800"}"#,
+                &["KEY_S3CRET"][..],
+            ),
+            (
+                r#"{"{\"token\":\"KEY_S3CRET\"}":{"secret":"INNER_S3CRET"},"s":"\ud800"}"#,
+                &["KEY_S3CRET", "INNER_S3CRET"][..],
+            ),
+            (
+                r#"{"https://x\u003ftoken\u003dESC_S3CRET":1,"s":"\ud800""#,
+                &["ESC_S3CRET"][..],
+            ),
+            (
+                r#"{"u":"https://x\u003ftoken\u003dVAL_S3CRET","s":"\ud800""#,
+                &["VAL_S3CRET"][..],
+            ),
+            (
+                r#"{"u":"Bearer\u0020ESC_BEARER","s":"\ud800""#,
+                &["ESC_BEARER"][..],
+            ),
+            (
+                r#"["Bearer\u0020NO_COLON_S3CRET""#,
+                &["NO_COLON_S3CRET"][..],
+            ),
+            (
+                r#"["/cb\u003ftoken\u003dNO_COLON_TOK""#,
+                &["NO_COLON_TOK"][..],
+            ),
+            (
+                r#"{"id":"grant_secret_1","instanceId":"inst-42","s":"\ud800"}"#,
+                &["grant_secret_1"][..],
+            ),
+            ("{\"id\"\x0c:\"grant_ff_secret\"}", &["grant_ff_secret"][..]),
+            ("{\"id\"\x0b:\"grant_vt_secret\"}", &["grant_vt_secret"][..]),
+            (
+                "{\"id\"\u{00a0}:\"grant_nbsp_secret\"}",
+                &["grant_nbsp_secret"][..],
+            ),
+            (
+                "{\"id\"\u{feff}:\"grant_bom_secret\"}",
+                &["grant_bom_secret"][..],
+            ),
+            ("{\"id\":\x0c123456\u{00a0},\"ok\":true}", &["123456"][..]),
+            ("{\"id\":\u{feff}987654\u{00a0}}", &["987654"][..]),
+            ("{\"id\":grant\u{00a0}secret}", &["grant", "secret"][..]),
+            (r#"{"id":grant secret, "ok":1}"#, &["grant", "secret"][..]),
+            (r#"{"token":S3"CRET"}"#, &["CRET"][..]),
+            (r#"{"token":abc"SECRET"#, &["SECRET"][..]),
+            (r#"{"token":"S3"CRET"}"#, &["CRET"][..]),
+            (r#"{"token":[1]SECRET}"#, &["SECRET"][..]),
+            (r#"{"token":{"a":1}SECRET}"#, &["SECRET"][..]),
+            (r#"{"token":S3"C,RET"}"#, &["RET"][..]),
+            (
+                r#"{"token":"[REDACTED sha256:0123456789ab]"SECRET}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"token":[1}first,fixture-tail]}"#,
+                &["first", "fixture-tail"][..],
+            ),
+            (r#"{"token":"S3"]CRET"}"#, &["CRET"][..]),
+            (r#"{"token":S3]CRET}"#, &["CRET"][..]),
+            ("{\"token\":\"S3\"CRET\"}   ", &["CRET"][..]),
+            (r#"{"token":"S3"}CRET"}"#, &["CRET"][..]),
+            (r#"{"token":S3}CRET}"#, &["CRET"][..]),
+            (r#"{"token":"S3"}}SECRET"#, &["SECRET"][..]),
+            (r#"{"token":S3,CRET}"#, &["CRET"][..]),
+            (r#"{"token":"S3",CRET}"#, &["CRET"][..]),
+            (r#"{"token":S3,"CRET"}"#, &["CRET"][..]),
+            (r#"{"token":1},true_SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},falseHOOD"#, &["falseHOOD"][..]),
+            (r#"{"token":1},nullify"#, &["nullify"][..]),
+            (r#"{"token":1},123SECRET"#, &["SECRET"][..]),
+            (r#"{"token":S3},"CRET"}"#, &["CRET"][..]),
+            (r#"{"token":1}}}}}}}}}}SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},]SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},{SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},123,SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},true,SECRET"#, &["SECRET"][..]),
+            (r#"{"token":1},"ok",SECRET"#, &["SECRET"][..]),
+            (
+                r#"[{"token":1},{SYNTHETIC_PRIVATE}]"#,
+                &["SYNTHETIC_PRIVATE"][..],
+            ),
+            (
+                r#"{"a":{"token":"x"},"b":{SYNTHETIC_PRIVATE}}"#,
+                &["SYNTHETIC_PRIVATE"][..],
+            ),
+            (
+                r#"{"token":"x","b":{SYNTHETIC_PRIVATE}}"#,
+                &["SYNTHETIC_PRIVATE"][..],
+            ),
+            (
+                r#"{"a":{"token":"x"},"b":"SYNTHETIC_TAIL"#,
+                &["SYNTHETIC_TAIL"][..],
+            ),
+            (
+                r#"{"token":"x","b":"SYNTHETIC_TAIL"#,
+                &["SYNTHETIC_TAIL"][..],
+            ),
+            (
+                r#"{"a":{"token":"x"},"b":"SYNTHETIC_TAIL""#,
+                &["SYNTHETIC_TAIL"][..],
+            ),
+            (r#"{"token":"x","secret":"S3C_EOF"  "#, &["S3C_EOF"][..]),
+            (r#"{"token":"x","secret":"S3C_TRUNC"#, &["S3C_TRUNC"][..]),
+            (
+                r#"{"token":"x","secret":"S3C_1" "TRAILING""#,
+                &["TRAILING", "S3C_1"][..],
+            ),
+            (r#"{"token":"x","secret":12345"#, &["12345"][..]),
+            (
+                "{\"token\":\"x\",\"secret\":\"S3C_1\"\u{00a0}",
+                &["S3C_1"][..],
+            ),
+            (r#"{"token":"s","bad":"\uD800"}"#, &["\"s\""][..]),
+            (r#"{"token":"s","n":1e400}"#, &["\"s\""][..]),
+            (
+                r#"[{"token":"s"},{"bad":"\uD800","n":1e400}]"#,
+                &["\"s\""][..],
+            ),
+            ("\u{feff}{\"token\":\"BOM_S3CRET\"", &["BOM_S3CRET"][..]),
+            ("\u{feff}[{\"secret\":\"BOM_ARR\"", &["BOM_ARR"][..]),
+            ("data: {\"\\u0074oken\":\"SSE_BROKEN\"", &["SSE_BROKEN"][..]),
+            (
+                "err: {\"secret\":{\"nested\":\"ERR_BROKEN\"",
+                &["ERR_BROKEN"][..],
+            ),
+            ("data: {secret: \"UNQUOTED\"}", &["UNQUOTED"][..]),
+        ];
+        for (input, forbidden) in fail_closed_cases {
+            let out = format_bytes_preview(input.as_bytes());
+            assert_eq!(
+                out,
+                redacted_marker(input),
+                "expected fail-closed for {input}"
+            );
+            for leak in forbidden {
+                assert!(!out.contains(leak), "leaked {leak} in {out} from {input}");
+            }
+        }
+
+        for (input, forbidden) in [
+            (r#"x" {"token":"STRAY_S3CRET"}"#, &["STRAY_S3CRET"][..]),
+            (
+                r#"{"secret":{"nested":"OBJ_SECRET"},"ok":true}"#,
+                &["OBJ_SECRET"][..],
+            ),
+            (r#"{"pairing":{"code":"PAIR-1234"}}"#, &["PAIR-1234"][..]),
+            (
+                r#"{"code":"dc_secret_xyz","exitCode":42}"#,
+                &["dc_secret_xyz"][..],
+            ),
+            (
+                r#"x" a," token":"STRAY_SP_S3CRET""#,
+                &["STRAY_SP_S3CRET"][..],
+            ),
+            (r#"fn("{\"token\":\"FN_S3CRET\"}")"#, &["FN_S3CRET"][..]),
+            (r#"x="{\"token\":\"SEMI_S3CRET\"}";"#, &["SEMI_S3CRET"][..]),
+            ("\"token\":\"\\é", &["\\é"][..]),
+            (
+                r#"x" {\"token\":\"A\"} a,\" token\":\"B\""#,
+                &["\\\"A\\\"", "\\\"B\\\""][..],
+            ),
+            (
+                r#"x" {\"token\":\"A\"} a," token":"B""#,
+                &["\\\"A\\\"", "\"B\""][..],
+            ),
+            (
+                r#"x"{\"token\":\"A\"}" secret":"LEAK""#,
+                &["\\\"A\\\"", "\"LEAK\"", "LEAK"][..],
+            ),
+            (
+                r#"x" {\"token\":\"S3C_A\"} a," token":"S3C_B""#,
+                &["S3C_A", "S3C_B"][..],
+            ),
+            ("Bearer\tTAB_S3CRET", &["TAB_S3CRET"][..]),
+            ("Bearer\nNL_S3CRET", &["NL_S3CRET"][..]),
+            ("\u{feff}{\"token\":\"BOM_OK\",\"ok\":1}", &["BOM_OK"][..]),
+            (
+                "data: {\"\\u0074oken\":\"SSE_S3C\",\"ok\":1}",
+                &["SSE_S3C"][..],
+            ),
+            (
+                "fn(\"{\\\"\\u0074oken\\\":{\\\"nested\\\":\\\"PLAIN_NEST_S3C\\\"}}\")",
+                &["PLAIN_NEST_S3C"][..],
+            ),
+        ] {
+            let out = format_bytes_preview(input.as_bytes());
+            for leak in forbidden {
+                assert!(!out.contains(leak), "leaked {leak} in {out} from {input}");
+            }
+            assert!(
+                out.contains("[REDACTED sha256:"),
+                "missing marker in {out} from {input}"
+            );
+        }
+
+        let sse_valid = redact_sensitive_text("data: {\"\\u0074oken\":\"SSE_S3C\",\"ok\":1}");
+        assert!(sse_valid.starts_with("data: {"));
+        assert!(sse_valid.contains("\"ok\":1"));
+        assert!(!sse_valid.contains("SSE_S3C"));
+
+        assert_eq!(
+            redact_sensitive_text(r#"{"a_safe":"visible","ok":true}"#),
+            r#"{"a_safe":"visible","ok":true}"#
+        );
+        assert_eq!(redact_sensitive_text(r#""\é": "ok""#), r#""\é": "ok""#);
+        let win_path = r#"{"e":"open \"C:\\Users\\Éric\": x"}"#;
+        assert!(!redact_sensitive_text(win_path).is_empty());
+
+        let token_path = redact_json_path_for_display("$.error.token.CHILD_S3CRET");
+        assert!(!token_path.contains("CHILD_S3CRET"));
+        assert!(token_path.starts_with("$.error.token["));
+        let bracket_token_path = redact_json_path_for_display("$.error[token].CHILD_S3CRET");
+        assert!(!bracket_token_path.contains("CHILD_S3CRET"));
+        assert!(bracket_token_path.starts_with("$.error[token]["));
+        let token_url_path =
+            redact_json_path_for_display(r#"$.error["https://x?token=CASSETTE_S3CRET"].ts"#);
+        assert!(!token_url_path.contains("CASSETTE_S3CRET"));
+        assert!(token_url_path.ends_with("].ts"));
+        let key_url_path =
+            redact_json_path_for_display(r#"$.error["https://x?key=CASSETTE_S3CRET"].ts"#);
+        assert!(!key_url_path.contains("CASSETTE_S3CRET"));
+        assert!(key_url_path.ends_with("].ts"));
+        assert!(!path_has_sensitive_segment(r#"$["x.key.y"]"#));
+        assert_eq!(
+            redact_json_path_for_display(r#"$["x.key.y"].child"#),
+            r#"$["x.key.y"].child"#
+        );
+
+        let existing_marker_json = r#"{"token":"[REDACTED sha256:0123456789ab]"}"#;
+        assert_eq!(
+            redact_sensitive_text(existing_marker_json),
+            existing_marker_json
+        );
+        let upper_marker_json = r#"{"token":"[REDACTED sha256:0123456789AB]"}"#;
+        assert_eq!(redact_sensitive_text(upper_marker_json), upper_marker_json);
+    }
+
+    #[test]
+    fn remote_image_grants_urls_linear_bounds_and_colliding_keys() {
+        let mut big_inner = String::from("{");
+        for idx in 0..1200 {
+            if idx > 0 {
+                big_inner.push(',');
+            }
+            let _ = write!(big_inner, "\\\"k{idx}\\\":{idx}");
+        }
+        big_inner.push('}');
+        let large_js = format!("JSON.parse(\"{big_inner}\")");
+        let start = Instant::now();
+        let _ = redact_sensitive_text(&large_js);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        let mut large_arr = String::from(r#"[{"token":1,"nested":{"a":[1,2]}}"#);
+        for _ in 0..5000 {
+            large_arr.push_str(r#",{"token":1,"nested":{"a":[1,2]}}"#);
+        }
+        large_arr.push(']');
+        let arr_start = Instant::now();
+        let arr_out = redact_text_secrets_untruncated_json(&large_arr);
+        assert!(arr_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(arr_out.matches("[REDACTED sha256:").count(), 5001);
+        assert!(!arr_out.contains(r#""token":1"#));
+
+        let mut deep_chain = String::from(r#"[{"token":1}]"#);
+        for _ in 0..399 {
+            deep_chain = format!(r#"[{{"token":1}},{{"k":{deep_chain}}}]"#);
+        }
+        let deep_chain_out = redact_text_secrets_untruncated_json(&deep_chain);
+        assert_eq!(deep_chain_out, redacted_marker(&deep_chain));
+
+        let mut colliding_obj = String::from("{");
+        for idx in 0..5000 {
+            if idx > 0 {
+                colliding_obj.push(',');
+            }
+            let spaces = " ".repeat((idx % 20) + 1);
+            let _ = write!(colliding_obj, "\"x?token={spaces}S{idx}\":{idx}");
+        }
+        colliding_obj.push('}');
+        let col_start = Instant::now();
+        let col_out = redact_text_secrets_untruncated_json(&colliding_obj);
+        assert!(
+            col_start.elapsed() < Duration::from_millis(500),
+            "quadratic collision slowdown"
+        );
+        assert!(col_out.contains("[REDACTED sha256:"));
+
+        let deep_repeat = format!("{{\"token\":1}}{}", ",}".repeat(20_000));
+        let deep_out = redact_sensitive_text(&deep_repeat);
+        assert_eq!(deep_out, redacted_marker(&deep_repeat));
+
+        assert_eq!(resolve_url_dot_segments("/a///..", true), "/a//");
+        let idempotent = "/api/remote-image/[REDACTED sha256:0123456789ab]";
+        assert_eq!(redact_remote_image_paths(idempotent), idempotent);
+        assert_eq!(redact_location_preview(idempotent), idempotent);
+        let untouched = "/api/sessions/abc%2Fdef?ok=1";
+        assert_eq!(redact_remote_image_paths(untouched), untouched);
+
+        for (raw, leaks) in [
+            ("/api/remote-image/grant-loc-123", vec!["grant-loc-123"]),
+            (
+                "http://127.0.0.1:4317/api/remote-image/grant-loc-124",
+                vec!["grant-loc-124"],
+            ),
+            ("/api/re\tmote-image/grant-loc-125", vec!["grant-loc-125"]),
+            ("/api/remote-image%2Fgrant-loc-126", vec!["grant-loc-126"]),
+            (
+                "http://127.0.0.1:4317\\api\\re\tmote-image\\grant-tab-3",
+                vec!["grant-tab-3"],
+            ),
+            ("/api/re%09mote-image/grant-tab-4", vec!["grant-tab-4"]),
+            ("/api/remote-image/./grant-dot-1", vec!["grant-dot-1"]),
+            (
+                "/api/remote-image/../remote-image/grant-dot-2",
+                vec!["grant-dot-2"],
+            ),
+            ("/api/remote-image/foo/../grant-dot-3", vec!["grant-dot-3"]),
+            (
+                "/api/remote-image%252Fgrant-double-1",
+                vec!["grant-double-1"],
+            ),
+            (
+                "/api/remote-image//../grant-empty-seg",
+                vec!["grant-empty-seg"],
+            ),
+            (
+                "/api/remote-image/grant-a/foo//../remote-image//../grant-b",
+                vec!["grant-a", "grant-b"],
+            ),
+            ("/api/remote-image/a;b/../grant-semi", vec!["grant-semi"]),
+            (
+                "/api/remote-image/foo%5Cbar/../grant-bs-enc",
+                vec!["grant-bs-enc"],
+            ),
+            ("/api/remote-image/a&b=1/../grant-eq", vec!["grant-eq"]),
+            ("/api/remote-image/a,b/../grant-comma", vec!["grant-comma"]),
+            ("/api/remote-image/(a)/../grant-paren", vec!["grant-paren"]),
+            ("/api/remote-image/a'b/../grant-apos", vec!["grant-apos"]),
+            ("'remote-image/secret-q'", vec!["secret-q"]),
+            ("(remote-image/secret-p)", vec!["secret-p"]),
+            ("next=remote-image/secret-k", vec!["secret-k"]),
+            (
+                "/api/remote-image/secret-1&y=remote-image/secret-2",
+                vec!["secret-2"],
+            ),
+            (
+                "/api/remote-image/./g1/remote-image%5Cfoo/../grant-2",
+                vec!["g1", "grant-2"],
+            ),
+            (
+                "/api/remote-image/./g1/remote-image%255Cfoo/../grant-2",
+                vec!["g1", "grant-2"],
+            ),
+            (
+                "/api/remote-image/grant-a/%2Fremote-image%2Fgrant-b",
+                vec!["grant-a", "grant-b"],
+            ),
+            (
+                "/api/remote-image/g1/remote-image%5Csecret",
+                vec!["g1", "secret"],
+            ),
+            (
+                "/api/remote-image/x/..%2Fremote-image%2Fsecret",
+                vec!["x", "secret"],
+            ),
+            ("/api/remote-image%2Fgrant-a/other/grant-a", vec!["grant-a"]),
+            (
+                "/api/remote-image%2Fgrant-a/other/grant-a%5Cx",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image%2Fgrant-a/%252Fremote-image%252Fgrant-b",
+                vec!["grant-a", "grant-b"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%3Ffoo",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%23frag",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant-a%253Ffoo",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant-a%3Ffoo/other/grant-a",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image/grant%09-a/other/grant-a%3Ffoo",
+                vec!["grant-a", "grant%09-a"],
+            ),
+            (
+                "/api/remote-image/grant-a/other/grant%09-a%3Ffoo",
+                vec!["grant-a", "grant%09-a"],
+            ),
+            (
+                "/api/remote-image/[tmp]/../grant-synthetic",
+                vec!["grant-synthetic"],
+            ),
+            ("|remote-image/secret|", vec!["secret"]),
+            ("**remote-image/secret**", vec!["secret"]),
+            ("[remote-image/secret]", vec!["secret"]),
+        ] {
+            let loc_out = redact_location_preview(raw);
+            let txt_out = redact_sensitive_text(raw);
+            for leak in leaks {
+                assert!(!loc_out.contains(leak), "leaked {leak} in {loc_out}");
+                assert!(!txt_out.contains(leak), "leaked {leak} in {txt_out}");
+            }
+            assert!(loc_out.contains("[REDACTED sha256:"));
+            assert!(txt_out.contains("[REDACTED sha256:"));
+        }
+
+        for (raw_url, leaks) in [
+            (
+                "https://alice:s3cret_pw@example.com/api/health?ok=1",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http://user:p@ss@127.0.0.1:4317/api/remote-image/grant-1?token=TOK_S#frag=1",
+                vec!["user", "p@ss", "grant-1", "TOK_S"],
+            ),
+            (
+                "//alice:s3cret_pw@example.com/cb?ok=1",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "https://alice:s3cret_pw@[::1]:4317/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "https://alice:p'ass@example.com/api",
+                vec!["alice", "p'ass"],
+            ),
+            (
+                "https://alice:p[1]{2} w@example.com/api",
+                vec!["alice", "p[1]{2} w"],
+            ),
+            (
+                "https%3A%2F%2Falice%3As3cret_pw%40example.com%2Fp",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "/api/remote-image/g1/https%3A%2F%2Falice%3As3cret_pw%40example.com%2Fpic",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:///alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:/alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "https:alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ws:alice:s3cret_pw@example.com/ws",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "wss:/alice:s3cret_pw@example.com/ws",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ftp:alice:s3cret_pw@example.com/pub",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "file://alice:s3cret_pw@example.com/tmp",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:/\t/alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ht\ttp:/\t/alice:s3\ncret_pw@example.com/api",
+                vec!["alice", "s3\ncret_pw"],
+            ),
+            ("//alice:p\tw@example.com/api", vec!["alice", "p\tw"]),
+            ("/\t/alice:p\nw@example.com/api", vec!["alice", "p\nw"]),
+            (
+                "http://alice:s3cret_pw%40example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "url='https://example.com',next='https://alice:s3cret_pw@example.com/api'",
+                vec!["alice", "s3cret_pw"],
+            ),
+        ] {
+            let plain_out = redact_sensitive_text(raw_url);
+            let hdr_loc = redact_header_preview("location", raw_url);
+            let hdr_ref = redact_header_preview("referer", raw_url);
+            let hdr_custom = redact_header_preview("x-origin-url", raw_url);
+            let url_out = redact_url_value(raw_url);
+            for out in [&plain_out, &hdr_loc, &hdr_ref, &hdr_custom, &url_out] {
+                for leak in &leaks {
+                    assert!(!out.contains(leak), "leaked {leak} in {out}");
+                }
+                assert!(out.contains("[REDACTED"));
+            }
+            if let Ok(hv) = HeaderValue::from_str(raw_url) {
+                let mut hmap = HeaderMap::new();
+                hmap.insert("x-forwarded-url", hv);
+                let hmap_out = redact_headers(&hmap);
+                let hmap_val = hmap_out.get("x-forwarded-url").expect("hdr entry");
+                for leak in &leaks {
+                    assert!(!hmap_val.contains(leak), "leaked {leak} in {hmap_val}");
+                }
+                assert!(hmap_val.contains("[REDACTED"));
+            }
+            assert_eq!(redact_sensitive_text(&plain_out), plain_out);
+        }
+
+        let mut non_ascii_hdrs = HeaderMap::new();
+        non_ascii_hdrs.insert(
+            "x-forwarded-url",
+            HeaderValue::from_bytes(b"https://alice:s3cret@example.com/\xff").expect("hdr bytes"),
+        );
+        let non_ascii_redacted = redact_headers(&non_ascii_hdrs);
+        assert_eq!(
+            non_ascii_redacted
+                .get("x-forwarded-url")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+
+        for safe_url in [
+            "https://example.com/@alice/profile",
+            "https://example.com/path?email=alice@example.com",
+            "contact alice@example.com",
+            "// comment @bob",
+            "https://example.com\nping @bob",
+            "mailto:alice@example.com",
+            "file:/Users/alice/@notes",
+        ] {
+            assert_eq!(redact_sensitive_text(safe_url), safe_url);
+        }
+    }
 }
