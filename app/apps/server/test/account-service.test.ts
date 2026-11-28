@@ -12,7 +12,7 @@ import { removeTree } from "./support/remove-tree";
 const temps: string[] = [];
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "codeden-acct-svc-"));
+  const dir = mkdtempSync(join(tmpdir(), "af-acct-svc-"));
   temps.push(dir);
   return dir;
 }
