@@ -2,8 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotChatToolEventPayload } from "@codeden/contracts";
 import type { BotRecord, RegisteredTool } from "@codeden/contracts/bots";
-import type { getReviewedRelease } from "@codeden/skill-bundle";
-import type { QaSummaryReadPort } from "../../qa/service";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import {
   detectInternalDisclosureQuery,
@@ -21,7 +19,6 @@ import { BotStore } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import { BotMemoryStore } from "../memory/memory-notes";
 import type { ArtifactVault } from "../receipts/receipt-validators";
-import type { SkillTreeFsPort } from "../scenarios/scenario-ports";
 import {
   type BotActionExecutor,
   type BotProposedToolCall,
@@ -42,8 +39,6 @@ import {
 import { hasSqliteTable, validateRunnableBot } from "./bot-run-shared";
 import { applyUiLocaleInstructions } from "./locale-instructions";
 import { PROJECT_DISCOVERY_TOOL_SCHEMAS, type ProjectCatalogPort } from "./project-discovery";
-import type { SkillReleaseBinding } from "./qa-summary-tool";
-import { executeQaSummaryTurn } from "./qa-summary-turn";
 
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_TOOL_HOPS = 3;
@@ -271,12 +266,6 @@ export interface ExecuteBotChatTurnOptions {
   readonly projectId?: string;
   readonly instructionsMd?: string;
   readonly allowedMcpTools?: readonly string[];
-  readonly skillReleaseBinding?: SkillReleaseBinding;
-  readonly verifiedSkillInstructionsMd?: string;
-  readonly qaSummaryReadPort?: QaSummaryReadPort;
-  readonly homeDir?: string;
-  readonly skillTreeFs?: SkillTreeFsPort;
-  readonly getReviewedSkillRelease?: typeof getReviewedRelease;
   readonly language?: string;
   readonly modelExecutor?: BotModelExecutor;
   readonly projectCatalog?: ProjectCatalogPort;
@@ -388,13 +377,6 @@ function resolveToolTarget(
   parsed: Record<string, unknown>,
   args: Record<string, unknown>,
 ): BotProposedToolCall["target"] {
-  if (tool === "get_qa_request") {
-    const reqId =
-      typeof args.requestId === "string" && args.requestId.trim().length > 0
-        ? args.requestId.trim()
-        : "qa_request";
-    return { kind: "repo", value: reqId };
-  }
   if (tool === "list_bots") {
     return { kind: "repo", value: "loaded_bots" };
   }
@@ -648,32 +630,6 @@ async function executeSerializedBotChatTurn(
   }
 
   const toolEvents: BotChatToolEventPayload[] = [...(opts.initialToolEvents ?? [])];
-  if (opts.skillReleaseBinding) {
-    return executeQaSummaryTurn({
-      db: opts.db,
-      bot,
-      conversationId: conversation.conversationId,
-      userMessage: appended.userMessage,
-      prompt,
-      actorId: opts.actorId,
-      skillReleaseBinding: opts.skillReleaseBinding,
-      verifiedSkillInstructionsMd: opts.verifiedSkillInstructionsMd,
-      qaSummaryReadPort: opts.qaSummaryReadPort,
-      homeDir: opts.homeDir,
-      skillTreeFs: opts.skillTreeFs,
-      getReviewedSkillRelease: opts.getReviewedSkillRelease,
-      projectId: opts.projectId,
-      language: opts.language,
-      modelExecutor: opts.modelExecutor,
-      projectCatalog: opts.projectCatalog,
-      proposedAction: opts.proposedAction,
-      broadcaster: opts.broadcaster,
-      vault: opts.vault,
-      timeoutMs: opts.timeoutMs,
-      initialToolEvents: opts.initialToolEvents,
-      nowFn,
-    });
-  }
   if (opts.proposedAction) {
     const gated = await evaluateAndGateBotToolCall({
       db: opts.db,
