@@ -16,9 +16,13 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::TokioIo;
 use thiserror::Error;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::auth::{is_valid_csp_host, strip_query_param, with_csp_header};
-use crate::http1::{BoxBody, BoxBodyError, boxed_response, empty_body};
+use crate::http1::{
+    BoxBody, BoxBodyError, MAX_HEADERS, PreResponse1xx, boxed_response, empty_body,
+    empty_status_response,
+};
 use crate::routes_wave0::json_error_opts;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,6 +113,7 @@ impl Body for ProxyBody {
 struct UpstreamStreamBody<F> {
     body: Incoming,
     conn: Option<F>,
+    peer_closed: Option<std::sync::Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>>,
 }
 
 impl<F> Body for UpstreamStreamBody<F>
@@ -122,6 +127,17 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(closed_mutex) = self.peer_closed.as_mut()
+            && let Ok(closed_fut) = closed_mutex.get_mut()
+            && closed_fut.as_mut().poll(cx).is_ready()
+        {
+            self.peer_closed = None;
+            self.conn = None;
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client disconnected",
+            )))));
+        }
         if let Some(conn) = self.conn.as_mut() {
             match Pin::new(conn).poll(cx) {
                 Poll::Ready(Ok(())) => {
@@ -166,6 +182,7 @@ pub struct ProxyForwardOpts<'a> {
     pub skip_csp: bool,
     pub strip_token: bool,
     pub dedup_set_cookie: bool,
+    pub peer_closed: Option<watch::Receiver<bool>>,
 }
 
 pub struct WsUpgradeOpts<'a> {
@@ -173,6 +190,39 @@ pub struct WsUpgradeOpts<'a> {
     pub csp_host: Option<&'a str>,
     pub strip_token: bool,
     pub rust_set_cookie: Option<&'a str>,
+    pub pre_response_1xx: Option<PreResponse1xx>,
+}
+
+pub struct WsTunnel {
+    client_upgrade: hyper::upgrade::OnUpgrade,
+    upstream_upgrade: hyper::upgrade::OnUpgrade,
+    upgradeable_conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>,
+    conn_done: bool,
+}
+
+impl WsTunnel {
+    pub async fn run(mut self) {
+        let up_fut = async {
+            let mut up_pin = std::pin::pin!(self.upstream_upgrade);
+            loop {
+                tokio::select! {
+                    res = &mut up_pin => break res,
+                    c_res = &mut self.upgradeable_conn, if !self.conn_done => {
+                        self.conn_done = true;
+                        c_res?;
+                    }
+                }
+            }
+        };
+        let Ok((client_upgraded, upstream_upgraded)) =
+            tokio::try_join!(self.client_upgrade, up_fut)
+        else {
+            return;
+        };
+        let mut client_io = TokioIo::new(client_upgraded);
+        let mut upstream_io = TokioIo::new(upstream_upgraded);
+        let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+    }
 }
 
 impl UpstreamTarget {
@@ -378,11 +428,72 @@ fn strip_hop_by_hop_response_headers(headers: &mut HeaderMap, preserve_upgrade: 
     *headers = cleaned;
 }
 
+async fn wait_for_peer_closed(peer_closed: &mut Option<watch::Receiver<bool>>) {
+    match peer_closed {
+        Some(rx) => {
+            let _ = rx.wait_for(|&closed| closed).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn title_case_header_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper_next = true;
+    for b in name.bytes() {
+        if b == b'-' {
+            out.push('-');
+            upper_next = true;
+        } else if upper_next {
+            out.push((b as char).to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push((b as char).to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn format_informational_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    opts: &ResponseHeaderOpts<'_>,
+) -> Bytes {
+    let mut cleaned = headers.clone();
+    strip_hop_by_hop_response_headers(&mut cleaned, false);
+    translate_response_headers(
+        &mut cleaned,
+        ResponseHeaderOpts {
+            from_port: opts.from_port,
+            to_port: opts.to_port,
+            upstream_authority: opts.upstream_authority,
+            extra_authority: opts.extra_authority,
+            csp_host: opts.csp_host,
+            dedup_set_cookie: false,
+            omit_csp: true,
+            omit_port_80: opts.omit_port_80,
+        },
+    );
+    let reason = status.canonical_reason().unwrap_or("");
+    let mut raw = format!("HTTP/1.1 {} {reason}\r\n", status.as_u16()).into_bytes();
+    for (name, value) in &cleaned {
+        raw.extend_from_slice(title_case_header_name(name.as_str()).as_bytes());
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(value.as_bytes());
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
+    Bytes::from(raw)
+}
+
 pub async fn forward_request(
     upstream: &UpstreamTarget,
     req: Request<Bytes>,
     opts: ProxyForwardOpts<'_>,
 ) -> Response<BoxBody> {
+    if opts.peer_closed.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return empty_status_response(StatusCode::BAD_GATEWAY);
+    }
     let connect_addr = format!("{}:{}", upstream.host, upstream.port);
     let stream =
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
@@ -408,7 +519,11 @@ pub async fn forward_request(
         };
 
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+        .max_headers(MAX_HEADERS)
+        .handshake(io)
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             return boxed_response(json_error_opts(
@@ -463,16 +578,20 @@ pub async fn forward_request(
     };
 
     let mut conn_done = false;
+    let mut peer_closed_wait = opts.peer_closed.clone();
     let send_res = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, async {
         let mut send_fut = std::pin::pin!(sender.send_request(outbound_req));
         loop {
             tokio::select! {
-                res = &mut send_fut => break res,
+                res = &mut send_fut => break Some(res),
                 conn_res = &mut pinned_conn, if !conn_done => {
                     conn_done = true;
                     if let Err(err) = conn_res {
-                        break Err(err);
+                        break Some(Err(err));
                     }
+                }
+                _ = wait_for_peer_closed(&mut peer_closed_wait), if peer_closed_wait.is_some() => {
+                    break None;
                 }
             }
         }
@@ -480,8 +599,11 @@ pub async fn forward_request(
     .await;
 
     let upstream_res = match send_res {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
+        Ok(Some(Ok(res))) => res,
+        Ok(None) => {
+            return empty_status_response(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Some(Err(err))) => {
             return boxed_response(json_error_opts(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
@@ -521,9 +643,15 @@ pub async fn forward_request(
             omit_port_80: rewritten.omit_port_80,
         },
     );
+    let peer_closed_fut = opts.peer_closed.map(|mut rx| {
+        std::sync::Mutex::new(Box::pin(async move {
+            let _ = rx.wait_for(|&closed| closed).await;
+        }) as Pin<Box<dyn Future<Output = ()> + Send>>)
+    });
     let stream_body = BoxBody::new(UpstreamStreamBody {
         body: res_body,
         conn: (!conn_done).then_some(pinned_conn),
+        peer_closed: peer_closed_fut,
     });
     let rebuilt = Response::from_parts(res_parts, stream_body);
     if omit_csp || opts.skip_csp {
@@ -539,7 +667,7 @@ pub async fn forward_websocket_upgrade(
     body_bytes: Bytes,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
     opts: WsUpgradeOpts<'_>,
-) -> Response<BoxBody> {
+) -> (Response<BoxBody>, Option<WsTunnel>) {
     let Some(ws_host) = parts
         .headers
         .get(HOST)
@@ -547,22 +675,28 @@ pub async fn forward_websocket_upgrade(
         .map(|s| s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')))
         .filter(|s| !s.is_empty())
     else {
-        return ws_error_response(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Missing or invalid Host header",
-            &opts,
+        return (
+            ws_error_response(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Missing or invalid Host header",
+                &opts,
+            ),
+            None,
         );
     };
 
     let target_uri = match upstream.target_uri(&parts.uri, opts.strip_token) {
         Ok(uri) => uri,
         Err(err) => {
-            return ws_error_response(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                &format!("Invalid target URI: {err}"),
-                &opts,
+            return (
+                ws_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    &format!("Invalid target URI: {err}"),
+                    &opts,
+                ),
+                None,
             );
         }
     };
@@ -572,19 +706,25 @@ pub async fn forward_websocket_upgrade(
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                return ws_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "bad_gateway",
-                    &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
-                    &opts,
+                return (
+                    ws_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "bad_gateway",
+                        &format!("Failed to connect to legacy upstream for WebSocket: {err}"),
+                        &opts,
+                    ),
+                    None,
                 );
             }
             Err(_) => {
-                return ws_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gateway_timeout",
-                    "Timed out connecting to legacy upstream for WebSocket",
-                    &opts,
+                return (
+                    ws_error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "gateway_timeout",
+                        "Timed out connecting to legacy upstream for WebSocket",
+                        &opts,
+                    ),
+                    None,
                 );
             }
         };
@@ -592,16 +732,20 @@ pub async fn forward_websocket_upgrade(
     let io = TokioIo::new(upstream_stream);
     let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
         .max_buf_size(MAX_UPSTREAM_HEADER_BYTES)
+        .max_headers(MAX_HEADERS)
         .handshake(io)
         .await
     {
         Ok(pair) => pair,
         Err(err) => {
-            return ws_error_response(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                &format!("Upstream WebSocket HTTP handshake failed: {err}"),
-                &opts,
+            return (
+                ws_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Upstream WebSocket HTTP handshake failed: {err}"),
+                    &opts,
+                ),
+                None,
             );
         }
     };
@@ -615,17 +759,58 @@ pub async fn forward_websocket_upgrade(
     if let Some(hdrs) = builder.headers_mut() {
         *hdrs = rewritten.headers;
     }
-    let outbound_req = match builder.body(ProxyBody::Sized(Full::new(body_bytes))) {
+    let mut outbound_req = match builder.body(ProxyBody::Sized(Full::new(body_bytes))) {
         Ok(req) => req,
         Err(err) => {
-            return ws_error_response(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                &format!("Failed to build upstream WebSocket request: {err}"),
-                &opts,
+            return (
+                ws_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Failed to build upstream WebSocket request: {err}"),
+                    &opts,
+                ),
+                None,
             );
         }
     };
+
+    if let Some(queue) = opts.pre_response_1xx.clone() {
+        let info_from_port = upstream.port;
+        let info_to_port = opts.rust_port;
+        let info_upstream_authority = upstream.authority.clone();
+        let info_extra_authority =
+            (rewritten_ws_host != upstream.authority).then(|| rewritten_ws_host.clone());
+        let info_csp_host = opts.csp_host.map(str::to_string);
+        let info_omit_port_80 = rewritten.omit_port_80;
+        hyper::ext::on_informational(&mut outbound_req, move |res| {
+            let status = res.status();
+            if !status.is_informational()
+                || matches!(
+                    status,
+                    StatusCode::CONTINUE | StatusCode::SWITCHING_PROTOCOLS
+                )
+            {
+                return;
+            }
+            let raw = format_informational_response(
+                status,
+                res.headers(),
+                &ResponseHeaderOpts {
+                    from_port: info_from_port,
+                    to_port: info_to_port,
+                    upstream_authority: &info_upstream_authority,
+                    extra_authority: info_extra_authority.as_deref(),
+                    csp_host: info_csp_host.as_deref(),
+                    dedup_set_cookie: false,
+                    omit_csp: true,
+                    omit_port_80: info_omit_port_80,
+                },
+            );
+            if let Ok(mut guard) = queue.lock() {
+                guard.push_back(raw);
+            }
+        });
+    }
 
     let mut conn_done = false;
     let send_res = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, async {
@@ -647,19 +832,25 @@ pub async fn forward_websocket_upgrade(
     let mut upstream_res = match send_res {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
-            return ws_error_response(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                &format!("Upstream WebSocket handshake failed: {err}"),
-                &opts,
+            return (
+                ws_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    &format!("Upstream WebSocket handshake failed: {err}"),
+                    &opts,
+                ),
+                None,
             );
         }
         Err(_) => {
-            return ws_error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "gateway_timeout",
-                "Upstream WebSocket handshake timed out",
-                &opts,
+            return (
+                ws_error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    "Upstream WebSocket handshake timed out",
+                    &opts,
+                ),
+                None,
             );
         }
     };
@@ -690,31 +881,16 @@ pub async fn forward_websocket_upgrade(
     attach_rust_set_cookie(&mut res_parts.headers, opts.rust_set_cookie);
 
     if is_101 {
-        if let (Some(client_upgrade), Some(upstream_upgrade)) = (on_upgrade, upstream_upgrade) {
-            tokio::spawn(async move {
-                let up_fut = async {
-                    let mut up_pin = std::pin::pin!(upstream_upgrade);
-                    loop {
-                        tokio::select! {
-                            res = &mut up_pin => break res,
-                            c_res = &mut upgradeable_conn, if !conn_done => {
-                                conn_done = true;
-                                c_res?;
-                            }
-                        }
-                    }
-                };
-                let Ok((client_upgraded, upstream_upgraded)) =
-                    tokio::try_join!(client_upgrade, up_fut)
-                else {
-                    return;
-                };
-                let mut client_io = TokioIo::new(client_upgraded);
-                let mut upstream_io = TokioIo::new(upstream_upgraded);
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
-            });
-        }
-        return Response::from_parts(res_parts, empty_body());
+        let tunnel = match (on_upgrade, upstream_upgrade) {
+            (Some(client_upgrade), Some(upstream_upgrade)) => Some(WsTunnel {
+                client_upgrade,
+                upstream_upgrade,
+                upgradeable_conn,
+                conn_done,
+            }),
+            _ => None,
+        };
+        return (Response::from_parts(res_parts, empty_body()), tunnel);
     }
 
     res_parts
@@ -723,8 +899,9 @@ pub async fn forward_websocket_upgrade(
     let stream_body = BoxBody::new(UpstreamStreamBody {
         body: res_body,
         conn: (!conn_done).then_some(upgradeable_conn),
+        peer_closed: None,
     });
-    Response::from_parts(res_parts, stream_body)
+    (Response::from_parts(res_parts, stream_body), None)
 }
 
 fn attach_rust_set_cookie(headers: &mut HeaderMap, rust_set_cookie: Option<&str>) {

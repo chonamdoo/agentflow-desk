@@ -3155,12 +3155,17 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
         assert!(m > 0);
         hints_buf.extend_from_slice(&hints_tmp[..m]);
         let s = String::from_utf8_lossy(&hints_buf);
-        if s.contains("HTTP/1.1 101 Switching Protocols") && s.ends_with("\r\n\r\n") {
+        if s.contains("HTTP/1.1 103 Early Hints")
+            && s.contains("HTTP/1.1 101 Switching Protocols")
+            && s.ends_with("\r\n\r\n")
+        {
             break;
         }
     }
     let hints_text = String::from_utf8_lossy(&hints_buf);
-    assert!(hints_text.starts_with("HTTP/1.1 101 Switching Protocols"));
+    assert!(hints_text.starts_with("HTTP/1.1 103 Early Hints"));
+    assert!(hints_text.contains("Link: </app.js>; rel=preload"));
+    assert!(hints_text.contains("HTTP/1.1 101 Switching Protocols"));
     assert_eq!(hints_text.matches("codeden_token_").count(), 1);
     assert!(hints_text.contains(&format!("codeden_token_{port}={TEST_TOKEN}")));
     ws_hints_stream
@@ -3448,7 +3453,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
             builder = builder.header(HOST, host_val);
         }
         let (parts, _) = builder.body(()).unwrap().into_parts();
-        let resp = forward_websocket_upgrade(
+        let (resp, _tunnel) = forward_websocket_upgrade(
             &target,
             &parts,
             Bytes::new(),
@@ -3458,6 +3463,7 @@ async fn proxy_cds_token_only_multi_csp_ws_upgrade_and_shadow_log() {
                 csp_host: None,
                 strip_token: false,
                 rust_set_cookie: Some("codeden_token_x=abc; Path=/"),
+                pre_response_1xx: None,
             },
         )
         .await;
@@ -6420,21 +6426,21 @@ async fn ws_101_port_80_acao_and_rejected_ws_upgrade_empty_body() {
                     async move {
                         let on_upgrade = hyper::upgrade::on(&mut req);
                         let (parts, _) = req.into_parts();
-                        Ok::<_, std::convert::Infallible>(
-                            forward_websocket_upgrade(
-                                &target,
-                                &parts,
-                                Bytes::new(),
-                                Some(on_upgrade),
-                                WsUpgradeOpts {
-                                    rust_port: 80,
-                                    csp_host: Some("localhost"),
-                                    strip_token: false,
-                                    rust_set_cookie: None,
-                                },
-                            )
-                            .await,
+                        let (resp, _tunnel) = forward_websocket_upgrade(
+                            &target,
+                            &parts,
+                            Bytes::new(),
+                            Some(on_upgrade),
+                            WsUpgradeOpts {
+                                rust_port: 80,
+                                csp_host: Some("localhost"),
+                                strip_token: false,
+                                rust_set_cookie: None,
+                                pre_response_1xx: None,
+                            },
                         )
+                        .await;
+                        Ok::<_, std::convert::Infallible>(resp)
                     }
                 });
             let _ = hyper::server::conn::http1::Builder::new()
@@ -6709,6 +6715,18 @@ async fn round48_shadow_dot_boot_hold_chunked_get_and_hono_target_parity() {
         "expected 413 on >64 MiB POST /api/sessions in boot-hold, got: {bhs_413_head}"
     );
 
+    let bh_sessions_chunk_raw = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\n"
+    );
+    let bh_sessions_chunk_413 = send_raw_http(bh_port, bh_sessions_chunk_raw.as_bytes()).await;
+    let (bhsc_413_head, _) = bh_sessions_chunk_413
+        .split_once("\r\n\r\n")
+        .expect("sessions chunk 413 head");
+    assert!(
+        bhsc_413_head.starts_with("HTTP/1.1 413"),
+        "expected 413 on >64 MiB chunked POST /api/sessions in boot-hold, got: {bhsc_413_head}"
+    );
+
     let pct_api_413_raw = format!(
         "POST /%61pi/af/start HTTP/1.1\r\nHost: 127.0.0.1:{bh_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized_hex}\r\n{oversized_chunk}\r\n0\r\n\r\n"
     );
@@ -6964,6 +6982,96 @@ async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk
         cl_pipe_resp.matches("HTTP/1.1 200 OK").count(),
         2,
         "expected two 200 OKs for CL:5 pipelined GET, got:\n{cl_pipe_resp}"
+    );
+
+    let mut delayed_cl_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect delayed CL get");
+    delayed_cl_stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed CL head");
+    delayed_cl_stream
+        .flush()
+        .await
+        .expect("flush delayed CL head");
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    delayed_cl_stream
+        .write_all(
+            format!(
+                "helloGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed CL body + pipe");
+    delayed_cl_stream
+        .flush()
+        .await
+        .expect("flush delayed CL body");
+    let mut delayed_cl_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        delayed_cl_stream.read_to_end(&mut delayed_cl_out),
+    )
+    .await
+    .expect("read delayed CL timeout")
+    .expect("read delayed CL err");
+    let delayed_cl_text = String::from_utf8_lossy(&delayed_cl_out);
+    assert_eq!(
+        delayed_cl_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs for delayed CL:5 GET + pipelined GET, got:\n{delayed_cl_text}"
+    );
+
+    let mut delayed_chunk_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect delayed chunked get");
+    delayed_chunk_stream
+        .write_all(
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed chunk part1");
+    delayed_chunk_stream
+        .flush()
+        .await
+        .expect("flush delayed chunk part1");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    delayed_chunk_stream
+        .write_all(
+            format!(
+                "0\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write delayed chunk part2");
+    delayed_chunk_stream
+        .flush()
+        .await
+        .expect("flush delayed chunk part2");
+    let mut delayed_chunk_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        delayed_chunk_stream.read_to_end(&mut delayed_chunk_out),
+    )
+    .await
+    .expect("read delayed chunk timeout")
+    .expect("read delayed chunk err");
+    let delayed_chunk_text = String::from_utf8_lossy(&delayed_chunk_out);
+    assert_eq!(
+        delayed_chunk_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs for >20ms delayed chunked GET + pipelined GET, got:\n{delayed_chunk_text}"
     );
 
     let trailer_prefix = "X-Pad: ";
@@ -7405,4 +7513,263 @@ async fn round53_grants_header_urls_upstream_err_ws_parity_proxy_chunk_timeout_a
     proxy_srv.shutdown().await;
     let _ = up_tx.send(());
     let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn round2_hyper_server_regressions() {
+    use af_desk_server::server::serve_with_shutdown_limit;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    let up_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind round2 upstream");
+    let up_port = up_listener
+        .local_addr()
+        .expect("round2 upstream addr")
+        .port();
+    let up_saw_te = Arc::new(AtomicUsize::new(0));
+    let up_saw_te_clone = Arc::clone(&up_saw_te);
+    let sse_disconnected = Arc::new(Notify::new());
+    let sse_disconnected_clone = Arc::clone(&sse_disconnected);
+    let ws_closed = Arc::new(Notify::new());
+    let ws_closed_clone = Arc::clone(&ws_closed);
+    let (up_tx, mut up_rx) = tokio::sync::watch::channel(false);
+
+    let up_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = up_rx.changed() => break,
+                accepted = up_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { continue };
+                    let saw_te = Arc::clone(&up_saw_te_clone);
+                    let sse_disc = Arc::clone(&sse_disconnected_clone);
+                    let ws_done = Arc::clone(&ws_closed_clone);
+                    tokio::spawn(async move {
+                        let Some((parts, _)) = test_read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        let path = parts.uri.to_string();
+                        if path.starts_with("/api/compound-te") {
+                            saw_te.fetch_add(1, Ordering::SeqCst);
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap();
+                            test_write_http_response(&mut stream, resp).await;
+                            return;
+                        }
+                        if path.starts_with("/api/sse-disc") {
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = stream.write_all(head).await;
+                            let ev1 = b"data: first\n\n";
+                            let _ = stream.write_all(format!("{:x}\r\n", ev1.len()).as_bytes()).await;
+                            let _ = stream.write_all(ev1).await;
+                            let _ = stream.write_all(b"\r\n").await;
+                            let _ = stream.flush().await;
+                            let mut buf = [0u8; 64];
+                            loop {
+                                match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+                                    Ok(Ok(0)) | Ok(Err(_)) => {
+                                        sse_disc.notify_one();
+                                        break;
+                                    }
+                                    Ok(Ok(_)) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            return;
+                        }
+                        if path.starts_with("/ws") {
+                            let raw_101 = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                            let _ = stream.write_all(raw_101).await;
+                            let _ = stream.flush().await;
+                            let mut buf = [0u8; 64];
+                            loop {
+                                match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+                                    Ok(Ok(0)) | Ok(Err(_)) => {
+                                        ws_done.notify_one();
+                                        break;
+                                    }
+                                    Ok(Ok(_)) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            return;
+                        }
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("x-many-headers", "ok")
+                            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                            .unwrap();
+                        test_write_http_response(&mut stream, resp).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let shadow_path = temp_path("round2-bh-shadow", "jsonl");
+    let mut cfg = test_config(0, HostMode::BootHold);
+    cfg.legacy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    cfg.shadow_log = Some(shadow_path.clone());
+    let server = spawn_server(cfg, None).await.expect("spawn round2 server");
+    let port = server.port();
+
+    let te_raw = format!(
+        "POST /api/compound-te HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    );
+    let te_resp = send_raw_http(port, te_raw.as_bytes()).await;
+    assert!(
+        te_resp.starts_with("HTTP/1.1 501"),
+        "expected 501 Not Implemented for compound Transfer-Encoding, got: {te_resp}"
+    );
+    assert!(te_resp.contains("not_implemented"));
+    assert_eq!(up_saw_te.load(Ordering::SeqCst), 0);
+
+    let bh_body = b"{\"prompt\":\"boot-hold-body-logged\"}";
+    let bh_resp = send_http(
+        port,
+        Method::POST,
+        "/api/af/start",
+        &[
+            (AUTHORIZATION.as_str(), &format!("Bearer {TEST_TOKEN}")),
+            (CONTENT_TYPE.as_str(), "application/json"),
+        ],
+        Some(bh_body),
+    )
+    .await;
+    assert_eq!(bh_resp.status, 409);
+
+    let mut many_headers_req = format!(
+        "GET /api/many-headers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n"
+    );
+    for i in 0..150 {
+        many_headers_req.push_str(&format!("X-Extra-{i}: {i}\r\n"));
+    }
+    many_headers_req.push_str("Connection: close\r\n\r\n");
+    let many_resp = send_raw_http(port, many_headers_req.as_bytes()).await;
+    assert!(
+        many_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for >100 headers (limit 2000), got: {many_resp}"
+    );
+
+    let mut sse_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect pipelined sse");
+    let pipelined_sse_req = format!(
+        "GET /api/sse-disc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    sse_stream
+        .write_all(pipelined_sse_req.as_bytes())
+        .await
+        .expect("write pipelined sse");
+    sse_stream.flush().await.expect("flush pipelined sse");
+    let mut sse_buf = Vec::new();
+    let mut tmp = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_stream.read(&mut tmp))
+            .await
+            .expect("read pipelined sse timeout")
+            .expect("read pipelined sse");
+        assert!(n > 0);
+        sse_buf.extend_from_slice(&tmp[..n]);
+        if String::from_utf8_lossy(&sse_buf).contains("data: first\n\n") {
+            break;
+        }
+    }
+    drop(sse_stream);
+    tokio::time::timeout(Duration::from_secs(2), sse_disconnected.notified())
+        .await
+        .expect("upstream SSE should disconnect promptly when pipelined client drops");
+
+    server.shutdown().await;
+
+    let shadow_lines = std::fs::read_to_string(&shadow_path).expect("read round2 shadow log");
+    let expected_sha = af_desk_server::shadow_log::sha256_hex(bh_body);
+    assert!(
+        shadow_lines.contains(&format!("\"bodyBytes\":{}", bh_body.len()))
+            && shadow_lines.contains(&expected_sha),
+        "expected boot-hold shadow log to contain actual bodyBytes and bodySha256, got:\n{shadow_lines}"
+    );
+    let _ = std::fs::remove_file(&shadow_path);
+
+    let mut limit_cfg = test_config(0, HostMode::Normal);
+    let limit_lock_home = limit_cfg.lock_home.clone();
+    limit_cfg.legacy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    let limit_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind limit listener");
+    let limit_port = limit_listener.local_addr().expect("limit addr").port();
+    let limit_state = Arc::new(
+        ServerState::from_config(limit_cfg, limit_port, None)
+            .await
+            .expect("build limit state"),
+    );
+    let (limit_stop_tx, limit_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let limit_srv_task = tokio::spawn(async move {
+        serve_with_shutdown_limit(limit_listener, limit_state, 1, async {
+            let _ = limit_stop_rx.await;
+        })
+        .await
+    });
+
+    let mut ws_conn = TcpStream::connect(("127.0.0.1", limit_port))
+        .await
+        .expect("connect ws conn");
+    let ws_req = format!(
+        "GET /ws?token={TEST_TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{limit_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_conn
+        .write_all(ws_req.as_bytes())
+        .await
+        .expect("write ws req");
+    ws_conn.flush().await.expect("flush ws req");
+    let mut ws_buf = Vec::new();
+    let mut ws_tmp = [0u8; 256];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), ws_conn.read(&mut ws_tmp))
+            .await
+            .expect("ws 101 timeout")
+            .expect("ws 101 read");
+        assert!(n > 0);
+        ws_buf.extend_from_slice(&ws_tmp[..n]);
+        if ws_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(String::from_utf8_lossy(&ws_buf).starts_with("HTTP/1.1 101"));
+
+    let mut second_conn = TcpStream::connect(("127.0.0.1", limit_port))
+        .await
+        .expect("connect 2nd conn");
+    let _ = second_conn
+        .write_all(
+            format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{limit_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+    let mut second_buf = [0u8; 64];
+    let second_res =
+        tokio::time::timeout(Duration::from_secs(2), second_conn.read(&mut second_buf))
+            .await
+            .expect("2nd conn should be rejected immediately while WS tunnel holds permit");
+    assert!(
+        matches!(second_res, Ok(0) | Err(_)),
+        "expected 2nd conn dropped while WS tunnel holds MAX_CONCURRENT_CONNECTIONS=1 permit, got: {second_res:?}"
+    );
+
+    let _ = limit_stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), ws_closed.notified())
+        .await
+        .expect("WS tunnel should close on server shutdown");
+    let limit_exit = tokio::time::timeout(Duration::from_secs(3), limit_srv_task)
+        .await
+        .expect("limit server should drain and exit")
+        .expect("join limit server");
+    assert!(limit_exit.is_ok());
+    let _ = std::fs::remove_dir_all(&limit_lock_home);
+
+    let _ = up_tx.send(true);
+    let _ = up_task.await;
 }
