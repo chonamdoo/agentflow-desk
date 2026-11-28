@@ -241,4 +241,73 @@ describe("Provider accounts & quota failover Web UI", () => {
       "전환됨: Claude 개인 → Claude 회사",
     );
   });
+
+  it("renders not_connected accounts with neutral badge, disconnected copy, and excludes from failover chain", async () => {
+    const baseClient = createMockClient();
+    const baseAccounts = makeAccountsFixture();
+    const now = "2026-11-28T00:00:00.000Z";
+    const accounts: ProviderAccountWithStatus[] = [
+      baseAccounts[0] as ProviderAccountWithStatus,
+      {
+        account: {
+          id: "default:opencode",
+          providerKind: "opencode",
+          label: "OpenCode (기본)",
+          authMode: "subscription_cli",
+          profileIsolation: "host_default",
+          profileDir: null,
+          vaultSecretRef: null,
+          endpointUrl: null,
+          enabled: true,
+          priority: 1,
+          defaultModel: null,
+          defaultEffort: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+        },
+        status: {
+          accountId: "default:opencode",
+          authState: "not_connected",
+          accountEmail: null,
+          loginExpiresAt: null,
+          quotaSnapshot: { windows: [], worstRemainingPercent: null, status: "ok", resetsAt: null },
+          cooldownUntil: null,
+          lastCheckedAt: now,
+          hostCompatibility: "local_only",
+          errorMessage: null,
+        },
+      },
+    ];
+    const client = {
+      ...baseClient,
+      providerAccounts: {
+        ...baseClient.providerAccounts,
+        list: async () => ({ accounts, hostKind: "local_mac" as const, isBOff: false }),
+      },
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["snapshot"], snapshot(1, []));
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={client}>
+          <ProviderAccountsSettings />
+          <FailoverChainEditor />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const openCodeRow = await screen.findByTestId("provider-account-row-default:opencode");
+    expect(openCodeRow.textContent).toContain("연결 안 함");
+    expect(openCodeRow.textContent).toContain("연결되지 않음");
+    expect(openCodeRow.textContent).not.toContain("오류");
+
+    const badge = screen.getByText("연결 안 함");
+    expect((badge as HTMLElement).style.color).toBe("var(--idle)");
+
+    const select = screen.getByLabelText("추가할 계정 선택") as HTMLSelectElement;
+    const optionValues = Array.from(select.options).map((o) => o.value);
+    expect(optionValues).toEqual(["acct_personal"]);
+  });
 });

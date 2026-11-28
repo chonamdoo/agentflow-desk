@@ -9,6 +9,14 @@ import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 function isEligibleForChain(item: ProviderAccountWithStatus): boolean {
   if (!item.account.enabled || item.account.archivedAt !== null) return false;
+  if (
+    item.status.authState === "not_connected" ||
+    item.status.authState === "needs_login" ||
+    item.status.authState === "missing_key" ||
+    item.status.authState === "error"
+  ) {
+    return false;
+  }
   if (item.status.authState === "ready") return true;
   if (item.account.authMode === "local_none") return true;
   if (item.account.authMode === "api_key" && item.account.vaultSecretRef) return true;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AccountAuthState,
   CreateProviderAccountRequest,
   EventEnvelope,
   ModelRef,
@@ -79,6 +80,7 @@ describe("provider-accounts and quota failover contracts", () => {
   });
 
   it("validates ProviderAccount and provider.failover event payloads", () => {
+    expect(AccountAuthState.parse("not_connected")).toBe("not_connected");
     const id = ProviderAccountId.parse("default:claude");
     const account = ProviderAccount.parse({
       id,

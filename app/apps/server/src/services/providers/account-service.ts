@@ -10,6 +10,7 @@ import type {
   ProviderAccountStatus,
   ProviderAccountsListResponse,
   ProviderAccountWithStatus,
+  ProviderStatus,
   RateLimitWindow,
   UpdateProviderAccountRequest,
 } from "@codeden/contracts";
@@ -60,6 +61,34 @@ function detectHostDeploymentKind(
   if (platform === "darwin") return "local_mac";
   if (platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY) return "cloud_vm";
   return "local_other";
+}
+
+function classifyProbeAuthState(account: ProviderAccount, st: ProviderStatus): AccountAuthState {
+  const notInstalled =
+    st.installed === false ||
+    st.issues.some((i) => i.code === "not_installed" || (i.code as string) === "cli_not_found");
+  if (notInstalled) {
+    return "not_connected";
+  }
+  if (st.loggedIn === true) {
+    return st.issues.some((i) => i.code === "login_expiring") ? "expiring" : "ready";
+  }
+  const notLoggedInIssue = st.issues.some((i) => i.code === "not_logged_in");
+  if (st.loggedIn === false || notLoggedInIssue) {
+    if (account.authMode === "api_key") return "missing_key";
+    if (account.id.startsWith("default:") && account.authMode === "subscription_cli") {
+      return "not_connected";
+    }
+    return "needs_login";
+  }
+  if (st.issues.length > 0) {
+    return "error";
+  }
+  return "unknown";
+}
+
+function isUninstalledProbeError(message: string): boolean {
+  return /not[_ ]installed|cli[_ ]not[_ ]found|unknown[_ ]provider/i.test(message);
 }
 
 function quotaSnapshotForWindows(windows: readonly RateLimitWindow[]): AccountQuotaSnapshot {
@@ -146,8 +175,8 @@ export class ProviderAccountService {
       authState = cached?.authState ?? "ready";
     } else if (!cached) {
       const fromRunner = this.deps.runner.providers().find((p) => p.id === account.providerKind);
-      if (account.id === `default:${account.providerKind}` && fromRunner) {
-        authState = "ready";
+      if (account.id === `default:${account.providerKind}`) {
+        authState = this.deps.runner.isConnected() && !fromRunner ? "not_connected" : "unknown";
       }
     }
 
@@ -345,26 +374,14 @@ export class ProviderAccountService {
       const st = res.statuses[0];
       if (!st) {
         this.probes.set(account.id, {
-          authState: "unknown",
+          authState: account.id.startsWith("default:") ? "not_connected" : "unknown",
           accountEmail: null,
           loginExpiresAt: null,
           lastCheckedAt: nowIso,
           errorMessage: "Runner returned no provider status",
         });
       } else {
-        const expiring = st.issues.some((i) => i.code === "login_expiring");
-        const authState: AccountAuthState =
-          st.loggedIn === true
-            ? expiring
-              ? "expiring"
-              : "ready"
-            : st.loggedIn === false
-              ? account.authMode === "api_key"
-                ? "missing_key"
-                : "needs_login"
-              : st.issues.length > 0
-                ? "error"
-                : "unknown";
+        const authState = classifyProbeAuthState(account, st);
         const issueMessage = st.issues[0]?.message ?? null;
         this.probes.set(account.id, {
           authState,
@@ -377,7 +394,7 @@ export class ProviderAccountService {
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : String(error);
       this.probes.set(account.id, {
-        authState: "error",
+        authState: isUninstalledProbeError(rawMsg) ? "not_connected" : "error",
         accountEmail: null,
         loginExpiresAt: null,
         lastCheckedAt: nowIso,

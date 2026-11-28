@@ -23,6 +23,8 @@ function authStateLabel(state: ProviderAccountWithStatus["status"]["authState"])
   switch (state) {
     case "ready":
       return "준비됨";
+    case "not_connected":
+      return "연결 안 함";
     case "needs_login":
       return "로그인 필요";
     case "missing_key":
@@ -33,6 +35,22 @@ function authStateLabel(state: ProviderAccountWithStatus["status"]["authState"])
       return "오류";
     default:
       return "확인 필요";
+  }
+}
+
+function authStateToneVar(state: ProviderAccountWithStatus["status"]["authState"]): string {
+  switch (state) {
+    case "ready":
+      return "var(--done)";
+    case "error":
+      return "var(--failed)";
+    case "not_connected":
+    case "unknown":
+      return "var(--idle)";
+    case "needs_login":
+    case "missing_key":
+    case "expiring":
+      return "var(--needs)";
   }
 }
 
@@ -168,11 +186,8 @@ export function ProviderAccountsSettings() {
                           <span
                             className="rounded px-1.5 py-px font-mono text-[10px]"
                             style={{
-                              background:
-                                status.authState === "ready"
-                                  ? "color-mix(in oklch, var(--done) 14%, transparent)"
-                                  : "color-mix(in oklch, var(--needs) 14%, transparent)",
-                              color: status.authState === "ready" ? "var(--done)" : "var(--needs)",
+                              background: `color-mix(in oklch, ${authStateToneVar(status.authState)} 14%, transparent)`,
+                              color: authStateToneVar(status.authState),
                             }}
                           >
                             {authStateLabel(status.authState)}
@@ -185,8 +200,12 @@ export function ProviderAccountsSettings() {
                         </div>
                         <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                           {status.accountEmail && <span>{status.accountEmail}</span>}
-                          {remaining !== null && (
-                            <span className="tabular-nums">잔여 한도 {remaining}%</span>
+                          {status.authState === "not_connected" ? (
+                            <span>연결되지 않음</span>
+                          ) : (
+                            remaining !== null && (
+                              <span className="tabular-nums">잔여 한도 {remaining}%</span>
+                            )
                           )}
                           {status.cooldownUntil && (
                             <span className="text-[var(--needs)]">

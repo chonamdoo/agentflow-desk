@@ -26,6 +26,7 @@ pub enum ProfileIsolation {
 #[serde(rename_all = "snake_case")]
 pub enum AccountAuthState {
     Ready,
+    NotConnected,
     NeedsLogin,
     MissingKey,
     Expiring,
@@ -480,6 +481,13 @@ mod tests {
         assert_eq!(parsed.accounts.len(), 1);
         assert_eq!(parsed.accounts[0].account.label, "Claude 회사");
         assert_eq!(parsed.host_kind, HostDeploymentKind::LocalMac);
+
+        let not_connected: AccountAuthState = serde_json::from_str("\"not_connected\"").unwrap();
+        assert_eq!(not_connected, AccountAuthState::NotConnected);
+        assert_eq!(
+            serde_json::to_string(&AccountAuthState::NotConnected).unwrap(),
+            "\"not_connected\""
+        );
 
         let raw_event = RawEventEnvelope {
             seq: 12,

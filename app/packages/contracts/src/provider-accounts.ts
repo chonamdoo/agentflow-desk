@@ -20,6 +20,7 @@ export type ProfileIsolation = z.infer<typeof ProfileIsolation>;
 
 export const AccountAuthState = z.enum([
   "ready",
+  "not_connected",
   "needs_login",
   "missing_key",
   "expiring",

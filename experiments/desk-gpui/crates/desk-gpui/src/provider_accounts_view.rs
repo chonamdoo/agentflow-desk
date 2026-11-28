@@ -102,6 +102,15 @@ impl ProviderAccountsViewState {
                 if !item.account.enabled || item.account.archived_at.is_some() {
                     return false;
                 }
+                if matches!(
+                    item.status.auth_state,
+                    AccountAuthState::NotConnected
+                        | AccountAuthState::NeedsLogin
+                        | AccountAuthState::MissingKey
+                        | AccountAuthState::Error
+                ) {
+                    return false;
+                }
                 if item.status.auth_state == AccountAuthState::Ready
                     || item.account.auth_mode == ProviderAccountAuthMode::LocalNone
                 {
@@ -153,10 +162,25 @@ impl ProviderAccountsViewState {
             .iter()
             .map(|item| item.account.id.as_str())
             .collect();
-        let enabled_accounts: Vec<&ProviderAccountWithStatus> = self
+        let visible_accounts: Vec<&ProviderAccountWithStatus> = self
             .accounts
             .iter()
-            .filter(|item| item.account.enabled && item.account.archived_at.is_none())
+            .filter(|item| {
+                if !item.account.enabled || item.account.archived_at.is_some() {
+                    return false;
+                }
+                let has_active_window = worst_by_account.contains_key(&item.account.id);
+                let is_connected_state = matches!(
+                    item.status.auth_state,
+                    AccountAuthState::Ready | AccountAuthState::Expiring
+                );
+                let is_custom_active = !item.account.id.starts_with("default:")
+                    && !matches!(
+                        item.status.auth_state,
+                        AccountAuthState::NotConnected | AccountAuthState::Unknown
+                    );
+                has_active_window || is_connected_state || is_custom_active
+            })
             .collect();
         let orphan_keys: Vec<String> = window_order
             .into_iter()
@@ -164,7 +188,7 @@ impl ProviderAccountsViewState {
             .collect();
 
         let mut provider_counts: HashMap<&str, usize> = HashMap::new();
-        for item in &enabled_accounts {
+        for item in &visible_accounts {
             *provider_counts
                 .entry(item.account.provider_kind.as_str())
                 .or_insert(0) += 1;
@@ -175,8 +199,8 @@ impl ProviderAccountsViewState {
             }
         }
 
-        let mut meters = Vec::with_capacity(enabled_accounts.len() + orphan_keys.len());
-        for item in enabled_accounts {
+        let mut meters = Vec::with_capacity(visible_accounts.len() + orphan_keys.len());
+        for item in visible_accounts {
             let provider_kind = &item.account.provider_kind;
             let base_name = display_provider_name(provider_kind);
             let multi = provider_counts.get(provider_kind.as_str()).copied().unwrap_or(0) > 1;
@@ -338,6 +362,7 @@ fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
         AccountAuthState::NeedsLogin => ("로그아웃됨", true),
         AccountAuthState::MissingKey => ("키 없음", true),
         AccountAuthState::Error => ("오류", true),
+        AccountAuthState::NotConnected => ("연결 안 함", false),
         AccountAuthState::Ready | AccountAuthState::Expiring | AccountAuthState::Unknown => {
             ("—", false)
         }
@@ -347,6 +372,7 @@ fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
 fn auth_state_badge(state: AccountAuthState) -> (&'static str, StatusTone) {
     match state {
         AccountAuthState::Ready => ("준비됨", StatusTone::Done),
+        AccountAuthState::NotConnected => ("연결 안 함", StatusTone::Idle),
         AccountAuthState::NeedsLogin => ("로그인 필요", StatusTone::Needs),
         AccountAuthState::MissingKey => ("키 없음", StatusTone::Needs),
         AccountAuthState::Expiring => ("만료 임박", StatusTone::Needs),
@@ -474,11 +500,15 @@ pub fn render_provider_accounts_settings(
             let acct = &item.account;
             let status = &item.status;
             let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
-            let quota_copy = status
-                .quota_snapshot
-                .worst_remaining_percent
-                .map(|p| format!("잔여 {}%", p.round() as i64))
-                .unwrap_or_else(|| "한도 미수집".to_string());
+            let quota_copy = if status.auth_state == AccountAuthState::NotConnected {
+                "연결되지 않음".to_string()
+            } else {
+                status
+                    .quota_snapshot
+                    .worst_remaining_percent
+                    .map(|p| format!("잔여 {}%", p.round() as i64))
+                    .unwrap_or_else(|| "한도 미수집".to_string())
+            };
             let mut row = div()
                 .id(("provider-acct-row", idx))
                 .w_full()
@@ -1162,18 +1192,149 @@ mod tests {
         };
 
         let meters = state.status_bar_meters();
-        assert_eq!(meters.len(), 4);
-        assert_eq!(meters[0].label, "Claude");
-        assert_eq!(meters[0].status_label_ko.as_deref(), Some("로그아웃됨"));
+        assert_eq!(meters.len(), 3);
+        assert_eq!(meters[0].label, "Codex");
+        assert_eq!(meters[0].status_label_ko.as_deref(), Some("키 없음"));
         assert!(meters[0].is_warning);
-        assert_eq!(meters[1].label, "Codex");
-        assert_eq!(meters[1].status_label_ko.as_deref(), Some("키 없음"));
+        assert_eq!(meters[1].label, "Antigravity");
+        assert_eq!(meters[1].status_label_ko.as_deref(), Some("오류"));
         assert!(meters[1].is_warning);
-        assert_eq!(meters[2].label, "Antigravity");
-        assert_eq!(meters[2].status_label_ko.as_deref(), Some("오류"));
+        assert_eq!(meters[2].label, "Grok");
+        assert_eq!(meters[2].remaining_percent, Some(18));
         assert!(meters[2].is_warning);
-        assert_eq!(meters[3].label, "Grok");
-        assert_eq!(meters[3].remaining_percent, Some(18));
-        assert!(meters[3].is_warning);
+    }
+
+    #[test]
+    fn status_bar_meters_and_chain_exclude_unconnected_default_accounts() {
+        let mut custom_api_err = mk_acct(
+            "acct-api-err",
+            "claude",
+            "Claude API Error",
+            AccountAuthState::Error,
+            true,
+        );
+        custom_api_err.account.auth_mode = ProviderAccountAuthMode::ApiKey;
+        custom_api_err.account.vault_secret_ref =
+            Some("vault:provider-account.acct-api-err.apiKey".to_string());
+
+        let state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct(
+                    "default:claude",
+                    "claude",
+                    "Claude (기본)",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "default:codex",
+                    "codex",
+                    "Codex (기본)",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "default:agy",
+                    "agy",
+                    "Antigravity (기본)",
+                    AccountAuthState::NotConnected,
+                    true,
+                ),
+                mk_acct(
+                    "default:opencode",
+                    "opencode",
+                    "OpenCode (기본)",
+                    AccountAuthState::NotConnected,
+                    true,
+                ),
+                mk_acct(
+                    "default:cursor",
+                    "cursor",
+                    "Cursor (기본)",
+                    AccountAuthState::Error,
+                    true,
+                ),
+                mk_acct(
+                    "default:grok",
+                    "grok",
+                    "Grok (기본)",
+                    AccountAuthState::Unknown,
+                    true,
+                ),
+                mk_acct(
+                    "acct-custom-nc",
+                    "opencode",
+                    "OpenCode Custom",
+                    AccountAuthState::NotConnected,
+                    true,
+                ),
+                custom_api_err,
+            ],
+            windows: vec![RateLimitWindow {
+                provider: "claude".to_string(),
+                account_id: Some("default:claude".to_string()),
+                account_label: Some("Claude (기본)".to_string()),
+                window_id: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(72.0),
+                resets_at: None,
+                observed_at: "2026-11-28T00:00:00Z".to_string(),
+                label: "5h".to_string(),
+                stale: false,
+            }],
+            ..Default::default()
+        };
+
+        let meters = state.status_bar_meters();
+        assert_eq!(meters.len(), 3);
+        assert_eq!(meters[0].account_key, "default:claude");
+        assert_eq!(meters[0].label, "Claude · Claude (기본)");
+        assert_eq!(meters[0].remaining_percent, Some(28));
+        assert_eq!(meters[1].account_key, "default:codex");
+        assert_eq!(meters[1].label, "Codex");
+        assert_eq!(meters[1].status_label_ko.as_deref(), Some("—"));
+        assert_eq!(meters[2].account_key, "acct-api-err");
+
+        let single_claude_state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct(
+                    "default:claude",
+                    "claude",
+                    "Claude (기본)",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct(
+                    "acct-claude-nc",
+                    "claude",
+                    "Claude Unused",
+                    AccountAuthState::NotConnected,
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+        let single_meters = single_claude_state.status_bar_meters();
+        assert_eq!(single_meters.len(), 1);
+        assert_eq!(single_meters[0].label, "Claude");
+
+        let eligible: Vec<&str> = state
+            .eligible_chain_candidates()
+            .into_iter()
+            .map(|c| c.account.id.as_str())
+            .collect();
+        assert_eq!(
+            eligible,
+            vec!["default:claude", "default:codex", "default:grok"]
+        );
+
+        assert_eq!(
+            auth_state_badge(AccountAuthState::NotConnected),
+            ("연결 안 함", StatusTone::Idle)
+        );
+        assert_eq!(
+            status_bar_auth_copy(AccountAuthState::NotConnected),
+            ("연결 안 함", false)
+        );
     }
 }
