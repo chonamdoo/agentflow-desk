@@ -27,6 +27,8 @@ pub enum DbError {
     NotFound { code: &'static str, message: String },
     #[error("invalid argument: {code}: {message}")]
     InvalidInput { code: &'static str, message: String },
+    #[error("conflict: {code}: {message}")]
+    Conflict { code: &'static str, message: String },
     #[error("database mutex poisoned")]
     Poisoned,
 }

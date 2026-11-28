@@ -1,0 +1,1681 @@
+use std::fs;
+use std::path::Path;
+
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::migrate::{DbError, DeskDb};
+use crate::models::{AutomationRecord, AutomationRunRecord, ProjectRecord};
+use crate::settings::read_settings_json;
+
+pub struct QaArtifactInput<'a> {
+    pub request_id: &'a str,
+    pub platform: &'a str,
+    pub attempt: i64,
+    pub artifact_id: &'a str,
+    pub rel_path: &'a str,
+    pub sha256: &'a str,
+    pub bytes: i64,
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+pub fn new_uuid() -> String {
+    Uuid::new_v4().to_string()
+}
+
+pub fn slugify(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for ch in input.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn append_event_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    event_type: &str,
+    payload: &Value,
+) -> Result<i64, DbError> {
+    let payload_str = serde_json::to_string(payload)?;
+    let ts = now_iso();
+    conn.execute(
+        "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, event_type, payload_str, ts],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", new_uuid()));
+    let encoded = serde_json::to_vec_pretty(val)?;
+    fs::write(&tmp, encoded)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn sha256_lower_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn with_write_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
+    let mut candidate = base_slug.to_string();
+    for suffix in 0usize..500 {
+        if suffix > 0 {
+            candidate = format!("{base_slug}-{suffix}");
+        }
+        let hit: Option<String> = conn
+            .query_row(
+                "SELECT id FROM projects WHERE slug = ?1 LIMIT 1",
+                [&candidate],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if hit.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base_slug}-{}", &new_uuid()[..8]))
+}
+
+impl DeskDb {
+    pub fn append_event(
+        &self,
+        session_id: Option<&str>,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<i64, DbError> {
+        let sid = session_id.map(ToString::to_string);
+        let etype = event_type.to_string();
+        let pl = payload.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                append_event_on_conn(tx, sid.as_deref(), &etype, &pl)
+            })
+        })
+    }
+
+    pub fn create_project(&self, input: &Value) -> Result<(ProjectRecord, bool), DbError> {
+        let path_str = input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Project path is required".to_string(),
+            })?
+            .to_string();
+
+        let existing_id: Option<String> = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM projects WHERE path = ?1 LIMIT 1",
+                    [&path_str],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        if let Some(eid) = existing_id {
+            let existing = self.get_project(&eid)?;
+            return Ok((existing, false));
+        }
+
+        let name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                Path::new(&path_str)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project")
+                    .to_string()
+            });
+        let kind = input
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|k| *k == "github" || *k == "local")
+            .unwrap_or("local")
+            .to_string();
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(new_uuid);
+        let is_git_repo = Path::new(&path_str).join(".git").exists();
+        let now = now_iso();
+        let base_slug = slugify(&name);
+
+        let proj_id = id.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let slug = unique_project_slug(tx, &base_slug)?;
+                let max_sort: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM projects",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let backend = input
+                    .get("execution")
+                    .and_then(|e| e.get("backend"))
+                    .and_then(Value::as_str)
+                    .filter(|b| *b == "local" || *b == "docker")
+                    .unwrap_or("local");
+                let github_json = input
+                    .get("github")
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                tx.execute(
+                    "INSERT INTO projects (
+                        id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
+                        default_model, default_effort, autonomy, autonomy_mode, vision_path,
+                        factory_limits, kill_switch, timezone, agent_ci_env, execution_backend,
+                        pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'assisted', '.codeden/VISION.md', NULL, 0, NULL, 1, ?12, 0, ?13, ?14, NULL, ?15, ?15, NULL)",
+                    params![
+                        proj_id,
+                        kind,
+                        name,
+                        slug,
+                        path_str,
+                        i64::from(is_git_repo),
+                        input.get("defaultBranch").and_then(Value::as_str),
+                        input.get("defaultProvider").and_then(Value::as_str),
+                        input.get("defaultModel").and_then(Value::as_str),
+                        input.get("defaultEffort").and_then(Value::as_str),
+                        input.get("autonomy").and_then(Value::as_str),
+                        backend,
+                        max_sort,
+                        github_json,
+                        now,
+                    ],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.created",
+                    &json!({ "project": { "id": proj_id, "name": name, "path": path_str } }),
+                )?;
+                Ok(())
+            })
+        })?;
+        Ok((self.get_project(&id)?, true))
+    }
+
+    pub fn update_project(&self, id: &str, patch: &Value) -> Result<ProjectRecord, DbError> {
+        let _ = self.get_project(id)?;
+        let now = now_iso();
+        let pid = id.to_string();
+        let patch_clone = patch.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(name) = patch_clone.get("name").and_then(Value::as_str) {
+                    tx.execute(
+                        "UPDATE projects SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![name.trim(), now, pid],
+                    )?;
+                }
+                if let Some(pinned) = patch_clone.get("pinned").and_then(Value::as_bool) {
+                    tx.execute(
+                        "UPDATE projects SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(pinned), now, pid],
+                    )?;
+                }
+                if let Some(ks) = patch_clone.get("killSwitch").and_then(Value::as_bool) {
+                    tx.execute(
+                        "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(ks), now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("defaultBranch") {
+                    tx.execute(
+                        "UPDATE projects SET default_branch = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![val.as_str(), now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("defaultProvider") {
+                    tx.execute(
+                        "UPDATE projects SET default_provider = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![val.as_str(), now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("defaultModel") {
+                    tx.execute(
+                        "UPDATE projects SET default_model = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![val.as_str(), now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("defaultEffort") {
+                    tx.execute(
+                        "UPDATE projects SET default_effort = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![val.as_str(), now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("autonomyMode").and_then(Value::as_str) {
+                    tx.execute(
+                        "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![val, now, pid],
+                    )?;
+                }
+                if let Some(val) = patch_clone.get("factoryLimits") {
+                    let s = if val.is_null() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(val)?)
+                    };
+                    tx.execute(
+                        "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![s, now, pid],
+                    )?;
+                }
+                if let Some(backend) = patch_clone
+                    .get("execution")
+                    .and_then(|e| e.get("backend"))
+                    .and_then(Value::as_str)
+                    && (backend == "local" || backend == "docker")
+                {
+                    tx.execute(
+                        "UPDATE projects SET execution_backend = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![backend, now, pid],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                    params![now, pid],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.updated",
+                    &json!({ "projectId": pid, "patch": patch_clone }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_project(id)
+    }
+
+    pub fn reorder_projects(&self, ids: &[String]) -> Result<Vec<ProjectRecord>, DbError> {
+        let now = now_iso();
+        let list = ids.to_vec();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for (idx, pid) in list.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE projects SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![idx as i64, now, pid],
+                    )?;
+                }
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "projects.reordered",
+                    &json!({ "projectIds": list }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.list_projects(false)
+    }
+
+    pub fn archive_project(&self, id: &str) -> Result<(), DbError> {
+        let _ = self.get_project(id)?;
+        let now = now_iso();
+        let pid = id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
+                    params![now, pid],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.archived",
+                    &json!({ "projectId": pid, "archivedAt": now }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn refresh_project_git(&self, id: &str) -> Result<ProjectRecord, DbError> {
+        let proj = self.get_project(id)?;
+        let is_git = Path::new(&proj.path).join(".git").exists();
+        let now = now_iso();
+        let pid = id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE projects SET is_git_repo = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![i64::from(is_git), now, pid],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_project(id)
+    }
+
+    pub fn disconnect_project_github(&self, id: &str) -> Result<ProjectRecord, DbError> {
+        let _ = self.get_project(id)?;
+        let now = now_iso();
+        let pid = id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE projects SET kind = 'local', github = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, pid],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.github_disconnected",
+                    &json!({ "projectId": pid }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_project(id)
+    }
+
+    pub fn patch_settings_json(&self, data_dir: &Path, patch: &Value) -> Result<Value, DbError> {
+        let mut base = read_settings_json(data_dir);
+        merge_settings_value(&mut base, patch);
+        write_json_atomic(&data_dir.join("settings.json"), &base)?;
+        let _ = self.append_event(None, "settings.updated", &json!({ "settings": base }))?;
+        Ok(base)
+    }
+
+    pub fn list_provider_accounts(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                        default_effort, created_at, updated_at, archived_at
+                 FROM provider_accounts
+                 WHERE archived_at IS NULL
+                 ORDER BY priority ASC, created_at ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_provider_account_json)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                        default_effort, created_at, updated_at, archived_at
+                 FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                [id],
+                row_to_provider_account_json,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "provider_account_not_found",
+                message: format!("No provider account {id}"),
+            })
+        })
+    }
+
+    pub fn create_provider_account(&self, input: &Value) -> Result<Value, DbError> {
+        let provider_kind = input
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "providerKind is required".to_string(),
+            })?
+            .to_string();
+        let label = input
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&provider_kind)
+            .to_string();
+        let auth_mode = input
+            .get("authMode")
+            .and_then(Value::as_str)
+            .unwrap_or("subscription_cli")
+            .to_string();
+        if !matches!(
+            auth_mode.as_str(),
+            "subscription_cli" | "api_key" | "local_none"
+        ) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Invalid authMode".to_string(),
+            });
+        }
+        if matches!(
+            provider_kind.as_str(),
+            "openai_compat" | "ollama" | "lmstudio"
+        ) && auth_mode == "subscription_cli"
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Local/compat provider cannot use subscription_cli".to_string(),
+            });
+        }
+        let isolation = input
+            .get("profileIsolation")
+            .and_then(Value::as_str)
+            .unwrap_or("host_default")
+            .to_string();
+        if !matches!(isolation.as_str(), "host_default" | "isolated_dir") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Invalid profileIsolation".to_string(),
+            });
+        }
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(new_uuid);
+        let profile_dir = if isolation == "isolated_dir" {
+            Some(
+                input
+                    .get("profileDir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("profiles/{id}")),
+            )
+        } else {
+            None
+        };
+        let vault_secret_ref = if auth_mode == "api_key" {
+            Some(
+                input
+                    .get("vaultSecretRef")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("vault:"))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("vault:provider_account_{id}")),
+            )
+        } else {
+            None
+        };
+        let enabled = input
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let endpoint_url = input
+            .get("endpointUrl")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let default_model = input
+            .get("defaultModel")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let default_effort = input
+            .get("defaultEffort")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let now = now_iso();
+        let aid = id.clone();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let priority: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(priority), -1) + 1 FROM provider_accounts WHERE provider_kind = ?1",
+                    [&provider_kind],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO provider_accounts (
+                        id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                        default_effort, created_at, updated_at, archived_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL)",
+                    params![
+                        aid,
+                        provider_kind,
+                        label,
+                        auth_mode,
+                        isolation,
+                        profile_dir,
+                        vault_secret_ref,
+                        endpoint_url,
+                        i64::from(enabled),
+                        priority,
+                        default_model,
+                        default_effort,
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_provider_account(&id)
+    }
+
+    pub fn update_provider_account(&self, id: &str, patch: &Value) -> Result<Value, DbError> {
+        let _ = self.get_provider_account(id)?;
+        let now = now_iso();
+        let aid = id.to_string();
+        let patch_clone = patch.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(label) = patch_clone.get("label").and_then(Value::as_str) {
+                    tx.execute(
+                        "UPDATE provider_accounts SET label = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![label.trim(), now, aid],
+                    )?;
+                }
+                if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
+                    tx.execute(
+                        "UPDATE provider_accounts SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(enabled), now, aid],
+                    )?;
+                }
+                if let Some(v) = patch_clone.get("endpointUrl") {
+                    tx.execute(
+                        "UPDATE provider_accounts SET endpoint_url = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![v.as_str(), now, aid],
+                    )?;
+                }
+                if let Some(v) = patch_clone.get("defaultModel") {
+                    tx.execute(
+                        "UPDATE provider_accounts SET default_model = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![v.as_str(), now, aid],
+                    )?;
+                }
+                if let Some(v) = patch_clone.get("defaultEffort") {
+                    tx.execute(
+                        "UPDATE provider_accounts SET default_effort = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![v.as_str(), now, aid],
+                    )?;
+                }
+                Ok(())
+            })
+        })?;
+        self.get_provider_account(id)
+    }
+
+    pub fn reorder_provider_accounts(&self, ids: &[String]) -> Result<Vec<Value>, DbError> {
+        let now = now_iso();
+        let list = ids.to_vec();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for (idx, aid) in list.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE provider_accounts SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![idx as i64, now, aid],
+                    )?;
+                }
+                Ok(())
+            })
+        })?;
+        self.list_provider_accounts()
+    }
+
+    pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
+        let _ = self.get_provider_account(id)?;
+        let aid = id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn list_mcp_installs(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
+                        last_tool_count, discovered_tools_json, installed_at, updated_at
+                 FROM mcp_marketplace_installs
+                 ORDER BY installed_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_mcp_install_json)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_mcp_install(&self, install_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
+                        last_tool_count, discovered_tools_json, installed_at, updated_at
+                 FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
+                [install_id],
+                row_to_mcp_install_json,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "mcp_install_not_found",
+                message: format!("No MCP install {install_id}"),
+            })
+        })
+    }
+
+    pub fn upsert_mcp_install(&self, input: &Value) -> Result<Value, DbError> {
+        let install_id = input
+            .get("installId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(new_uuid);
+        let catalog_id = input
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .unwrap_or("custom")
+            .to_string();
+        let name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&catalog_id)
+            .to_string();
+        let title_ko = input
+            .get("titleKo")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_string();
+        let publisher = input
+            .get("publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("community")
+            .to_string();
+        let trust_tier = input
+            .get("trustTier")
+            .and_then(Value::as_str)
+            .filter(|v| {
+                matches!(
+                    *v,
+                    "verified_official" | "verified_partner" | "community_pinned"
+                )
+            })
+            .unwrap_or("community_pinned")
+            .to_string();
+        let category = input
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|v| {
+                matches!(
+                    *v,
+                    "dev_code"
+                        | "docs_knowledge"
+                        | "collab_messenger"
+                        | "data_db"
+                        | "browser_qa"
+                        | "cloud_infra"
+                )
+            })
+            .unwrap_or("dev_code")
+            .to_string();
+        let transport = input
+            .get("transport")
+            .and_then(Value::as_str)
+            .filter(|v| matches!(*v, "stdio" | "streamable-http" | "sse"))
+            .unwrap_or("stdio")
+            .to_string();
+        let risk_tier = input
+            .get("riskTier")
+            .and_then(Value::as_str)
+            .filter(|v| matches!(*v, "read_only" | "mutating_requires_approval"))
+            .unwrap_or("mutating_requires_approval")
+            .to_string();
+        let pinned_version = input
+            .get("pinnedVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("1.0.0")
+            .to_string();
+        let spec_json = serde_json::to_string(input.get("spec").unwrap_or(&json!({})))?;
+        let now_ms = now_millis();
+        let iid = install_id.clone();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO mcp_marketplace_installs (
+                        install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, installed_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, '{}', '[]', '[]', '[]', ?12, ?12)
+                    ON CONFLICT(install_id) DO UPDATE SET
+                        pinned_version = excluded.pinned_version,
+                        spec_without_secrets_json = excluded.spec_without_secrets_json,
+                        updated_at = excluded.updated_at",
+                    params![
+                        iid,
+                        catalog_id,
+                        name,
+                        title_ko,
+                        publisher,
+                        trust_tier,
+                        category,
+                        transport,
+                        risk_tier,
+                        pinned_version,
+                        spec_json,
+                        now_ms,
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_mcp_install(&install_id)
+    }
+
+    pub fn update_mcp_install(&self, install_id: &str, patch: &Value) -> Result<Value, DbError> {
+        let _ = self.get_mcp_install(install_id)?;
+        let now_ms = now_millis();
+        let iid = install_id.to_string();
+        let patch_clone = patch.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
+                    tx.execute(
+                        "UPDATE mcp_marketplace_installs SET enabled = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        params![i64::from(enabled), now_ms, iid],
+                    )?;
+                }
+                if let Some(providers) = patch_clone.get("targetProviders") {
+                    let s = serde_json::to_string(providers)?;
+                    tx.execute(
+                        "UPDATE mcp_marketplace_installs SET target_providers_json = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        params![s, now_ms, iid],
+                    )?;
+                }
+                if let Some(bots) = patch_clone.get("targetBotIds") {
+                    let s = serde_json::to_string(bots)?;
+                    tx.execute(
+                        "UPDATE mcp_marketplace_installs SET target_bot_ids_json = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        params![s, now_ms, iid],
+                    )?;
+                }
+                Ok(())
+            })
+        })?;
+        self.get_mcp_install(install_id)
+    }
+
+    pub fn delete_mcp_install(&self, install_id: &str) -> Result<(), DbError> {
+        let _ = self.get_mcp_install(install_id)?;
+        let iid = install_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "DELETE FROM mcp_marketplace_installs WHERE install_id = ?1",
+                    [&iid],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn get_automation(&self, id: &str) -> Result<AutomationRecord, DbError> {
+        self.list_automations()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| DbError::NotFound {
+                code: "automation_not_found",
+                message: format!("No automation {id}"),
+            })
+    }
+
+    pub fn create_automation(&self, input: &Value) -> Result<AutomationRecord, DbError> {
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(new_uuid);
+        let name = input
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Automation name is required".to_string(),
+            })?
+            .to_string();
+        let desc = input
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let enabled = input
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let source = input
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_string();
+        let trigger = serde_json::to_string(input.get("trigger").unwrap_or(&json!({})))?;
+        let action = serde_json::to_string(input.get("action").unwrap_or(&json!({})))?;
+        let target = serde_json::to_string(input.get("target").unwrap_or(&json!({})))?;
+        let guards = serde_json::to_string(input.get("guards").unwrap_or(&json!({})))?;
+        let now = now_iso();
+        let aid = id.clone();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automations (
+                        id, name, description, enabled, source, template_id, trigger, action,
+                        target, guards, work_key, created_by, approved_autonomy, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                    params![
+                        aid,
+                        name,
+                        desc,
+                        i64::from(enabled),
+                        source,
+                        input.get("templateId").and_then(Value::as_str),
+                        trigger,
+                        action,
+                        target,
+                        guards,
+                        input.get("workKey").and_then(Value::as_str),
+                        input.get("createdBy").and_then(Value::as_str),
+                        input.get("approvedAutonomy").and_then(Value::as_str),
+                        now,
+                    ],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "automation.created",
+                    &json!({ "automationId": aid }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_automation(&id)
+    }
+
+    pub fn update_automation(&self, id: &str, patch: &Value) -> Result<AutomationRecord, DbError> {
+        let _ = self.get_automation(id)?;
+        let now = now_iso();
+        let aid = id.to_string();
+        let patch_clone = patch.clone();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(name) = patch_clone.get("name").and_then(Value::as_str) {
+                    tx.execute(
+                        "UPDATE automations SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![name.trim(), now, aid],
+                    )?;
+                }
+                if let Some(desc) = patch_clone.get("description") {
+                    tx.execute(
+                        "UPDATE automations SET description = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![desc.as_str(), now, aid],
+                    )?;
+                }
+                if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
+                    tx.execute(
+                        "UPDATE automations SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![i64::from(enabled), now, aid],
+                    )?;
+                }
+                for (field, col) in [
+                    ("trigger", "trigger"),
+                    ("action", "action"),
+                    ("target", "target"),
+                    ("guards", "guards"),
+                ] {
+                    if let Some(val) = patch_clone.get(field) {
+                        let s = serde_json::to_string(val)?;
+                        let sql = format!(
+                            "UPDATE automations SET {col} = ?1, updated_at = ?2 WHERE id = ?3"
+                        );
+                        tx.execute(&sql, params![s, now, aid])?;
+                    }
+                }
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "automation.updated",
+                    &json!({ "automationId": aid }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_automation(id)
+    }
+
+    pub fn delete_automation(&self, id: &str) -> Result<(), DbError> {
+        let _ = self.get_automation(id)?;
+        let aid = id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "DELETE FROM automation_schedules WHERE automation_id = ?1",
+                    [&aid],
+                )?;
+                tx.execute("DELETE FROM automations WHERE id = ?1", [&aid])?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "automation.deleted",
+                    &json!({ "automationId": aid }),
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn set_automation_schedule_flag(
+        &self,
+        automation_id: &str,
+        project_id: &str,
+        paused: Option<bool>,
+        skip: Option<bool>,
+        clear_override: bool,
+    ) -> Result<(), DbError> {
+        let _ = self.get_automation(automation_id)?;
+        let now = now_iso();
+        let aid = automation_id.to_string();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automation_schedules (automation_id, project_id, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(automation_id, project_id) DO NOTHING",
+                    params![aid, pid, now],
+                )?;
+                if let Some(p) = paused {
+                    tx.execute(
+                        "UPDATE automation_schedules SET paused = ?1, updated_at = ?2
+                         WHERE automation_id = ?3 AND project_id = ?4",
+                        params![i64::from(p), now, aid, pid],
+                    )?;
+                }
+                if let Some(s) = skip {
+                    let skip_val = if s { Some(now.clone()) } else { None };
+                    tx.execute(
+                        "UPDATE automation_schedules SET skip_at = ?1, updated_at = ?2
+                         WHERE automation_id = ?3 AND project_id = ?4",
+                        params![skip_val, now, aid, pid],
+                    )?;
+                }
+                if clear_override {
+                    tx.execute(
+                        "UPDATE automation_schedules SET enabled_override = NULL, updated_at = ?1
+                         WHERE automation_id = ?2 AND project_id = ?3",
+                        params![now, aid, pid],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn get_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
+        self.list_scheduled_runs(200)?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| DbError::NotFound {
+                code: "automation_run_not_found",
+                message: format!("No automation run {run_id}"),
+            })
+    }
+
+    pub fn create_automation_run(
+        &self,
+        automation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<AutomationRunRecord, DbError> {
+        let auto = self.get_automation(automation_id)?;
+        let run_id = new_uuid();
+        let now = now_iso();
+        let rid = run_id.clone();
+        let pid = project_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automation_runs (
+                        id, automation_id, project_id, status, triggered_by, started_by,
+                        purpose, work_key, scope, started_at
+                    ) VALUES (?1, ?2, ?3, 'queued', 'manual', '{\"kind\":\"human\"}', ?4, ?5, '{\"kind\":\"repo\"}', ?6)",
+                    params![
+                        rid,
+                        auto.id,
+                        pid,
+                        auto.name,
+                        auto.work_key.unwrap_or_else(|| format!("auto-{}", auto.id)),
+                        now,
+                    ],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "automation.run.started",
+                    &json!({ "runId": rid, "automationId": auto.id }),
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_automation_run(&run_id)
+    }
+
+    pub fn cancel_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
+        let _ = self.get_automation_run(run_id)?;
+        let now = now_iso();
+        let rid = run_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE automation_runs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2",
+                    params![now, rid],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_automation_run(run_id)
+    }
+
+    pub fn get_project_automation_settings(&self, project_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let enabled: Option<i64> = conn
+                .query_row(
+                    "SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(json!({
+                "projectId": project_id,
+                "enabled": enabled.map(|v| v != 0).unwrap_or(true),
+            }))
+        })
+    }
+
+    pub fn set_project_automation_settings(
+        &self,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<Value, DbError> {
+        let now = now_iso();
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO automation_projects (project_id, enabled, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(project_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+                    params![pid, i64::from(enabled), now],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_project_automation_settings(project_id)
+    }
+
+    pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, number, title, state, url, labels, author, body, comments,
+                        created_at, updated_at, closed_at, state_reason, synced_at
+                 FROM github_issues WHERE project_id = ?1 ORDER BY number DESC",
+            )?;
+            let rows = stmt.query_map([project_id], |r| {
+                let labels: Value =
+                    serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(json!([]));
+                Ok(json!({
+                    "projectId": r.get::<_, String>(0)?,
+                    "number": r.get::<_, i64>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "state": r.get::<_, String>(3)?,
+                    "url": r.get::<_, String>(4)?,
+                    "labels": labels,
+                    "author": r.get::<_, Option<String>>(6)?,
+                    "body": r.get::<_, Option<String>>(7)?,
+                    "comments": r.get::<_, i64>(8)?,
+                    "createdAt": r.get::<_, Option<String>>(9)?,
+                    "updatedAt": r.get::<_, String>(10)?,
+                    "closedAt": r.get::<_, Option<String>>(11)?,
+                    "stateReason": r.get::<_, Option<String>>(12)?,
+                    "syncedAt": r.get::<_, String>(13)?,
+                }))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_github_issue(&self, project_id: &str, input: &Value) -> Result<Value, DbError> {
+        let now = now_iso();
+        let pid = project_id.to_string();
+        let title = input
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Issue title is required".to_string(),
+            })?
+            .to_string();
+        let body = input
+            .get("body")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let labels = serde_json::to_string(input.get("labels").unwrap_or(&json!([])))?;
+
+        let number: i64 = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let next_num: i64 = match input.get("number").and_then(Value::as_i64) {
+                    Some(n) => n,
+                    None => tx.query_row(
+                        "SELECT COALESCE(MAX(number), 0) + 1 FROM github_issues WHERE project_id = ?1",
+                        [&pid],
+                        |r| r.get(0),
+                    )?,
+                };
+                let url = input
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("https://github.com/local/{pid}/issues/{next_num}"));
+                tx.execute(
+                    "INSERT INTO github_issues (
+                        project_id, number, title, state, url, labels, body, comments, created_at, updated_at, synced_at
+                    ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, 0, ?7, ?7, ?7)
+                    ON CONFLICT(project_id, number) DO UPDATE SET
+                        title = excluded.title,
+                        labels = excluded.labels,
+                        body = excluded.body,
+                        updated_at = excluded.updated_at",
+                    params![pid, next_num, title, url, labels, body, now],
+                )?;
+                Ok(next_num)
+            })
+        })?;
+        self.list_github_issues(project_id)?
+            .into_iter()
+            .find(|v| v.get("number").and_then(Value::as_i64) == Some(number))
+            .ok_or_else(|| DbError::NotFound {
+                code: "issue_not_found",
+                message: format!("No issue {number}"),
+            })
+    }
+
+    pub fn list_github_prs(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, number, title, state, url, head_branch, base_branch,
+                        checks, session_id, author, review_decision, mergeable, updated_at, synced_at
+                 FROM github_prs WHERE project_id = ?1 ORDER BY number DESC",
+            )?;
+            let rows = stmt.query_map([project_id], |r| {
+                Ok(json!({
+                    "projectId": r.get::<_, String>(0)?,
+                    "number": r.get::<_, i64>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "state": r.get::<_, String>(3)?,
+                    "url": r.get::<_, String>(4)?,
+                    "headBranch": r.get::<_, String>(5)?,
+                    "baseBranch": r.get::<_, String>(6)?,
+                    "checks": r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "sessionId": r.get::<_, Option<String>>(8)?,
+                    "author": r.get::<_, Option<String>>(9)?,
+                    "reviewDecision": r.get::<_, String>(10)?,
+                    "mergeable": r.get::<_, String>(11)?,
+                    "updatedAt": r.get::<_, String>(12)?,
+                    "syncedAt": r.get::<_, String>(13)?,
+                }))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, project_id, af_run, card_key, af_request_id, commit_sha,
+                        suite_id, suite_version, required_platforms_json, payload_sha256,
+                        state, requested_by, approved_by, approved_at, created_at, updated_at
+                 FROM qa_requests ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_qa_request_json)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_qa_request(&self, request_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let mut req = conn
+                .query_row(
+                    "SELECT request_id, project_id, af_run, card_key, af_request_id, commit_sha,
+                            suite_id, suite_version, required_platforms_json, payload_sha256,
+                            state, requested_by, approved_by, approved_at, created_at, updated_at
+                     FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                    [request_id],
+                    row_to_qa_request_json,
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound {
+                    code: "qa_request_not_found",
+                    message: format!("No QA request {request_id}"),
+                })?;
+
+            let mut stmt = conn.prepare(
+                "SELECT platform, attempt, cause, state, verdict, code, lease_id, leased_by_node_id,
+                        failed_step, created_at, updated_at
+                 FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC",
+            )?;
+            let attempts_rows = stmt.query_map([request_id], |r| {
+                Ok(json!({
+                    "requestId": request_id,
+                    "platform": r.get::<_, String>(0)?,
+                    "attempt": r.get::<_, i64>(1)?,
+                    "cause": r.get::<_, String>(2)?,
+                    "state": r.get::<_, String>(3)?,
+                    "verdict": r.get::<_, Option<String>>(4)?,
+                    "code": r.get::<_, Option<String>>(5)?,
+                    "leaseId": r.get::<_, Option<String>>(6)?,
+                    "leasedByNodeId": r.get::<_, Option<String>>(7)?,
+                    "failedStep": r.get::<_, Option<String>>(8)?,
+                    "createdAt": r.get::<_, String>(9)?,
+                    "updatedAt": r.get::<_, String>(10)?,
+                }))
+            })?;
+            let mut attempts = Vec::new();
+            for row in attempts_rows {
+                attempts.push(row?);
+            }
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("attempts".to_string(), Value::Array(attempts));
+            }
+            Ok(req)
+        })
+    }
+
+    pub fn create_qa_request(&self, input: &Value) -> Result<Value, DbError> {
+        let request_id = input
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(new_uuid);
+        let project_id = input
+            .get("projectId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "projectId is required".to_string(),
+            })?
+            .to_string();
+        let af_run = input
+            .get("afRun")
+            .and_then(Value::as_str)
+            .unwrap_or("run-1")
+            .to_string();
+        let card_key = input
+            .get("cardKey")
+            .and_then(Value::as_str)
+            .unwrap_or("card-1")
+            .to_string();
+        let commit_sha = input
+            .get("commitSha")
+            .and_then(Value::as_str)
+            .unwrap_or("0000000")
+            .to_string();
+        let suite_id = input
+            .get("suiteId")
+            .and_then(Value::as_str)
+            .unwrap_or("smoke")
+            .to_string();
+        let suite_version = input
+            .get("suiteVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("1")
+            .to_string();
+        let platforms_val = input
+            .get("requiredPlatforms")
+            .cloned()
+            .unwrap_or_else(|| json!(["android"]));
+        let platforms_json = serde_json::to_string(&platforms_val)?;
+        let payload_sha = sha256_lower_hex(serde_json::to_string(input)?.as_bytes());
+        let now = now_iso();
+        let rid = request_id.clone();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO qa_requests (
+                        request_id, project_id, af_run, card_key, commit_sha, suite_id,
+                        suite_version, required_platforms_json, payload_sha256, state,
+                        requested_by, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'draft', ?10, ?11, ?11)",
+                    params![
+                        rid,
+                        project_id,
+                        af_run,
+                        card_key,
+                        commit_sha,
+                        suite_id,
+                        suite_version,
+                        platforms_json,
+                        payload_sha,
+                        input.get("requestedBy").and_then(Value::as_str),
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_qa_request(&request_id)
+    }
+
+    pub fn approve_qa_request(
+        &self,
+        request_id: &str,
+        approved_by: &str,
+    ) -> Result<Value, DbError> {
+        let req = self.get_qa_request(request_id)?;
+        let platforms = req
+            .get("requiredPlatforms")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![json!("android")]);
+        let now = now_iso();
+        let rid = request_id.to_string();
+        let approver = approved_by.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE qa_requests SET state = 'approved', approved_by = ?1, approved_at = ?2, updated_at = ?2
+                     WHERE request_id = ?3",
+                    params![approver, now, rid],
+                )?;
+                for plat in platforms {
+                    if let Some(pstr) = plat.as_str()
+                        && (pstr == "android" || pstr == "ios")
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO qa_attempts (
+                                request_id, platform, attempt, cause, state, created_at, updated_at
+                            ) VALUES (?1, ?2, 1, 'initial', 'queued', ?3, ?3)",
+                            params![rid, pstr, now],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        self.get_qa_request(request_id)
+    }
+
+    pub fn update_qa_attempt_state(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        new_state: &str,
+        verdict: Option<&str>,
+    ) -> Result<Value, DbError> {
+        if !matches!(platform, "android" | "ios") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Platform must be android or ios".to_string(),
+            });
+        }
+        let now = now_iso();
+        let rid = request_id.to_string();
+        let plat = platform.to_string();
+        let st = new_state.to_string();
+        let verd = verdict.map(ToString::to_string);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE qa_attempts SET state = ?1, verdict = COALESCE(?2, verdict), updated_at = ?3
+                     WHERE request_id = ?4 AND platform = ?5 AND attempt = ?6",
+                    params![st, verd, now, rid, plat, attempt],
+                )?;
+                if changed == 0 {
+                    return Err(DbError::NotFound {
+                        code: "qa_attempt_not_found",
+                        message: "No matching QA attempt".to_string(),
+                    });
+                }
+                Ok(())
+            })
+        })?;
+        self.get_qa_request(request_id)
+    }
+
+    pub fn record_qa_artifact(&self, input: QaArtifactInput<'_>) -> Result<Value, DbError> {
+        let now = now_iso();
+        let rid = input.request_id.to_string();
+        let plat = input.platform.to_string();
+        let aid = input.artifact_id.to_string();
+        let rel = input.rel_path.to_string();
+        let sha = input.sha256.to_string();
+        let attempt = input.attempt;
+        let bytes = input.bytes;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO qa_artifacts (
+                        request_id, platform, attempt, artifact_id, kind, relative_path, sha256, bytes, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, 'evidence', ?5, ?6, ?7, ?8)
+                    ON CONFLICT(request_id, platform, attempt, artifact_id) DO UPDATE SET
+                        relative_path = excluded.relative_path,
+                        sha256 = excluded.sha256,
+                        bytes = excluded.bytes",
+                    params![rid, plat, attempt, aid, rel, sha, bytes, now],
+                )?;
+                Ok(())
+            })
+        })?;
+        Ok(json!({
+            "requestId": input.request_id,
+            "platform": input.platform,
+            "attempt": input.attempt,
+            "artifactId": input.artifact_id,
+            "relativePath": input.rel_path,
+            "sha256": input.sha256,
+            "bytes": input.bytes,
+        }))
+    }
+
+    pub fn get_qa_artifact_path(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        artifact_id: &str,
+    ) -> Result<String, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT relative_path FROM qa_artifacts
+                 WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND artifact_id = ?4 LIMIT 1",
+                params![request_id, platform, attempt, artifact_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "artifact_not_found",
+                message: "No QA artifact".to_string(),
+            })
+        })
+    }
+}
+
+fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "providerKind": r.get::<_, String>(1)?,
+        "label": r.get::<_, String>(2)?,
+        "authMode": r.get::<_, String>(3)?,
+        "profileIsolation": r.get::<_, String>(4)?,
+        "profileDir": r.get::<_, Option<String>>(5)?,
+        "vaultSecretRef": r.get::<_, Option<String>>(6)?,
+        "endpointUrl": r.get::<_, Option<String>>(7)?,
+        "enabled": r.get::<_, i64>(8)? != 0,
+        "priority": r.get::<_, i64>(9)?,
+        "defaultModel": r.get::<_, Option<String>>(10)?,
+        "defaultEffort": r.get::<_, Option<String>>(11)?,
+        "createdAt": r.get::<_, String>(12)?,
+        "updatedAt": r.get::<_, String>(13)?,
+        "archivedAt": r.get::<_, Option<String>>(14)?,
+    }))
+}
+
+fn row_to_mcp_install_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let spec: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
+    let target_providers: Value =
+        serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(json!([]));
+    let target_bots: Value = serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or(json!([]));
+    let tools: Value = serde_json::from_str(&r.get::<_, String>(20)?).unwrap_or(json!([]));
+    Ok(json!({
+        "installId": r.get::<_, String>(0)?,
+        "catalogId": r.get::<_, String>(1)?,
+        "name": r.get::<_, String>(2)?,
+        "titleKo": r.get::<_, String>(3)?,
+        "publisher": r.get::<_, String>(4)?,
+        "trustTier": r.get::<_, String>(5)?,
+        "category": r.get::<_, String>(6)?,
+        "transport": r.get::<_, String>(7)?,
+        "riskTier": r.get::<_, String>(8)?,
+        "pinnedVersion": r.get::<_, String>(9)?,
+        "enabled": r.get::<_, i64>(10)? != 0,
+        "specWithoutSecrets": spec,
+        "targetProviders": target_providers,
+        "targetBotIds": target_bots,
+        "toolManifestSha256": r.get::<_, Option<String>>(16)?,
+        "lastTestOk": r.get::<_, Option<i64>>(17)?.map(|v| v != 0),
+        "lastTestError": r.get::<_, Option<String>>(18)?,
+        "lastToolCount": r.get::<_, Option<i64>>(19)?,
+        "discoveredTools": tools,
+        "installedAt": r.get::<_, i64>(21)?,
+        "updatedAt": r.get::<_, i64>(22)?,
+    }))
+}
+
+fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let plats: Value = serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!([]));
+    Ok(json!({
+        "requestId": r.get::<_, String>(0)?,
+        "projectId": r.get::<_, String>(1)?,
+        "afRun": r.get::<_, String>(2)?,
+        "cardKey": r.get::<_, String>(3)?,
+        "afRequestId": r.get::<_, Option<String>>(4)?,
+        "commitSha": r.get::<_, String>(5)?,
+        "suiteId": r.get::<_, String>(6)?,
+        "suiteVersion": r.get::<_, String>(7)?,
+        "requiredPlatforms": plats,
+        "payloadSha256": r.get::<_, String>(9)?,
+        "state": r.get::<_, String>(10)?,
+        "requestedBy": r.get::<_, Option<String>>(11)?,
+        "approvedBy": r.get::<_, Option<String>>(12)?,
+        "approvedAt": r.get::<_, Option<String>>(13)?,
+        "createdAt": r.get::<_, String>(14)?,
+        "updatedAt": r.get::<_, String>(15)?,
+    }))
+}
+
+fn merge_settings_value(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    if b.get(k).is_some_and(Value::is_object) || !b.contains_key(k) {
+                        b.remove(k);
+                        continue;
+                    }
+                    b.insert(k.clone(), Value::Null);
+                    continue;
+                }
+                match b.get_mut(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_settings_value(existing, v);
+                    }
+                    _ => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}

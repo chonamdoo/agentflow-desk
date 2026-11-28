@@ -1,0 +1,134 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use serde_json::json;
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-db-w-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+#[test]
+fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactionally() {
+    let dir = temp_dir("batch2");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+
+    let proj_path = dir.join("repo1");
+    fs::create_dir_all(proj_path.join(".git")).expect("mkdir .git");
+    let (p, created) = db
+        .create_project(&json!({ "path": proj_path.display().to_string(), "name": "Repo One" }))
+        .expect("create_project");
+    assert!(created);
+    assert_eq!(p.slug, "repo-one");
+    assert!(p.is_git_repo);
+
+    let updated = db
+        .update_project(
+            &p.id,
+            &json!({ "pinned": true, "defaultProvider": "codex" }),
+        )
+        .expect("update_project");
+    assert!(updated.pinned);
+    assert_eq!(updated.default_provider.as_deref(), Some("codex"));
+
+    let patched_settings = db
+        .patch_settings_json(&data_dir, &json!({ "theme": "light", "locale": "en" }))
+        .expect("patch settings");
+    assert_eq!(patched_settings["theme"], "light");
+
+    let acc = db
+        .create_provider_account(&json!({
+            "providerKind": "claude",
+            "label": "Personal",
+            "authMode": "api_key",
+            "profileIsolation": "isolated_dir"
+        }))
+        .expect("create provider account");
+    let aid = acc["id"].as_str().expect("id");
+    assert!(
+        acc["vaultSecretRef"]
+            .as_str()
+            .expect("vault")
+            .starts_with("vault:")
+    );
+    db.update_provider_account(aid, &json!({ "enabled": false }))
+        .expect("update account");
+    db.reorder_provider_accounts(&[aid.to_string()])
+        .expect("reorder accounts");
+
+    let mcp = db
+        .upsert_mcp_install(&json!({
+            "catalogId": "fs",
+            "name": "filesystem",
+            "trustTier": "verified_official",
+            "category": "dev_code",
+            "transport": "stdio",
+            "riskTier": "read_only"
+        }))
+        .expect("upsert mcp");
+    let iid = mcp["installId"].as_str().expect("installId");
+    db.update_mcp_install(iid, &json!({ "enabled": false }))
+        .expect("update mcp");
+
+    let auto = db
+        .create_automation(&json!({
+            "name": "Daily Audit",
+            "trigger": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "prompt", "text": "audit" }
+        }))
+        .expect("create automation");
+    db.set_automation_schedule_flag(&auto.id, &p.id, Some(true), Some(true), false)
+        .expect("schedule flag");
+    let run = db
+        .create_automation_run(&auto.id, Some(&p.id))
+        .expect("create run");
+    let cancelled = db.cancel_automation_run(&run.id).expect("cancel run");
+    assert_eq!(cancelled.status, "cancelled");
+
+    let issue = db
+        .upsert_github_issue(&p.id, &json!({ "title": "Fix bug", "labels": ["bug"] }))
+        .expect("upsert issue");
+    assert_eq!(issue["number"], 1);
+
+    let qa = db
+        .create_qa_request(&json!({
+            "projectId": p.id,
+            "afRun": "run-qa",
+            "cardKey": "c1",
+            "commitSha": "abc1234",
+            "requiredPlatforms": ["android", "ios"]
+        }))
+        .expect("create qa");
+    let qid = qa["requestId"].as_str().expect("qid");
+    let approved = db.approve_qa_request(qid, "tester").expect("approve qa");
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["attempts"].as_array().expect("attempts").len(), 2);
+
+    assert!(db.head_seq().expect("head_seq") >= 4);
+
+    db.delete_provider_account(aid).expect("delete account");
+    db.delete_mcp_install(iid).expect("delete mcp");
+    db.delete_automation(&auto.id).expect("delete automation");
+    db.archive_project(&p.id).expect("archive project");
+
+    db.close().expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}

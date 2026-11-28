@@ -5,6 +5,7 @@ pub mod models;
 pub mod projection;
 pub mod read;
 pub mod settings;
+pub mod write;
 
 pub use migrate::{DbError, DeskDb};
 pub use models::*;

@@ -39,6 +39,7 @@ use crate::proxy::{
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
 use crate::routes_batch1::{Batch1Context, try_handle_batch1};
+use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
     try_handle_wave0,
@@ -63,6 +64,7 @@ pub struct ServerState {
     pub db: Option<Arc<DeskDb>>,
     pub data_dir: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
+    pub batch2_state: Arc<Batch2State>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -122,6 +124,7 @@ impl ServerState {
             db,
             data_dir,
             web_dir,
+            batch2_state: Arc::new(Batch2State::default()),
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -1367,7 +1370,7 @@ async fn handle_http_request(
         && parts.method == Method::POST
         && auth_parts.decoded_path == "/api/host/resume";
     let is_shutdown_call = !is_ws_upgrade
-        && state.upstream.is_some()
+        && (state.upstream.is_some() || state.db.is_some())
         && parts.method == Method::POST
         && auth_parts.decoded_path == "/api/shutdown";
     let cancel_on_disconnect = !(is_resume_call || is_shutdown_call);
@@ -1681,6 +1684,25 @@ async fn dispatch_authenticated(
             raw_query: parts.uri.query(),
         };
         if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
+        let batch2_ctx = Batch2Context {
+            db,
+            state: &state.batch2_state,
+            data_dir,
+            host_state: &state.host_state,
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: csp_host_ref,
+            skip_csp,
+            raw_query: parts.uri.query(),
+            body: &body_bytes,
+        };
+        if let Some(resp) = try_handle_batch2(&parts.method, &decoded_path, &batch2_ctx).await {
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,
