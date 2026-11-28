@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AutoFailoverScopes, FailoverModelRef,
@@ -17,8 +17,10 @@ use crate::theme::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusBarQuotaMeter {
     pub account_key: String,
+    pub provider_kind: String,
     pub label: String,
     pub remaining_percent: Option<u8>,
+    pub status_label_ko: Option<String>,
     pub is_warning: bool,
     pub is_limited: bool,
 }
@@ -118,7 +120,7 @@ impl ProviderAccountsViewState {
 
     pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
         let mut worst_by_account: HashMap<String, &RateLimitWindow> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
+        let mut window_order: Vec<String> = Vec::new();
         for w in &self.windows {
             if w.stale {
                 continue;
@@ -132,7 +134,7 @@ impl ProviderAccountsViewState {
                 .unwrap_or(if w.status == "limited" { 100.0 } else { -1.0 });
             match worst_by_account.get(&key) {
                 None => {
-                    order.push(key.clone());
+                    window_order.push(key.clone());
                     worst_by_account.insert(key, w);
                 }
                 Some(prev) => {
@@ -146,42 +148,107 @@ impl ProviderAccountsViewState {
             }
         }
 
+        let all_account_ids: HashSet<&str> = self
+            .accounts
+            .iter()
+            .map(|item| item.account.id.as_str())
+            .collect();
+        let enabled_accounts: Vec<&ProviderAccountWithStatus> = self
+            .accounts
+            .iter()
+            .filter(|item| item.account.enabled && item.account.archived_at.is_none())
+            .collect();
+        let orphan_keys: Vec<String> = window_order
+            .into_iter()
+            .filter(|key| !all_account_ids.contains(key.as_str()))
+            .collect();
+
         let mut provider_counts: HashMap<&str, usize> = HashMap::new();
-        for w in worst_by_account.values() {
-            *provider_counts.entry(w.provider.as_str()).or_insert(0) += 1;
+        for item in &enabled_accounts {
+            *provider_counts
+                .entry(item.account.provider_kind.as_str())
+                .or_insert(0) += 1;
+        }
+        for key in &orphan_keys {
+            if let Some(w) = worst_by_account.get(key) {
+                *provider_counts.entry(w.provider.as_str()).or_insert(0) += 1;
+            }
         }
 
-        order
-            .into_iter()
-            .filter_map(|key| {
-                let w = worst_by_account.get(&key)?;
-                let used = w.used_percent.map(|u| u.round().clamp(0.0, 100.0) as u8).or(
-                    if w.status == "limited" {
-                        Some(100)
-                    } else {
-                        None
-                    },
-                );
-                let remaining = used.map(|u| 100u8.saturating_sub(u));
-                let is_limited = w.status == "limited" || remaining == Some(0);
-                let is_warning = !is_limited
-                    && (w.status == "warning" || remaining.is_some_and(|pct| pct <= 20));
-                let multi = provider_counts.get(w.provider.as_str()).copied().unwrap_or(0) > 1;
-                let base_name = display_provider_name(&w.provider);
-                let label = match w.account_label.as_deref().filter(|s| !s.trim().is_empty()) {
-                    Some(acct) if multi => format!("{base_name} · {acct}"),
-                    Some(acct) => acct.to_string(),
-                    None => base_name.to_string(),
-                };
-                Some(StatusBarQuotaMeter {
-                    account_key: key,
+        let mut meters = Vec::with_capacity(enabled_accounts.len() + orphan_keys.len());
+        for item in enabled_accounts {
+            let provider_kind = &item.account.provider_kind;
+            let base_name = display_provider_name(provider_kind);
+            let multi = provider_counts.get(provider_kind.as_str()).copied().unwrap_or(0) > 1;
+            let trimmed_label = item.account.label.trim();
+            let label = if multi && !trimmed_label.is_empty() {
+                format!("{base_name} · {trimmed_label}")
+            } else {
+                base_name.to_string()
+            };
+
+            if let Some(w) = worst_by_account.get(&item.account.id)
+                && let Some(remaining) = window_remaining_percent(w)
+            {
+                let is_limited = w.status == "limited" || remaining == 0;
+                let is_warning = !is_limited && (w.status == "warning" || remaining <= 20);
+                meters.push(StatusBarQuotaMeter {
+                    account_key: item.account.id.clone(),
+                    provider_kind: provider_kind.clone(),
                     label,
-                    remaining_percent: remaining,
+                    remaining_percent: Some(remaining),
+                    status_label_ko: None,
                     is_warning,
                     is_limited,
-                })
-            })
-            .collect()
+                });
+                continue;
+            }
+
+            let (status_text, auth_warning) = status_bar_auth_copy(item.status.auth_state);
+            let window_warning = worst_by_account
+                .get(&item.account.id)
+                .is_some_and(|w| w.status == "warning");
+            meters.push(StatusBarQuotaMeter {
+                account_key: item.account.id.clone(),
+                provider_kind: provider_kind.clone(),
+                label,
+                remaining_percent: None,
+                status_label_ko: Some(status_text.to_string()),
+                is_warning: auth_warning || window_warning,
+                is_limited: false,
+            });
+        }
+
+        for key in orphan_keys {
+            let Some(w) = worst_by_account.get(&key) else {
+                continue;
+            };
+            let remaining = window_remaining_percent(w);
+            let is_limited = w.status == "limited" || remaining == Some(0);
+            let is_warning =
+                !is_limited && (w.status == "warning" || remaining.is_some_and(|pct| pct <= 20));
+            let multi = provider_counts.get(w.provider.as_str()).copied().unwrap_or(0) > 1;
+            let base_name = display_provider_name(&w.provider);
+            let label = match w.account_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(acct) if multi => format!("{base_name} · {acct}"),
+                _ => base_name.to_string(),
+            };
+            meters.push(StatusBarQuotaMeter {
+                account_key: key,
+                provider_kind: w.provider.clone(),
+                label,
+                remaining_percent: remaining,
+                status_label_ko: if remaining.is_none() {
+                    Some("—".to_string())
+                } else {
+                    None
+                },
+                is_warning,
+                is_limited,
+            });
+        }
+
+        meters
     }
 
     pub fn reorder_accounts_ids(&self, index: usize, delta: isize) -> Option<Vec<String>> {
@@ -246,11 +313,34 @@ pub fn display_provider_name(kind: &str) -> &str {
         "agy" => "Antigravity",
         "opencode" => "OpenCode",
         "cursor" => "Cursor",
+        "grok" => "Grok",
         "gemini" => "Gemini",
         "ollama" => "Ollama",
         "lmstudio" => "LM Studio",
         "openai_compat" => "OpenAI 호환",
         _ => kind,
+    }
+}
+
+fn window_remaining_percent(w: &RateLimitWindow) -> Option<u8> {
+    let used = w.used_percent.map(|u| u.round().clamp(0.0, 100.0) as u8).or(
+        if w.status == "limited" {
+            Some(100)
+        } else {
+            None
+        },
+    );
+    used.map(|u| 100u8.saturating_sub(u))
+}
+
+fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
+    match state {
+        AccountAuthState::NeedsLogin => ("로그아웃됨", true),
+        AccountAuthState::MissingKey => ("키 없음", true),
+        AccountAuthState::Error => ("오류", true),
+        AccountAuthState::Ready | AccountAuthState::Expiring | AccountAuthState::Unknown => {
+            ("—", false)
+        }
     }
 }
 
@@ -979,12 +1069,25 @@ mod tests {
         };
 
         let meters = state.status_bar_meters();
-        assert_eq!(meters.len(), 2);
+        assert_eq!(meters.len(), 3);
+        assert_eq!(meters[0].account_key, "a1");
+        assert_eq!(meters[0].provider_kind, "claude");
         assert_eq!(meters[0].label, "Claude · Claude 개인");
         assert_eq!(meters[0].remaining_percent, Some(0));
+        assert_eq!(meters[0].status_label_ko, None);
         assert!(meters[0].is_limited);
+        assert_eq!(meters[1].account_key, "a2");
+        assert_eq!(meters[1].provider_kind, "claude");
         assert_eq!(meters[1].label, "Claude · Claude 회사");
         assert_eq!(meters[1].remaining_percent, Some(85));
+        assert_eq!(meters[1].status_label_ko, None);
+        assert_eq!(meters[2].account_key, "a3");
+        assert_eq!(meters[2].provider_kind, "codex");
+        assert_eq!(meters[2].label, "Codex");
+        assert_eq!(meters[2].remaining_percent, None);
+        assert_eq!(meters[2].status_label_ko.as_deref(), Some("—"));
+        assert!(!meters[2].is_warning);
+        assert!(!meters[2].is_limited);
 
         let eligible: Vec<&str> = state
             .eligible_chain_candidates()
@@ -1000,5 +1103,77 @@ mod tests {
         let swapped = state.reorder_chain(0, 1).unwrap();
         assert_eq!(swapped[0].account_id.as_deref(), Some("a3"));
         assert_eq!(swapped[1].account_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn status_bar_meters_emit_auth_statuses_and_orphan_windows() {
+        let state = ProviderAccountsViewState {
+            accounts: vec![
+                mk_acct(
+                    "default:claude",
+                    "claude",
+                    "Claude (기본)",
+                    AccountAuthState::NeedsLogin,
+                    true,
+                ),
+                mk_acct(
+                    "a-key",
+                    "codex",
+                    "Codex API",
+                    AccountAuthState::MissingKey,
+                    true,
+                ),
+                mk_acct("a-err", "agy", "AGY", AccountAuthState::Error, true),
+                mk_acct(
+                    "a-off",
+                    "cursor",
+                    "Cursor off",
+                    AccountAuthState::Ready,
+                    false,
+                ),
+            ],
+            windows: vec![
+                RateLimitWindow {
+                    provider: "cursor".to_string(),
+                    account_id: Some("a-off".to_string()),
+                    account_label: Some("Cursor off".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "ok".to_string(),
+                    used_percent: Some(10.0),
+                    resets_at: None,
+                    observed_at: "2026-11-27T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+                RateLimitWindow {
+                    provider: "grok".to_string(),
+                    account_id: Some("orphan-grok".to_string()),
+                    account_label: Some("Grok (기본)".to_string()),
+                    window_id: "5h".to_string(),
+                    status: "warning".to_string(),
+                    used_percent: Some(82.0),
+                    resets_at: None,
+                    observed_at: "2026-11-27T00:00:00Z".to_string(),
+                    label: "5h".to_string(),
+                    stale: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let meters = state.status_bar_meters();
+        assert_eq!(meters.len(), 4);
+        assert_eq!(meters[0].label, "Claude");
+        assert_eq!(meters[0].status_label_ko.as_deref(), Some("로그아웃됨"));
+        assert!(meters[0].is_warning);
+        assert_eq!(meters[1].label, "Codex");
+        assert_eq!(meters[1].status_label_ko.as_deref(), Some("키 없음"));
+        assert!(meters[1].is_warning);
+        assert_eq!(meters[2].label, "Antigravity");
+        assert_eq!(meters[2].status_label_ko.as_deref(), Some("오류"));
+        assert!(meters[2].is_warning);
+        assert_eq!(meters[3].label, "Grok");
+        assert_eq!(meters[3].remaining_percent, Some(18));
+        assert!(meters[3].is_warning);
     }
 }

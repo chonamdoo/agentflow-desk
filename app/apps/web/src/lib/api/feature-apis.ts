@@ -76,6 +76,8 @@ import type {
   WhisperModelId,
 } from "@codeden/contracts";
 
+export type { AfCompositionsApi, SaveAfCompositionBody } from "./types";
+
 /**
  * Feature APIs of the client that map one-to-one onto server routes: the session browser
  * (§12.2), agent configuration (§12.4), image generation (§12.5), cloud voice (§11.3) and

@@ -481,7 +481,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pack.inbox_triage.starter2": "오늘 우선 처리할 메일의 회신 초안을 작성해 주세요.",
   "bots.pack.ops_incident.title": "운영·장애 분류 봇",
   "bots.pack.ops_incident.summary":
-    "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 코딩 작업으로 안전하게 맡깁니다.",
+    "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 봇을 거쳐 코딩 작업으로 안전하게 맡깁니다.",
   "bots.pack.ops_incident.starter1":
     "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
   "bots.pack.ops_incident.starter2":
@@ -493,7 +493,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "SQLite에서 최근 CSV 데이터의 일별 합계와 누락 항목을 대조해 주세요.",
   "bots.pack.data_analyst.starter2":
     "최근 내보낸 데이터로 주요 지표 요약과 보고서 초안을 만들어 주세요.",
-  "bots.pack.coding_coordinator.title": "코딩 조정 봇",
+  "bots.pack.coding_coordinator.title": "코딩 봇",
   "bots.pack.coding_coordinator.summary":
     "저장소를 읽기 전용으로 살펴보고, 직접 수정하지 않은 채 코딩 작업을 안전하게 맡깁니다. 검증 완료가 확인된 작업만 완료로 표시합니다.",
   "bots.pack.coding_coordinator.starter1":

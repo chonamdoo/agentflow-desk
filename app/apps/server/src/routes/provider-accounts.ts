@@ -21,6 +21,7 @@ export function providerAccountRoutes(s: AppServices) {
       const list = await s.providerAccounts.reorderAccounts(c.req.valid("json").orderedIds);
       return c.json(list);
     })
+    .post("/probe-all", async (c) => c.json(await s.providerAccounts.probeAllEnabledAccounts()))
     .patch("/:id", jsonBody(UpdateProviderAccountRequest), async (c) => {
       const parsedId = ProviderAccountId.safeParse(c.req.param("id"));
       if (!parsedId.success) throw badRequest("Invalid account id", "invalid_account_id");

@@ -386,4 +386,12 @@ export class ProviderAccountService {
     }
     return (await this.getWithStatus(account.id)) as ProviderAccountWithStatus;
   }
+
+  async probeAllEnabledAccounts(): Promise<ProviderAccountsListResponse> {
+    this.assertHostNotRestricted("probe provider accounts");
+    this.store.ensureDefaults(DEFAULT_SEEDED_KINDS);
+    const enabled = this.store.list().filter((account) => account.enabled && !account.archivedAt);
+    await Promise.allSettled(enabled.map((account) => this.probeAccount(account.id)));
+    return this.listWithStatus();
+  }
 }

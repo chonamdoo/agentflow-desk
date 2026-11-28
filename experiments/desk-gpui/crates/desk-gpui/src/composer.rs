@@ -277,6 +277,12 @@ impl ComposerBuffer {
         self.selected_range = end..end;
     }
 
+    pub fn set_cursor_utf8(&mut self, byte_offset: usize) {
+        let clamped = floor_char_boundary(&self.text, byte_offset);
+        self.marked_range = None;
+        self.selected_range = clamped..clamped;
+    }
+
     pub fn select_all(&mut self) {
         self.unmark_text();
         self.selected_range = 0..self.text.len();
@@ -358,8 +364,16 @@ impl ComposerBuffer {
     }
 }
 
+pub fn floor_char_boundary(s: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn offset_to_utf16(s: &str, utf8_offset: usize) -> usize {
-    let clamped = s.floor_char_boundary(utf8_offset.min(s.len()));
+    let clamped = floor_char_boundary(s, utf8_offset);
     s[..clamped].encode_utf16().count()
 }
 
@@ -1237,5 +1251,25 @@ mod tests {
         let truncated = truncate_attachment_name("very-long-screenshot-filename-2026.png", 18);
         assert!(truncated.ends_with(".png"));
         assert!(truncated.chars().count() <= 18);
+    }
+
+    #[test]
+    fn floor_char_boundary_and_set_cursor_utf8_clamp_multibyte_offsets() {
+        let sample = "가a나";
+        assert_eq!(floor_char_boundary(sample, 0), 0);
+        assert_eq!(floor_char_boundary(sample, 1), 0);
+        assert_eq!(floor_char_boundary(sample, 2), 0);
+        assert_eq!(floor_char_boundary(sample, 3), 3);
+        assert_eq!(floor_char_boundary(sample, 5), 4);
+        assert_eq!(floor_char_boundary(sample, 99), sample.len());
+
+        let mut buf = ComposerBuffer::new();
+        buf.replace_and_mark_text_in_range(None, "한글", Some(2..2));
+        assert!(buf.is_composing());
+        buf.set_cursor_utf8(4);
+        assert!(!buf.is_composing());
+        assert_eq!(buf.selected_range(), 3..3);
+        buf.set_cursor_utf8(999);
+        assert_eq!(buf.selected_range(), 6..6);
     }
 }

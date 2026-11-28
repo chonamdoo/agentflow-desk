@@ -6,6 +6,7 @@ export interface ApiRequestErrorDetails {
   readonly stderr?: string;
   readonly timedOut?: boolean;
   readonly diagnostic?: AfStartRefusalDiagnostic;
+  readonly currentSha256?: string | null;
 }
 
 /** A failed API call, with the server's error code when it sent one. */
@@ -15,6 +16,7 @@ export class ApiRequestError extends Error {
   readonly stderr?: string;
   readonly timedOut?: boolean;
   readonly diagnostic?: AfStartRefusalDiagnostic;
+  readonly currentSha256?: string | null;
 
   constructor(
     readonly status: number,
@@ -30,6 +32,9 @@ export class ApiRequestError extends Error {
       this.stderr = details.stderr;
       this.timedOut = details.timedOut;
       this.diagnostic = details.diagnostic;
+      if ("currentSha256" in details) {
+        this.currentSha256 = details.currentSha256;
+      }
     }
   }
 }
@@ -87,12 +92,19 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
         stderr?: string;
         timedOut?: boolean;
         diagnostic?: unknown;
+        currentSha256?: string | null;
       } | null;
       const parsedDiagnostic =
         payload?.diagnostic !== undefined
           ? AfStartRefusalDiagnostic.safeParse(payload.diagnostic)
           : null;
       const diagnostic = parsedDiagnostic?.success ? parsedDiagnostic.data : undefined;
+      const currentSha256 =
+        payload && "currentSha256" in payload
+          ? typeof payload.currentSha256 === "string" || payload.currentSha256 === null
+            ? payload.currentSha256
+            : undefined
+          : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
         typeof payload?.error === "string"
@@ -116,9 +128,13 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             stderr: typeof payload.stderr === "string" ? payload.stderr : "",
             timedOut: payload.timedOut,
             ...(diagnostic !== undefined ? { diagnostic } : {}),
+            ...(currentSha256 !== undefined ? { currentSha256 } : {}),
           }
-        : diagnostic !== undefined
-          ? { diagnostic }
+        : diagnostic !== undefined || currentSha256 !== undefined
+          ? {
+              ...(diagnostic !== undefined ? { diagnostic } : {}),
+              ...(currentSha256 !== undefined ? { currentSha256 } : {}),
+            }
           : undefined;
       const finalMessage =
         hasAfResult && afDetails

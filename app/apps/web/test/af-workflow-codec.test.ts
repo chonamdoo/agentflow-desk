@@ -1,0 +1,158 @@
+import { AF_BUILTIN_COMPOSITION_SEEDS } from "@codeden/contracts";
+import { describe, expect, it } from "vitest";
+import {
+  applyCollectorToStage,
+  formatBuiltinCompositionLabel,
+  formatCompositionFinding,
+  formatRouteKeyLabel,
+  formatStageKindLabel,
+  formatStartRefusal,
+  parseAfWorkflowYaml,
+  pickCycleCollectorTarget,
+  serializeAfWorkflowYaml,
+  suggestClonedCompositionId,
+} from "@/components/af/af-workflow-codec";
+
+describe("af-workflow-codec", () => {
+  it("parses all 7 built-in v2 YAML seeds cleanly", () => {
+    for (const seed of AF_BUILTIN_COMPOSITION_SEEDS) {
+      const parsed = parseAfWorkflowYaml(seed.yaml);
+      expect(parsed.ok, `Expected seed ${seed.id} to parse`).toBe(true);
+      if (!parsed.ok) continue;
+      expect(parsed.doc.id).toBe(seed.id);
+      expect(parsed.doc.version).toBe(1);
+      expect(parsed.doc.kind).toBe("graph");
+      expect(parsed.doc.entry).toBe("spec");
+      expect(parsed.doc.stages.length).toBe(seed.nodes.length);
+      const serialized = serializeAfWorkflowYaml(parsed.doc);
+      const reparsed = parseAfWorkflowYaml(serialized);
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.doc.stages.map((s) => s.name)).toEqual(
+          parsed.doc.stages.map((s) => s.name),
+        );
+      }
+    }
+  });
+
+  it("parses block-style v2 YAML and preserves unknown stage parameters without writing model/effort", () => {
+    const yaml = [
+      "id: custom-two-phase",
+      "version: 1",
+      "kind: graph",
+      "description: two phase test",
+      "entry: spec",
+      "model: forbidden-top-level",
+      "effort: high",
+      "nodes:",
+      "  spec:",
+      "    kind: spec",
+      "    phase: spec_pending",
+      "  work:",
+      "    kind: agent_step",
+      "    phase: executing",
+      "    workspace: integration",
+      "    prompt_ref: prompts/work.md",
+      "    collector: true",
+      "    rounds_max: 4",
+      "    model: forbidden-node-model",
+      "    effort: xhigh",
+      "  done:",
+      "    kind: done",
+      "    disposition: pr",
+      "routes:",
+      "  spec:",
+      "    baselined: work",
+      "  work:",
+      "    exited: done",
+      "",
+    ].join("\n");
+
+    const parsed = parseAfWorkflowYaml(yaml);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.doc.stages[1]?.collector).toBe(true);
+    expect(parsed.doc.stages[1]?.roundsMax).toBe(4);
+    expect(parsed.doc.stages[1]?.promptRef).toBe("prompts/work.md");
+    expect(parsed.doc.stages[1]?.extraParams.workspace).toBe("integration");
+
+    const out = serializeAfWorkflowYaml(parsed.doc);
+    expect(out).not.toMatch(/\bmodel:/);
+    expect(out).not.toMatch(/\beffort:/);
+    expect(out).toContain("workspace: integration");
+    expect(out).toContain("rounds_max: 4");
+  });
+
+  it("rejects YAML syntax errors and structural errors with line numbers", () => {
+    const cases = [
+      "id: bad\nnodes:\n  spec: {kind: spec\n",
+      "id: bad\n\tnodes: {}\n",
+      "id: bad\nversion: 2\nkind: graph\nnodes: {}\n",
+      "id: bad\nversion: 1\nkind: linear\nnodes: {}\n",
+      "- just a list\n",
+      "id: bad\nnodes:\n  spec: {kind: spec, kind: plan}\n",
+    ];
+    for (const bad of cases) {
+      const result = parseAfWorkflowYaml(bad);
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  it("applies collector to cycle target for V07 findings and formats Korean labels", () => {
+    const parsed = parseAfWorkflowYaml(
+      [
+        "id: cycle-flow",
+        "version: 1",
+        "kind: graph",
+        "entry: work",
+        "nodes:",
+        "  work: {kind: agent_step, phase: executing}",
+        "  verify: {kind: verify, phase: verifying}",
+        "  done: {kind: done, disposition: pr}",
+        "routes:",
+        "  work: {exited: verify}",
+        "  verify: {green: done, fail: work, error: '@blocked'}",
+        "",
+      ].join("\n"),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const target = pickCycleCollectorTarget(parsed.doc, {
+      code: "V07",
+      path: "routes.verify.fail",
+      message: "Forward cycle detected",
+      cycle: ["work", "verify"],
+    });
+    expect(target).toBe("work");
+    if (!target) throw new Error("expected target");
+    const fixed = applyCollectorToStage(parsed.doc, target);
+    expect(fixed.stages[0]?.collector).toBe(true);
+    expect(fixed.stages[0]?.roundsMax).toBe("policy.review_rounds_max");
+
+    expect(formatStageKindLabel("agent_step")).toBe("에이전트 작업");
+    expect(formatStageKindLabel("review")).toBe("코드 리뷰");
+    expect(formatRouteKeyLabel("request-changes")).toBe("수정 요청 시");
+    expect(formatBuiltinCompositionLabel("core-stage1")).toBe("기본 개발 흐름");
+    expect(suggestClonedCompositionId("core-stage1", ["core-stage1", "custom-core-stage1"])).toBe(
+      "custom-core-stage1-2",
+    );
+
+    const formattedFinding = formatCompositionFinding({
+      code: "V07",
+      path: "routes.verify.fail",
+      message: "Forward cycle detected",
+      cycle: ["work", "verify"],
+    });
+    expect(formattedFinding.isCycle).toBe(true);
+    expect(formattedFinding.summary).toContain("반복 허용");
+
+    const formattedRefusal = formatStartRefusal({
+      code: "kit_too_old",
+      exitCode: 78,
+      message: "af: kit_too_old",
+    });
+    expect(formattedRefusal.actionKind).toBe("upgrade_kit");
+    expect(formattedRefusal.title).toContain("프로젝트 엔진 업데이트");
+  });
+});

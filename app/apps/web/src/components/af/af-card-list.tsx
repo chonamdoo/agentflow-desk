@@ -1,6 +1,6 @@
 import type { AfCard, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus, ShieldAlert, X } from "lucide-react";
+import { GitBranch, Plus, ShieldAlert, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
@@ -10,7 +10,7 @@ import {
   recordUiCancelAfResponse,
   recordUiCancelClick,
 } from "@/lib/af-diagnostics";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
@@ -28,7 +28,8 @@ import {
   reconcileBannerWithBoard,
 } from "./af-request-banner-state";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
-import { AfStartDialog } from "./af-start-dialog";
+import { AfStartDialog, type AfStartRefusalState } from "./af-start-dialog";
+import { AfWorkflowDialog } from "./af-workflow-dialog";
 
 export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
 
@@ -50,7 +51,11 @@ export function AfCardList({
   const reachable = !disconnected;
   const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
-  const [startRefusal, setStartRefusal] = useState<string | null>(null);
+  const [startRefusal, setStartRefusal] = useState<AfStartRefusalState | null>(null);
+  const [workflowDialogOpen, setWorkflowDialogOpen] = useState(false);
+  const [workflowDialogCompositionId, setWorkflowDialogCompositionId] = useState<string | null>(
+    null,
+  );
   const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
   const [trackedProjectId, setTrackedProjectId] = useState(projectId);
   const [requestBanners, setRequestBanners] = useState<Record<string, AfRequestBannerRecord>>({});
@@ -70,6 +75,8 @@ export function AfCardList({
     setTrackedProjectId(projectId);
     setStartCard(undefined);
     setStartRefusal(null);
+    setWorkflowDialogOpen(false);
+    setWorkflowDialogCompositionId(null);
     setHasShownStartNotice(false);
     setBestEffortNotice(null);
     setRequestBanners({});
@@ -308,7 +315,21 @@ export function AfCardList({
         return result.code === 0;
       } catch (err) {
         const description = err instanceof Error ? err.message : String(err);
-        if (op === "start") setStartRefusal(description);
+        if (op === "start") {
+          if (err instanceof ApiRequestError) {
+            setStartRefusal({
+              message: description,
+              status: err.status,
+              code: err.code,
+              exitCode: err.exitCode,
+              stdout: err.stdout,
+              stderr: err.stderr,
+              diagnostic: err.diagnostic,
+            });
+          } else {
+            setStartRefusal({ message: description });
+          }
+        }
         toast.error("조작 실패", { description });
         return false;
       } finally {
@@ -328,20 +349,39 @@ export function AfCardList({
   const visibleCardKeys = new Set(cards.map((card) => card.key));
   const orphanBanners = allBanners.filter((banner) => !visibleCardKeys.has(banner.target.cardKey));
 
-  const startButton = (
+  const editWorkflowsButton = (
     <Button
       size="sm"
       variant="outline"
-      disabled={startLocked}
-      data-testid="af-action-new-task"
+      data-testid="af-action-edit-workflows"
       className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
       onClick={() => {
-        setStartRefusal(null);
-        setStartCard(null);
+        setWorkflowDialogCompositionId(null);
+        setWorkflowDialogOpen(true);
       }}
     >
-      <Plus className="mr-1 size-3" />새 작업 시작
+      <GitBranch className="mr-1 size-3" />
+      작업 흐름 편집
     </Button>
+  );
+
+  const startButton = (
+    <div className="flex flex-wrap items-center gap-2">
+      {editWorkflowsButton}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={startLocked}
+        data-testid="af-action-new-task"
+        className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+        onClick={() => {
+          setStartRefusal(null);
+          setStartCard(null);
+        }}
+      >
+        <Plus className="mr-1 size-3" />새 작업 시작
+      </Button>
+    </div>
   );
 
   const capacityBadge = capacity ? (
@@ -404,7 +444,7 @@ export function AfCardList({
         >
           <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
           {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
-          {startButton}
+          <div className="flex justify-center">{startButton}</div>
         </div>
       ) : (
         <div className="lst ds-card-enter" data-testid="af-card-list">
@@ -465,17 +505,30 @@ export function AfCardList({
           card={startCard}
           presets={afState?.presets}
           activeCards={activeCards}
-          refusalMessage={startRefusal}
+          refusal={startRefusal}
+          refusalMessage={startRefusal?.message ?? null}
           busy={pending.has(startKey)}
           startLocked={startLocked}
           bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}
+          onEditWorkflow={(compositionId) => {
+            setWorkflowDialogCompositionId(compositionId);
+            setWorkflowDialogOpen(true);
+          }}
           onOpenChange={(open) => {
             if (!open) {
               setStartRefusal(null);
               setStartCard(undefined);
             }
           }}
+        />
+      )}
+      {workflowDialogOpen && (
+        <AfWorkflowDialog
+          open={workflowDialogOpen}
+          projectId={projectId}
+          initialCompositionId={workflowDialogCompositionId}
+          onOpenChange={setWorkflowDialogOpen}
         />
       )}
     </>

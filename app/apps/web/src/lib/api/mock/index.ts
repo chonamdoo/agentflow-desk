@@ -14,6 +14,7 @@ import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
 import { mockArchivedPage } from "./archived";
 import { mockAutomationsApi } from "./automations";
@@ -551,6 +552,20 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     },
     async afOp(op, body) {
       const result = { code: 0, stdout: "", stderr: "", timedOut: false };
+      if (op === "start") {
+        const payload = (body ?? {}) as { card?: string; request_id?: string };
+        const requested =
+          typeof payload.request_id === "string"
+            ? payload.request_id
+            : "00000000-0000-4000-8000-000000000001";
+        const origin = `card:${typeof payload.card === "string" ? payload.card : "mock-card"}`;
+        return {
+          ...result,
+          stdout: JSON.stringify({ requested, origin }),
+          requested,
+          origin,
+        };
+      }
       if (op === "project-remove") {
         const { id } = body as { id: string };
         world.snapshot = {
@@ -710,6 +725,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     qa: mockQaApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
+    ...mockAfCompositionsApi(world),
     ...mockOrchestration(world, {
       sendMessage: (id, input, mode) => client.sendMessage(id, input, mode),
       createSession,

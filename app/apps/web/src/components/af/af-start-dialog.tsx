@@ -1,6 +1,21 @@
-import type { AfCard, AfPresetSummary } from "@codeden/contracts";
-import { AlertTriangle, FolderGit2, ShieldAlert, ShieldBan } from "lucide-react";
-import { useState } from "react";
+import {
+  AF_BUILTIN_COMPOSITION_SEEDS,
+  type AfCard,
+  type AfCompositionItem,
+  type AfPresetSummary,
+  type AfStartRefusalDiagnostic,
+  type ReasoningEffort,
+} from "@codeden/contracts";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  FolderGit2,
+  GitBranch,
+  ShieldAlert,
+  ShieldBan,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,32 +27,125 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useClient } from "@/lib/api";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
 import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
+import {
+  formatDispositionLabel,
+  formatStageKindLabel,
+  formatStartRefusal,
+} from "./af-workflow-codec";
+
+export interface AfStartRefusalState {
+  readonly message: string;
+  readonly status?: number;
+  readonly code?: string;
+  readonly exitCode?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly diagnostic?: AfStartRefusalDiagnostic;
+}
+
+const FALLBACK_COMPOSITIONS: readonly AfCompositionItem[] = AF_BUILTIN_COMPOSITION_SEEDS.map(
+  (seed) => ({
+    id: seed.id,
+    selector: seed.id,
+    source: "builtin",
+    readOnly: true,
+    cloneable: seed.cloneable,
+    label: seed.label,
+    summary: seed.summary,
+    disposition: seed.disposition,
+    relPath: null,
+    yaml: seed.yaml,
+    sha256: null,
+    valid: true,
+    errors: [],
+    nodes: [...seed.nodes],
+    edges: [...seed.edges],
+    nodesSummary: seed.nodes.map((n) => ({ name: n.name, kind: n.kind, collector: n.collector })),
+    hasActiveRun: false,
+  }),
+);
+
+const FALLBACK_MODELS_BY_PROVIDER: Readonly<
+  Record<
+    "claude" | "codex",
+    ReadonlyArray<{
+      readonly id: string;
+      readonly label: string;
+      readonly efforts: readonly ReasoningEffort[];
+    }>
+  >
+> = {
+  claude: [
+    { id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high"] },
+    { id: "haiku", label: "Haiku", efforts: ["low", "medium", "high"] },
+  ],
+  codex: [
+    { id: "gpt-6.1-sol", label: "gpt-6.1-sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    {
+      id: "gpt-6.1-sol-mini",
+      label: "gpt-6.1-sol-mini",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+    { id: "gpt-6-astra", label: "gpt-6-astra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  ],
+};
+
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  minimal: "최소 (minimal)",
+  low: "낮음 (low)",
+  medium: "보통 (medium)",
+  high: "높음 (high)",
+  xhigh: "매우 높음 (xhigh)",
+  max: "최대 (max)",
+};
 
 export function AfStartDialog({
   projectId,
   card: startTargetCard,
   presets = [],
   activeCards = [],
+  refusal = null,
   refusalMessage = null,
   busy,
   startLocked = false,
   bestEffortNotice = false,
   onOpenChange,
+  onEditWorkflow,
   executeAf,
 }: {
   projectId: string;
   card: AfCard | null;
   presets?: AfPresetSummary[];
   activeCards?: AfCard[];
+  refusal?: AfStartRefusalState | null;
   refusalMessage?: string | null;
   busy: boolean;
   startLocked?: boolean;
   bestEffortNotice?: boolean;
   onOpenChange: (open: boolean) => void;
+  onEditWorkflow?: (compositionId: string) => void;
   executeAf: ExecuteAf;
 }) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
+
+  const compositionsQuery = useQuery({
+    queryKey: ["af-compositions", projectId],
+    queryFn: () => client.listAfCompositions(projectId),
+    enabled: projectId.length > 0,
+    retry: false,
+  });
+
+  const builtins = compositionsQuery.data?.builtins ?? FALLBACK_COMPOSITIONS;
+  const customs = compositionsQuery.data?.customs ?? [];
+  const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
+
   const [startTitle, setStartTitle] = useState(
     startTargetCard?.title || startTargetCard?.key || "",
   );
@@ -49,6 +157,59 @@ export function AfStartDialog({
     return "claude";
   })();
   const [startProvider, setStartProvider] = useState<string>(initialProvider);
+  const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [selectedEffort, setSelectedEffort] = useState<string>("");
+
+  const activeCompositionItem = useMemo(
+    () =>
+      allCompositions.find(
+        (item) => item.selector === selectedComposition || item.id === selectedComposition,
+      ) ?? builtins[0],
+    [allCompositions, builtins, selectedComposition],
+  );
+
+  const resolvedProviderId = useMemo<"claude" | "codex">(() => {
+    if (startProvider === "codex") return "codex";
+    if (startProvider === "claude") return "claude";
+    const matchedPreset = presets.find((p) => p.name === startProvider);
+    return matchedPreset?.provider === "codex" ? "codex" : "claude";
+  }, [startProvider, presets]);
+
+  const modelOptions = useMemo(() => {
+    const fromRunner = runnerProviders.find((p) => p.id === resolvedProviderId)?.models ?? [];
+    if (fromRunner.length > 0) {
+      return fromRunner.map((m) => ({
+        id: m.id,
+        label: m.label,
+        efforts: m.efforts,
+      }));
+    }
+    return FALLBACK_MODELS_BY_PROVIDER[resolvedProviderId];
+  }, [runnerProviders, resolvedProviderId]);
+
+  const effortOptions = useMemo(() => {
+    const matched = modelOptions.find((m) => m.id === selectedModel);
+    if (matched && matched.efforts.length > 0) return matched.efforts;
+    return ["low", "medium", "high", "xhigh", "max"] as const;
+  }, [modelOptions, selectedModel]);
+
+  const upgradeKitMutation = useMutation({
+    mutationFn: () => client.afOp("install", { project: projectId }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] }),
+        queryClient.invalidateQueries({ queryKey: snapshotKey }),
+      ]);
+      toast.success("프로젝트 엔진 업데이트가 완료되었습니다.");
+    },
+    onError: (err) => {
+      toast.error("프로젝트 엔진 업데이트 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
   const normalizedTitle = startTitle.trim().toLowerCase();
   const duplicateCard = activeCards.find(
     (item) =>
@@ -56,6 +217,15 @@ export function AfStartDialog({
       (normalizedTitle.length > 0 && (item.title ?? "").trim().toLowerCase() === normalizedTitle),
   );
   const workKeyLabel = startTargetCard?.origin ?? startTargetCard?.key ?? "신규 작업 키 자동 생성";
+
+  const hasRefusal = Boolean(refusal || refusalMessage);
+  const formattedRefusal = useMemo(
+    () =>
+      hasRefusal
+        ? formatStartRefusal(refusal?.diagnostic, refusal?.message ?? refusalMessage)
+        : null,
+    [hasRefusal, refusal, refusalMessage],
+  );
 
   const onStartSubmit = async () => {
     if (!startTitle.trim()) {
@@ -70,26 +240,41 @@ export function AfStartDialog({
       ? startTargetCard.origin.slice("card:".length)
       : undefined;
 
-    const started = await executeAf(
-      "start",
-      {
-        project: projectId,
-        card: cardKey,
-        title: startTitle.trim(),
-        task: startTask.trim(),
-        provider: startProvider,
-        composition: "core-stage1",
-      },
-      "작업을 시작했습니다.",
-    );
+    const payload: Record<string, unknown> = {
+      project: projectId,
+      card: cardKey,
+      title: startTitle.trim(),
+      task: startTask.trim(),
+      provider: startProvider,
+      composition: activeCompositionItem?.selector ?? selectedComposition,
+    };
+
+    if (selectedModel) {
+      payload.model = `worker=${selectedModel}`;
+      payload.managed = true;
+      if (selectedEffort) {
+        payload.effort = `worker=${selectedEffort}`;
+      }
+    }
+
+    const started = await executeAf("start", payload, "작업을 시작했습니다.");
     if (started) onOpenChange(false);
   };
+
+  const previewNodes =
+    activeCompositionItem?.nodesSummary ??
+    activeCompositionItem?.nodes?.map((n) => ({
+      name: n.name,
+      kind: n.kind,
+      collector: n.collector,
+    })) ??
+    [];
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="af-start-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[520px]"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[560px]"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -99,7 +284,7 @@ export function AfStartDialog({
             <span>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</span>
           </DialogTitle>
           <DialogDescription className="text-[var(--fg3)]">
-            실행 위치·모델·권한을 확인한 뒤 시작합니다. 보내는 순간 값이 고정됩니다.
+            실행 위치·작업 흐름·모델·권한을 확인한 뒤 시작합니다. 보내는 순간 값이 고정됩니다.
           </DialogDescription>
         </DialogHeader>
         {duplicateCard && (
@@ -117,14 +302,79 @@ export function AfStartDialog({
             </div>
           </div>
         )}
-        {refusalMessage && (
+        {formattedRefusal && (
           <div
             role="alert"
             data-testid="af-start-refusal-notice"
-            className="flex items-start gap-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,var(--s1))] px-3 py-2.5 text-xs text-[var(--refusal)]"
+            className="space-y-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,var(--s1))] px-3 py-2.5 text-xs text-[var(--fg)]"
           >
-            <ShieldBan className="mt-0.5 size-4 shrink-0" />
-            <span>{refusalMessage}</span>
+            <div className="flex items-start gap-2 text-[var(--refusal)]">
+              <ShieldBan className="mt-0.5 size-4 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="font-semibold">{formattedRefusal.title}</div>
+                <div className="text-[var(--fg2)]">{formattedRefusal.summary}</div>
+                {formattedRefusal.findings.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-[var(--fg2)]">
+                    {formattedRefusal.findings.map((finding) => (
+                      <li key={finding.detail}>{finding.summary}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+            {formattedRefusal.actionKind !== "none" && (
+              <div className="flex flex-wrap gap-2 pl-6">
+                {formattedRefusal.actionKind === "edit_workflow" && onEditWorkflow && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="af-start-refusal-edit-workflow"
+                    onClick={() => onEditWorkflow(activeCompositionItem?.id ?? selectedComposition)}
+                  >
+                    <GitBranch className="mr-1 size-3.5" />
+                    작업 흐름 편집
+                  </Button>
+                )}
+                {formattedRefusal.actionKind === "upgrade_kit" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={upgradeKitMutation.isPending}
+                    data-testid="af-start-refusal-upgrade-kit"
+                    onClick={() => upgradeKitMutation.mutate()}
+                  >
+                    <ArrowUpCircle className="mr-1 size-3.5" />
+                    프로젝트 엔진 업데이트
+                  </Button>
+                )}
+              </div>
+            )}
+            {(refusal?.diagnostic || refusal?.stderr || refusal?.exitCode !== undefined) && (
+              <details
+                data-diagnostics-drawer="true"
+                data-testid="af-start-refusal-diagnostics"
+                className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)]/80 px-2.5 py-1.5 text-[11px]"
+              >
+                <summary className="cursor-pointer select-none font-semibold text-[var(--fg3)] hover:text-[var(--fg)]">
+                  문제 해결 정보
+                </summary>
+                <div className="mt-1.5 space-y-1 border-t border-[var(--line)] pt-1.5 font-mono text-[var(--fg2)]">
+                  {refusal?.code && <div>code: {refusal.code}</div>}
+                  {refusal?.exitCode !== undefined && <div>exitCode: {refusal.exitCode}</div>}
+                  {refusal?.diagnostic?.message && (
+                    <div className="break-all">diagnostic: {refusal.diagnostic.message}</div>
+                  )}
+                  {formattedRefusal.findings.map((finding) => (
+                    <div key={`diag-${finding.detail}`} className="break-all">
+                      {finding.detail}
+                    </div>
+                  ))}
+                  {refusal?.stderr && <div className="break-all">stderr: {refusal.stderr}</div>}
+                </div>
+              </details>
+            )}
           </div>
         )}
         {bestEffortNotice && (
@@ -172,15 +422,89 @@ export function AfStartDialog({
               placeholder="실행할 작업을 상세히 입력하세요"
             />
           </div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="af-task-composition"
+                className="text-xs font-medium text-[var(--fg2)]"
+              >
+                작업 흐름
+              </label>
+              {onEditWorkflow && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="af-start-edit-workflow"
+                  className="h-6 px-2 text-2xs"
+                  onClick={() => onEditWorkflow(activeCompositionItem?.id ?? selectedComposition)}
+                >
+                  <GitBranch className="mr-1 size-3" />
+                  작업 흐름 편집
+                </Button>
+              )}
+            </div>
+            <select
+              id="af-task-composition"
+              data-testid="af-task-composition-select"
+              value={activeCompositionItem?.selector ?? selectedComposition}
+              onChange={(e) => setSelectedComposition(e.target.value)}
+              className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            >
+              <optgroup label="내장 흐름">
+                {builtins.map((item) => (
+                  <option key={item.selector} value={item.selector}>
+                    {item.label} ({formatDispositionLabel(item.disposition)})
+                  </option>
+                ))}
+              </optgroup>
+              {customs.length > 0 && (
+                <optgroup label="이 저장소의 흐름">
+                  {customs.map((item) => (
+                    <option key={item.selector} value={item.selector}>
+                      {item.label}
+                      {item.valid ? "" : " (오류 확인 필요)"}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            {activeCompositionItem && (
+              <div
+                data-testid="af-start-composition-preview"
+                className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-3 py-2 text-xs"
+              >
+                <div className="text-[var(--fg2)]">{activeCompositionItem.summary}</div>
+                {previewNodes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                    {previewNodes.map((node, idx) => (
+                      <span key={node.name} className="inline-flex items-center gap-1">
+                        <span className="chip t-3xs py-0 text-[var(--fg2)]">
+                          {formatStageKindLabel(node.kind)}
+                        </span>
+                        {idx < previewNodes.length - 1 && (
+                          <span className="text-[var(--fg4)]">→</span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="space-y-1">
             <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
-              모델 제공자 / 프리셋
+              프로바이더 / 프리셋
             </label>
             <select
               id="af-task-provider"
               data-testid="af-task-provider-select"
               value={startProvider}
-              onChange={(e) => setStartProvider(e.target.value)}
+              onChange={(e) => {
+                setStartProvider(e.target.value);
+                setSelectedModel("");
+                setSelectedEffort("");
+              }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <option value="claude">Claude</option>
@@ -197,6 +521,51 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor="af-task-model" className="text-xs font-medium text-[var(--fg2)]">
+                모델 (선택)
+              </label>
+              <select
+                id="af-task-model"
+                data-testid="af-task-model-select"
+                value={selectedModel}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSelectedModel(next);
+                  if (!next) setSelectedEffort("");
+                }}
+                className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              >
+                <option value="">기본값 사용</option>
+                {modelOptions.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.label} ({model.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="af-task-effort" className="text-xs font-medium text-[var(--fg2)]">
+                추론 강도 (선택)
+              </label>
+              <select
+                id="af-task-effort"
+                data-testid="af-task-effort-select"
+                disabled={!selectedModel}
+                value={selectedEffort}
+                onChange={(e) => setSelectedEffort(e.target.value)}
+                className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+              >
+                <option value="">{selectedModel ? "기본값 사용" : "모델 선택 시 지정 가능"}</option>
+                {effortOptions.map((effort) => (
+                  <option key={effort} value={effort}>
+                    {EFFORT_LABELS[effort] ?? effort}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
         <DialogFooter>

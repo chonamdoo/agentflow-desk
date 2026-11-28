@@ -1,8 +1,33 @@
+import type {
+  AfCheckCompositionResponse,
+  AfCompositionDetailResponse,
+  AfCompositionListResponse,
+  AfDeleteCompositionResponse,
+  AfSaveCompositionResponse,
+} from "@codeden/contracts";
+
 /**
  * Types the web client needs that are not in `@codeden/contracts`: UI-only shapes (file tree
  * nodes, live channels).
  * Server shapes come from contracts.
  */
+
+export interface SaveAfCompositionBody {
+  readonly yaml: string;
+  readonly expectedSha256?: string | null;
+}
+
+export interface AfCompositionsApi {
+  listAfCompositions(projectId: string): Promise<AfCompositionListResponse>;
+  getAfComposition(projectId: string, id: string): Promise<AfCompositionDetailResponse>;
+  checkAfComposition(projectId: string, yaml: string): Promise<AfCheckCompositionResponse>;
+  saveAfComposition(
+    projectId: string,
+    id: string,
+    body: SaveAfCompositionBody,
+  ): Promise<AfSaveCompositionResponse>;
+  deleteAfComposition(projectId: string, id: string): Promise<AfDeleteCompositionResponse>;
+}
 
 // ------------------------------------------------------------------ workbench (§12)
 

@@ -64,6 +64,7 @@ import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
 import { ApiRequestError, createFetcher } from "./http";
 import {
+  httpAfCompositionsApi,
   httpAgentConfigApi,
   httpBrowserApi,
   httpImagesApi,
@@ -387,6 +388,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     voice: httpVoiceApi(http),
     orchestration: httpOrchestrationApi(http),
     github: httpGithubApi(http),
+    ...httpAfCompositionsApi(http),
 
     listProviderBindings: () =>
       get("/bots/provider-bindings", (v) => ProviderBindingsListResponse.parse(v).bindings),

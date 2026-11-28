@@ -11,6 +11,9 @@ use gpui::{
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, radius};
 
+const LOCKED_PROVIDER_HINT_KO: &str = "진행 중인 대화는 현재 프로바이더 모델만 변경 가능";
+const UNAVAILABLE_PROVIDER_NOTICE_KO: &str = "이 세션의 프로바이더를 현재 사용할 수 없습니다.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerModelOption {
     pub id: String,
@@ -287,7 +290,9 @@ pub fn render_model_picker_trigger(
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        *tb_canvas.lock().expect("trigger_bounds") = Some(bounds);
+                        if let Ok(mut guard) = tb_canvas.lock() {
+                            *guard = Some(bounds);
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -356,7 +361,8 @@ pub fn render_model_picker_popover(
         .on_mouse_down_out(move |ev, win, app| {
             if tb_out
                 .lock()
-                .expect("trigger_bounds")
+                .ok()
+                .and_then(|g| *g)
                 .is_some_and(|b| b.contains(&ev.position))
             {
                 return;
@@ -439,7 +445,7 @@ pub fn render_model_picker_popover(
             div()
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg3))
-                .child("진행 중인 대화는 현재 공급자 모델만 변경 가능"),
+                .child(LOCKED_PROVIDER_HINT_KO),
         );
     }
 
@@ -460,13 +466,12 @@ pub fn render_model_picker_popover(
                 None
             };
 
-            let mut list = div()
-                .id((id_prefix, 1usize))
-                .max_h(px(220.0))
-                .overflow_y_scroll()
+            let mut list_inner = div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(2.0));
+                .gap(px(2.0))
+                .pb(px(2.0));
 
             for (ix, opt) in provider.models.iter().enumerate() {
                 let is_selected = active_model_in_tab == Some(opt.id.as_str());
@@ -481,7 +486,7 @@ pub fn render_model_picker_popover(
                     effort: next_effort,
                 };
                 let select_cb = Arc::clone(&on_select);
-                list = list.child(
+                list_inner = list_inner.child(
                     div()
                         .id((id_prefix, 200 + ix))
                         .w_full()
@@ -552,7 +557,14 @@ pub fn render_model_picker_popover(
                         }),
                 );
             }
-            card = card.child(list);
+            card = card.child(
+                div()
+                    .id((id_prefix, 1usize))
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .child(list_inner),
+            );
 
             if show_effort
                 && provider.supports_effort
@@ -646,7 +658,7 @@ pub fn render_model_picker_popover(
                 .py(px(10.0))
                 .text_size(px(11.5))
                 .text_color(rgb(palette.fg3))
-                .child("이 세션의 공급자를 현재 사용할 수 없습니다."),
+                .child(UNAVAILABLE_PROVIDER_NOTICE_KO),
         );
     }
 
@@ -756,5 +768,19 @@ mod tests {
         let unlocked = normalize_selection(&providers, &missing, true, false)
             .expect("unlocked should fall back to first provider");
         assert_eq!(unlocked.provider, "claude");
+    }
+
+    #[test]
+    fn ui_labels_use_provider_copy_without_legacy_noun() {
+        let forbidden = concat!("공급", "자");
+        assert!(!LOCKED_PROVIDER_HINT_KO.contains(forbidden));
+        assert!(!UNAVAILABLE_PROVIDER_NOTICE_KO.contains(forbidden));
+        assert!(LOCKED_PROVIDER_HINT_KO.contains("프로바이더"));
+        assert!(UNAVAILABLE_PROVIDER_NOTICE_KO.contains("프로바이더"));
+        let prod_source = include_str!("model_picker.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(!prod_source.contains(forbidden));
     }
 }

@@ -309,6 +309,21 @@ describe("AgentFlow UI operations", () => {
         "fetch",
         vi.fn(async (url: string) => {
           if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          if (url.includes("/api/af/compositions")) {
+            return Response.json({
+              project,
+              kit: {
+                version: "2.0.0-alpha.2",
+                capabilities: ["afdesk/5"],
+                supportsCustomWorkflows: true,
+                differsFromMachine: false,
+              },
+              hasLiveRuns: false,
+              activeRunCount: 0,
+              builtins: [],
+              customs: [],
+            });
+          }
           expect(url).toBe("http://desk/api/af/start");
           return start();
         }),

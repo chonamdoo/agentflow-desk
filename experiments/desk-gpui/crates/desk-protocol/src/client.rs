@@ -18,6 +18,7 @@ use crate::mcp_marketplace::{
     McpMarketplacePreviewTestRequest, McpMarketplaceTestInstallResponse,
     McpMarketplaceToggleRequest, McpServerTestResult,
 };
+use crate::provider_accounts::ProviderAccountsListResponse;
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, StartSessionOutcome,
@@ -775,6 +776,41 @@ impl DeskClient {
         Ok(())
     }
 
+    pub async fn probe_all_provider_accounts(
+        &self,
+    ) -> Result<ProviderAccountsListResponse, DeskError> {
+        let url = self.config.http_url("api/provider-accounts/probe-all")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        match decode_json_response::<ProviderAccountsListResponse>(response).await {
+            Ok(list) => Ok(list),
+            Err(DeskError::HttpStatus {
+                status: 404 | 405 | 501,
+                ..
+            }) => {
+                let list = self.list_provider_accounts().await?;
+                let mut probed_any = false;
+                for item in &list.accounts {
+                    if item.account.enabled
+                        && item.account.archived_at.is_none()
+                        && self.probe_provider_account(&item.account.id).await.is_ok()
+                    {
+                        probed_any = true;
+                    }
+                }
+                if probed_any {
+                    self.list_provider_accounts().await
+                } else {
+                    Ok(list)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn post_json<B: serde::Serialize + ?Sized, T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -1300,6 +1336,72 @@ mod tests {
         assert_eq!(updated.provider, "claude");
         assert_eq!(updated.model.as_deref(), Some("opus"));
         assert_eq!(updated.effort.as_deref(), Some("high"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_all_provider_accounts_posts_probe_all_and_falls_back_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let list_payload = json!({
+                "accounts": [],
+                "hostKind": "local_mac",
+                "isBOff": false
+            })
+            .to_string();
+
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = vec![0u8; 4096];
+            let n1 = s1.read(&mut b1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&b1[..n1]).into_owned();
+            assert!(req1.starts_with("POST /api/provider-accounts/probe-all HTTP/1.1"));
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                list_payload.len(),
+                list_payload
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = vec![0u8; 4096];
+            let n2 = s2.read(&mut b2).await.unwrap();
+            let req2 = String::from_utf8_lossy(&b2[..n2]).into_owned();
+            assert!(req2.starts_with("POST /api/provider-accounts/probe-all HTTP/1.1"));
+            let not_found = "not found";
+            let resp2 = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                not_found.len(),
+                not_found
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut b3 = vec![0u8; 4096];
+            let n3 = s3.read(&mut b3).await.unwrap();
+            let req3 = String::from_utf8_lossy(&b3[..n3]).into_owned();
+            assert!(req3.starts_with("GET /api/provider-accounts HTTP/1.1"));
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                list_payload.len(),
+                list_payload
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let direct = client.probe_all_provider_accounts().await.unwrap();
+        assert!(direct.accounts.is_empty());
+
+        let fallback = client.probe_all_provider_accounts().await.unwrap();
+        assert!(fallback.accounts.is_empty());
 
         server.await.unwrap();
     }

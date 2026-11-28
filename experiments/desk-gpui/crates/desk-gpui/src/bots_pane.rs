@@ -15,12 +15,12 @@ use desk_protocol::{
     read_firing,
 };
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign,
-    UTF16Selection, Window, WrappedLine, actions, anchored, deferred, div, prelude::*, px, rgb,
-    rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Corner, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText,
+    TextAlign, UTF16Selection, Window, WrappedLine, actions, anchored, deferred, div, prelude::*,
+    px, rgb, rgba, size,
 };
 
 use crate::bot_avatars::{
@@ -351,7 +351,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "ops_incident",
         canonical_role: "ops_incident",
         title: "운영·장애 분류 봇",
-        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 검증 작업으로 맡깁니다.",
+        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 봇을 거쳐 검증 작업으로 맡깁니다.",
         starters: [
             "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
             "장애 보고서 초안을 작성하고 코드 수정 요청서를 정리해 주세요.",
@@ -370,7 +370,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     BuiltinPackCopy {
         pack_id: "coding_coordinator",
         canonical_role: "coding",
-        title: "코딩 조정 봇",
+        title: "코딩 봇",
         summary: "등록된 저장소를 읽기 전용으로 살펴보고, 필요한 코드 수정 작업을 맡깁니다. 완료는 검증 결과가 확인될 때만 인정합니다.",
         starters: [
             "등록된 저장소를 읽기 전용으로 점검하고 수정 작업 요약과 수락 기준을 작성해 주세요.",
@@ -399,7 +399,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     },
 ];
 
-const FALLBACK_ALIASES: [(&str, &str); 18] = [
+const FALLBACK_ALIASES: [(&str, &str); 19] = [
     ("research & watch bot", "research_watch"),
     ("자료 조사·모니터링 봇", "research_watch"),
     ("content studio bot", "content_studio"),
@@ -412,6 +412,7 @@ const FALLBACK_ALIASES: [(&str, &str); 18] = [
     ("data analyst bot", "data_analyst"),
     ("데이터 분석 봇", "data_analyst"),
     ("coding coordinator bot", "coding_coordinator"),
+    ("코딩 봇", "coding_coordinator"),
     ("코딩 조정 봇", "coding_coordinator"),
     ("tinkerbot (inert tool spec builder)", "tinkerbot"),
     ("tinkerbot (http 도구 명세 작성)", "tinkerbot"),
@@ -664,7 +665,7 @@ fn bot_role_subtitle(bot: &BotListItemView) -> &str {
         "inbox_calendar_draft" => "메일 · 일정 초안",
         "ops_incident" => "운영 · 장애 분류",
         "data_analysis" => "데이터 분석 · 리포트",
-        "coding" => "코딩 조정 · 전 프로젝트 재사용",
+        "coding" => "코딩 · 전 프로젝트 재사용",
         "tool_builder" => "HTTP 도구 명세",
         "ops_doctor" => "자동 점검 봇",
         _ if !bot.role.trim().is_empty() => bot.role.as_str(),
@@ -1922,6 +1923,45 @@ impl BotsPane {
             normalized.model,
         );
         cx.notify();
+    }
+
+    fn build_model_picker_popover(
+        &self,
+        bot_id: &str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current_sel = self.effective_bot_model_selection(bot_id);
+        let pane_for_close = cx.entity().clone();
+        let pane_for_tab = cx.entity().clone();
+        let pane_for_pick = cx.entity().clone();
+        let bid_pick = bot_id.to_string();
+        render_model_picker_popover(
+            "bots-model-popover",
+            &self.picker_providers,
+            current_sel.as_ref(),
+            self.model_picker_tab_provider.as_deref(),
+            false,
+            false,
+            palette,
+            self.model_picker_trigger_bounds.clone(),
+            Arc::new(move |pid, _, app| {
+                pane_for_tab.update(app, |this, cx| {
+                    this.switch_model_picker_tab(pid, cx);
+                });
+            }),
+            Arc::new(move |sel, _, app| {
+                let bid = bid_pick.clone();
+                pane_for_pick.update(app, |this, cx| {
+                    this.select_bot_model(&bid, sel, cx);
+                });
+            }),
+            Arc::new(move |_, app| {
+                pane_for_close.update(app, |this, cx| {
+                    this.close_model_picker(cx);
+                });
+            }),
+        )
     }
 
     pub fn set_workflow_run_trace(
@@ -3971,6 +4011,24 @@ impl Render for BotsPane {
             );
         }
 
+        if self.model_picker_open
+            && !self.picker_providers.is_empty()
+            && let Some(bot) = active_bot.as_ref()
+            && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
+        {
+            let popover = self.build_model_picker_popover(&bot.bot_id, palette, cx);
+            root = root.child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::BottomRight)
+                        .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(popover),
+                )
+                .with_priority(2),
+            );
+        }
+
         root
     }
 }
@@ -4570,6 +4628,7 @@ impl BotsPane {
                     .child("일치하는 대화가 없습니다. 다른 검색어를 입력하거나 Esc로 닫아 보세요."),
             );
         } else if msg_count > 0 {
+            let can_submit_a2ui = !self.is_input_disabled();
             for (ix, msg) in filtered_messages {
                 if streaming_msg_id == Some(msg.message_id.as_str()) {
                     continue;
@@ -4588,9 +4647,13 @@ impl BotsPane {
                     msg,
                     copied,
                     has_later_user_message,
+                    can_submit_a2ui,
                     palette,
                     self.text_selection.clone(),
                     self.focus_handle.clone(),
+                    &self.submitted_inline_a2ui_labels,
+                    &self.inline_a2ui_toggle_overrides,
+                    &self.inline_a2ui_tx,
                     cx,
                 ));
             }
@@ -5447,14 +5510,8 @@ impl BotsPane {
                                     false,
                                 );
                                 let pane_for_toggle = cx.entity().clone();
-                                let pane_for_close = cx.entity().clone();
-                                let pane_for_tab = cx.entity().clone();
-                                let pane_for_pick = cx.entity().clone();
                                 let bid_toggle = bot.bot_id.clone();
-                                let bid_pick = bot.bot_id.clone();
                                 let trigger_bounds = self.model_picker_trigger_bounds.clone();
-                                let popover_trigger_bounds =
-                                    self.model_picker_trigger_bounds.clone();
                                 d.child(
                                     div()
                                         .relative()
@@ -5472,40 +5529,32 @@ impl BotsPane {
                                                 });
                                             },
                                         ))
-                                        .when(self.model_picker_open, |wrap| {
-                                            wrap.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom(px(36.0))
-                                                    .right_0()
-                                                    .child(render_model_picker_popover(
-                                                        "bots-model-popover",
-                                                        &self.picker_providers,
-                                                        current_sel.as_ref(),
-                                                        self.model_picker_tab_provider.as_deref(),
-                                                        false,
-                                                        false,
-                                                        palette,
-                                                        popover_trigger_bounds,
-                                                        Arc::new(move |pid, _, app| {
-                                                            pane_for_tab.update(app, |this, cx| {
-                                                                this.switch_model_picker_tab(pid, cx);
-                                                            });
-                                                        }),
-                                                        Arc::new(move |sel, _, app| {
-                                                            let bid = bid_pick.clone();
-                                                            pane_for_pick.update(app, |this, cx| {
-                                                                this.select_bot_model(&bid, sel, cx);
-                                                            });
-                                                        }),
-                                                        Arc::new(move |_, app| {
-                                                            pane_for_close.update(app, |this, cx| {
-                                                                this.close_model_picker(cx);
-                                                            });
-                                                        }),
-                                                    )),
-                                            )
-                                        }),
+                                        .when(
+                                            self.model_picker_open
+                                                && self
+                                                    .model_picker_trigger_bounds
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|g| *g)
+                                                    .is_none(),
+                                            |wrap| {
+                                                let popover = self.build_model_picker_popover(
+                                                    &bot.bot_id,
+                                                    palette,
+                                                    cx,
+                                                );
+                                                wrap.child(
+                                                    deferred(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(36.0))
+                                                            .right_0()
+                                                            .child(popover),
+                                                    )
+                                                    .with_priority(2),
+                                                )
+                                            },
+                                        ),
                                 )
                             })
                             .child(if self.is_active_bot_working_turn(bot) {
@@ -7932,9 +7981,13 @@ fn render_chat_message_bubble(
     msg: &BotChatMessageView,
     copied: bool,
     has_later_user_message: bool,
+    can_submit_a2ui: bool,
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
+    submitted_inline_a2ui_labels: &HashMap<String, String>,
+    inline_a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
+    inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
     cx: &mut Context<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_user = msg.role.trim().eq_ignore_ascii_case("user");
@@ -8081,9 +8134,7 @@ fn render_chat_message_bubble(
                 ),
         )
         .when(!effective_prose.is_empty(), |d| {
-            let pane_state = cx.entity().read(cx);
             let is_streaming_msg = msg.created_label.as_deref() == Some("응답 중");
-            let can_submit_a2ui = !pane_state.is_input_disabled();
             let rendered_blocks = render_bot_assistant_markdown_blocks(
                 ix,
                 1,
@@ -8099,9 +8150,9 @@ fn render_chat_message_bubble(
                 rgb(palette.s2),
                 selection.clone(),
                 focus_handle.clone(),
-                &pane_state.submitted_inline_a2ui_labels,
-                &pane_state.inline_a2ui_toggle_overrides,
-                &pane_state.inline_a2ui_tx,
+                submitted_inline_a2ui_labels,
+                inline_a2ui_toggle_overrides,
+                inline_a2ui_tx,
             );
             d.child(
                 div()
@@ -9248,7 +9299,7 @@ mod tests {
             ("inbox_triage", "받은편지함·일정 초안 봇"),
             ("ops_incident", "운영·장애 분류 봇"),
             ("data_analyst", "데이터 분석 봇"),
-            ("coding_coordinator", "코딩 조정 봇"),
+            ("coding_coordinator", "코딩 봇"),
             ("tinkerbot", "도구 명세 도우미 봇"),
             ("eggbot", "루틴·사용량 자동 점검 봇"),
         ];
@@ -9310,7 +9361,7 @@ mod tests {
         );
         assert_eq!(resolve_builtin_pack_copy(&colliding_custom), None);
 
-        let missing_role_custom = sample_bot("custom-2", "코딩 조정 봇", "", None, "active");
+        let missing_role_custom = sample_bot("custom-2", "코딩 봇", "", None, "active");
         assert_eq!(resolve_builtin_pack_copy(&missing_role_custom), None);
 
         let explicit_custom_template = sample_bot(

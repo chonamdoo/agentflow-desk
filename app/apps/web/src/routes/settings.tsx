@@ -6,6 +6,7 @@ import {
   Bot,
   ChartColumnBig,
   Cpu,
+  GitBranch,
   GitPullRequest,
   ImageIcon,
   Info,
@@ -20,7 +21,8 @@ import {
   Smartphone,
   Sparkles,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
+import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import {
   AutonomySettings,
   GeneralSettings,
@@ -33,16 +35,82 @@ import { ImageSettings } from "@/components/settings/sections-images";
 import { NotificationSettings } from "@/components/settings/sections-media";
 import { NetworkSettings } from "@/components/settings/sections-network";
 import { VoiceSettings } from "@/components/settings/sections-voice";
-import { SettingsSection } from "@/components/settings/settings-ui";
+import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
 import { Logo } from "@/components/shell/logo";
+import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshot, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
+
+function CodingWorkflowSettingsCard() {
+  const projects = useSnapshotData((s) => s.projects, []);
+  const afProjects = useSnapshotData((s) => s.af?.projects, []);
+  const activeProjects = projects.filter((p) => !p.archivedAt);
+  const projectOptions =
+    afProjects && afProjects.length > 0
+      ? afProjects.map((p) => ({
+          id: p.id,
+          name: activeProjects.find((ap) => ap.id === p.id)?.name ?? p.id,
+        }))
+      : activeProjects.map((p) => ({ id: p.id, name: p.name }));
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [workflowOpen, setWorkflowOpen] = useState(false);
+  const targetProjectId = selectedProjectId || projectOptions[0]?.id || "";
+
+  return (
+    <SettingsSection
+      title="코딩 작업 흐름"
+      description="저장소별 코딩 작업 단계와 분기 조건을 확인하고 사용자 정의 작업 흐름을 편집합니다."
+      testId="settings-coding-workflow-card"
+    >
+      <SettingRow
+        label="작업 흐름 편집"
+        help="변경한 작업 흐름은 다음 작업부터 적용되며 실행 중인 작업에는 영향을 주지 않습니다."
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {projectOptions.length > 1 && (
+            <select
+              aria-label="작업 흐름 대상 프로젝트"
+              data-testid="settings-workflow-project-select"
+              value={targetProjectId}
+              onChange={(e) => setSelectedProjectId(e.target.value)}
+              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            >
+              {projectOptions.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!targetProjectId}
+            data-testid="settings-edit-workflows-btn"
+            onClick={() => setWorkflowOpen(true)}
+          >
+            <GitBranch className="mr-1.5 size-3.5" />
+            작업 흐름 편집
+          </Button>
+        </div>
+      </SettingRow>
+      {workflowOpen && targetProjectId && (
+        <AfWorkflowDialog
+          open={workflowOpen}
+          projectId={targetProjectId}
+          onOpenChange={setWorkflowOpen}
+        />
+      )}
+    </SettingsSection>
+  );
+}
 
 function About() {
   // The server's version (the web bundle's constant may be older after a relabelled build).
@@ -86,7 +154,12 @@ const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: ()
       id: "general",
       labelKey: "settings.nav.general",
       icon: Settings2,
-      render: () => <GeneralSettings />,
+      render: () => (
+        <>
+          <GeneralSettings />
+          <CodingWorkflowSettingsCard />
+        </>
+      ),
     },
     {
       id: "providers",

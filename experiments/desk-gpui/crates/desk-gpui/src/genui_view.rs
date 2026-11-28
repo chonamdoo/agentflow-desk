@@ -335,6 +335,15 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
     render_resolved_genui_view(&block.block_id, resolved, ctx)
 }
 
+pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
+    matches!(
+        resolved,
+        GenUiResolvedView::Form { .. }
+            | GenUiResolvedView::ChoiceList { .. }
+            | GenUiResolvedView::ToggleGroup { .. }
+    )
+}
+
 fn render_resolved_genui_view(
     block_id: &str,
     resolved: GenUiResolvedView,
@@ -343,6 +352,7 @@ fn render_resolved_genui_view(
     if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
         return div();
     }
+    let interactive = is_interactive_genui_view(&resolved);
     let is_live = matches!(
         &resolved,
         GenUiResolvedView::PreviewCard { preview } if preview.live
@@ -394,11 +404,22 @@ fn render_resolved_genui_view(
         GenUiResolvedView::Suppressed { .. } => return div(),
     };
 
-    GenUiFrame::new(ctx.bot_name, ctx.palette)
-        .accent(ctx.accent_hex)
-        .live(is_live)
-        .banner_override(ctx.banner_override)
-        .render(body)
+    if interactive {
+        GenUiFrame::new(ctx.bot_name, ctx.palette)
+            .accent(ctx.accent_hex)
+            .live(is_live)
+            .banner_override(ctx.banner_override)
+            .render(body)
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .py(px(4.0))
+            .child(body)
+    }
 }
 
 pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
@@ -1496,5 +1517,60 @@ mod tests {
         let callbacks = GenUiCallbacks::default();
         let _ = render_genui_block_default(&a2ui_form, "Research & Watch", palette, &callbacks);
         let _ = render_genui_block_default(&a2ui_modal, "Research & Watch", palette, &callbacks);
+    }
+
+    #[test]
+    fn interactive_gate_matches_only_form_choice_list_and_toggle_group() {
+        let form = GenUiResolvedView::Form {
+            title: "입력".to_string(),
+            subtitle: None,
+            fields: Vec::new(),
+            submit_label: "보내기".to_string(),
+            submitted: false,
+        };
+        let choice_list = GenUiResolvedView::ChoiceList {
+            title: "선택".to_string(),
+            subtitle: None,
+            options: Vec::new(),
+        };
+        let toggle_group = GenUiResolvedView::ToggleGroup {
+            title: "설정".to_string(),
+            subtitle: None,
+            toggles: Vec::new(),
+        };
+        let progress_group = GenUiResolvedView::ProgressGroup {
+            title: "진행".to_string(),
+            subtitle: None,
+            items: Vec::new(),
+        };
+        let table = GenUiResolvedView::Table {
+            title: "표".to_string(),
+            subtitle: None,
+            table: GenUiTable {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            },
+        };
+        let preview_card = GenUiResolvedView::PreviewCard {
+            preview: GenUiPreview {
+                title: "미리보기".to_string(),
+                subtitle: None,
+                url: None,
+                live: false,
+            },
+        };
+        let fallback = GenUiResolvedView::Fallback {
+            kind: "unknown".to_string(),
+            reason: FALLBACK_HEADING,
+            plain_text: "대체".to_string(),
+        };
+
+        assert!(is_interactive_genui_view(&form));
+        assert!(is_interactive_genui_view(&choice_list));
+        assert!(is_interactive_genui_view(&toggle_group));
+        assert!(!is_interactive_genui_view(&progress_group));
+        assert!(!is_interactive_genui_view(&table));
+        assert!(!is_interactive_genui_view(&preview_card));
+        assert!(!is_interactive_genui_view(&fallback));
     }
 }

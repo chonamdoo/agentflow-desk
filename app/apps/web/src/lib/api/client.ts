@@ -98,8 +98,16 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
-import type { MentionCandidate, OpenTerminalOptions, TerminalChannel } from "./types";
+import type {
+  AfCompositionsApi,
+  MentionCandidate,
+  OpenTerminalOptions,
+  SaveAfCompositionBody,
+  TerminalChannel,
+} from "./types";
 import type { UpdatesApi } from "./updates-api";
+
+export type { AfCompositionsApi, SaveAfCompositionBody };
 
 /** How a message is delivered while a turn is running. */
 export type SendMode = "send" | "queue" | "steer";
@@ -173,7 +181,7 @@ export interface SetBotRouteStepsBody {
  * WebSocket against the real server) and `createMockClient` (rich fixtures, scripted live
  * events). Screens only ever talk to this interface.
  */
-export interface CodeDenClient {
+export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
 
   // Realtime (§6): snapshot, then subscribe from its seq.

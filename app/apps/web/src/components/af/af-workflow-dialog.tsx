@@ -1,0 +1,1485 @@
+import {
+  AF_BUILTIN_COMPOSITION_SEEDS,
+  type AfCheckCompositionResponse,
+  type AfCompositionDisposition,
+  type AfCompositionFinding,
+  type AfCompositionItem,
+  AfCustomCompositionId,
+  defaultSettings,
+} from "@codeden/contracts";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpCircle,
+  CheckCircle2,
+  Copy,
+  FileCode2,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  Wrench,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
+import {
+  AF_OUTCOME_KEY_OPTIONS,
+  AF_STAGE_KIND_OPTIONS,
+  type AfWorkflowDocument,
+  type AfWorkflowStage,
+  applyCollectorToStage,
+  defaultPolicyRoundsKey,
+  defaultStageForKind,
+  formatCompositionFinding,
+  formatDispositionLabel,
+  formatRouteKeyLabel,
+  formatStageKindLabel,
+  parseAfWorkflowYaml,
+  pickCycleCollectorTarget,
+  serializeAfWorkflowYaml,
+  suggestClonedCompositionId,
+} from "./af-workflow-codec";
+
+export interface AfWorkflowDialogProps {
+  readonly open?: boolean;
+  readonly projectId: string;
+  readonly initialCompositionId?: string | null;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onSaved?: (id: string, selector: string) => void;
+}
+
+const FALLBACK_SETTINGS = defaultSettings();
+
+const FALLBACK_BUILTINS: readonly AfCompositionItem[] = AF_BUILTIN_COMPOSITION_SEEDS.map(
+  (seed) => ({
+    id: seed.id,
+    selector: seed.id,
+    source: "builtin",
+    readOnly: true,
+    cloneable: seed.cloneable,
+    label: seed.label,
+    summary: seed.summary,
+    disposition: seed.disposition,
+    relPath: null,
+    yaml: seed.yaml,
+    sha256: null,
+    valid: true,
+    errors: [],
+    nodes: [...seed.nodes],
+    edges: [...seed.edges],
+    nodesSummary: seed.nodes.map((n) => ({ name: n.name, kind: n.kind, collector: n.collector })),
+    hasActiveRun: false,
+  }),
+);
+
+interface DraftState {
+  readonly id: string;
+  readonly isNew: boolean;
+  readonly readOnly: boolean;
+  readonly relPath: string | null;
+  readonly selector: string;
+  readonly expectedSha256: string | null;
+  readonly rawYaml: string;
+}
+
+function draftFromItem(item: AfCompositionItem): DraftState {
+  return {
+    id: item.id,
+    isNew: false,
+    readOnly: item.readOnly,
+    relPath: item.relPath,
+    selector: item.selector,
+    expectedSha256: item.sha256,
+    rawYaml: item.yaml ?? "",
+  };
+}
+
+function updateYamlIdPreservingDocument(yaml: string, nextId: string): string {
+  const parsed = parseAfWorkflowYaml(yaml);
+  if (parsed.ok) {
+    return serializeAfWorkflowYaml({ ...parsed.doc, id: nextId });
+  }
+  if (/^id\s*:/m.test(yaml)) {
+    return yaml.replace(/^id\s*:.*$/m, `id: ${nextId}`);
+  }
+  return `id: ${nextId}\n${yaml}`;
+}
+
+export function AfWorkflowDialog({
+  open = true,
+  projectId,
+  initialCompositionId = null,
+  onOpenChange,
+  onSaved,
+}: AfWorkflowDialogProps) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
+  const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
+  const presets = useSnapshotData((s) => s.af?.presets, []);
+
+  const compositionsQuery = useQuery({
+    queryKey: ["af-compositions", projectId],
+    queryFn: () => client.listAfCompositions(projectId),
+    enabled: open && projectId.length > 0,
+    retry: false,
+  });
+
+  const builtins = compositionsQuery.data?.builtins ?? FALLBACK_BUILTINS;
+  const customs = compositionsQuery.data?.customs ?? [];
+  const allItems = useMemo(() => [...builtins, ...customs], [builtins, customs]);
+  const cloneTemplates = useMemo(() => builtins.filter((item) => item.cloneable), [builtins]);
+
+  const [draft, setDraft] = useState<DraftState | null>(null);
+  const [activeTab, setActiveTab] = useState<"stages" | "yaml">("stages");
+  const [selectedStageName, setSelectedStageName] = useState<string | null>(null);
+  const [newStageKind, setNewStageKind] = useState<string>("agent_step");
+  const [newRouteKey, setNewRouteKey] = useState<string>("exited");
+  const [checkResult, setCheckResult] = useState<AfCheckCompositionResponse | null>(null);
+  const [conflictSha, setConflictSha] = useState<string | null | undefined>(undefined);
+  const [tabLockError, setTabLockError] = useState<string | null>(null);
+  const [trackedContext, setTrackedContext] = useState<string>("");
+
+  const contextKey = `${projectId}:${open ? "open" : "closed"}:${initialCompositionId ?? ""}`;
+  if (trackedContext !== contextKey) {
+    setTrackedContext(contextKey);
+    setDraft(null);
+    setCheckResult(null);
+    setConflictSha(undefined);
+    setTabLockError(null);
+    setActiveTab("stages");
+  }
+
+  useEffect(() => {
+    if (!open || draft !== null) return;
+    if (compositionsQuery.isLoading && !compositionsQuery.data) return;
+    const requested = initialCompositionId
+      ? allItems.find(
+          (item) => item.id === initialCompositionId || item.selector === initialCompositionId,
+        )
+      : undefined;
+    const initial = requested ?? customs[0] ?? builtins[0];
+    if (!initial) return;
+    setDraft(draftFromItem(initial));
+    if (initial.errors.length > 0) {
+      setCheckResult({
+        ok: initial.valid,
+        errors: initial.errors,
+        nodes: initial.nodes,
+        edges: initial.edges,
+      });
+    }
+  }, [
+    open,
+    draft,
+    compositionsQuery.isLoading,
+    compositionsQuery.data,
+    initialCompositionId,
+    allItems,
+    customs,
+    builtins,
+  ]);
+
+  const parsed = useMemo(() => (draft ? parseAfWorkflowYaml(draft.rawYaml) : null), [draft]);
+
+  useEffect(() => {
+    if (!parsed?.ok) return;
+    const exists = parsed.doc.stages.some((s) => s.name === selectedStageName);
+    if (!exists) {
+      setSelectedStageName(parsed.doc.stages[0]?.name ?? null);
+    }
+  }, [parsed, selectedStageName]);
+
+  const selectedStage = useMemo(() => {
+    if (!parsed?.ok) return null;
+    return (
+      parsed.doc.stages.find((s) => s.name === selectedStageName) ?? parsed.doc.stages[0] ?? null
+    );
+  }, [parsed, selectedStageName]);
+
+  useEffect(() => {
+    if (!selectedStage) return;
+    const option = AF_STAGE_KIND_OPTIONS.find((opt) => opt.kind === selectedStage.kind);
+    const firstMissing = option?.defaultRoutes.find((key) => !(key in selectedStage.routes));
+    if (firstMissing) {
+      setNewRouteKey(firstMissing);
+    }
+  }, [selectedStage]);
+
+  const installMutation = useMutation({
+    mutationFn: () => client.afOp("install", { project: projectId }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] }),
+        queryClient.invalidateQueries({ queryKey: snapshotKey }),
+      ]);
+      toast.success("프로젝트 엔진 업데이트가 완료되었습니다.");
+    },
+    onError: (err) => {
+      toast.error("프로젝트 엔진 업데이트 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const checkMutation = useMutation({
+    mutationFn: (yaml: string) => client.checkAfComposition(projectId, yaml),
+    onSuccess: (res) => {
+      setCheckResult(res);
+      if (res.ok) {
+        toast.success("작업 흐름 검사를 통과했습니다.");
+      }
+    },
+    onError: (err) => {
+      toast.error("작업 흐름 검사 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const saveMutation = useMutation({
+    mutationFn: async (current: DraftState) => {
+      const idCheck = AfCustomCompositionId.safeParse(current.id);
+      if (!idCheck.success) {
+        throw new Error(
+          "흐름 이름(ID)은 영문 소문자·숫자·하이픈만 사용할 수 있으며 내장 흐름 이름은 쓸 수 없습니다.",
+        );
+      }
+      const nextYaml = updateYamlIdPreservingDocument(current.rawYaml, current.id);
+      return client.saveAfComposition(projectId, current.id, {
+        yaml: nextYaml,
+        expectedSha256: current.expectedSha256,
+      });
+    },
+    onSuccess: async (res) => {
+      setConflictSha(undefined);
+      setCheckResult(res.check);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              id: res.id,
+              isNew: false,
+              readOnly: false,
+              relPath: res.relPath,
+              selector: res.selector,
+              expectedSha256: res.sha256,
+              rawYaml: updateYamlIdPreservingDocument(prev.rawYaml, res.id),
+            }
+          : prev,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] });
+      toast.success("작업 흐름을 저장했습니다.");
+      onSaved?.(res.id, res.selector);
+    },
+    onError: (err) => {
+      if (err instanceof ApiRequestError && err.status === 409) {
+        setConflictSha(err.currentSha256 ?? null);
+        return;
+      }
+      toast.error("작업 흐름 저장 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => client.deleteAfComposition(projectId, id),
+    onSuccess: async (res) => {
+      setConflictSha(undefined);
+      setCheckResult(null);
+      await queryClient.invalidateQueries({ queryKey: ["af-compositions", projectId] });
+      toast.success(`"${res.id}" 작업 흐름을 삭제했습니다.`);
+      const remaining = builtins[0];
+      if (remaining) {
+        setDraft(draftFromItem(remaining));
+      }
+    },
+    onError: (err) => {
+      toast.error("작업 흐름 삭제 실패", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const selectExistingItem = (item: AfCompositionItem) => {
+    setDraft(draftFromItem(item));
+    setConflictSha(undefined);
+    setTabLockError(null);
+    setCheckResult(
+      item.errors.length > 0
+        ? { ok: item.valid, errors: item.errors, nodes: item.nodes, edges: item.edges }
+        : null,
+    );
+  };
+
+  const cloneTemplate = (template: AfCompositionItem) => {
+    const usedIds = allItems.map((item) => item.id);
+    const nextId = suggestClonedCompositionId(template.id, usedIds);
+    const nextYaml = updateYamlIdPreservingDocument(template.yaml ?? "", nextId);
+    setDraft({
+      id: nextId,
+      isNew: true,
+      readOnly: false,
+      relPath: `.agent-flow/compositions/${nextId}.yaml`,
+      selector: `.agent-flow/compositions/${nextId}.yaml`,
+      expectedSha256: null,
+      rawYaml: nextYaml,
+    });
+    setActiveTab("stages");
+    setConflictSha(undefined);
+    setTabLockError(null);
+    setCheckResult(null);
+  };
+
+  const handleRefresh = async () => {
+    setConflictSha(undefined);
+    setTabLockError(null);
+    const result = await compositionsQuery.refetch();
+    const list = result.data;
+    if (!list || !draft) return;
+    if (!draft.isNew) {
+      const updated = [...list.builtins, ...list.customs].find((item) => item.id === draft.id);
+      if (updated) {
+        setDraft(draftFromItem(updated));
+        setCheckResult(
+          updated.errors.length > 0
+            ? {
+                ok: updated.valid,
+                errors: updated.errors,
+                nodes: updated.nodes,
+                edges: updated.edges,
+              }
+            : null,
+        );
+      }
+    }
+  };
+
+  const commitDocumentEdit = (updater: (doc: AfWorkflowDocument) => AfWorkflowDocument) => {
+    if (!draft || draft.readOnly || !parsed || !parsed.ok) return;
+    const nextDoc = updater(parsed.doc);
+    const nextYaml = serializeAfWorkflowYaml(nextDoc);
+    setDraft({ ...draft, rawYaml: nextYaml });
+    setTabLockError(null);
+  };
+
+  const updateStage = (stageName: string, updater: (stage: AfWorkflowStage) => AfWorkflowStage) => {
+    commitDocumentEdit((doc) => ({
+      ...doc,
+      stages: doc.stages.map((stage) => (stage.name === stageName ? updater(stage) : stage)),
+    }));
+  };
+
+  const moveStage = (index: number, delta: -1 | 1) => {
+    commitDocumentEdit((doc) => {
+      const targetIndex = index + delta;
+      if (targetIndex < 0 || targetIndex >= doc.stages.length) return doc;
+      const copy = [...doc.stages];
+      const moved = copy[index];
+      if (!moved) return doc;
+      copy.splice(index, 1);
+      copy.splice(targetIndex, 0, moved);
+      return { ...doc, stages: copy };
+    });
+  };
+
+  const removeStage = (stageName: string) => {
+    commitDocumentEdit((doc) => {
+      if (doc.stages.length <= 1) return doc;
+      const stages = doc.stages
+        .filter((stage) => stage.name !== stageName)
+        .map((stage) => {
+          const nextRoutes: Record<string, string> = {};
+          for (const [k, v] of Object.entries(stage.routes)) {
+            if (v !== stageName) nextRoutes[k] = v;
+          }
+          return { ...stage, routes: nextRoutes };
+        });
+      const entry = doc.entry === stageName ? (stages[0]?.name ?? "") : doc.entry;
+      return { ...doc, entry, stages };
+    });
+  };
+
+  const addStage = () => {
+    if (!parsed?.ok) return;
+    const created = defaultStageForKind(
+      newStageKind,
+      parsed.doc.stages.map((s) => s.name),
+    );
+    commitDocumentEdit((doc) => ({
+      ...doc,
+      stages: [...doc.stages, created],
+    }));
+    setSelectedStageName(created.name);
+  };
+
+  const switchTab = (nextTab: "stages" | "yaml") => {
+    if (nextTab === "stages" && parsed && !parsed.ok) {
+      setTabLockError(
+        parsed.line
+          ? `${parsed.line}번째 줄의 YAML 문법 오류를 먼저 수정해야 단계 구성 탭을 열 수 있습니다. (${parsed.error})`
+          : `YAML 문법 오류를 먼저 수정해야 단계 구성 탭을 열 수 있습니다. (${parsed.error})`,
+      );
+      return;
+    }
+    setTabLockError(null);
+    setActiveTab(nextTab);
+  };
+
+  const handleApplyCycleFix = (finding: AfCompositionFinding) => {
+    if (!draft || draft.readOnly || !parsed || !parsed.ok) return;
+    const targetName = pickCycleCollectorTarget(parsed.doc, finding);
+    if (!targetName) return;
+    const updatedDoc = applyCollectorToStage(parsed.doc, targetName);
+    const nextYaml = serializeAfWorkflowYaml(updatedDoc);
+    setDraft({ ...draft, rawYaml: nextYaml });
+    setSelectedStageName(targetName);
+    toast.success(`"${targetName}" 단계의 반복 허용을 켰습니다.`);
+    checkMutation.mutate(nextYaml);
+  };
+
+  const activeItem = useMemo(
+    () => (draft ? (allItems.find((item) => item.id === draft.id) ?? null) : null),
+    [allItems, draft],
+  );
+
+  const rawYamlLines = useMemo(() => (draft?.rawYaml ?? "").split("\n"), [draft?.rawYaml]);
+  const lineCount = rawYamlLines.length;
+  const activeYamlPath = draft
+    ? (draft.relPath ??
+      (draft.readOnly ? `builtin:${draft.id}` : `.agent-flow/compositions/${draft.id}.yaml`))
+    : "";
+
+  const modelSummaryRows = useMemo(() => {
+    const rows: Array<{
+      readonly provider: string;
+      readonly model: string;
+      readonly role: string;
+    }> = [];
+    const roleLabelMap: ReadonlyArray<{
+      readonly key: "agent" | "pm" | "orchestrator";
+      readonly label: string;
+    }> = [
+      { key: "agent", label: "작업 실행 (기본)" },
+      { key: "pm", label: "프로젝트 관리" },
+      { key: "orchestrator", label: "전체 조율" },
+    ];
+    for (const item of roleLabelMap) {
+      const cfg = roleDefaults[item.key];
+      const providerInfo = runnerProviders.find((p) => p.id === cfg.provider);
+      rows.push({
+        provider:
+          cfg.provider === "auto" ? "자동 선택" : (providerInfo?.displayName ?? cfg.provider),
+        model: cfg.model ?? "프로바이더 기본 모델",
+        role: item.label,
+      });
+    }
+    for (const preset of presets ?? []) {
+      rows.push({
+        provider: preset.provider === "claude" ? "Claude" : "Codex",
+        model: preset.model ?? "프리셋 기본 모델",
+        role: `프리셋 · ${preset.name}`,
+      });
+    }
+    return rows;
+  }, [roleDefaults, runnerProviders, presets]);
+
+  const busy =
+    installMutation.isPending ||
+    checkMutation.isPending ||
+    saveMutation.isPending ||
+    deleteMutation.isPending;
+
+  const formattedFindings = useMemo(
+    () =>
+      (checkResult?.errors ?? []).map((finding) => ({
+        finding,
+        formatted: formatCompositionFinding(finding),
+      })),
+    [checkResult],
+  );
+
+  const stageKindChoices = useMemo(() => {
+    if (!selectedStage) return AF_STAGE_KIND_OPTIONS;
+    if (AF_STAGE_KIND_OPTIONS.some((opt) => opt.kind === selectedStage.kind)) {
+      return AF_STAGE_KIND_OPTIONS;
+    }
+    return [
+      ...AF_STAGE_KIND_OPTIONS,
+      {
+        kind: selectedStage.kind,
+        label: formatStageKindLabel(selectedStage.kind),
+        defaultPhase: selectedStage.phase,
+        defaultScope: selectedStage.scope,
+        defaultRoutes: [],
+      },
+    ];
+  }, [selectedStage]);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        data-testid="af-workflow-dialog"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[960px]"
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <GitBranch className="size-4 text-[var(--ember)]" />
+            <span>코딩 작업 흐름 편집</span>
+            <span className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]">{projectId}</span>
+          </DialogTitle>
+          <DialogDescription className="text-[var(--fg3)]">
+            단계 순서와 분기 조건을 확인하거나 내장 흐름을 복제해 저장소 전용 작업 흐름을 만듭니다.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-2">
+          <div
+            role="status"
+            data-testid="af-workflow-immutability-notice"
+            className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-3 py-2 text-xs text-[var(--fg2)]"
+          >
+            <span>변경한 흐름은 다음 작업부터 적용됩니다.</span>
+            {compositionsQuery.data?.hasLiveRuns && (
+              <Badge tone="running">진행 중 {compositionsQuery.data.activeRunCount}건 유지</Badge>
+            )}
+          </div>
+
+          {compositionsQuery.data && !compositionsQuery.data.kit.supportsCustomWorkflows && (
+            <div
+              role="alert"
+              data-testid="af-workflow-kit-upgrade-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_42%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--fg2)]"
+            >
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="size-4 shrink-0 text-[var(--needs)]" />
+                <span>
+                  이 프로젝트의 실행 엔진이 구버전이라 사용자 정의 작업 흐름을 시작할 수 없습니다.
+                </span>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={installMutation.isPending}
+                data-testid="af-workflow-upgrade-kit"
+                onClick={() => installMutation.mutate()}
+              >
+                <ArrowUpCircle className="mr-1 size-3.5" />
+                프로젝트 엔진 업데이트
+              </Button>
+            </div>
+          )}
+        </div>
+
+        <div className="grid min-h-[420px] grid-cols-1 gap-4 md:grid-cols-[240px_1fr]">
+          <aside className="flex flex-col gap-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3">
+            <div className="space-y-1.5">
+              <div className="t-3xs caps font-semibold text-[var(--fg4)]">
+                템플릿 복제로 새로 만들기
+              </div>
+              <div className="grid gap-1">
+                {cloneTemplates.map((tpl) => (
+                  <Button
+                    key={tpl.id}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`af-workflow-clone-${tpl.id}`}
+                    className="justify-start text-xs"
+                    onClick={() => cloneTemplate(tpl)}
+                  >
+                    <Copy className="mr-1.5 size-3 shrink-0" />
+                    <span className="truncate">{tpl.label} 복제</span>
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="t-3xs caps font-semibold text-[var(--fg4)]">
+                내장 흐름 (읽기 전용)
+              </div>
+              <div className="space-y-1" data-testid="af-workflow-builtins-list">
+                {builtins.map((item) => {
+                  const selected = draft?.id === item.id && !draft.isNew;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`af-workflow-item-${item.id}`}
+                      onClick={() => selectExistingItem(item)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                        selected
+                          ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
+                          : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
+                      )}
+                    >
+                      <span className="truncate">{item.label}</span>
+                      <span className="chip t-3xs py-0 text-[var(--fg4)]">읽기 전용</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="t-3xs caps font-semibold text-[var(--fg4)]">이 저장소의 흐름</div>
+              <div className="space-y-1" data-testid="af-workflow-customs-list">
+                {customs.length === 0 ? (
+                  <p className="rounded-[var(--r-md)] border border-dashed border-[var(--line)] px-2.5 py-2 text-[11px] text-[var(--fg4)]">
+                    저장된 사용자 정의 흐름이 없습니다.
+                  </p>
+                ) : (
+                  customs.map((item) => {
+                    const selected = draft?.id === item.id && !draft.isNew;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`af-workflow-item-${item.id}`}
+                        onClick={() => selectExistingItem(item)}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                          selected
+                            ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
+                            : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
+                        )}
+                      >
+                        <span className="truncate font-mono">{item.id}</span>
+                        <Badge tone={item.valid ? "done" : "failed"}>
+                          {item.valid ? "유효" : "오류"}
+                        </Badge>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </aside>
+
+          <div className="flex min-w-0 flex-col gap-3">
+            {draft && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {draft.isNew ? (
+                      <div className="flex items-center gap-2">
+                        <label
+                          htmlFor="af-workflow-id-input"
+                          className="text-xs font-medium text-[var(--fg3)]"
+                        >
+                          흐름 이름 (ID)
+                        </label>
+                        <Input
+                          id="af-workflow-id-input"
+                          data-testid="af-workflow-id-input"
+                          value={draft.id}
+                          onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                          className="h-7 w-48 font-mono text-xs"
+                          placeholder="custom-flow"
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[var(--fg)]">
+                          {activeItem?.label ?? draft.id}
+                        </span>
+                        <Badge tone={draft.readOnly ? "idle" : "done"}>
+                          {draft.readOnly ? "읽기 전용" : "편집 가능"}
+                        </Badge>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="seg" role="tablist" aria-label="작업 흐름 편집 보기">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "stages"}
+                      aria-disabled={parsed !== null && !parsed.ok}
+                      data-testid="af-workflow-tab-stages"
+                      onClick={() => switchTab("stages")}
+                      className={cn(
+                        activeTab === "stages" &&
+                          "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                        parsed !== null && !parsed.ok && "opacity-55",
+                      )}
+                    >
+                      단계 구성
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "yaml"}
+                      data-testid="af-workflow-tab-yaml"
+                      onClick={() => switchTab("yaml")}
+                      className={cn(
+                        activeTab === "yaml" &&
+                          "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                      )}
+                    >
+                      YAML 원문
+                    </button>
+                  </div>
+                </div>
+
+                {(tabLockError || (parsed && !parsed.ok)) && (
+                  <div
+                    role="alert"
+                    data-testid="af-workflow-yaml-syntax-error"
+                    className="flex items-start gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--failed)]"
+                  >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    <span>
+                      {tabLockError ??
+                        (parsed && !parsed.ok
+                          ? parsed.line
+                            ? `${parsed.line}번째 줄 YAML 문법 오류: ${parsed.error}`
+                            : `YAML 문법 오류: ${parsed.error}`
+                          : "")}
+                    </span>
+                  </div>
+                )}
+
+                {conflictSha !== undefined && (
+                  <div
+                    role="alert"
+                    data-testid="af-workflow-conflict-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_42%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--fg2)]"
+                  >
+                    <span>
+                      다른 곳에서 이 파일이 변경되어 저장하지 못했습니다. 최신 내용을 불러온 뒤 다시
+                      저장해 주세요.
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      data-testid="af-workflow-conflict-reload"
+                      onClick={() => void handleRefresh()}
+                    >
+                      <RefreshCw className="mr-1 size-3" />
+                      새로고침
+                    </Button>
+                  </div>
+                )}
+
+                {checkResult && (
+                  <div
+                    role={checkResult.ok ? "status" : "alert"}
+                    data-testid="af-workflow-check-result"
+                    className={cn(
+                      "space-y-2 rounded-[var(--r-md)] border px-3 py-2.5 text-xs",
+                      checkResult.ok
+                        ? "border-[color-mix(in_oklch,var(--done)_35%,transparent)] bg-[color-mix(in_oklch,var(--done)_8%,var(--s1))] text-[var(--fg)]"
+                        : "border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,var(--s1))] text-[var(--fg)]",
+                    )}
+                  >
+                    {checkResult.ok ? (
+                      <div className="flex items-center gap-2 font-medium text-[var(--done)]">
+                        <CheckCircle2 className="size-4 shrink-0" />
+                        <span>검사를 통과했습니다. ({checkResult.nodes?.length ?? 0}단계)</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="font-medium text-[var(--failed)]">
+                          작업 흐름 검사에서 수정이 필요한 항목이 발견되었습니다.
+                        </div>
+                        {formattedFindings.map(({ finding, formatted }) => (
+                          <div
+                            key={formatted.detail}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-[var(--s1)]/70 px-2.5 py-1.5"
+                          >
+                            <span>{formatted.summary}</span>
+                            {formatted.isCycle && !draft.readOnly && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="af-workflow-fix-cycle"
+                                className="h-6 px-2 text-2xs"
+                                onClick={() => handleApplyCycleFix(finding)}
+                              >
+                                <Wrench className="mr-1 size-3" />
+                                반복 허용 켜기
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === "stages" && parsed && parsed.ok ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_300px]">
+                      <div className="space-y-2" data-testid="af-workflow-stages">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-[var(--fg2)]">
+                            실행 단계 ({parsed.doc.stages.length}단계)
+                          </span>
+                          <span className="text-[11px] text-[var(--fg4)]">
+                            완료 방식:{" "}
+                            {formatDispositionLabel(
+                              parsed.doc.stages.find((s) => s.kind === "done")?.disposition ??
+                                undefined,
+                            )}
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {parsed.doc.stages.map((stage, idx) => {
+                            const selected = selectedStage?.name === stage.name;
+                            return (
+                              <div key={stage.name} className="flex flex-col items-stretch">
+                                <div
+                                  data-testid={`af-workflow-stage-${stage.name}`}
+                                  className={cn(
+                                    "flex items-center justify-between gap-2 rounded-[var(--r-md)] border px-3 py-2 text-xs transition-colors",
+                                    selected
+                                      ? "border-[var(--ember)] bg-[var(--s2)] shadow-[var(--lift-1)]"
+                                      : "border-[var(--line)] bg-[var(--sunk)] hover:bg-[var(--s2)]/60",
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedStageName(stage.name)}
+                                    className="min-w-0 flex-1 text-left"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="chip t-3xs py-0 font-mono">{idx + 1}</span>
+                                      <span className="font-medium text-[var(--fg)]">
+                                        {formatStageKindLabel(stage.kind)}
+                                      </span>
+                                      <span className="font-mono text-[11px] text-[var(--fg4)]">
+                                        {stage.name}
+                                      </span>
+                                      {parsed.doc.entry === stage.name && (
+                                        <Badge tone="running">시작</Badge>
+                                      )}
+                                      {stage.collector && <Badge tone="needs">반복 허용</Badge>}
+                                    </div>
+                                  </button>
+                                  {!draft.readOnly && (
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <Button
+                                        type="button"
+                                        size="icon-sm"
+                                        variant="ghost"
+                                        disabled={idx === 0}
+                                        aria-label={`${stage.name} 위로 이동`}
+                                        data-testid={`af-stage-up-${stage.name}`}
+                                        onClick={() => moveStage(idx, -1)}
+                                      >
+                                        <ArrowUp className="size-3.5" />
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="icon-sm"
+                                        variant="ghost"
+                                        disabled={idx === parsed.doc.stages.length - 1}
+                                        aria-label={`${stage.name} 아래로 이동`}
+                                        data-testid={`af-stage-down-${stage.name}`}
+                                        onClick={() => moveStage(idx, 1)}
+                                      >
+                                        <ArrowDown className="size-3.5" />
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="icon-sm"
+                                        variant="ghost"
+                                        disabled={parsed.doc.stages.length <= 1}
+                                        aria-label={`${stage.name} 삭제`}
+                                        data-testid={`af-stage-remove-${stage.name}`}
+                                        onClick={() => removeStage(stage.name)}
+                                      >
+                                        <Trash2 className="size-3.5 text-[var(--failed)]" />
+                                      </Button>
+                                    </div>
+                                  )}
+                                </div>
+                                {idx < parsed.doc.stages.length - 1 && (
+                                  <div
+                                    data-testid="af-stage-connector"
+                                    className="flex justify-center py-0.5 text-xs text-[var(--fg4)]"
+                                  >
+                                    ↓
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {!draft.readOnly && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <select
+                              aria-label="추가할 단계 유형"
+                              data-testid="af-stage-add-kind"
+                              value={newStageKind}
+                              onChange={(e) => setNewStageKind(e.target.value)}
+                              className="in h-8 flex-1 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                            >
+                              {AF_STAGE_KIND_OPTIONS.map((opt) => (
+                                <option key={opt.kind} value={opt.kind}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid="af-stage-add-btn"
+                              onClick={addStage}
+                            >
+                              <Plus className="mr-1 size-3.5" />
+                              단계 추가
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+
+                      {selectedStage && (
+                        <div
+                          data-testid="af-workflow-inspector"
+                          className="space-y-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between border-b border-[var(--line)] pb-2">
+                            <span className="font-semibold text-[var(--fg)]">
+                              단계 설정 · {selectedStage.name}
+                            </span>
+                            {!draft.readOnly && parsed.doc.entry !== selectedStage.name && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 px-2 text-2xs"
+                                onClick={() =>
+                                  commitDocumentEdit((doc) => ({
+                                    ...doc,
+                                    entry: selectedStage.name,
+                                  }))
+                                }
+                              >
+                                시작 단계로 지정
+                              </Button>
+                            )}
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="af-inspector-kind"
+                              className="text-[11px] font-medium text-[var(--fg3)]"
+                            >
+                              단계 유형
+                            </label>
+                            <select
+                              id="af-inspector-kind"
+                              data-testid="af-inspector-kind"
+                              disabled={draft.readOnly}
+                              value={selectedStage.kind}
+                              onChange={(e) => {
+                                const nextKind = e.target.value;
+                                const opt = AF_STAGE_KIND_OPTIONS.find((o) => o.kind === nextKind);
+                                updateStage(selectedStage.name, (stage) => ({
+                                  ...stage,
+                                  kind: nextKind,
+                                  phase: opt?.defaultPhase ?? stage.phase,
+                                  scope: opt?.defaultScope ?? stage.scope,
+                                  disposition:
+                                    nextKind === "done" ? (stage.disposition ?? "pr") : null,
+                                  minApprovals:
+                                    nextKind === "review" ? (stage.minApprovals ?? 2) : null,
+                                  promptRef:
+                                    nextKind === "agent_step"
+                                      ? (stage.promptRef ?? "prompts/work.md")
+                                      : null,
+                                }));
+                              }}
+                              className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                            >
+                              {stageKindChoices.map((opt) => (
+                                <option key={opt.kind} value={opt.kind}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-medium text-[var(--fg2)]">반복 허용</div>
+                              <div className="text-[11px] text-[var(--fg4)]">
+                                이후 단계에서 이 단계로 되돌아올 수 있습니다.
+                              </div>
+                            </div>
+                            <Switch
+                              checked={selectedStage.collector}
+                              disabled={draft.readOnly || selectedStage.kind === "done"}
+                              data-testid="af-inspector-collector"
+                              aria-label="반복 허용"
+                              onCheckedChange={(checked) => {
+                                updateStage(selectedStage.name, (stage) => ({
+                                  ...stage,
+                                  collector: checked,
+                                  roundsMax: checked
+                                    ? (stage.roundsMax ?? defaultPolicyRoundsKey(stage.kind))
+                                    : null,
+                                }));
+                              }}
+                            />
+                          </div>
+
+                          {selectedStage.collector && (
+                            <div className="space-y-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-[var(--fg2)]">
+                                  최대 반복 횟수
+                                </span>
+                                <label className="flex items-center gap-1.5 text-[11px] text-[var(--fg3)]">
+                                  <input
+                                    type="checkbox"
+                                    disabled={draft.readOnly}
+                                    data-testid="af-inspector-rounds-policy"
+                                    checked={typeof selectedStage.roundsMax === "string"}
+                                    onChange={(e) => {
+                                      const usePolicy = e.target.checked;
+                                      updateStage(selectedStage.name, (stage) => ({
+                                        ...stage,
+                                        roundsMax: usePolicy
+                                          ? defaultPolicyRoundsKey(stage.kind)
+                                          : 3,
+                                      }));
+                                    }}
+                                  />
+                                  정책 기본
+                                </label>
+                              </div>
+                              {typeof selectedStage.roundsMax === "string" ? (
+                                <div className="font-mono text-[11px] text-[var(--fg3)]">
+                                  정책 기본값 사용 ({selectedStage.roundsMax})
+                                </div>
+                              ) : (
+                                <Input
+                                  type="number"
+                                  min={1}
+                                  max={10}
+                                  disabled={draft.readOnly}
+                                  data-testid="af-inspector-rounds-max"
+                                  value={selectedStage.roundsMax ?? 3}
+                                  onChange={(e) => {
+                                    const num = Number.parseInt(e.target.value, 10);
+                                    if (Number.isNaN(num)) return;
+                                    const clamped = Math.max(1, Math.min(10, num));
+                                    updateStage(selectedStage.name, (stage) => ({
+                                      ...stage,
+                                      roundsMax: clamped,
+                                    }));
+                                  }}
+                                  className="h-7 text-xs"
+                                />
+                              )}
+                            </div>
+                          )}
+
+                          {(selectedStage.kind === "review" ||
+                            selectedStage.minApprovals !== null) && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="af-inspector-min-approvals"
+                                className="text-[11px] font-medium text-[var(--fg3)]"
+                              >
+                                최소 승인 수
+                              </label>
+                              <Input
+                                id="af-inspector-min-approvals"
+                                type="number"
+                                min={1}
+                                max={5}
+                                disabled={draft.readOnly}
+                                data-testid="af-inspector-min-approvals"
+                                value={selectedStage.minApprovals ?? 2}
+                                onChange={(e) => {
+                                  const num = Number.parseInt(e.target.value, 10);
+                                  if (Number.isNaN(num)) return;
+                                  updateStage(selectedStage.name, (stage) => ({
+                                    ...stage,
+                                    minApprovals: Math.max(1, Math.min(5, num)),
+                                  }));
+                                }}
+                                className="h-7 text-xs"
+                              />
+                            </div>
+                          )}
+
+                          {(selectedStage.kind === "agent_step" ||
+                            selectedStage.promptRef !== null) && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="af-inspector-prompt-ref"
+                                className="text-[11px] font-medium text-[var(--fg3)]"
+                              >
+                                안내 문서 경로
+                              </label>
+                              <Input
+                                id="af-inspector-prompt-ref"
+                                disabled={draft.readOnly}
+                                data-testid="af-inspector-prompt-ref"
+                                value={selectedStage.promptRef ?? ""}
+                                placeholder="prompts/work.md"
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  updateStage(selectedStage.name, (stage) => ({
+                                    ...stage,
+                                    promptRef: val.trim().length > 0 ? val : null,
+                                  }));
+                                }}
+                                className="h-7 font-mono text-xs"
+                              />
+                            </div>
+                          )}
+
+                          {selectedStage.kind === "done" && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor="af-inspector-disposition"
+                                className="text-[11px] font-medium text-[var(--fg3)]"
+                              >
+                                완료 결과 형태
+                              </label>
+                              <select
+                                id="af-inspector-disposition"
+                                disabled={draft.readOnly}
+                                data-testid="af-inspector-disposition"
+                                value={selectedStage.disposition ?? "pr"}
+                                onChange={(e) => {
+                                  const nextDisp = e.target.value as AfCompositionDisposition;
+                                  updateStage(selectedStage.name, (stage) => ({
+                                    ...stage,
+                                    disposition: nextDisp,
+                                  }));
+                                }}
+                                className="in h-8 w-full px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                              >
+                                <option value="pr">PR 완료</option>
+                                <option value="report">보고서 완료</option>
+                              </select>
+                            </div>
+                          )}
+
+                          {selectedStage.kind !== "done" && (
+                            <div className="space-y-2 border-t border-[var(--line)] pt-2">
+                              <div className="font-medium text-[var(--fg2)]">결과별 다음 단계</div>
+                              {Object.entries(selectedStage.routes).length === 0 ? (
+                                <p className="text-[11px] text-[var(--fg4)]">
+                                  연결된 분기 경로가 없습니다.
+                                </p>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  {Object.entries(selectedStage.routes).map(([key, target]) => (
+                                    <div key={key} className="flex items-center gap-1.5">
+                                      <span className="w-28 shrink-0 truncate text-[11px] text-[var(--fg3)]">
+                                        {formatRouteKeyLabel(key)}
+                                      </span>
+                                      <select
+                                        aria-label={`${selectedStage.name} ${key} 다음 단계`}
+                                        disabled={draft.readOnly}
+                                        data-testid={`af-inspector-route-${key}`}
+                                        value={target}
+                                        onChange={(e) => {
+                                          const nextTarget = e.target.value;
+                                          updateStage(selectedStage.name, (stage) => ({
+                                            ...stage,
+                                            routes: {
+                                              ...stage.routes,
+                                              [key]: nextTarget,
+                                            },
+                                          }));
+                                        }}
+                                        className="in h-7 flex-1 px-2 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                                      >
+                                        {parsed.doc.stages.map((candidate) => (
+                                          <option key={candidate.name} value={candidate.name}>
+                                            {candidate.name} ({formatStageKindLabel(candidate.kind)}
+                                            )
+                                          </option>
+                                        ))}
+                                        <option value="@blocked">작업 중단</option>
+                                      </select>
+                                      {!draft.readOnly && (
+                                        <Button
+                                          type="button"
+                                          size="icon-sm"
+                                          variant="ghost"
+                                          aria-label={`${key} 경로 제거`}
+                                          onClick={() =>
+                                            updateStage(selectedStage.name, (stage) => {
+                                              const nextRoutes = { ...stage.routes };
+                                              delete nextRoutes[key];
+                                              return { ...stage, routes: nextRoutes };
+                                            })
+                                          }
+                                        >
+                                          <Trash2 className="size-3" />
+                                        </Button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {!draft.readOnly && (
+                                <div className="flex items-center gap-1.5 pt-1">
+                                  <select
+                                    aria-label="추가할 결과 키"
+                                    value={newRouteKey}
+                                    onChange={(e) => setNewRouteKey(e.target.value)}
+                                    className="in h-7 flex-1 px-2 text-[11px] outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                                  >
+                                    {AF_OUTCOME_KEY_OPTIONS.map((opt) => (
+                                      <option key={opt.key} value={opt.key}>
+                                        {opt.label} ({opt.key})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-2xs"
+                                    onClick={() => {
+                                      const fallbackTarget =
+                                        parsed.doc.stages.find((s) => s.name !== selectedStage.name)
+                                          ?.name ?? "@blocked";
+                                      updateStage(selectedStage.name, (stage) => ({
+                                        ...stage,
+                                        routes: {
+                                          ...stage.routes,
+                                          [newRouteKey]:
+                                            stage.routes[newRouteKey] ?? fallbackTarget,
+                                        },
+                                      }));
+                                    }}
+                                  >
+                                    경로 추가
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      data-testid="af-workflow-model-summary"
+                      className="space-y-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--fg)]">
+                          모델·프로바이더 적용 요약 (읽기 전용)
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[var(--fg3)]">
+                        프로바이더와 모델 정보는 작업 흐름 YAML에 저장되지 않습니다. 작업 시작 시
+                        선택한 모델·추론 강도 또는 프리셋이 프로젝트·전역 기본값보다 우선
+                        적용됩니다.
+                      </p>
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>프로바이더</TableHead>
+                            <TableHead>모델</TableHead>
+                            <TableHead>역할</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {modelSummaryRows.map((row) => (
+                            <TableRow key={`${row.role}:${row.provider}:${row.model}`}>
+                              <TableCell className="text-xs">{row.provider}</TableCell>
+                              <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                              <TableCell className="text-xs text-[var(--fg2)]">
+                                {row.role}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)]">
+                    <div
+                      data-testid="af-yaml-header"
+                      className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2">
+                        <FileCode2 className="size-3.5 text-[var(--fg3)]" />
+                        <span className="font-mono font-medium text-[var(--fg)]">
+                          {draft.id}.yaml
+                        </span>
+                        <Badge tone={draft.readOnly ? "idle" : "done"}>
+                          {draft.readOnly ? "읽기 전용" : "편집 가능"}
+                        </Badge>
+                        <span className="text-[11px] text-[var(--fg4)]">{lineCount}줄</span>
+                      </div>
+                      <span className="font-mono text-[11px] text-[var(--fg3)]">
+                        {draft.relPath ?? `.agent-flow/compositions/${draft.id}.yaml`}
+                      </span>
+                    </div>
+                    <div className="flex max-h-[340px] min-h-[260px] overflow-auto">
+                      <div
+                        aria-hidden="true"
+                        data-testid="af-yaml-line-numbers"
+                        className="select-none border-r border-[var(--line)] bg-[var(--s2)]/40 px-2.5 py-2 text-right font-mono text-[11px] leading-5 text-[var(--fg4)]"
+                      >
+                        {Array.from({ length: rawYamlLines.length }, (_v, n) => n + 1).map(
+                          (lineNo) => (
+                            <div key={`ln-${lineNo}`}>{lineNo}</div>
+                          ),
+                        )}
+                      </div>
+                      <Textarea
+                        aria-label="YAML 원문"
+                        data-testid="af-workflow-yaml-textarea"
+                        readOnly={draft.readOnly}
+                        value={draft.rawYaml}
+                        onChange={(e) => {
+                          setDraft({ ...draft, rawYaml: e.target.value });
+                          setTabLockError(null);
+                        }}
+                        className="min-h-[260px] flex-1 resize-none rounded-none border-0 bg-transparent px-3 py-2 font-mono text-xs leading-5 focus-visible:ring-0"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <details
+                  data-diagnostics-drawer="true"
+                  data-testid="af-workflow-diagnostics"
+                  className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-3 py-2 text-xs"
+                >
+                  <summary className="cursor-pointer select-none font-semibold text-[var(--fg3)] hover:text-[var(--fg)]">
+                    문제 해결 정보
+                  </summary>
+                  <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 font-mono text-[11px] text-[var(--fg2)]">
+                    <div>id: {draft.id}</div>
+                    <div>selector: {draft.selector}</div>
+                    <div>path: {activeYamlPath}</div>
+                    <div>sha256: {draft.expectedSha256 ?? "unsaved"}</div>
+                    {checkResult?.digestExpanded && (
+                      <div>digestExpanded: {checkResult.digestExpanded}</div>
+                    )}
+                    {checkResult?.fuelBound !== undefined && (
+                      <div>fuelBound: {checkResult.fuelBound}</div>
+                    )}
+                    {formattedFindings.map(({ formatted }) => (
+                      <div
+                        key={`diag-${formatted.detail}`}
+                        className="break-all text-[var(--failed)]"
+                      >
+                        {formatted.detail}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              </>
+            )}
+          </div>
+        </div>
+
+        <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={compositionsQuery.isFetching || busy}
+              data-testid="af-workflow-refresh"
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshCw className="mr-1 size-3.5" />
+              새로고침
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!draft || busy}
+              data-testid="af-workflow-check"
+              onClick={() => {
+                if (!draft) return;
+                checkMutation.mutate(updateYamlIdPreservingDocument(draft.rawYaml, draft.id));
+              }}
+            >
+              <CheckCircle2 className="mr-1 size-3.5" />
+              검사
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!draft || draft.readOnly || draft.isNew || busy}
+              data-testid="af-workflow-delete"
+              className="text-[var(--failed)] hover:text-[var(--failed)]"
+              onClick={() => {
+                if (!draft || draft.readOnly || draft.isNew) return;
+                deleteMutation.mutate(draft.id);
+              }}
+            >
+              <Trash2 className="mr-1 size-3.5" />
+              삭제
+            </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              닫기
+            </Button>
+            <Button
+              type="button"
+              disabled={!draft || draft.readOnly || busy}
+              data-testid="af-workflow-save"
+              className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+              onClick={() => {
+                if (!draft || draft.readOnly) return;
+                saveMutation.mutate(draft);
+              }}
+            >
+              <Save className="mr-1 size-3.5" />
+              저장
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

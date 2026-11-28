@@ -1,4 +1,9 @@
 import {
+  AfCheckCompositionResponse,
+  AfCompositionDetailResponse,
+  AfCompositionListResponse,
+  AfDeleteCompositionResponse,
+  AfSaveCompositionResponse,
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
@@ -34,6 +39,7 @@ import {
 import { z } from "zod";
 import { openBrowserSocket } from "./browser-channel";
 import type {
+  AfCompositionsApi,
   AgentConfigApi,
   BrowserApi,
   ImagesApi,
@@ -232,5 +238,40 @@ export function httpSecretsApi(http: Fetcher): SecretsApi {
     async remove(key) {
       await http.call("DELETE", `/secrets/${enc(key)}`);
     },
+  };
+}
+
+export function httpAfCompositionsApi(http: Fetcher): AfCompositionsApi {
+  return {
+    listAfCompositions: (projectId) =>
+      http.get(`/af/compositions${qs({ project: projectId })}`, (v) =>
+        AfCompositionListResponse.parse(v),
+      ),
+    getAfComposition: (projectId, id) =>
+      http.get(`/af/compositions/${enc(id)}${qs({ project: projectId })}`, (v) =>
+        AfCompositionDetailResponse.parse(v),
+      ),
+    checkAfComposition: (projectId, yaml) =>
+      http.post("/af/compositions/check", { project: projectId, yaml }, (v) =>
+        AfCheckCompositionResponse.parse(v),
+      ),
+    saveAfComposition: (projectId, id, body) =>
+      http.call(
+        "PUT",
+        `/af/compositions/${enc(id)}`,
+        {
+          project: projectId,
+          yaml: body.yaml,
+          ...(body.expectedSha256 !== undefined ? { expectedSha256: body.expectedSha256 } : {}),
+        },
+        (v) => AfSaveCompositionResponse.parse(v),
+      ),
+    deleteAfComposition: (projectId, id) =>
+      http.call(
+        "DELETE",
+        `/af/compositions/${enc(id)}${qs({ project: projectId })}`,
+        undefined,
+        (v) => AfDeleteCompositionResponse.parse(v),
+      ),
   };
 }

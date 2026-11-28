@@ -289,6 +289,7 @@ pub enum BackendMsg {
     },
     ProviderAccountsLoaded(Result<ProviderAccountsListResponse, String>),
     UsageLimitsLoaded(Result<RateLimitsResponse, String>),
+    UsageRefreshFinished,
     FactorySettingsLoaded(Result<FactorySettings, String>),
     ProviderFailoverToast(ProviderFailoverEvent),
     ProviderAccountCreated(Result<(), String>),
@@ -1292,6 +1293,26 @@ impl BackendController {
         self.runtime.spawn(async move {
             let res = client.get_usage_limits().await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::UsageLimitsLoaded(res)).await;
+        });
+    }
+
+    pub fn refresh_all_provider_usage(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::UsageRefreshFinished);
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let accounts_res = client
+                .probe_all_provider_accounts()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderAccountsLoaded(accounts_res))
+                .await;
+            let limits_res = client.get_usage_limits().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UsageLimitsLoaded(limits_res)).await;
+            let _ = tx.send(BackendMsg::UsageRefreshFinished).await;
         });
     }
 

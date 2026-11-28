@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString,
-    Styled, div, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Rgba, SharedString, Styled, Transformation, div, percentage, prelude::*, px,
+    rgb, rgba,
 };
 
 use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar};
@@ -602,23 +604,19 @@ pub fn room_stop_all_label_ko(active_count: usize) -> &'static str {
     }
 }
 
-fn render_spinner_ring(size_px: f32, color_hex: u32) -> Div {
+fn render_spinner_ring(id: impl Into<ElementId>, size_px: f32, color_hex: u32) -> Div {
+    let spinner = icon_svg(IconName::Refresh, size_px, Hsla::from(rgb(color_hex))).with_animation(
+        id,
+        Animation::new(Duration::from_millis(900)).repeat(),
+        |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
+    );
     div()
         .size(px(size_px))
-        .rounded_full()
         .flex_shrink_0()
-        .border_2()
-        .border_color(with_alpha(color_hex, 0x45))
-        .border_t_2()
-        .child(
-            div()
-                .size(px((size_px - 6.0).max(4.0)))
-                .rounded_full()
-                .bg(with_alpha(color_hex, 0x26)),
-        )
         .flex()
         .items_center()
         .justify_center()
+        .child(spinner)
 }
 
 fn render_stop_square(color: Hsla) -> Div {
@@ -758,10 +756,9 @@ fn render_working_header(
     data: &WorkingCardData,
     callbacks: &WorkingCardCallbacks,
     palette: &'static ThemePalette,
+    fill_width: bool,
 ) -> Div {
     let is_plain = data.header.is_plain();
-    let is_done = data.visual_state == WorkingVisualState::Done;
-    let has_body = data.has_body();
     let elapsed_text = data.formatted_elapsed();
     let status_text = data
         .visual_state
@@ -775,69 +772,47 @@ fn render_working_header(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(11.0))
-        .px(px(15.0))
-        .py(px(12.0))
-        .bg(data.visual_state.header_bg(palette));
+        .gap(px(8.0))
+        .px(px(2.0))
+        .py(px(4.0));
 
-    header = if has_body {
-        header.rounded_t(px(radius::LG - 1.0))
-    } else {
-        header.rounded(px(radius::LG - 1.0))
-    };
-
-    if let Some(bottom_border) = data.visual_state.header_bottom_border(palette) {
-        header = header.border_b_1().border_color(bottom_border);
+    if let WorkingHeaderKind::Bot(bot) = &data.header {
+        let pip_hex = data.visual_state.bot_pip_hex(palette);
+        let ground_hex = if fill_width { palette.sunk } else { palette.bg };
+        header = header.child(render_resolved_bot_avatar(
+            &bot.avatar,
+            palette,
+            Some(pip_hex),
+            WORKING_BOT_AVATAR_SIZE_PX,
+            ground_hex,
+        ));
     }
 
-    match &data.header {
-        WorkingHeaderKind::Bot(bot) => {
-            let pip_hex = data.visual_state.bot_pip_hex(palette);
-            let ground_hex = data.visual_state.header_ground_hex(palette);
-            header = header
-                .child(render_resolved_bot_avatar(
-                    &bot.avatar,
-                    palette,
-                    Some(pip_hex),
-                    WORKING_BOT_AVATAR_SIZE_PX,
-                    ground_hex,
-                ))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .child(bot.name.clone()),
-                );
-            if is_done {
-                header = header.child(icon_svg(
-                    IconName::Check,
-                    15.0,
-                    Hsla::from(rgb(palette.done)),
-                ));
+    let leading_status: gpui::AnyElement = match data.visual_state {
+        WorkingVisualState::Active | WorkingVisualState::Late => {
+            let spinner_hex = if data.visual_state == WorkingVisualState::Late {
+                palette.needs
             } else {
-                header = header.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg4))
-                        .flex_shrink_0()
-                        .child("·"),
-                );
-            }
+                data.stage.color_hex(palette)
+            };
+            render_spinner_ring(
+                SharedString::from(format!("wk-spinner-header-{}", data.id)),
+                14.0,
+                spinner_hex,
+            )
+            .into_any_element()
         }
-        WorkingHeaderKind::Plain => {
-            if is_done {
-                header = header.child(icon_svg(
-                    IconName::Check,
-                    15.0,
-                    Hsla::from(rgb(palette.done)),
-                ));
-            }
+        WorkingVisualState::Done => {
+            icon_svg(IconName::Check, 14.0, Hsla::from(rgb(palette.done))).into_any_element()
         }
-    }
+        WorkingVisualState::Stopped => {
+            icon_svg(IconName::Pause, 14.0, Hsla::from(rgb(palette.fg3))).into_any_element()
+        }
+        WorkingVisualState::Failed => {
+            icon_svg(IconName::Close, 14.0, Hsla::from(rgb(palette.failed))).into_any_element()
+        }
+    };
+    header = header.child(leading_status);
 
     let elapsed_el = div()
         .font_family(MONO_FONT_FAMILY)
@@ -874,13 +849,23 @@ fn render_working_header(
     header
 }
 
-fn render_step_row(step: &WorkingStep, is_first: bool, palette: &'static ThemePalette) -> Div {
+fn render_step_row(
+    card_id: &str,
+    step_ix: usize,
+    step: &WorkingStep,
+    palette: &'static ThemePalette,
+) -> Div {
     let icon_color = step.status.icon_color_hex(palette);
     let label_color = step.status.label_color_hex(palette);
     let opacity = step.status.opacity();
 
     let leading: gpui::AnyElement = if step.status == WorkingStepStatus::Running {
-        render_spinner_ring(14.0, icon_color).into_any_element()
+        render_spinner_ring(
+            SharedString::from(format!("wk-spinner-step-{card_id}-{step_ix}")),
+            14.0,
+            icon_color,
+        )
+        .into_any_element()
     } else {
         icon_svg(step.kind.icon(), 15.0, Hsla::from(rgb(icon_color))).into_any_element()
     };
@@ -891,10 +876,8 @@ fn render_step_row(step: &WorkingStep, is_first: bool, palette: &'static ThemePa
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(10.0))
-        .px(px(15.0))
-        .py(px(10.0))
-        .when(!is_first, |d| d.border_t_1().border_color(rgba(palette.line)))
+        .gap(px(8.0))
+        .py(px(3.0))
         .when(opacity < 1.0, |d| d.opacity(opacity))
         .child(leading)
         .child(
@@ -939,10 +922,7 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .px(px(15.0))
-        .py(px(13.0))
-        .border_t_1()
-        .border_color(rgba(palette.line))
+        .py(px(4.0))
         .flex()
         .items_end()
         .gap(px(3.0))
@@ -966,28 +946,7 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         )
 }
 
-fn render_live_bar(stage: WorkingStage, palette: &'static ThemePalette) -> Div {
-    let color = stage.color_hex(palette);
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .px(px(15.0))
-        .py(px(11.0))
-        .border_t_1()
-        .border_color(rgba(palette.line))
-        .rounded_b(px(radius::LG - 1.0))
-        .text_size(px(type_scale::XS2))
-        .line_height(px(type_scale::LH_XS2))
-        .text_color(rgb(palette.fg3))
-        .child(render_spinner_ring(14.0, color))
-        .child(stage.live_label_ko())
-}
-
-fn render_note_bar(note: &WorkingNote, is_bottom: bool, palette: &'static ThemePalette) -> Div {
+fn render_note_bar(note: &WorkingNote, palette: &'static ThemePalette) -> Div {
     let icon_color = note.kind.color_hex(palette);
     let icon_el: gpui::AnyElement = match note.kind {
         WorkingNoteKind::Warn => icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(icon_color)))
@@ -1034,12 +993,8 @@ fn render_note_bar(note: &WorkingNote, is_bottom: bool, palette: &'static ThemeP
         .flex_shrink_0()
         .flex()
         .items_start()
-        .gap(px(10.0))
-        .px(px(15.0))
-        .py(px(12.0))
-        .border_t_1()
-        .border_color(rgba(palette.line))
-        .when(is_bottom, |d| d.rounded_b(px(radius::LG - 1.0)))
+        .gap(px(8.0))
+        .py(px(4.0))
         .child(icon_el)
         .child(text_col)
 }
@@ -1067,12 +1022,8 @@ fn render_expanded_details(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(13.0))
-        .px(px(15.0))
-        .py(px(13.0))
-        .border_t_1()
-        .border_color(rgba(palette.line))
-        .rounded_b(px(radius::LG - 1.0));
+        .gap(px(10.0))
+        .py(px(4.0));
 
     if !details.commands.is_empty() {
         let mut cmds_col = div()
@@ -1269,11 +1220,6 @@ pub fn render_working_card(
         .w_full()
         .when(!fill_width, |d| d.max_w(px(WORKING_CARD_MAX_WIDTH_PX)))
         .min_w_0()
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
         .flex()
         .flex_col();
 
@@ -1282,51 +1228,64 @@ pub fn render_working_card(
         card = card.opacity(card_opacity);
     }
 
-    card = card.child(render_working_header(data, callbacks, palette));
+    card = card.child(render_working_header(data, callbacks, palette, fill_width));
 
-    if data.shows_steps() {
-        let mut steps_wrap = div()
+    let has_expanded_body = data.shows_steps()
+        || data.shows_streaming_prose()
+        || data.shows_note()
+        || data.shows_details();
+
+    if has_expanded_body {
+        let mut details_rail = div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
+            .pl(px(18.0))
+            .mt(px(4.0))
+            .border_l_2()
+            .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(rgba(palette.line));
-        for (ix, step) in data.steps.iter().enumerate() {
-            steps_wrap = steps_wrap.child(render_step_row(step, ix == 0, palette));
+            .gap(px(6.0));
+
+        if data.shows_steps() {
+            let mut steps_wrap = div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (ix, step) in data.steps.iter().enumerate() {
+                steps_wrap = steps_wrap.child(render_step_row(&data.id, ix, step, palette));
+            }
+            details_rail = details_rail.child(steps_wrap);
         }
-        card = card.child(steps_wrap);
-    }
 
-    if data.shows_streaming_prose()
-        && let Some(prose) = data.streaming_prose.as_deref()
-    {
-        card = card.child(render_streaming_prose(prose, palette));
-    }
+        if data.shows_streaming_prose()
+            && let Some(prose) = data.streaming_prose.as_deref()
+        {
+            details_rail = details_rail.child(render_streaming_prose(prose, palette));
+        }
 
-    let shows_details = data.shows_details();
-    let shows_live = data.shows_live_bar();
+        if data.shows_note()
+            && let Some(note) = data.note.as_ref()
+        {
+            details_rail = details_rail.child(render_note_bar(note, palette));
+        }
 
-    if data.shows_note()
-        && let Some(note) = data.note.as_ref()
-    {
-        card = card.child(render_note_bar(note, !shows_live && !shows_details, palette));
-    }
+        if data.shows_details() {
+            let elapsed_label = data.formatted_elapsed();
+            details_rail = details_rail.child(render_expanded_details(
+                &data.id,
+                &elapsed_label,
+                &data.details,
+                callbacks,
+                palette,
+            ));
+        }
 
-    if shows_live {
-        card = card.child(render_live_bar(data.stage, palette));
-    }
-
-    if shows_details {
-        let elapsed_label = data.formatted_elapsed();
-        card = card.child(render_expanded_details(
-            &data.id,
-            &elapsed_label,
-            &data.details,
-            callbacks,
-            palette,
-        ));
+        card = card.child(details_rail);
     }
 
     card
@@ -1375,7 +1334,11 @@ pub fn render_working_room(room: &WorkingRoomData, palette: &'static ThemePalett
                 .text_color(rgb(palette.running))
                 .whitespace_nowrap()
                 .when(active_count > 0, |d| {
-                    d.child(render_spinner_ring(12.0, palette.running))
+                    d.child(render_spinner_ring(
+                        SharedString::from(format!("wk-spinner-room-{}", room.id)),
+                        12.0,
+                        palette.running,
+                    ))
                 })
                 .child(count_label),
         )
@@ -1852,5 +1815,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn renders_borderless_inline_and_expanded_cards_for_bot_and_plain() {
+        let callbacks = WorkingCardCallbacks::default();
+        let inline_bot = WorkingCardData {
+            id: "inline-bot".to_string(),
+            header: sample_bot_header("Content Studio", 2),
+            stage: WorkingStage::Thinking,
+            visual_state: WorkingVisualState::Active,
+            elapsed_ms: 3_000,
+            done_summary: None,
+            steps: Vec::new(),
+            streaming_prose: None,
+            note: None,
+            details: WorkingDetails::default(),
+            details_expanded: false,
+            waiting_in_room: false,
+        };
+        assert!(!inline_bot.shows_steps());
+        assert!(!inline_bot.shows_streaming_prose());
+        assert!(!inline_bot.shows_note());
+        assert!(!inline_bot.shows_details());
+
+        let mut inline_plain = inline_bot.clone();
+        inline_plain.id = "inline-plain".to_string();
+        inline_plain.header = WorkingHeaderKind::Plain;
+
+        for state in [
+            WorkingVisualState::Active,
+            WorkingVisualState::Late,
+            WorkingVisualState::Stopped,
+            WorkingVisualState::Failed,
+            WorkingVisualState::Done,
+        ] {
+            let mut bot_card = inline_bot.clone();
+            bot_card.visual_state = state;
+            let _ = render_working_card(&bot_card, &callbacks, &DARK_PALETTE, false);
+
+            let mut plain_card = inline_plain.clone();
+            plain_card.visual_state = state;
+            let _ = render_working_card(&plain_card, &callbacks, &LIGHT_PALETTE, false);
+        }
+
+        let mut expanded = sample_card(
+            sample_bot_header("Coder Bridge", 1),
+            WorkingStage::UsingTools,
+            WorkingVisualState::Active,
+        );
+        expanded.streaming_prose = Some("코드를 확인하는 중".to_string());
+        expanded.note = Some(default_late_note(25));
+        expanded.details_expanded = true;
+        expanded.details = WorkingDetails {
+            commands: vec!["cargo test".to_string()],
+            files: vec![WorkingFileEntry {
+                path: "src/lib.rs".to_string(),
+                line_count_label: Some("12줄".to_string()),
+            }],
+            time_breakdown: None,
+        };
+        let _ = render_working_card(&expanded, &callbacks, &DARK_PALETTE, false);
     }
 }

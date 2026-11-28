@@ -163,7 +163,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     });
 
     expect(screen.getByTestId("scenario-pack-card-coding_coordinator").textContent).toContain(
-      "코딩 조정 봇",
+      "코딩 봇",
     );
 
     fireEvent.click(screen.getByTestId("install-pack-btn-coding_coordinator"));
@@ -245,7 +245,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
       { wrapper: clientWrapper },
     );
 
-    expect(screen.getByTestId("bot-thread-localized-title").textContent).toBe("코딩 조정 봇");
+    expect(screen.getByTestId("bot-thread-localized-title").textContent).toBe("코딩 봇");
     expect(screen.getByTestId("bot-thread-description").textContent).toBe(
       translate("ko", "bots.pack.coding_coordinator.summary"),
     );
@@ -409,7 +409,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     );
 
     expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain(
-      "코딩 조정 봇 추가",
+      "코딩 봇 추가",
     );
     expect(screen.getByTestId("pack-installer-summary").textContent).toContain(
       translate("ko", "bots.pack.coding_coordinator.summary"),

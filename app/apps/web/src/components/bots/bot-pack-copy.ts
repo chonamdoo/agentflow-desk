@@ -139,6 +139,7 @@ const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
   ["data analyst bot", "data_analyst"],
   ["데이터 분석 봇", "data_analyst"],
   ["coding coordinator bot", "coding_coordinator"],
+  ["코딩 봇", "coding_coordinator"],
   ["코딩 조정 봇", "coding_coordinator"],
   ["tinkerbot (inert tool spec builder)", "tinkerbot"],
   ["tinkerbot (http 도구 명세 작성)", "tinkerbot"],

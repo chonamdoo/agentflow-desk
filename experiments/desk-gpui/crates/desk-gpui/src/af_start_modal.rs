@@ -16,7 +16,11 @@ use crate::af_workflow_codec::{
     StartRefusalActionKind, StartRefusalBannerKo, builtin_flow_label_ko, format_start_refusal_ko,
     parse_v2_composition_yaml,
 };
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
+use crate::model_picker::{
+    PickerModelOption, PickerProvider, clamp_effort_for_model, effort_label_ko,
+    resolve_selected_model,
+};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
     status_pill,
@@ -85,10 +89,13 @@ pub struct AfStartModalState {
     pub project_id: String,
     pub project_name: String,
     pub default_provider: String,
+    pub picker_providers: Vec<PickerProvider>,
     pub builtins: Vec<AfCompositionItem>,
     pub customs: Vec<AfCompositionItem>,
     pub selected_selector: String,
     pub provider_choice: AfStartProviderChoice,
+    pub selected_model: Option<String>,
+    pub selected_effort: Option<String>,
     pub active_field: AfStartInputField,
     pub title_composer: ComposerBuffer,
     pub task_composer: ComposerBuffer,
@@ -111,6 +118,8 @@ impl AfStartModalState {
         self.default_provider = normalize_coding_provider(&default_provider).to_string();
         self.selected_selector = "core-stage1".to_string();
         self.provider_choice = AfStartProviderChoice::FollowDefault;
+        self.selected_model = None;
+        self.selected_effort = None;
         self.active_field = AfStartInputField::Title;
         self.title_composer.clear();
         self.task_composer.clear();
@@ -119,6 +128,70 @@ impl AfStartModalState {
         self.validation_error_ko = None;
         self.refusal_banner = None;
         self.diagnostics_open = false;
+    }
+
+    pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>) {
+        if self.picker_providers == providers {
+            return;
+        }
+        self.picker_providers = providers;
+        let model_valid = self.selected_model.as_ref().is_some_and(|model_id| {
+            self.available_models()
+                .iter()
+                .any(|m| m.id == *model_id || m.resolved_id.as_deref() == Some(model_id.as_str()))
+        });
+        if !model_valid {
+            self.selected_model = None;
+        }
+        if let Some(current_effort) = self.selected_effort.as_deref() {
+            self.selected_effort = self.resolved_provider().and_then(|provider| {
+                clamp_effort_for_model(provider, self.selected_model.as_deref(), Some(current_effort))
+            });
+        }
+    }
+
+    pub fn resolved_provider(&self) -> Option<&PickerProvider> {
+        let wire = self
+            .provider_choice
+            .resolve_wire_provider(&self.default_provider);
+        self.picker_providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&wire))
+    }
+
+    pub fn available_models(&self) -> &[PickerModelOption] {
+        self.resolved_provider()
+            .map(|p| p.models.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn available_efforts(&self) -> Vec<String> {
+        let Some(provider) = self.resolved_provider() else {
+            return Vec::new();
+        };
+        if clamp_effort_for_model(provider, self.selected_model.as_deref(), None).is_none() {
+            return Vec::new();
+        }
+        resolve_selected_model(provider, self.selected_model.as_deref())
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn select_provider(&mut self, choice: AfStartProviderChoice) {
+        if self.provider_choice != choice {
+            self.provider_choice = choice;
+            self.selected_model = None;
+            self.selected_effort = None;
+        }
+    }
+
+    pub fn select_model(&mut self, model_id: Option<String>) {
+        self.selected_model = model_id;
+        if let Some(current_effort) = self.selected_effort.as_deref() {
+            self.selected_effort = self.resolved_provider().and_then(|provider| {
+                clamp_effort_for_model(provider, self.selected_model.as_deref(), Some(current_effort))
+            });
+        }
     }
 
     pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
@@ -209,9 +282,10 @@ impl AfStartModalState {
                 .resolve_wire_provider(&self.default_provider),
             task: task_text,
             composition: Some(composition),
-            model: None,
-            effort: None,
-            managed: None,
+            model: self.selected_model.clone(),
+            effort: self.selected_effort.as_ref().map(|e| format!("worker={e}")),
+            managed: (self.selected_model.is_some() || self.selected_effort.is_some())
+                .then_some(true),
             allow_dirty: None,
             reuse_existing_worktree: None,
             no_approval: None,
@@ -576,7 +650,7 @@ impl gpui::Element for AfStartFieldHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let single_line = self.text.replace('\n', " ");
+        let single_line = self.text.replace(['\r', '\n'], " ");
         let display: SharedString = if single_line.is_empty() {
             self.placeholder.into()
         } else {
@@ -588,11 +662,12 @@ impl gpui::Element for AfStartFieldHook {
             rgb(self.palette.fg).into()
         };
         let font = gpui::font(".SystemUIFont");
-        let runs = if !self.text.is_empty()
+        let runs = if !single_line.is_empty()
             && let Some(marked) = &self.marked
         {
-            let m_start = marked.start.min(display.len());
-            let m_end = marked.end.min(display.len());
+            let display_str: &str = display.as_ref();
+            let m_start = floor_char_boundary(display_str, marked.start);
+            let m_end = floor_char_boundary(display_str, marked.end).max(m_start);
             let mut r = Vec::new();
             if m_start > 0 {
                 r.push(TextRun {
@@ -621,6 +696,16 @@ impl gpui::Element for AfStartFieldHook {
             if display.len() > m_end {
                 r.push(TextRun {
                     len: display.len() - m_end,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if r.is_empty() {
+                r.push(TextRun {
+                    len: display.len(),
                     font,
                     color,
                     background_color: None,
@@ -639,14 +724,14 @@ impl gpui::Element for AfStartFieldHook {
                 strikethrough: None,
             }]
         };
+        let cursor_utf8 = if single_line.is_empty() {
+            0
+        } else {
+            floor_char_boundary(display.as_ref(), self.selected.end)
+        };
         let shaped = window
             .text_system()
             .shape_line(display, px(12.5), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else {
-            self.selected.end.min(self.text.len())
-        };
         let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
@@ -687,7 +772,7 @@ impl gpui::Element for AfStartFieldHook {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
-                    self.selected.end.min(self.text.len())
+                    floor_char_boundary(line.text.as_ref(), self.selected.end)
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
@@ -718,20 +803,15 @@ impl Render for AfStartTaskModal {
         let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
         let project_id = self.state.project_id.clone();
 
-        let mut scroll = div()
-            .id("af-start-modal-scroll")
-            .flex_1()
-            .min_h_0()
+        let mut body_col = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .pb(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(12.0))
+            .pb(px(16.0));
 
         if let Some(err) = &self.state.validation_error_ko {
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -858,13 +938,13 @@ impl Render for AfStartTaskModal {
                         .child(banner.raw_detail),
                 );
             }
-            scroll = scroll.child(box_el);
+            body_col = body_col.child(box_el);
         }
 
         let title_active = self.state.active_field == AfStartInputField::Title;
         let task_active = self.state.active_field == AfStartInputField::Task;
 
-        scroll = scroll
+        body_col = body_col
             .child(
                 div()
                     .w_full()
@@ -1086,7 +1166,7 @@ impl Render for AfStartTaskModal {
                     .child(summary),
             );
         }
-        scroll = scroll.child(flow_picker);
+        body_col = body_col.child(flow_picker);
 
         let mut provider_row = div().w_full().flex().flex_wrap().gap(px(6.0));
         for (pidx, choice) in AfStartProviderChoice::ALL.iter().copied().enumerate() {
@@ -1108,14 +1188,14 @@ impl Render for AfStartTaskModal {
                     .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.provider_choice = choice;
+                        this.state.select_provider(choice);
                         cx.notify();
                     }))
                     .child(choice.label_ko(&self.state.default_provider)),
             );
         }
 
-        scroll = scroll.child(
+        body_col = body_col.child(
             div()
                 .w_full()
                 .flex_shrink_0()
@@ -1131,6 +1211,167 @@ impl Render for AfStartTaskModal {
                 )
                 .child(provider_row),
         );
+
+        let available_models = self.state.available_models().to_vec();
+        let mut model_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
+            div()
+                .id("af-start-model-default")
+                .px(px(10.0))
+                .py(px(4.5))
+                .rounded(px(radius::MD))
+                .bg(if self.state.selected_model.is_none() {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if self.state.selected_model.is_none() {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(11.0))
+                .text_color(if self.state.selected_model.is_none() {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.select_model(None);
+                    cx.notify();
+                }))
+                .child("기본값 따름"),
+        );
+        for (midx, model_opt) in available_models.into_iter().enumerate() {
+            let active = self.state.selected_model.as_deref() == Some(model_opt.id.as_str());
+            let model_id = model_opt.id.clone();
+            model_row = model_row.child(
+                div()
+                    .id(("af-start-model", midx))
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::MD))
+                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.select_model(Some(model_id.clone()));
+                        cx.notify();
+                    }))
+                    .child(model_opt.label),
+            );
+        }
+        body_col = body_col.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("모델 (선택)"),
+                )
+                .child(model_row),
+        );
+
+        let available_efforts = self.state.available_efforts();
+        if !available_efforts.is_empty() {
+            let mut effort_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
+                div()
+                    .id("af-start-effort-default")
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::MD))
+                    .bg(if self.state.selected_effort.is_none() {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if self.state.selected_effort.is_none() {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if self.state.selected_effort.is_none() {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.selected_effort = None;
+                        cx.notify();
+                    }))
+                    .child("기본값 따름"),
+            );
+            for (eidx, eff) in available_efforts.into_iter().enumerate() {
+                let active = self.state.selected_effort.as_deref() == Some(eff.as_str());
+                let eff_val = eff.clone();
+                effort_row = effort_row.child(
+                    div()
+                        .id(("af-start-effort", eidx))
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(radius::MD))
+                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_effort = Some(eff_val.clone());
+                            cx.notify();
+                        }))
+                        .child(effort_label_ko(&eff)),
+                );
+            }
+            body_col = body_col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("추론 강도 (선택)"),
+                    )
+                    .child(effort_row),
+            );
+        }
+
+        let scroll = div()
+            .id("af-start-modal-scroll")
+            .block()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .child(body_col)
+            .child(div().h(px(12.0)).w_full());
 
         div()
             .id("af-start-task-modal")
@@ -1322,5 +1563,70 @@ mod tests {
             state.refusal_banner.as_ref().unwrap().action_kind,
             StartRefusalActionKind::InstallKit
         );
+    }
+
+    #[test]
+    fn start_modal_builds_request_with_selected_model_and_effort_and_resets_on_provider_switch() {
+        let providers = crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![
+                    serde_json::json!({
+                        "id": "opus",
+                        "label": "Opus",
+                        "efforts": ["low", "medium", "high"],
+                        "defaultEffort": "medium",
+                        "isDefault": true
+                    }),
+                    serde_json::json!({
+                        "id": "sonnet",
+                        "label": "Sonnet",
+                        "efforts": ["low", "medium"],
+                        "defaultEffort": "medium"
+                    }),
+                ],
+            },
+            desk_protocol::ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "gpt-5.4",
+                    "label": "GPT-5.4",
+                    "efforts": ["medium", "high", "xhigh"],
+                    "defaultEffort": "high",
+                    "isDefault": true
+                })],
+            },
+        ]);
+
+        let mut state = AfStartModalState::default();
+        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+        state.set_picker_providers(providers);
+        state.title_composer.replace_text_in_range(None, "모델 지정 테스트");
+
+        state.select_model(Some("opus".to_string()));
+        state.selected_effort = Some("high".to_string());
+
+        let req = state.build_request().expect("valid request with model+effort");
+        assert_eq!(req.provider, "claude");
+        assert_eq!(req.model.as_deref(), Some("opus"));
+        assert_eq!(req.effort.as_deref(), Some("worker=high"));
+        assert_eq!(req.managed, Some(true));
+
+        state.select_model(Some("sonnet".to_string()));
+        assert_eq!(state.selected_effort.as_deref(), Some("medium"));
+
+        state.select_provider(AfStartProviderChoice::Codex);
+        assert_eq!(state.selected_model, None);
+        assert_eq!(state.selected_effort, None);
+
+        let req_default = state.build_request().expect("valid default request");
+        assert_eq!(req_default.provider, "codex");
+        assert_eq!(req_default.model, None);
+        assert_eq!(req_default.effort, None);
+        assert_eq!(req_default.managed, None);
     }
 }

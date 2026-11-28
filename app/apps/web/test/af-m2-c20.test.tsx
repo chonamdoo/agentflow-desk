@@ -148,6 +148,21 @@ describe("M2 C20 UI components", () => {
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json({
+            project,
+            kit: {
+              version: "2.0.0-alpha.2",
+              capabilities: ["afdesk/5"],
+              supportsCustomWorkflows: true,
+              differsFromMachine: false,
+            },
+            hasLiveRuns: false,
+            activeRunCount: 0,
+            builtins: [],
+            customs: [],
+          });
+        }
         const op = url.split("/").at(-1) ?? "";
         ops(op, JSON.parse(String(init.body)));
         return Response.json(cliSuccess);
@@ -189,6 +204,21 @@ describe("M2 C20 UI components", () => {
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json({
+            project,
+            kit: {
+              version: "2.0.0-alpha.2",
+              capabilities: ["afdesk/5"],
+              supportsCustomWorkflows: true,
+              differsFromMachine: false,
+            },
+            hasLiveRuns: false,
+            activeRunCount: 0,
+            builtins: [],
+            customs: [],
+          });
+        }
         const op = url.split("/").at(-1) ?? "";
         ops(op, JSON.parse(String(init.body)));
         return Response.json(cliSuccess);

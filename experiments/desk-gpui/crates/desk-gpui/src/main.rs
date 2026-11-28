@@ -367,6 +367,7 @@ struct DeskApp {
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
     provider_accounts_state: ProviderAccountsViewState,
+    refreshing_usage: bool,
     failover_toast: Option<FailoverToastState>,
     pending_bot_focus: bool,
     pending_thread_focus: bool,
@@ -1363,6 +1364,7 @@ impl DeskApp {
             show_add_account_modal: false,
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
+            refreshing_usage: false,
             failover_toast: None,
             pending_bot_focus: false,
             pending_thread_focus: false,
@@ -1495,6 +1497,21 @@ impl DeskApp {
                     app.surface_state.on_tick(now_epoch_ms());
                     if app.surface_state.abort_entries != before {
                         cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                let alive = this.update(cx, |app, cx| {
+                    if app.surface_state.connection.connected && !app.refreshing_usage {
+                        app.refresh_provider_usage(cx);
                     }
                 });
                 if alive.is_err() {
@@ -3732,6 +3749,7 @@ impl DeskApp {
                     .find(|p| p.id == project_id)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| project_id.clone());
+                let project_default = self.project_defaults.get(&project_id).cloned();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
@@ -3739,6 +3757,12 @@ impl DeskApp {
                     modal
                         .state
                         .reset_for_project(project_id.clone(), project_name);
+                    modal.state.default_provider = project_default
+                        .as_ref()
+                        .and_then(|d| d.provider.clone());
+                    modal.state.default_model = project_default
+                        .as_ref()
+                        .and_then(|d| d.model.clone());
                     if let Some(sel) = select_id {
                         modal.state.selected_id = Some(sel);
                     }
@@ -3854,6 +3878,7 @@ impl DeskApp {
                     .and_then(|d| d.provider.clone())
                     .unwrap_or_else(|| "claude".to_string());
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
+                let picker_providers = self.picker_providers.clone();
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.af_start_modal.update(cx, |modal, cx| {
@@ -3862,6 +3887,7 @@ impl DeskApp {
                         project_name,
                         default_provider,
                     );
+                    modal.state.set_picker_providers(picker_providers);
                     if let Some(list) = cached {
                         modal.state.apply_compositions(list);
                     }
@@ -4205,6 +4231,10 @@ impl DeskApp {
                     self.provider_accounts_state.windows = limits.windows;
                     cx.notify();
                 }
+            }
+            BackendMsg::UsageRefreshFinished => {
+                self.refreshing_usage = false;
+                cx.notify();
             }
             BackendMsg::FactorySettingsLoaded(res) => {
                 self.factory_settings_busy = false;
@@ -5005,6 +5035,11 @@ impl DeskApp {
         let bot_picker_providers = self.picker_providers.clone();
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_picker_providers(bot_picker_providers, cx);
+        });
+        let af_start_picker_providers = self.picker_providers.clone();
+        self.af_start_modal.update(cx, |modal, cx| {
+            modal.state.set_picker_providers(af_start_picker_providers);
+            cx.notify();
         });
         self.sync_thread_model_picker(cx);
 
@@ -7599,6 +7634,104 @@ impl DeskApp {
                 .child(rows_col)
         };
 
+        let wf_target_project = self
+            .active_project_id
+            .as_ref()
+            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+            .or_else(|| self.projects.first())
+            .map(|p| (p.id.clone(), p.name.clone()));
+
+        let coding_workflow_card = {
+            let can_open = wf_target_project.is_some();
+            let subtitle = match &wf_target_project {
+                Some((_, name)) => format!("{name} 프로젝트의 작업 흐름 단계와 YAML을 편집합니다."),
+                None => "프로젝트를 먼저 추가해 주세요.".to_string(),
+            };
+            let target_pid = wf_target_project.map(|(id, _)| id);
+            div()
+                .relative()
+                .w_full()
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow(palette.lift_1())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("코딩 작업 흐름"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-open-af-workflow")
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(if can_open {
+                            rgb(palette.surface_elevated)
+                        } else {
+                            rgb(palette.surface_sunk)
+                        })
+                        .border_1()
+                        .border_color(if can_open {
+                            rgba(palette.border_strong)
+                        } else {
+                            rgba(palette.border_subtle)
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if can_open {
+                            rgb(palette.text_primary)
+                        } else {
+                            rgb(palette.text_disabled)
+                        })
+                        .when_some(target_pid, |btn, pid| {
+                            btn.cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
+                                })
+                                .active(|s| {
+                                    s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
+                                })
+                                .shadow(palette.lift_1())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.ui_tx.try_send(
+                                        BackendMsg::OpenAfWorkflowModal {
+                                            project_id: pid.clone(),
+                                            select_id: None,
+                                        },
+                                    );
+                                    cx.notify();
+                                }))
+                        })
+                        .child("작업 흐름 편집"),
+                )
+        };
+
         let mut settings_column = div()
             .w_full()
             .max_w(px(760.0))
@@ -7608,6 +7741,7 @@ impl DeskApp {
             .gap(px(14.0))
             .child(provider_accounts_section)
             .child(connections_card)
+            .child(coding_workflow_card)
             .child(shortcuts_card)
             .child(
                 div()
@@ -7885,7 +8019,21 @@ impl DeskApp {
         self.projects.iter().map(|p| p.working_count).sum()
     }
 
-    fn render_status_bar(&self, palette: &'static ThemePalette, confirm_count: usize) -> gpui::Div {
+    fn refresh_provider_usage(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing_usage {
+            return;
+        }
+        self.refreshing_usage = true;
+        self.backend.refresh_all_provider_usage();
+        cx.notify();
+    }
+
+    fn render_status_bar(
+        &self,
+        palette: &'static ThemePalette,
+        confirm_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
         let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
@@ -7905,30 +8053,47 @@ impl DeskApp {
         };
         let working_count = self.total_working_count();
         let meters = self.provider_accounts_state.status_bar_meters();
-        let mut meters_strip = div().flex().items_center().gap(px(10.0)).overflow_hidden();
-        for (idx, meter) in meters.into_iter().take(4).enumerate() {
+        let has_meters = !meters.is_empty();
+        let mut meters_strip = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .overflow_hidden()
+            .min_w_0();
+        if has_meters {
+            meters_strip = meters_strip.child(
+                div()
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.text_tertiary))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child("남음 |"),
+            );
+        }
+        for (idx, meter) in meters.into_iter().take(8).enumerate() {
             let pct_color = if meter.is_limited {
                 palette.failed
             } else if meter.is_warning {
                 palette.needs
-            } else {
+            } else if meter.remaining_percent.is_some() {
                 palette.done
+            } else {
+                palette.text_tertiary
             };
-            let pct_text = meter
-                .remaining_percent
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "—".to_string());
-            let fill_ratio = meter.remaining_percent.unwrap_or(0) as f32 / 100.0;
-            meters_strip = meters_strip.child(
-                div()
-                    .id(("status-quota-meter", idx))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
-                    .text_color(rgb(palette.text_secondary))
-                    .child(meter.label)
+            let mut item = div()
+                .id(("status-quota-meter", idx))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(10.0))
+                .text_color(rgb(palette.text_secondary))
+                .child(div().whitespace_nowrap().child(meter.label));
+            if let Some(remaining) = meter.remaining_percent {
+                let fill_ratio = remaining as f32 / 100.0;
+                item = item
                     .child(
                         div()
                             .w(px(32.0))
@@ -7944,9 +8109,67 @@ impl DeskApp {
                                     .bg(rgb(pct_color)),
                             ),
                     )
-                    .child(div().text_color(rgb(pct_color)).child(pct_text)),
-            );
+                    .child(
+                        div()
+                            .text_color(rgb(pct_color))
+                            .whitespace_nowrap()
+                            .child(format!("{remaining}%")),
+                    );
+            } else {
+                let status_text = match meter.status_label_ko.as_deref() {
+                    Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
+                    Some(_) => meter.status_label_ko.unwrap_or_else(|| "—".to_string()),
+                    None => "—".to_string(),
+                };
+                if meter.is_warning {
+                    item = item.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(radius::SM))
+                            .bg(palette.tint_bg(pct_color))
+                            .border_1()
+                            .border_color(palette.tint_border(pct_color))
+                            .text_color(rgb(pct_color))
+                            .whitespace_nowrap()
+                            .child(status_text),
+                    );
+                } else {
+                    item = item.child(
+                        div()
+                            .text_color(rgb(pct_color))
+                            .whitespace_nowrap()
+                            .child(status_text),
+                    );
+                }
+            }
+            meters_strip = meters_strip.child(item);
         }
+
+        let refresh_btn = div()
+            .id("status-quota-refresh-btn")
+            .size(px(20.0))
+            .rounded(px(radius::SM))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!self.refreshing_usage, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_provider_usage(cx);
+                    }))
+            })
+            .child(icon_svg(
+                IconName::Refresh,
+                11.5,
+                Hsla::from(rgb(if self.refreshing_usage {
+                    palette.running
+                } else {
+                    palette.text_secondary
+                })),
+            ));
 
         div()
             .h(px(STATUS_BAR_HEIGHT_PX))
@@ -7966,6 +8189,7 @@ impl DeskApp {
                     .items_center()
                     .gap(px(10.0))
                     .min_w_0()
+                    .flex_1()
                     .child(
                         div()
                             .flex()
@@ -7982,7 +8206,8 @@ impl DeskApp {
                                     .child(status_copy),
                             ),
                     )
-                    .child(meters_strip),
+                    .child(meters_strip)
+                    .child(refresh_btn),
             )
             .child(
                 div()
@@ -8488,7 +8713,7 @@ impl Render for DeskApp {
                     })
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette, confirm_count));
+            .child(self.render_status_bar(palette, confirm_count, cx));
 
         if self.show_new_session_modal {
             root = root.child(

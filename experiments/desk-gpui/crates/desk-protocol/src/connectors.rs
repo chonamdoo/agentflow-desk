@@ -713,7 +713,7 @@ mod tests {
             "approvalId": "needs_you:run_c99b",
             "kind": "question",
             "botId": "bot_coord",
-            "botName": "코딩 조정 봇",
+            "botName": "코딩 봇",
             "runId": "run_c99b",
             "payloadSha256": "c".repeat(64),
             "policyEpoch": 4,

@@ -8,8 +8,8 @@ use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, MessageAttachment,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    AnyElement, App, Bounds, ClipboardItem, Context, Corner, Div, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
     SharedString, Styled,
@@ -541,6 +541,41 @@ impl ThreadPane {
             cb(self.session_id.clone(), normalized);
         }
         cx.notify();
+    }
+
+    fn build_model_picker_popover(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane_for_close = cx.entity().clone();
+        let pane_for_tab = cx.entity().clone();
+        let pane_for_sel = cx.entity().clone();
+        render_model_picker_popover(
+            "thread-model-popover",
+            &self.picker_providers,
+            self.model_selection.as_ref(),
+            self.model_picker_tab_provider.as_deref(),
+            self.lock_provider_for_session,
+            true,
+            palette,
+            self.model_picker_trigger_bounds.clone(),
+            Arc::new(move |pid, _, app| {
+                pane_for_tab.update(app, |this, cx| {
+                    this.switch_model_picker_tab(pid, cx);
+                });
+            }),
+            Arc::new(move |sel, _, app| {
+                pane_for_sel.update(app, |this, cx| {
+                    this.select_model_option(sel, cx);
+                });
+            }),
+            Arc::new(move |_, app| {
+                pane_for_close.update(app, |this, cx| {
+                    this.close_model_picker(cx);
+                });
+            }),
+        )
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -2499,11 +2534,7 @@ impl Render for ThreadPane {
                                     true,
                                 );
                                 let pane_for_picker = cx.entity().clone();
-                                let pane_for_close = cx.entity().clone();
-                                let pane_for_tab = cx.entity().clone();
-                                let pane_for_sel = cx.entity().clone();
                                 let trigger_bounds = self.model_picker_trigger_bounds.clone();
-                                let popover_trigger_bounds = self.model_picker_trigger_bounds.clone();
                                 d.child(
                                     div()
                                         .relative()
@@ -2521,38 +2552,28 @@ impl Render for ThreadPane {
                                             },
                                         ))
                                         .when(
-                                            self.model_picker_open && !self.picker_providers.is_empty(),
+                                            self.model_picker_open
+                                                && !self.picker_providers.is_empty()
+                                                && self
+                                                    .model_picker_trigger_bounds
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|g| *g)
+                                                    .is_none(),
                                             |wrap| {
                                                 wrap.child(
-                                                    div()
-                                                        .absolute()
-                                                        .bottom(px(36.0))
-                                                        .right_0()
-                                                        .child(render_model_picker_popover(
-                                                            "thread-model-popover",
-                                                            &self.picker_providers,
-                                                            self.model_selection.as_ref(),
-                                                            self.model_picker_tab_provider.as_deref(),
-                                                            self.lock_provider_for_session,
-                                                            true,
-                                                            palette,
-                                                            popover_trigger_bounds,
-                                                            Arc::new(move |pid, _, app| {
-                                                                pane_for_tab.update(app, |this, cx| {
-                                                                    this.switch_model_picker_tab(pid, cx);
-                                                                });
-                                                            }),
-                                                            Arc::new(move |sel, _, app| {
-                                                                pane_for_sel.update(app, |this, cx| {
-                                                                    this.select_model_option(sel, cx);
-                                                                });
-                                                            }),
-                                                            Arc::new(move |_, app| {
-                                                                pane_for_close.update(app, |this, cx| {
-                                                                    this.close_model_picker(cx);
-                                                                });
-                                                            }),
-                                                        )),
+                                                    deferred(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(36.0))
+                                                            .right_0()
+                                                            .child(
+                                                                self.build_model_picker_popover(
+                                                                    palette, cx,
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .with_priority(2),
                                                 )
                                             },
                                         ),
@@ -2949,6 +2970,22 @@ impl Render for ThreadPane {
                         .child(popover),
                 )
                 .with_priority(1),
+            );
+        }
+
+        if self.model_picker_open
+            && !self.picker_providers.is_empty()
+            && let Some(bounds) = self.model_picker_trigger_bounds.lock().ok().and_then(|g| *g)
+        {
+            out = out.child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::BottomRight)
+                        .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(self.build_model_picker_popover(palette, cx)),
+                )
+                .with_priority(2),
             );
         }
 

@@ -21,11 +21,16 @@ use crate::af_workflow_codec::{
     format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
     parse_v2_composition_yaml, serialize_v2_composition_yaml,
 };
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
     status_pill,
 };
+
+const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
+const YAML_TEXT_PAD_X_PX: f32 = 10.0;
+const YAML_TOP_PAD_PX: f32 = 10.0;
+const YAML_LINE_HEIGHT_PX: f32 = 18.0;
 
 actions!(desk_af_workflow_modal, [AfWorkflowModalPaste]);
 
@@ -64,8 +69,11 @@ pub struct AfWorkflowModalState {
     pub builtins: Vec<AfCompositionItem>,
     pub customs: Vec<AfCompositionItem>,
     pub selected_id: Option<String>,
+    pub selected_rel_path: Option<String>,
     pub selected_is_builtin: bool,
     pub selected_is_new_draft: bool,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
     pub expected_sha256: Option<String>,
     pub active_tab: AfWorkflowTab,
     pub active_field: AfWorkflowInputField,
@@ -144,6 +152,7 @@ impl AfWorkflowModalState {
 
     pub fn load_composition_item(&mut self, item: &AfCompositionItem) {
         self.selected_id = Some(item.id.clone());
+        self.selected_rel_path = item.rel_path.clone();
         self.selected_is_builtin = item.source == AfCompositionSource::Builtin || item.read_only;
         self.selected_is_new_draft = false;
         self.expected_sha256 = item.sha256.clone();
@@ -195,6 +204,7 @@ impl AfWorkflowModalState {
         let cloned_yaml = clone_template_yaml_with_id(base_yaml, &new_id);
 
         self.selected_id = Some(new_id.clone());
+        self.selected_rel_path = None;
         self.selected_is_builtin = false;
         self.selected_is_new_draft = true;
         self.expected_sha256 = None;
@@ -419,6 +429,35 @@ impl AfWorkflowModalState {
         self.selected_stage_idx = self
             .selected_stage_idx
             .min(graph.nodes.len().saturating_sub(1));
+        self.sync_prompt_ref_from_selected();
+        self.commit_form_to_yaml();
+    }
+
+    pub fn move_stage(&mut self, idx: usize, delta: isize) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        let Some(graph) = &mut self.parsed_graph else {
+            return;
+        };
+        let len = graph.nodes.len();
+        if idx >= len || delta == 0 {
+            return;
+        }
+        let target_isize = idx as isize + delta;
+        if target_isize < 0 || target_isize >= len as isize {
+            return;
+        }
+        let target = target_isize as usize;
+        let node = graph.nodes.remove(idx);
+        graph.nodes.insert(target, node);
+        if self.selected_stage_idx == idx {
+            self.selected_stage_idx = target;
+        } else if idx < self.selected_stage_idx && self.selected_stage_idx <= target {
+            self.selected_stage_idx -= 1;
+        } else if target <= self.selected_stage_idx && self.selected_stage_idx < idx {
+            self.selected_stage_idx += 1;
+        }
         self.sync_prompt_ref_from_selected();
         self.commit_form_to_yaml();
     }
@@ -654,6 +693,7 @@ impl AfWorkflowModalState {
         match result {
             Ok(desk_protocol::AfSaveCompositionOutcome::Saved(saved)) => {
                 self.selected_id = Some(saved.id.clone());
+                self.selected_rel_path = Some(saved.rel_path.clone());
                 self.selected_is_builtin = false;
                 self.selected_is_new_draft = false;
                 self.expected_sha256 = Some(saved.sha256.clone());
@@ -704,6 +744,7 @@ impl AfWorkflowModalState {
         match result {
             Ok(deleted_id) => {
                 self.selected_id = None;
+                self.selected_rel_path = None;
                 self.selected_is_new_draft = false;
                 self.expected_sha256 = None;
                 self.check_result = None;
@@ -735,6 +776,12 @@ fn build_raw_diagnostic_from_check(check: Option<&AfCheckCompositionResponse>) -
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+struct YamlLineMetrics {
+    byte_start: usize,
+    clean_len: usize,
+    shaped: gpui::ShapedLine,
+}
+
 pub struct AfWorkflowModal {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -746,6 +793,7 @@ pub struct AfWorkflowModal {
     prompt_caret_x: Option<Pixels>,
     yaml_bounds: Option<Bounds<Pixels>>,
     yaml_caret_pos: Option<Point<Pixels>>,
+    yaml_lines: Vec<YamlLineMetrics>,
     body_scroll: ScrollHandle,
     callbacks: AfWorkflowModalCallbacks,
 }
@@ -763,6 +811,7 @@ impl AfWorkflowModal {
             prompt_caret_x: None,
             yaml_bounds: None,
             yaml_caret_pos: None,
+            yaml_lines: Vec::new(),
             body_scroll: ScrollHandle::new(),
             callbacks,
         }
@@ -783,6 +832,38 @@ impl AfWorkflowModal {
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn handle_yaml_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_field(AfWorkflowInputField::YamlRaw, window, cx);
+        let Some(bounds) = self.yaml_bounds else {
+            return;
+        };
+        if self.yaml_lines.is_empty() {
+            return;
+        }
+        let rel_y = f32::from(ev.position.y - bounds.top()) - YAML_TOP_PAD_PX;
+        let line_idx = if rel_y <= 0.0 {
+            0
+        } else {
+            (rel_y / YAML_LINE_HEIGHT_PX).floor() as usize
+        }
+        .min(self.yaml_lines.len().saturating_sub(1));
+        let line = &self.yaml_lines[line_idx];
+        let col = if line.clean_len == 0 {
+            0
+        } else {
+            let text_left = bounds.left() + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX);
+            let rel_x = (ev.position.x - text_left).max(px(0.0));
+            line.shaped.closest_index_for_x(rel_x).min(line.clean_len)
+        };
+        self.state.yaml_composer.set_cursor_utf8(line.byte_start + col);
         cx.notify();
     }
 
@@ -1082,9 +1163,12 @@ impl EntityInputHandler for AfWorkflowModal {
             }
             AfWorkflowInputField::YamlRaw => {
                 let base = self.yaml_bounds.unwrap_or(element_bounds);
-                let pos = self
-                    .yaml_caret_pos
-                    .unwrap_or_else(|| gpui::point(base.left() + px(10.0), base.top() + px(10.0)));
+                let pos = self.yaml_caret_pos.unwrap_or_else(|| {
+                    gpui::point(
+                        base.left() + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX),
+                        base.top() + px(YAML_TOP_PAD_PX),
+                    )
+                });
                 Some(Bounds::new(pos, size(px(12.0), px(18.0))))
             }
         }
@@ -1155,7 +1239,7 @@ impl gpui::Element for AfSingleLineInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let single_line = self.text.replace('\n', " ");
+        let single_line = self.text.replace(['\r', '\n'], " ");
         let display: SharedString = if single_line.is_empty() {
             self.placeholder.into()
         } else {
@@ -1169,20 +1253,20 @@ impl gpui::Element for AfSingleLineInputHook {
         let font = gpui::font(crate::theme::MONO_FONT_FAMILY);
         let runs = build_ime_text_runs(
             &display,
-            &self.text,
+            &single_line,
             self.marked.as_ref(),
             font,
             color,
             self.palette,
         );
+        let cursor_utf8 = if single_line.is_empty() {
+            0
+        } else {
+            floor_char_boundary(display.as_ref(), self.selected.end)
+        };
         let shaped = window
             .text_system()
             .shape_line(display, px(12.0), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
-            0
-        } else {
-            self.selected.end.min(self.text.len())
-        };
         let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
@@ -1224,7 +1308,7 @@ impl gpui::Element for AfSingleLineInputHook {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
-                    self.selected.end.min(self.text.len())
+                    floor_char_boundary(line.text.as_ref(), self.selected.end)
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
@@ -1257,6 +1341,7 @@ impl IntoElement for AfYamlEditorHook {
 
 struct YamlPrepaint {
     lines: Vec<gpui::ShapedLine>,
+    line_numbers: Vec<gpui::ShapedLine>,
     caret_pos: Option<Point<Pixels>>,
 }
 
@@ -1280,7 +1365,7 @@ impl gpui::Element for AfYamlEditorHook {
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let line_count = self.text.split('\n').count().max(12);
-        let height_px = (line_count as f32 * 18.0 + 20.0).max(240.0);
+        let height_px = (line_count as f32 * YAML_LINE_HEIGHT_PX + 20.0).max(240.0);
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
         style.size.height = px(height_px).into();
@@ -1302,27 +1387,34 @@ impl gpui::Element for AfYamlEditorHook {
         } else {
             rgb(self.palette.fg).into()
         };
-        let cursor_utf8 = self.selected.end.min(self.text.len());
+        let cursor_utf8 = floor_char_boundary(&self.text, self.selected.end);
         let mut shaped_lines = Vec::new();
+        let mut shaped_numbers = Vec::new();
+        let mut line_metrics = Vec::new();
         let mut caret_pos = None;
         let mut offset = 0usize;
 
         for (line_idx, raw_line) in self.text.split('\n').enumerate() {
             let line_start = offset;
             let line_end = line_start + raw_line.len();
-            let display: SharedString = if raw_line.is_empty() {
+            let clean_line = raw_line.trim_end_matches('\r').replace('\r', " ");
+            let display: SharedString = if clean_line.is_empty() {
                 " ".into()
             } else {
-                raw_line.to_string().into()
+                clean_line.clone().into()
             };
-            let local_marked = self.marked.as_ref().and_then(|m| {
-                let s = m.start.max(line_start);
-                let e = m.end.min(line_end);
-                (e > s).then_some((s - line_start)..(e - line_start))
-            });
-            let runs = build_ime_text_runs(
+            let local_marked = if clean_line.is_empty() {
+                None
+            } else {
+                self.marked.as_ref().and_then(|m| {
+                    let s = m.start.max(line_start);
+                    let e = m.end.min(line_start + clean_line.len());
+                    (e > s).then_some((s - line_start)..(e - line_start))
+                })
+            };
+            let runs = build_yaml_highlighted_runs(
                 &display,
-                raw_line,
+                &clean_line,
                 local_marked.as_ref(),
                 font.clone(),
                 color,
@@ -1331,23 +1423,46 @@ impl gpui::Element for AfYamlEditorHook {
             let shaped = window
                 .text_system()
                 .shape_line(display, px(11.5), &runs, None);
+            let num_text: SharedString = format!("{:02}", line_idx + 1).into();
+            let num_runs = [TextRun {
+                len: num_text.len(),
+                font: font.clone(),
+                color: rgb(self.palette.fg4).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let num_shaped = window
+                .text_system()
+                .shape_line(num_text, px(10.5), &num_runs, None);
             if caret_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
-                let col = (cursor_utf8 - line_start).min(raw_line.len());
-                let x = bounds.left() + px(10.0) + shaped.x_for_index(col);
-                let y = bounds.top() + px(10.0) + px(line_idx as f32 * 18.0);
+                let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
+                let col = floor_char_boundary(&clean_line, raw_col);
+                let x = bounds.left()
+                    + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX)
+                    + shaped.x_for_index(col);
+                let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(line_idx as f32 * YAML_LINE_HEIGHT_PX);
                 caret_pos = Some(gpui::point(x, y));
             }
+            line_metrics.push(YamlLineMetrics {
+                byte_start: line_start,
+                clean_len: clean_line.len(),
+                shaped: shaped.clone(),
+            });
             shaped_lines.push(shaped);
+            shaped_numbers.push(num_shaped);
             offset = line_end + 1;
         }
 
         self.modal.update(cx, |m, _| {
             m.yaml_bounds = Some(bounds);
             m.yaml_caret_pos = caret_pos;
+            m.yaml_lines = line_metrics;
         });
 
         YamlPrepaint {
             lines: shaped_lines,
+            line_numbers: shaped_numbers,
             caret_pos,
         }
     }
@@ -1370,12 +1485,25 @@ impl gpui::Element for AfYamlEditorHook {
                 cx,
             );
         }
-        for (idx, line) in prepaint.lines.iter().enumerate() {
-            let origin = gpui::point(
-                bounds.left() + px(10.0),
-                bounds.top() + px(10.0) + px(idx as f32 * 18.0),
-            );
-            let _ = line.paint(origin, px(18.0), window, cx);
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                gpui::point(bounds.left() + px(YAML_GUTTER_WIDTH_PX), bounds.top()),
+                size(px(1.0), bounds.size.height),
+            ),
+            rgba(self.palette.line),
+        ));
+        let text_x = bounds.left() + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX);
+        let gutter_right = bounds.left() + px(YAML_GUTTER_WIDTH_PX - 8.0);
+        for (idx, (line, num_line)) in prepaint
+            .lines
+            .iter()
+            .zip(prepaint.line_numbers.iter())
+            .enumerate()
+        {
+            let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(idx as f32 * YAML_LINE_HEIGHT_PX);
+            let num_x = (gutter_right - num_line.width).max(bounds.left() + px(4.0));
+            let _ = num_line.paint(gpui::point(num_x, y + px(1.0)), px(YAML_LINE_HEIGHT_PX), window, cx);
+            let _ = line.paint(gpui::point(text_x, y), px(YAML_LINE_HEIGHT_PX), window, cx);
         }
         if self.is_active
             && self.modal_focused
@@ -1390,6 +1518,250 @@ impl gpui::Element for AfYamlEditorHook {
     }
 }
 
+fn push_text_run(runs: &mut Vec<TextRun>, len: usize, font: &gpui::Font, color: gpui::Hsla) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut()
+        && last.color == color
+        && last.background_color.is_none()
+        && last.underline.is_none()
+        && last.strikethrough.is_none()
+    {
+        last.len += len;
+        return;
+    }
+    runs.push(TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    });
+}
+
+fn is_yaml_number(word: &str) -> bool {
+    let digits = word.strip_prefix('-').unwrap_or(word);
+    if digits.is_empty() {
+        return false;
+    }
+    let mut seen_dot = false;
+    for b in digits.bytes() {
+        if b == b'.' {
+            if seen_dot {
+                return false;
+            }
+            seen_dot = true;
+        } else if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    digits.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn tokenize_yaml_line(
+    line: &str,
+    font: &gpui::Font,
+    base_color: gpui::Hsla,
+    palette: &'static ThemePalette,
+) -> Vec<TextRun> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let key_color: gpui::Hsla = rgb(palette.running).into();
+    let comment_color: gpui::Hsla = rgb(palette.fg4).into();
+    let string_color: gpui::Hsla = rgb(palette.done).into();
+    let number_bool_color: gpui::Hsla = rgb(palette.ember).into();
+    let punct_color: gpui::Hsla = rgb(palette.fg3).into();
+
+    let mut runs = Vec::new();
+    let mut idx = 0usize;
+    let bytes = line.as_bytes();
+
+    while idx < line.len() {
+        let ch = line[idx..].chars().next().unwrap_or(' ');
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            let start = idx;
+            while idx < line.len() {
+                let c = line[idx..].chars().next().unwrap_or('a');
+                if c == ' ' || c == '\t' || c == '\r' {
+                    idx += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            push_text_run(&mut runs, idx - start, font, base_color);
+            continue;
+        }
+
+        if ch == '#'
+            && (idx == 0
+                || line[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p == ' ' || p == '\t'))
+        {
+            push_text_run(&mut runs, line.len() - idx, font, comment_color);
+            break;
+        }
+
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            let start = idx;
+            idx += quote.len_utf8();
+            while idx < line.len() {
+                let c = line[idx..].chars().next().unwrap_or(quote);
+                idx += c.len_utf8();
+                if quote == '"' && c == '\\' && idx < line.len() {
+                    let esc = line[idx..].chars().next().unwrap_or(' ');
+                    idx += esc.len_utf8();
+                    continue;
+                }
+                if c == quote {
+                    if quote == '\'' && idx < line.len() && bytes[idx] == b'\'' {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            push_text_run(&mut runs, idx - start, font, string_color);
+            continue;
+        }
+
+        if matches!(ch, '{' | '}' | '[' | ']' | ',' | ':') {
+            let next_idx = idx + ch.len_utf8();
+            push_text_run(&mut runs, next_idx - idx, font, punct_color);
+            idx = next_idx;
+            continue;
+        }
+
+        let start = idx;
+        while idx < line.len() {
+            let c = line[idx..].chars().next().unwrap_or(' ');
+            if matches!(c, ' ' | '\t' | '\r' | '{' | '}' | '[' | ']' | ',' | '\'' | '"') {
+                break;
+            }
+            if c == ':' {
+                let after = idx + 1;
+                if after == line.len()
+                    || matches!(bytes[after], b' ' | b'\t' | b'\r' | b',' | b'}' | b']')
+                {
+                    break;
+                }
+            }
+            idx += c.len_utf8();
+        }
+        let token = &line[start..idx];
+        let is_mapping_key = idx < line.len()
+            && bytes[idx] == b':'
+            && (idx + 1 == line.len()
+                || matches!(bytes[idx + 1], b' ' | b'\t' | b'\r' | b',' | b'}' | b']'));
+        let color = if is_mapping_key {
+            key_color
+        } else if matches!(token, "true" | "false" | "null" | "~") || is_yaml_number(token) {
+            number_bool_color
+        } else {
+            base_color
+        };
+        push_text_run(&mut runs, idx - start, font, color);
+    }
+
+    runs
+}
+
+fn layer_ime_over_runs(
+    runs: Vec<TextRun>,
+    marked: Range<usize>,
+    palette: &'static ThemePalette,
+) -> Vec<TextRun> {
+    if marked.start >= marked.end {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut cursor = 0usize;
+    for run in runs {
+        if run.len == 0 {
+            continue;
+        }
+        let run_start = cursor;
+        let run_end = cursor + run.len;
+        cursor = run_end;
+        if run_end <= marked.start || run_start >= marked.end {
+            out.push(run);
+            continue;
+        }
+        if run_start < marked.start {
+            out.push(TextRun {
+                len: marked.start - run_start,
+                font: run.font.clone(),
+                color: run.color,
+                background_color: run.background_color,
+                underline: run.underline,
+                strikethrough: run.strikethrough,
+            });
+        }
+        let ov_start = run_start.max(marked.start);
+        let ov_end = run_end.min(marked.end);
+        if ov_end > ov_start {
+            out.push(TextRun {
+                len: ov_end - ov_start,
+                font: run.font.clone(),
+                color: rgb(palette.fg).into(),
+                background_color: Some(rgba(palette.ime_bg).into()),
+                underline: Some(UnderlineStyle {
+                    color: Some(rgb(palette.term_cursor).into()),
+                    thickness: px(2.0),
+                    wavy: false,
+                }),
+                strikethrough: run.strikethrough,
+            });
+        }
+        if marked.end < run_end {
+            out.push(TextRun {
+                len: run_end - marked.end,
+                font: run.font,
+                color: run.color,
+                background_color: run.background_color,
+                underline: run.underline,
+                strikethrough: run.strikethrough,
+            });
+        }
+    }
+    out
+}
+
+pub fn build_yaml_highlighted_runs(
+    display: &str,
+    raw_line: &str,
+    marked: Option<&Range<usize>>,
+    font: gpui::Font,
+    base_color: gpui::Hsla,
+    palette: &'static ThemePalette,
+) -> Vec<TextRun> {
+    if display.is_empty() {
+        return Vec::new();
+    }
+    if raw_line.trim_end_matches('\r').is_empty() {
+        return vec![TextRun {
+            len: display.len(),
+            font,
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+    let runs = tokenize_yaml_line(display, &font, base_color, palette);
+    if let Some(marked) = marked {
+        let m_start = floor_char_boundary(display, marked.start);
+        let m_end = floor_char_boundary(display, marked.end).max(m_start);
+        return layer_ime_over_runs(runs, m_start..m_end, palette);
+    }
+    runs
+}
+
 fn build_ime_text_runs(
     display: &SharedString,
     raw_text: &str,
@@ -1398,56 +1770,26 @@ fn build_ime_text_runs(
     color: gpui::Hsla,
     palette: &'static ThemePalette,
 ) -> Vec<TextRun> {
-    if !raw_text.is_empty()
-        && let Some(marked) = marked
-    {
-        let m_start = marked.start.min(display.len());
-        let m_end = marked.end.min(display.len());
-        let mut r = Vec::new();
-        if m_start > 0 {
-            r.push(TextRun {
-                len: m_start,
-                font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-        if m_end > m_start {
-            r.push(TextRun {
-                len: m_end - m_start,
-                font: font.clone(),
-                color: rgb(palette.fg).into(),
-                background_color: Some(rgba(palette.ime_bg).into()),
-                underline: Some(UnderlineStyle {
-                    color: Some(rgb(palette.term_cursor).into()),
-                    thickness: px(2.0),
-                    wavy: false,
-                }),
-                strikethrough: None,
-            });
-        }
-        if display.len() > m_end {
-            r.push(TextRun {
-                len: display.len() - m_end,
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-        return r;
+    let display_str: &str = display.as_ref();
+    if display_str.is_empty() {
+        return Vec::new();
     }
-    vec![TextRun {
-        len: display.len(),
+    let base = vec![TextRun {
+        len: display_str.len(),
         font,
         color,
         background_color: None,
         underline: None,
         strikethrough: None,
-    }]
+    }];
+    if !raw_text.trim_end_matches('\r').is_empty()
+        && let Some(marked) = marked
+    {
+        let m_start = floor_char_boundary(display_str, marked.start);
+        let m_end = floor_char_boundary(display_str, marked.end).max(m_start);
+        return layer_ime_over_runs(base, m_start..m_end, palette);
+    }
+    base
 }
 
 impl Render for AfWorkflowModal {
@@ -1549,19 +1891,14 @@ impl Render for AfWorkflowModal {
                     ),
             );
 
-        let mut scroll = div()
-            .id("af-workflow-modal-scroll")
-            .flex_1()
-            .min_h_0()
+        let mut body_col = div()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .pb(px(24.0))
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(12.0))
+            .pb(px(16.0));
 
-        scroll = scroll.child(
+        body_col = body_col.child(
             div()
                 .w_full()
                 .flex_shrink_0()
@@ -1592,7 +1929,7 @@ impl Render for AfWorkflowModal {
         );
 
         if !self.state.loading && !self.state.kit.supports_custom_workflows {
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -1674,7 +2011,7 @@ impl Render for AfWorkflowModal {
                     .child(format!("+ {}", builtin_flow_label_ko(tpl_id))),
             );
         }
-        scroll = scroll.child(clone_bar);
+        body_col = body_col.child(clone_bar);
 
         let mut selector_col = div()
             .w_full()
@@ -1779,13 +2116,13 @@ impl Render for AfWorkflowModal {
             }
         }
         selector_col = selector_col.child(custom_row);
-        scroll = scroll.child(selector_col);
+        body_col = body_col.child(selector_col);
 
         let id_active = self.state.active_field == AfWorkflowInputField::CustomId;
         let tab_stages_active = self.state.active_tab == AfWorkflowTab::Stages;
         let tab_yaml_active = self.state.active_tab == AfWorkflowTab::YamlRaw;
 
-        scroll = scroll.child(
+        body_col = body_col.child(
             div()
                 .w_full()
                 .flex_shrink_0()
@@ -1915,7 +2252,7 @@ impl Render for AfWorkflowModal {
         );
 
         if let Some(conflict_msg) = &self.state.conflict_notice_ko {
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -2002,11 +2339,11 @@ impl Render for AfWorkflowModal {
                     );
                 }
             }
-            scroll = scroll.child(banner);
+            body_col = body_col.child(banner);
         }
 
         if let Some(status_msg) = &self.state.status_notice_ko {
-            scroll = scroll.child(
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -2022,10 +2359,94 @@ impl Render for AfWorkflowModal {
         }
 
         if tab_stages_active {
-            scroll = scroll.child(self.render_stages_tab(palette, is_focused, caret_visible, cx));
+            body_col = body_col.child(self.render_stages_tab(palette, is_focused, caret_visible, cx));
         } else {
             let yaml_active = self.state.active_field == AfWorkflowInputField::YamlRaw;
-            scroll = scroll.child(
+            let yaml_text = self.state.yaml_composer.text();
+            let yaml_line_count = yaml_text.split('\n').count().max(1);
+            let file_id = if !self.state.selected_is_builtin
+                && !self.state.custom_id_composer.text().trim().is_empty()
+            {
+                self.state.custom_id_composer.text().trim().to_string()
+            } else {
+                self.state
+                    .selected_id
+                    .clone()
+                    .unwrap_or_else(|| "workflow".to_string())
+            };
+            let rel_path_badge = self.state.selected_rel_path.clone();
+
+            let yaml_header = div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .bg(rgb(palette.s2))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!("{file_id}.yaml")),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "•",
+                            if self.state.selected_is_builtin {
+                                "읽기 전용"
+                            } else {
+                                "편집 가능"
+                            },
+                            if self.state.selected_is_builtin {
+                                StatusTone::Idle
+                            } else {
+                                StatusTone::Done
+                            },
+                        ))
+                        .when_some(rel_path_badge, |d, rel_path| {
+                            d.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.sunk))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(rel_path),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("{yaml_line_count}줄")),
+                );
+
+            body_col = body_col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -2047,7 +2468,6 @@ impl Render for AfWorkflowModal {
                     })
                     .child(
                         div()
-                            .id("af-wf-yaml-editor")
                             .w_full()
                             .rounded(px(radius::LG))
                             .bg(rgb(palette.sunk))
@@ -2057,23 +2477,33 @@ impl Render for AfWorkflowModal {
                             } else {
                                 rgba(palette.line2)
                             })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.switch_field(AfWorkflowInputField::YamlRaw, window, cx);
-                                }),
-                            )
-                            .child(AfYamlEditorHook {
-                                modal: cx.entity(),
-                                palette,
-                                text: self.state.yaml_composer.text().to_string(),
-                                selected: self.state.yaml_composer.selected_range(),
-                                marked: self.state.yaml_composer.marked_range(),
-                                is_active: yaml_active,
-                                modal_focused: caret_visible,
-                                read_only: self.state.selected_is_builtin,
-                            }),
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(yaml_header)
+                            .child(
+                                div()
+                                    .id("af-wf-yaml-editor")
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev, window, cx| {
+                                            this.handle_yaml_mouse_down(ev, window, cx);
+                                        }),
+                                    )
+                                    .child(AfYamlEditorHook {
+                                        modal: cx.entity(),
+                                        palette,
+                                        text: self.state.yaml_composer.text().to_string(),
+                                        selected: self.state.yaml_composer.selected_range(),
+                                        marked: self.state.yaml_composer.marked_range(),
+                                        is_active: yaml_active,
+                                        modal_focused: caret_visible,
+                                        read_only: self.state.selected_is_builtin,
+                                    }),
+                            ),
                     ),
             );
         }
@@ -2133,8 +2563,19 @@ impl Render for AfWorkflowModal {
                         .child(raw_diag.clone()),
                 );
             }
-            scroll = scroll.child(diag_box);
+            body_col = body_col.child(diag_box);
         }
+
+        let scroll = div()
+            .id("af-workflow-modal-scroll")
+            .block()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .child(body_col)
+            .child(div().h(px(12.0)).w_full());
 
         let can_save = !self.state.selected_is_builtin && !self.state.busy;
         let can_delete =
@@ -2271,7 +2712,7 @@ impl AfWorkflowModal {
         let mut container = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
 
         if let Some(graph) = &self.state.parsed_graph {
-            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(6.0));
+            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(2.0));
             let node_count = graph.nodes.len();
             for (idx, node) in graph.nodes.iter().enumerate() {
                 let selected = idx == self.state.selected_stage_idx;
@@ -2368,26 +2809,106 @@ impl AfWorkflowModal {
                             }),
                     );
 
-                if !self.state.selected_is_builtin && node_count > 1 {
-                    row = row.child(
-                        div()
-                            .id(("af-stage-del", idx))
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(radius::SM))
-                            .bg(danger_bg)
-                            .text_size(px(10.5))
-                            .text_color(danger_fg)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.remove_selected_stage(idx);
-                                cx.notify();
-                            }))
-                            .child("삭제"),
-                    );
+                if !self.state.selected_is_builtin {
+                    let can_up = idx > 0;
+                    let can_down = idx + 1 < node_count;
+                    let mut actions_row = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+                    actions_row = actions_row
+                        .child(
+                            div()
+                                .id(("af-stage-up", idx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .text_color(if can_up {
+                                    rgb(palette.fg2)
+                                } else {
+                                    rgb(palette.fg4)
+                                })
+                                .when(can_up, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.move_stage(idx, -1);
+                                            cx.notify();
+                                        }))
+                                })
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id(("af-stage-down", idx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .text_color(if can_down {
+                                    rgb(palette.fg2)
+                                } else {
+                                    rgb(palette.fg4)
+                                })
+                                .when(can_down, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.move_stage(idx, 1);
+                                            cx.notify();
+                                        }))
+                                })
+                                .child("↓"),
+                        );
+                    if node_count > 1 {
+                        actions_row = actions_row.child(
+                            div()
+                                .id(("af-stage-del", idx))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(danger_bg)
+                                .text_size(px(10.5))
+                                .text_color(danger_fg)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.remove_selected_stage(idx);
+                                    cx.notify();
+                                }))
+                                .child("삭제"),
+                        );
+                    }
+                    row = row.child(actions_row);
                 }
                 list = list.child(row);
+                if idx + 1 < node_count {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .py(px(1.0))
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child("↓"),
+                    );
+                }
             }
             container = container.child(list);
 
@@ -2743,6 +3264,95 @@ impl AfWorkflowModal {
             );
         }
 
+        let worker_provider = self
+            .state
+            .default_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                if p.eq_ignore_ascii_case("codex") {
+                    "Codex".to_string()
+                } else if p.eq_ignore_ascii_case("claude") {
+                    "Claude".to_string()
+                } else {
+                    p.to_string()
+                }
+            })
+            .unwrap_or_else(|| "기본값 따름".to_string());
+        let worker_model = self
+            .state
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "기본값 따름".to_string());
+
+        let summary_rows = [
+            (worker_provider, worker_model, "기본 작업자"),
+            (
+                "기본값 따름".to_string(),
+                "기본값 따름".to_string(),
+                "리뷰어 1·2",
+            ),
+            (
+                "기본값 따름".to_string(),
+                "기본값 따름".to_string(),
+                "검증·승인",
+            ),
+        ];
+
+        let mut summary_table = div()
+            .w_full()
+            .rounded(px(radius::MD))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(3)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(rgb(palette.s2))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("프로바이더")
+                    .child("모델")
+                    .child("역할"),
+            );
+        for (ridx, (provider_col, model_col, role_col)) in summary_rows.into_iter().enumerate() {
+            let mut row = div()
+                .w_full()
+                .grid()
+                .grid_cols(3)
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(rgb(palette.s1))
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg2))
+                .child(provider_col)
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg))
+                        .child(model_col),
+                )
+                .child(role_col);
+            if ridx < 2 {
+                row = row.border_b_1().border_color(rgba(palette.line));
+            }
+            summary_table = summary_table.child(row);
+        }
+
         container = container.child(
             div()
                 .w_full()
@@ -2754,7 +3364,7 @@ impl AfWorkflowModal {
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -2762,6 +3372,7 @@ impl AfWorkflowModal {
                         .text_color(rgb(palette.fg2))
                         .child(MODEL_PRIORITY_TITLE_KO),
                 )
+                .child(summary_table)
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -2897,5 +3508,119 @@ mod tests {
             state.parsed_graph.as_ref().unwrap().nodes[work_idx].rounds_max,
             Some(RoundsMaxValue::Count(1))
         );
+    }
+
+    #[test]
+    fn move_stage_reorders_editable_nodes_tracks_selection_and_updates_yaml() {
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.clone_builtin_template("core-stage1");
+        let original_order: Vec<String> = state
+            .parsed_graph
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
+        let verify_idx = original_order.iter().position(|id| id == "verify").unwrap();
+        state.selected_stage_idx = verify_idx;
+
+        state.move_stage(verify_idx, -1);
+        assert_eq!(state.selected_stage_idx, verify_idx - 1);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[verify_idx - 1].id,
+            "verify"
+        );
+        assert!(state.yaml_composer.text().contains("verify:"));
+
+        state.move_stage(0, -1);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[0].id,
+            original_order[0]
+        );
+        let last_idx = state.parsed_graph.as_ref().unwrap().nodes.len() - 1;
+        state.move_stage(last_idx, 1);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[last_idx].id,
+            original_order[last_idx]
+        );
+    }
+
+    #[test]
+    fn yaml_highlighted_runs_preserve_exact_byte_sum_for_utf8_ime_comments_and_crlf() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let font = gpui::font(crate::theme::MONO_FONT_FAMILY);
+        let base_color: gpui::Hsla = rgb(palette.fg).into();
+
+        let cases = [
+            "id: core-stage1",
+            "  work: {kind: agent_step, collector: true, rounds_max: 3, prompt_ref: 'prompts/work.md'} # 한국어 주석",
+            "description: \"한글 흐름 설명 123\"",
+            "version: 1\r",
+            " ",
+        ];
+        for line in cases {
+            let runs = build_yaml_highlighted_runs(line, line, None, font.clone(), base_color, palette);
+            let total: usize = runs.iter().map(|r| r.len).sum();
+            assert_eq!(total, line.len(), "byte sum mismatch for `{line}`");
+            let mut pos = 0usize;
+            for run in &runs {
+                pos += run.len;
+                assert!(line.is_char_boundary(pos));
+            }
+        }
+
+        let comment_line = "description: \"한글\" # 주석";
+        let comment_runs = build_yaml_highlighted_runs(
+            comment_line,
+            comment_line,
+            None,
+            font.clone(),
+            base_color,
+            palette,
+        );
+        assert!(
+            comment_runs
+                .iter()
+                .any(|r| r.color == gpui::Hsla::from(rgb(palette.running)))
+        );
+        assert!(
+            comment_runs
+                .iter()
+                .any(|r| r.color == gpui::Hsla::from(rgb(palette.done)))
+        );
+        assert!(
+            comment_runs
+                .iter()
+                .any(|r| r.color == gpui::Hsla::from(rgb(palette.fg4)))
+        );
+
+        let ime_line = "id: 한글조합중 # 테스트";
+        let ime_start = ime_line.find("한글").unwrap() + 1;
+        let ime_end = ime_line.find("조합").unwrap() + 2;
+        let ime_runs = build_yaml_highlighted_runs(
+            ime_line,
+            ime_line,
+            Some(&(ime_start..ime_end)),
+            font.clone(),
+            base_color,
+            palette,
+        );
+        let ime_total: usize = ime_runs.iter().map(|r| r.len).sum();
+        assert_eq!(ime_total, ime_line.len());
+        let mut pos = 0usize;
+        for run in &ime_runs {
+            pos += run.len;
+            assert!(ime_line.is_char_boundary(pos));
+        }
+        assert!(ime_runs.iter().any(|r| r.underline.is_some()));
+
+        let blank_runs =
+            build_yaml_highlighted_runs(" ", "", Some(&(0..1)), font, base_color, palette);
+        assert_eq!(blank_runs.iter().map(|r| r.len).sum::<usize>(), 1);
     }
 }

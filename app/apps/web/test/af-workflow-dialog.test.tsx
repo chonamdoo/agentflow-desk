@@ -1,0 +1,266 @@
+import {
+  AF_BUILTIN_COMPOSITION_SEEDS,
+  type AfCompositionListResponse,
+  type AfProjectState,
+} from "@codeden/contracts";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfCardList } from "@/components/af/af-card-list";
+import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { SettingsPage } from "@/routes/settings";
+import { renderWithClient } from "./utils";
+
+function makeListResponse(
+  overrides: Partial<AfCompositionListResponse> = {},
+): AfCompositionListResponse {
+  return {
+    project: "proj-1",
+    kit: {
+      version: "2.0.0-alpha.2",
+      capabilities: ["afdesk/5"],
+      supportsCustomWorkflows: true,
+      differsFromMachine: false,
+    },
+    hasLiveRuns: false,
+    activeRunCount: 0,
+    builtins: AF_BUILTIN_COMPOSITION_SEEDS.map((seed) => ({
+      id: seed.id,
+      selector: seed.id,
+      source: "builtin" as const,
+      readOnly: true,
+      cloneable: seed.cloneable,
+      label: seed.label,
+      summary: seed.summary,
+      disposition: seed.disposition,
+      relPath: null,
+      yaml: seed.yaml,
+      sha256: "a".repeat(64),
+      valid: true,
+      errors: [],
+      nodes: [...seed.nodes],
+      edges: [...seed.edges],
+      nodesSummary: seed.nodes.map((n) => ({
+        name: n.name,
+        kind: n.kind,
+        collector: n.collector,
+      })),
+      hasActiveRun: false,
+    })),
+    customs: [],
+    ...overrides,
+  };
+}
+
+const CUSTOM_YAML = [
+  "id: team-flow",
+  "version: 1",
+  "kind: graph",
+  "# preserve this comment",
+  "entry: spec",
+  "nodes:",
+  "  spec:   {kind: spec, phase: spec_pending}",
+  "  work:   {kind: agent_step, phase: executing, prompt_ref: prompts/work.md, collector: true, rounds_max: 3}",
+  "  review: {kind: review, phase: verifying, scope: run, min_approvals: 2}",
+  "  done:   {kind: done, disposition: pr}",
+  "routes:",
+  "  spec:   {baselined: work}",
+  "  work:   {exited: review}",
+  "  review: {approve: done, request-changes: work}",
+  "",
+].join("\n");
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("AfWorkflowDialog and entry points", () => {
+  it("preserves exact raw YAML bytes across no-op tab switches and locks stage form on YAML syntax error", async () => {
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: CUSTOM_YAML,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    expect(await screen.findByTestId("af-workflow-immutability-notice")).toBeTruthy();
+    expect(screen.getByText("변경한 흐름은 다음 작업부터 적용됩니다.")).toBeTruthy();
+    const modelSummary = await screen.findByTestId("af-workflow-model-summary");
+    expect(modelSummary.textContent).toContain("프로바이더");
+    expect(modelSummary.textContent).not.toContain("공급자");
+
+    const yamlTab = screen.getByTestId("af-workflow-tab-yaml");
+    const stagesTab = screen.getByTestId("af-workflow-tab-stages");
+
+    fireEvent.click(yamlTab);
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
+    expect(textarea.value).toBe(CUSTOM_YAML);
+    expect(screen.getByTestId("af-yaml-header").textContent).toContain("team-flow.yaml");
+    expect(screen.getByTestId("af-yaml-header").textContent).toContain("편집 가능");
+    expect(screen.getByTestId("af-yaml-header").textContent).toContain(
+      ".agent-flow/compositions/team-flow.yaml",
+    );
+
+    fireEvent.click(stagesTab);
+    expect(screen.getByTestId("af-workflow-stages")).toBeTruthy();
+    fireEvent.click(yamlTab);
+    const remountedTextarea = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
+    expect(remountedTextarea.value).toBe(CUSTOM_YAML);
+
+    fireEvent.change(remountedTextarea, {
+      target: { value: "id: team-flow\nnodes:\n  work: {kind: spec\n" },
+    });
+    fireEvent.click(stagesTab);
+    expect(screen.getByTestId("af-workflow-yaml-syntax-error")).toBeTruthy();
+    expect(screen.queryByTestId("af-workflow-stages")).toBeNull();
+  });
+
+  it("supports cloning, stage reorder/inspector edits, cycle one-click fix, save 409 conflict & reload, and kit upgrade", async () => {
+    const client = createMockClient();
+    const listMock = vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({
+        kit: {
+          version: "1.0.0",
+          capabilities: ["afdesk/4"],
+          supportsCustomWorkflows: false,
+          differsFromMachine: true,
+        },
+        hasLiveRuns: true,
+        activeRunCount: 2,
+      }),
+    );
+    const afOpSpy = vi
+      .spyOn(client, "afOp")
+      .mockResolvedValue({ code: 0, stdout: "", stderr: "", timedOut: false });
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    const upgradeBanner = await screen.findByTestId("af-workflow-kit-upgrade-banner");
+    expect(upgradeBanner).toBeTruthy();
+    fireEvent.click(screen.getByTestId("af-workflow-upgrade-kit"));
+    await waitFor(() => expect(afOpSpy).toHaveBeenCalledWith("install", { project: "proj-1" }));
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-workflow-check").disabled).toBe(false),
+    );
+
+    fireEvent.click(screen.getByTestId("af-workflow-clone-core-stage1"));
+    expect(screen.getByTestId<HTMLInputElement>("af-workflow-id-input").value).toBe(
+      "custom-core-stage1",
+    );
+
+    fireEvent.click(screen.getByTestId("af-stage-down-plan"));
+    fireEvent.click(screen.getByTestId("af-workflow-stage-work"));
+    const collectorSwitch = screen.getByTestId("af-inspector-collector");
+    fireEvent.click(collectorSwitch);
+    expect(screen.queryByTestId("af-inspector-rounds-max")).toBeNull();
+
+    vi.spyOn(client, "checkAfComposition")
+      .mockResolvedValueOnce({
+        ok: false,
+        errors: [
+          {
+            code: "V07",
+            path: "routes.verify.fail",
+            message: "Forward cycle to non-collector node work",
+            cycle: ["work", "verify"],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        errors: [],
+        nodes: [{ name: "work", kind: "agent_step", collector: true, params: {} }],
+        edges: [],
+      });
+
+    fireEvent.click(screen.getByTestId("af-workflow-check"));
+    const fixBtn = await screen.findByTestId("af-workflow-fix-cycle");
+    fireEvent.click(fixBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("af-workflow-check-result").textContent).toContain(
+        "검사를 통과했습니다",
+      );
+    });
+
+    const saveSpy = vi.spyOn(client, "saveAfComposition").mockRejectedValueOnce(
+      new (await import("@/lib/api")).ApiRequestError(409, "composition_conflict", "conflict", {
+        currentSha256: "c".repeat(64),
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("af-workflow-save"));
+    expect(await screen.findByTestId("af-workflow-conflict-banner")).toBeTruthy();
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+
+    const callsBeforeReload = listMock.mock.calls.length;
+    listMock.mockResolvedValueOnce(makeListResponse());
+    fireEvent.click(screen.getByTestId("af-workflow-conflict-reload"));
+    await waitFor(() => expect(listMock.mock.calls.length).toBeGreaterThan(callsBeforeReload));
+
+    const diag = screen.getByTestId<HTMLDetailsElement>("af-workflow-diagnostics");
+    expect(diag.open).toBe(false);
+    expect(diag.textContent).toContain("문제 해결 정보");
+  });
+
+  it("opens AfWorkflowDialog from AfCardList and from SettingsPage Coding Workflow card", async () => {
+    const projectState: AfProjectState = {
+      id: "proj-1",
+      path: "/repos/proj-1",
+      runs: [],
+      cards: [],
+    };
+    const baseSnapshot = await createMockClient().getSnapshot();
+    const snapshot = {
+      ...baseSnapshot,
+      af: { projects: [projectState], cards: [], runs: [] },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (url.includes("/api/af/compositions")) return Response.json(makeListResponse());
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const cardView = renderWithClient(
+      <AfCardList projectId="proj-1" />,
+      createHttpClient("http://desk"),
+    );
+    fireEvent.click(await screen.findByTestId("af-action-edit-workflows"));
+    expect(await screen.findByTestId("af-workflow-dialog")).toBeTruthy();
+    cardView.unmount();
+
+    renderWithClient(<SettingsPage section="general" />, createHttpClient("http://desk"), {
+      withRouter: true,
+    });
+    const settingsCard = await screen.findByTestId("settings-coding-workflow-card");
+    expect(settingsCard.textContent).toContain("코딩 작업 흐름");
+    const settingsEditBtn = within(settingsCard).getByTestId<HTMLButtonElement>(
+      "settings-edit-workflows-btn",
+    );
+    await waitFor(() => expect(settingsEditBtn.disabled).toBe(false));
+    fireEvent.click(settingsEditBtn);
+    expect(await screen.findByTestId("af-workflow-dialog")).toBeTruthy();
+  });
+});

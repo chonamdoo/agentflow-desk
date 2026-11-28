@@ -5,10 +5,12 @@ import { createHttpClient } from "./http-client";
 import { createMockClient } from "./mock";
 
 export type {
+  AfCompositionsApi,
   BotRouteStepRecord,
   BotRouteStepSlot,
   CodeDenClient,
   InboxResolution,
+  SaveAfCompositionBody,
   SendMode,
   SetBotRouteStepInput,
   SetBotRouteStepsBody,
