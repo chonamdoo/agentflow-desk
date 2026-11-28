@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Copy,
   FolderPlus,
+  GitBranch,
   Home,
   MessageSquare,
   PanelLeftClose,
@@ -300,6 +301,13 @@ export function Sidebar({
               {totalConfirmCount}
             </span>
           )}
+        </NavRow>
+        <NavRow href="/settings#af-workflow" link={{ to: "/settings", hash: "af-workflow" }}>
+          <GitBranch
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-workflows"
+          />
+          <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
         </NavRow>
       </nav>
 

@@ -44,7 +44,13 @@ use crate::selectable_text::{
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
-    badge_for_session_status, danger_pill_colors, primary_action_style, radius, status_badge,
+    badge_for_session_status, danger_pill_colors, primary_action_style, radius, spacing,
+    status_badge,
+};
+use crate::ui_components::{
+    BotMentionCandidate, MentionSegment, apply_at_mention, extract_at_mention_query,
+    filter_mention_candidates, parse_mention_segments, render_bot_mention_popup,
+    render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
@@ -358,6 +364,9 @@ pub struct ThreadPane {
     model_picker_tab_provider: Option<String>,
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     lock_provider_for_session: bool,
+    mention_candidates: Vec<BotMentionCandidate>,
+    mention_active_index: usize,
+    mention_dismissed_start: Option<usize>,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
@@ -444,6 +453,9 @@ impl ThreadPane {
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             lock_provider_for_session: false,
+            mention_candidates: Vec::new(),
+            mention_active_index: 0,
+            mention_dismissed_start: None,
             working_started_at: None,
             working_last_activity_at: None,
             working_final_elapsed_ms: None,
@@ -470,6 +482,62 @@ impl ThreadPane {
 
     pub fn set_on_change_model(&mut self, handler: ModelChangeHandler) {
         self.on_change_model = Some(handler);
+    }
+
+    pub fn set_mention_candidates(
+        &mut self,
+        candidates: Vec<BotMentionCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mention_candidates != candidates {
+            self.mention_candidates = candidates;
+            self.mention_active_index = 0;
+            cx.notify();
+        }
+    }
+
+    fn reset_mention_nav(&mut self) {
+        self.mention_active_index = 0;
+        self.mention_dismissed_start = None;
+    }
+
+    fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
+        if self.sending || self.composer.is_composing() || (self.search_open && self.search_focused)
+        {
+            return None;
+        }
+        let cursor_byte = self.composer.selected_range().end;
+        let (range, query) = extract_at_mention_query(self.composer.text(), cursor_byte)?;
+        if self.mention_dismissed_start == Some(range.start) {
+            return None;
+        }
+        let filtered: Vec<BotMentionCandidate> =
+            filter_mention_candidates(&self.mention_candidates, &query)
+                .into_iter()
+                .cloned()
+                .collect();
+        if filtered.is_empty() {
+            return None;
+        }
+        let active_ix = self.mention_active_index.min(filtered.len() - 1);
+        Some((range, filtered, active_ix))
+    }
+
+    fn apply_mention_pick(
+        &mut self,
+        range: Range<usize>,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, display_name);
+        self.composer.clear();
+        if !next_text.is_empty() {
+            self.composer.replace_text_in_range(None, &next_text);
+        }
+        self.composer.set_cursor_utf8(next_cursor);
+        self.reset_mention_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
     }
 
     pub fn set_model_picker_state(
@@ -1358,6 +1426,45 @@ impl ThreadPane {
                 _ => return,
             }
         }
+        if !ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && let Some((range, filtered, active_ix)) = self.active_mention_popup()
+        {
+            let count = filtered.len();
+            match ks.key.as_str() {
+                "up" => {
+                    self.mention_active_index = if active_ix == 0 {
+                        count - 1
+                    } else {
+                        active_ix - 1
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.mention_active_index = (active_ix + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" => {
+                    let display_name = filtered[active_ix].display_name.clone();
+                    self.apply_mention_pick(range, &display_name, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.mention_dismissed_start = Some(range.start);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match ks.key.as_str() {
             "escape" => {
                 if self.composer.is_composing() {
@@ -1386,6 +1493,7 @@ impl ThreadPane {
                 }
                 if ks.modifiers.shift {
                     self.composer.insert_newline();
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_send(cx);
@@ -1398,6 +1506,7 @@ impl ThreadPane {
                     return;
                 }
                 if self.composer.backspace() {
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1408,6 +1517,7 @@ impl ThreadPane {
                     return;
                 }
                 if self.composer.delete() {
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1461,6 +1571,7 @@ impl ThreadPane {
                 self.sync_search_list();
             } else {
                 self.composer.replace_text_in_range(None, &text);
+                self.reset_mention_nav();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             }
             cx.notify();
@@ -1536,6 +1647,7 @@ impl EntityInputHandler for ThreadPane {
             self.sync_search_list();
         } else {
             self.composer.replace_text_in_range(range_utf16, text);
+            self.reset_mention_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
@@ -1559,6 +1671,7 @@ impl EntityInputHandler for ThreadPane {
         } else {
             self.composer
                 .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+            self.reset_mention_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
@@ -2202,6 +2315,8 @@ impl Render for ThreadPane {
                         a2ui_tx,
                         can_submit_a2ui,
                         has_later_user_message,
+                        is_last_visible,
+                        mention_candidates,
                     ) = {
                         let pane = pane_entity.read(cx);
                         let pair = pane.visible_item_at(visible_ix);
@@ -2220,6 +2335,7 @@ impl Render for ThreadPane {
                                     rest.iter().any(|it| it.role_kind == ThreadRoleKind::User)
                                 })
                         });
+                        let is_last_visible = visible_ix + 1 == pane.visible_item_count();
                         (
                             orig_ix,
                             item,
@@ -2233,13 +2349,15 @@ impl Render for ThreadPane {
                             pane.a2ui_action_tx.clone(),
                             !pane.sending && pane.can_send(),
                             has_later_user_message,
+                            is_last_visible,
+                            pane.mention_candidates.clone(),
                         )
                     };
                     let Some(item) = item_opt else {
                         return div().into_any_element();
                     };
                     let row_palette = ThemePalette::for_mode(mode);
-                    render_thread_item(
+                    let row_el = render_thread_item(
                         orig_ix,
                         &item,
                         is_selected,
@@ -2253,11 +2371,21 @@ impl Render for ThreadPane {
                         a2ui_tx,
                         can_submit_a2ui,
                         has_later_user_message,
-                    )
+                        &mention_candidates,
+                    );
+                    if is_last_visible {
+                        div()
+                            .w_full()
+                            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+                            .child(row_el)
+                            .into_any_element()
+                    } else {
+                        row_el
+                    }
                 })
                 .size_full()
                 .pt_4()
-                .pb(px(40.0)),
+                .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
             )
         };
 
@@ -2770,8 +2898,8 @@ impl Render for ThreadPane {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .pt_2()
-                .pb(px(20.0))
+                .pt(px(spacing::COMPOSER_TOP_GAP_PX))
+                .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                 .bg(rgb(palette.bg))
                 .child(centered_reading_row(composer_card)),
         );
@@ -2973,6 +3101,34 @@ impl Render for ThreadPane {
             ));
         }
 
+        if let Some((replace_range, filtered, active_ix)) = self.active_mention_popup() {
+            let refs: Vec<&BotMentionCandidate> = filtered.iter().collect();
+            let pane_for_hover = cx.entity().clone();
+            let pane_for_pick = cx.entity().clone();
+            out = out.child(render_bot_mention_popup(
+                "thread-mention-popup",
+                &refs,
+                active_ix,
+                self.composer_bounds,
+                palette,
+                Arc::new(move |ix, app| {
+                    pane_for_hover.update(app, |this, cx| {
+                        if this.mention_active_index != ix {
+                            this.mention_active_index = ix;
+                            cx.notify();
+                        }
+                    });
+                }),
+                Arc::new(move |picked, window, app| {
+                    let range = replace_range.clone();
+                    pane_for_pick.update(app, |this, cx| {
+                        this.apply_mention_pick(range, &picked.display_name, cx);
+                        this.focus_handle.focus(window);
+                    });
+                }),
+            ));
+        }
+
         out
     }
 }
@@ -2992,12 +3148,20 @@ fn render_thread_item(
     a2ui_tx: async_channel::Sender<A2UiThreadAction>,
     can_submit_a2ui: bool,
     has_later_user_message: bool,
+    mention_candidates: &[BotMentionCandidate],
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
-        ThreadRoleKind::User => {
-            render_user_message(ix, item, copied, palette, selection, focus_handle, pane)
-        }
+        ThreadRoleKind::User => render_user_message(
+            ix,
+            item,
+            copied,
+            palette,
+            selection,
+            focus_handle,
+            pane,
+            mention_candidates,
+        ),
         ThreadRoleKind::Assistant => render_assistant_message(
             ix,
             item,
@@ -3065,7 +3229,20 @@ fn render_user_message(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
+    mention_candidates: &[BotMentionCandidate],
 ) -> AnyElement {
+    let mention_names: Vec<&str> = mention_candidates
+        .iter()
+        .flat_map(|c| {
+            [c.display_name.as_str(), c.slug.as_str()]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .collect();
+    let has_mentions = !mention_names.is_empty()
+        && parse_mention_segments(&item.body, &mention_names)
+            .iter()
+            .any(|seg| matches!(seg, MentionSegment::Mention(_)));
     let paragraphs: Vec<&str> = item
         .body
         .split("\n\n")
@@ -3092,7 +3269,13 @@ fn render_user_message(
         .text_color(rgb(palette.fg));
 
     let user_code_bg = palette.tint_bg(palette.ember);
-    if paragraphs.is_empty() {
+    if has_mentions {
+        bubble = bubble.child(render_user_message_with_mentions(
+            &item.body,
+            mention_candidates,
+            palette,
+        ));
+    } else if paragraphs.is_empty() {
         bubble = bubble.child(div().w_full().min_w_0().child(SelectableText::new(
             make_block_id(ix, 0, 0),
             render_inline_markdown(&item.body, palette, rgb(palette.fg), user_code_bg),

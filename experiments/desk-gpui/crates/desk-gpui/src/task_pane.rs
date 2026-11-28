@@ -306,6 +306,7 @@ pub struct SidebarCallbacks {
     pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
     pub on_select_connections: NavClickHandler,
+    pub on_open_workflows: NavClickHandler,
     pub on_select_settings: NavClickHandler,
     pub on_open_web: NavClickHandler,
     pub on_toggle_theme: NavClickHandler,
@@ -1295,6 +1296,7 @@ impl Render for TaskListPane {
         let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
         let on_connections = self.callbacks.on_select_connections.clone();
+        let on_open_workflows = self.callbacks.on_open_workflows.clone();
         let on_add_project = self.callbacks.on_add_project.clone();
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
@@ -1340,6 +1342,15 @@ impl Render for TaskListPane {
                 None,
                 palette,
                 move || on_connections(),
+            ))
+            .child(render_primary_sidebar_row(
+                "sidebar-nav-workflows",
+                IconName::Sessions,
+                "작업 흐름",
+                false,
+                None,
+                palette,
+                move || on_open_workflows(),
             ))
             .child(
                 div()

@@ -23,6 +23,17 @@ import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
 import { DsContextMenu } from "@/components/ui/context-menu";
 import {
+  applyAtMention,
+  BotCallCardList,
+  type BotMentionCandidate,
+  BotMentionPopup,
+  extractAtMentionQuery,
+  filterMentionCandidates,
+  isBotCallToolEvent,
+  MentionHighlightedText,
+  parseBotCallToolEvents,
+} from "@/components/ui/design-system";
+import {
   ANTI_LOOP_CONDITIONS,
   BOT_COMPUTER_STATES,
   type BotComputerState,
@@ -557,6 +568,7 @@ export function BotWorkspace({
 
   const { lang, t } = useI18n();
   const slashListId = useId();
+  const mentionListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const botScrollStickRef = useRef(true);
@@ -609,6 +621,8 @@ export function BotWorkspace({
   const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [mentionActive, setMentionActive] = useState(0);
   const [botCatalogSkills, setBotCatalogSkills] = useState<BotSlashEntry[]>([]);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
@@ -1180,6 +1194,52 @@ export function BotWorkspace({
     Boolean(slashTrigger) && !runPromptInputDisabled && slashDismissedAt !== slashTrigger?.start;
   const activeSlashItem = slashSuggestions[clampedSlashActive];
 
+  const mentionCandidates = useMemo<BotMentionCandidate[]>(
+    () =>
+      orderedBots.map((bot) => ({
+        botId: bot.botId,
+        displayName: bot.name,
+        slug: bot.botId,
+        role: bot.role,
+      })),
+    [orderedBots],
+  );
+  const mentionBotNames = useMemo(
+    () => orderedBots.map((bot) => bot.name),
+    [orderedBots],
+  );
+  const mentionTrigger = useMemo(
+    () => (slashMenuOpen ? null : extractAtMentionQuery(runPrompt, runPromptCaret)),
+    [slashMenuOpen, runPrompt, runPromptCaret],
+  );
+  const mentionMatches = useMemo(
+    () =>
+      mentionTrigger
+        ? filterMentionCandidates(mentionCandidates, mentionTrigger.query)
+        : [],
+    [mentionCandidates, mentionTrigger],
+  );
+  const mentionResetKey = `${mentionTrigger?.query ?? ""}\0${activeBotId ?? ""}`;
+  const prevMentionResetKeyRef = useRef(mentionResetKey);
+  useEffect(() => {
+    if (prevMentionResetKeyRef.current !== mentionResetKey) {
+      prevMentionResetKeyRef.current = mentionResetKey;
+      setMentionActive(0);
+    }
+  }, [mentionResetKey]);
+  useEffect(() => {
+    setMentionActive((prev) =>
+      mentionMatches.length > 0 ? Math.min(prev, mentionMatches.length - 1) : 0,
+    );
+  }, [mentionMatches.length]);
+  const clampedMentionActive =
+    mentionMatches.length > 0 ? Math.min(mentionActive, mentionMatches.length - 1) : 0;
+  const mentionMenuOpen =
+    Boolean(mentionTrigger) &&
+    mentionMatches.length > 0 &&
+    !runPromptInputDisabled &&
+    mentionDismissedAt !== mentionTrigger?.start;
+
   useEffect(() => {
     return () => {
       if (selectionRafRef.current !== null) {
@@ -1210,6 +1270,16 @@ export function BotWorkspace({
     schedulePromptSelection(next.text, next.caret);
   };
 
+  const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
+    if (!mentionTrigger) return;
+    const next = applyAtMention(runPrompt, mentionTrigger, candidate.displayName);
+    setRunPrompt(next.text);
+    setRunPromptCaret(next.caret);
+    setMentionDismissedAt(null);
+    setMentionActive(0);
+    schedulePromptSelection(next.text, next.caret);
+  };
+
   const handleOpenSlashMenu = () => {
     if (runPromptInputDisabled) return;
     let nextText: string;
@@ -1235,6 +1305,7 @@ export function BotWorkspace({
     setRunPrompt("");
     setRunPromptCaret(0);
     setSlashDismissedAt(null);
+    setMentionDismissedAt(null);
   }, [setRunPrompt]);
 
   const scrollBotChatToBottom = useCallback(() => {
@@ -1411,6 +1482,35 @@ export function BotWorkspace({
       }
       return;
     }
+    if (mentionMenuOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionActive((clampedMentionActive + 1) % mentionMatches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionActive(
+          (clampedMentionActive - 1 + mentionMatches.length) % mentionMatches.length,
+        );
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && unmodified) {
+        event.preventDefault();
+        const picked = mentionMatches[clampedMentionActive];
+        if (picked) {
+          handlePickMentionCandidate(picked);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (mentionTrigger) {
+          setMentionDismissedAt(mentionTrigger.start);
+        }
+        return;
+      }
+    }
     if (event.key === "Enter" && unmodified) {
       event.preventDefault();
       submitDirectRun();
@@ -1477,7 +1577,7 @@ export function BotWorkspace({
         ) : null}
 
         {selectedView === "bot" && activeBot ? (
-          <section data-testid="bot-thread-view" className="flex flex-col gap-3">
+          <section data-testid="bot-thread-view" className="flex flex-col gap-3 pb-6">
             <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-3">
@@ -1929,7 +2029,7 @@ export function BotWorkspace({
             <div
               ref={botRunsListRef}
               data-testid="bot-runs-list"
-              className="flex min-h-[200px] flex-col gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+              className="flex min-h-[200px] flex-col gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 pb-6 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
             >
               {chronologicalMessages.length === 0 &&
               chronologicalRuns.length === 0 &&
@@ -1946,7 +2046,7 @@ export function BotWorkspace({
                   </p>
                 </div>
               ) : (
-                <ul className="flex flex-col gap-3">
+                <ul className="flex flex-col gap-3.5 pb-3">
                   {chronologicalMessages.map((msg) => {
                     const isUser = msg.role === "user";
                     const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
@@ -1971,13 +2071,18 @@ export function BotWorkspace({
                             data-ctx-open={isCtxOpen ? "" : undefined}
                             className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
                           >
-                            {msg.content}
+                            <MentionHighlightedText
+                              text={msg.content}
+                              botNames={mentionBotNames}
+                            />
                           </div>
                         </li>
                       );
                     }
                     const statusMeta = mapRunStateMeta(msg.statusCode ?? "completed");
                     const toolEvents = msg.toolEvents ?? [];
+                    const botCallItems = parseBotCallToolEvents(toolEvents);
+                    const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
                     const cleanContent = sanitizeBotSummaryDisplay(msg.content);
                     return (
                       <li
@@ -2020,16 +2125,17 @@ export function BotWorkspace({
                           <div className="text-[13px] leading-relaxed text-foreground">
                             <Markdown>{cleanContent}</Markdown>
                           </div>
-                          {toolEvents.length > 0 ? (
+                          <BotCallCardList items={botCallItems} />
+                          {regularToolEvents.length > 0 ? (
                             <details
                               data-testid={`bot-chat-tools-${msg.messageId}`}
                               className="pt-1 text-[11px] text-muted-foreground"
                             >
                               <summary className="cursor-pointer select-none font-medium hover:text-foreground">
-                                사용한 도구 ({toolEvents.length})
+                                사용한 도구 ({regularToolEvents.length})
                               </summary>
                               <div className="mt-1.5 flex flex-col gap-1 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 font-mono text-[10.5px]">
-                                {toolEvents.map((ev) => (
+                                {regularToolEvents.map((ev) => (
                                   <div
                                     key={`${msg.messageId}-tool-${ev.tool}-${ev.status}-${ev.approvalId ?? ev.summary ?? ""}`}
                                     className="flex flex-wrap items-center gap-2"
@@ -2200,7 +2306,7 @@ export function BotWorkspace({
             <form
               data-testid="bot-run-form"
               onSubmit={handleDirectRunSubmit}
-              className="flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
+              className="mt-3 flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
             >
               <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
@@ -2288,6 +2394,15 @@ export function BotWorkspace({
                       onPick={handlePickSlashSuggestion}
                     />
                   )}
+                  {mentionMenuOpen && (
+                    <BotMentionPopup
+                      id={mentionListId}
+                      candidates={mentionMatches}
+                      activeIndex={clampedMentionActive}
+                      onHover={setMentionActive}
+                      onPick={handlePickMentionCandidate}
+                    />
+                  )}
                   <span role="status" className="sr-only">
                     {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
                   </span>
@@ -2314,6 +2429,7 @@ export function BotWorkspace({
                       const nextValue = event.target.value;
                       setRunPrompt(nextValue);
                       setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
+                      setMentionDismissedAt(null);
                       if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
                         setSlashDismissedAt(null);
                       }

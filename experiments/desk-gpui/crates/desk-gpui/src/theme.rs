@@ -211,6 +211,12 @@ pub mod space {
     pub const S9U: f32 = 72.0;
 }
 
+pub mod spacing {
+    pub const CHAT_TAIL_BREATHING_PX: f32 = 28.0;
+    pub const COMPOSER_TOP_GAP_PX: f32 = 16.0;
+    pub const COMPOSER_BOTTOM_PAD_PX: f32 = 24.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
@@ -1076,6 +1082,9 @@ mod tests {
 
         assert_eq!(space::S1U, 4.0);
         assert_eq!(space::S4U, 16.0);
+        assert_eq!(spacing::CHAT_TAIL_BREATHING_PX, 28.0);
+        assert_eq!(spacing::COMPOSER_TOP_GAP_PX, 16.0);
+        assert_eq!(spacing::COMPOSER_BOTTOM_PAD_PX, 24.0);
         assert_eq!(radius::MD, 9.0);
         assert_eq!(radius::XL, 16.0);
         assert_eq!(type_scale::UI, 12.5);

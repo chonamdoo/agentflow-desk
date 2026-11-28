@@ -38,6 +38,7 @@ mod task_pane;
 mod terminal;
 mod theme;
 mod thread_pane;
+mod ui_components;
 mod workflow_modal;
 mod working_card;
 
@@ -121,6 +122,7 @@ use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
     ThreadSelectAll, can_interrupt_session,
 };
+use crate::ui_components::{BotChatToolEventPayload, BotMentionCandidate};
 use crate::workflow_modal::{WorkflowModal, WorkflowModalPaste, WorkflowSavePayload};
 
 actions!(
@@ -384,6 +386,7 @@ struct DeskApp {
     project_defaults: HashMap<String, ProjectDefaultModel>,
     pending_new_task_project_slot: Arc<Mutex<Option<String>>>,
     pending_project_task_slot: PendingProjectTaskSlot,
+    workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
     show_mcp_install_modal: bool,
@@ -466,6 +469,7 @@ impl DeskApp {
 
         let pending_new_task_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_project_task_slot: PendingProjectTaskSlot = Arc::new(Mutex::new(None));
+        let workflow_target_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_text_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
@@ -492,6 +496,8 @@ impl DeskApp {
         let task_home_tx = backend.ui_tx.clone();
         let task_confirm_tx = backend.ui_tx.clone();
         let task_connections_tx = backend.ui_tx.clone();
+        let task_workflows_tx = backend.ui_tx.clone();
+        let task_workflows_project_slot = workflow_target_project_slot.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -557,6 +563,18 @@ impl DeskApp {
                     }),
                     on_select_connections: Arc::new(move || {
                         let _ = task_connections_tx.try_send(BackendMsg::NavigateConnections);
+                    }),
+                    on_open_workflows: Arc::new(move || {
+                        if let Some(project_id) =
+                            task_workflows_project_slot.lock().expect("wf_proj").clone()
+                        {
+                            let _ = task_workflows_tx.try_send(BackendMsg::OpenAfWorkflowModal {
+                                project_id,
+                                select_id: None,
+                            });
+                        } else {
+                            let _ = task_workflows_tx.try_send(BackendMsg::OpenAddProjectModal);
+                        }
                     }),
                     on_select_settings: Arc::new(move || {
                         let _ = task_settings_tx.try_send(BackendMsg::NavigateSettings);
@@ -1381,6 +1399,7 @@ impl DeskApp {
             project_defaults: HashMap::new(),
             pending_new_task_project_slot,
             pending_project_task_slot,
+            workflow_target_project_slot,
             mcp_marketplace_pane,
             mcp_install_modal,
             show_mcp_install_modal: false,
@@ -1910,6 +1929,10 @@ impl DeskApp {
         let sidebar_projects = self.build_sidebar_projects();
         let active_sid = self.active_session_id.clone();
         let active_draft_pid = self.active_draft_project_id();
+        *self.workflow_target_project_slot.lock().expect("wf_proj") = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()));
         self.task_pane.update(cx, |pane, cx| {
             pane.projects = sidebar_projects;
             pane.active_session_id = active_sid;
@@ -3549,6 +3572,7 @@ impl DeskApp {
                     })
                     .or_else(|| bots.first().map(|b| b.bot_id.clone()));
                 self.active_bot_id = next_selected.clone();
+                let slugs: Vec<String> = bots.iter().map(|b| b.slug.clone()).collect();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
                 let distinct_levels = {
@@ -3593,10 +3617,25 @@ impl DeskApp {
                     .iter()
                     .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
                     .collect();
+                let mention_candidates: Vec<BotMentionCandidate> = slugs
+                    .into_iter()
+                    .zip(views.iter())
+                    .map(|(slug, view)| BotMentionCandidate {
+                        bot_id: view.bot_id.clone(),
+                        display_name: display_bot_title(view).to_string(),
+                        slug,
+                        role: view.role.clone(),
+                        avatar_key: view.avatar_seed.clone(),
+                    })
+                    .collect();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
+                    pane.set_mention_candidates(mention_candidates.clone(), cx);
                     pane.set_error(None, cx);
+                });
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_mention_candidates(mention_candidates, cx);
                 });
                 let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                 self.add_bot_modal.update(cx, |modal, cx| {
@@ -5196,12 +5235,18 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
         .into_iter()
         .filter_map(|w| w.title.filter(|t| !t.trim().is_empty()))
         .collect();
+    let tool_events = msg
+        .tool_calls
+        .into_iter()
+        .filter_map(|val| serde_json::from_value::<BotChatToolEventPayload>(val).ok())
+        .collect();
     BotChatMessageView {
         message_id: msg.message_id,
         role: msg.role,
         content: msg.content,
         created_label,
         work_titles,
+        tool_events,
     }
 }
 
@@ -5245,6 +5290,10 @@ fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
 
 impl DeskApp {
     fn sync_sidebar_selection(&self, cx: &mut Context<Self>) {
+        *self.workflow_target_project_slot.lock().expect("wf_proj") = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()));
         let selection = match self.center_mode {
             CenterMode::Home => SidebarSelection::Home,
             CenterMode::Confirm => SidebarSelection::Confirm,
@@ -7739,9 +7788,9 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .child(coding_workflow_card)
             .child(provider_accounts_section)
             .child(connections_card)
-            .child(coding_workflow_card)
             .child(shortcuts_card)
             .child(
                 div()

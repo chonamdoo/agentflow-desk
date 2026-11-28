@@ -156,8 +156,10 @@ const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: ()
       icon: Settings2,
       render: () => (
         <>
+          <div id="af-workflow">
+            <CodingWorkflowSettingsCard />
+          </div>
           <GeneralSettings />
-          <CodingWorkflowSettingsCard />
         </>
       ),
     },

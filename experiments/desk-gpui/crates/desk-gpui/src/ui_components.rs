@@ -1,0 +1,904 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, Bounds, Corner, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Styled, Window, anchored, deferred, div, prelude::*, px,
+    rgb, rgba,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
+use crate::composer::floor_char_boundary;
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemePalette, radius, type_scale};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMentionCandidate {
+    pub bot_id: String,
+    pub display_name: String,
+    pub slug: String,
+    pub role: String,
+    pub avatar_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatToolEventPayload {
+    pub tool: String,
+    #[serde(default)]
+    pub action_class: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotCallDisplayKind {
+    Outgoing {
+        mode_label: String,
+        target_name: String,
+        preview: String,
+        pending: bool,
+    },
+    Incoming {
+        sender_name: String,
+        mode_label: String,
+        preview: String,
+    },
+    Reply {
+        responder_name: String,
+        preview: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MentionSegment {
+    Text(String),
+    Mention(String),
+}
+
+pub fn extract_at_mention_query(text: &str, cursor_byte: usize) -> Option<(Range<usize>, String)> {
+    let end = floor_char_boundary(text, cursor_byte);
+    let before = &text[..end];
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_whitespace() {
+            return None;
+        }
+        if ch == '@' {
+            if idx > 0 {
+                let prev = before[..idx].chars().next_back()?;
+                if !prev.is_whitespace() {
+                    return None;
+                }
+            }
+            let query = &before[idx + 1..end];
+            return Some((idx..end, query.to_string()));
+        }
+    }
+    None
+}
+
+pub fn filter_mention_candidates<'a>(
+    candidates: &'a [BotMentionCandidate],
+    query: &str,
+) -> Vec<&'a BotMentionCandidate> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return candidates.iter().collect();
+    }
+    let mut prefix = Vec::new();
+    let mut substring = Vec::new();
+    for candidate in candidates {
+        let name_lower = candidate.display_name.to_lowercase();
+        let slug_lower = candidate.slug.to_lowercase();
+        let role_lower = candidate.role.to_lowercase();
+        if name_lower.starts_with(&q) || slug_lower.starts_with(&q) {
+            prefix.push(candidate);
+        } else if name_lower.contains(&q) || slug_lower.contains(&q) || role_lower.contains(&q) {
+            substring.push(candidate);
+        }
+    }
+    prefix.extend(substring);
+    prefix
+}
+
+pub fn apply_at_mention(
+    text: &str,
+    replace_range: Range<usize>,
+    display_name: &str,
+) -> (String, usize) {
+    let start = floor_char_boundary(text, replace_range.start);
+    let end = floor_char_boundary(text, replace_range.end).max(start);
+    let replacement = format!("@{display_name} ");
+    let mut out = String::with_capacity(text.len().saturating_sub(end - start) + replacement.len());
+    out.push_str(&text[..start]);
+    out.push_str(&replacement);
+    out.push_str(&text[end..]);
+    let next_cursor = start + replacement.len();
+    (out, next_cursor)
+}
+
+pub type MentionHoverHandler = Arc<dyn Fn(usize, &mut App) + Send + Sync>;
+pub type MentionPickHandler = Arc<dyn Fn(BotMentionCandidate, &mut Window, &mut App) + Send + Sync>;
+
+pub fn render_bot_mention_popup(
+    id_prefix: &'static str,
+    candidates: &[&BotMentionCandidate],
+    active_index: usize,
+    composer_bounds: Option<Bounds<Pixels>>,
+    palette: &'static ThemePalette,
+    on_hover: MentionHoverHandler,
+    on_pick: MentionPickHandler,
+) -> AnyElement {
+    let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
+    let visible_count = candidates.len().min(8);
+    let clamped_active = active_index.min(visible_count.saturating_sub(1));
+
+    for (ix, candidate) in candidates.iter().take(visible_count).enumerate() {
+        let is_active = ix == clamped_active;
+        let row_ground = if is_active {
+            palette.s2
+        } else {
+            palette.surface_popover
+        };
+        let avatar = resolve_bot_avatar(
+            candidate.avatar_key.as_deref(),
+            &format!("{}{}", candidate.bot_id, candidate.role),
+            palette.agents.len(),
+        );
+        let on_hover_cb = Arc::clone(&on_hover);
+        let on_pick_cb = Arc::clone(&on_pick);
+        let picked = (*candidate).clone();
+
+        rows = rows.child(
+            div()
+                .id((id_prefix, ix))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(if is_active {
+                    rgb(palette.s2)
+                } else {
+                    rgb(palette.surface_popover)
+                })
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .cursor_pointer()
+                .on_hover(move |&hovered, _, app| {
+                    if hovered {
+                        on_hover_cb(ix, app);
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, win, app| {
+                    on_pick_cb(picked.clone(), win, app);
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(render_resolved_bot_avatar(
+                            &avatar,
+                            palette,
+                            None,
+                            22.0,
+                            row_ground,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(candidate.display_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_tertiary))
+                        .whitespace_nowrap()
+                        .child("채팅 >"),
+                ),
+        );
+    }
+
+    let popup = div()
+        .id((id_prefix, 999usize))
+        .w(px(320.0))
+        .max_w(px(420.0))
+        .p(px(6.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.surface_popover))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(rgba(palette.border_subtle))
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_tertiary))
+                .child("봇"),
+        )
+        .child(rows);
+
+    if let Some(bounds) = composer_bounds {
+        deferred(
+            anchored()
+                .anchor(Corner::BottomLeft)
+                .position(gpui::point(bounds.left(), bounds.top() - px(8.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(popup),
+        )
+        .with_priority(3)
+        .into_any_element()
+    } else {
+        deferred(div().absolute().bottom(px(64.0)).left(px(16.0)).child(popup))
+            .with_priority(3)
+            .into_any_element()
+    }
+}
+
+fn map_bot_call_mode_label(raw_mode: Option<&str>) -> String {
+    let mode = raw_mode.unwrap_or("ask").trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "ask" | "question" | "질문" => "질문 대상".to_string(),
+        "delegate" | "handoff" | "일 넘기기" => "일 넘기기 대상".to_string(),
+        "notify" | "inform" | "소식" | "소식 전달" => "소식 전달".to_string(),
+        "" => "질문 대상".to_string(),
+        _ => raw_mode.unwrap_or("질문 대상").trim().to_string(),
+    }
+}
+
+fn json_str_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_bot_call_event(ev: &BotChatToolEventPayload) -> Option<BotCallDisplayKind> {
+    let raw_summary = ev.summary.as_deref()?.trim();
+    if !raw_summary.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(raw_summary).ok()?;
+    let obj = parsed.as_object()?;
+    let kind = obj.get("kind").and_then(Value::as_str)?.trim();
+    let mode_label = map_bot_call_mode_label(obj.get("mode").and_then(Value::as_str));
+    let peer = json_str_field(obj, &["peerBotName", "peer_bot_name", "targetName", "senderName"])
+        .unwrap_or_else(|| "다른 봇".to_string());
+    let prompt_preview =
+        json_str_field(obj, &["promptPreview", "prompt_preview", "preview"]).unwrap_or_default();
+    let reply_preview =
+        json_str_field(obj, &["replyPreview", "reply_preview"]).unwrap_or_default();
+
+    match kind {
+        "outgoing" => {
+            let pending = obj
+                .get("pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(matches!(
+                    ev.status.as_str(),
+                    "awaiting_approval" | "pending"
+                ));
+            let preview = if prompt_preview.is_empty() {
+                reply_preview
+            } else {
+                prompt_preview
+            };
+            Some(BotCallDisplayKind::Outgoing {
+                mode_label,
+                target_name: peer,
+                preview,
+                pending,
+            })
+        }
+        "incoming" => Some(BotCallDisplayKind::Incoming {
+            sender_name: peer,
+            mode_label,
+            preview: prompt_preview,
+        }),
+        "reply" => {
+            let preview = if reply_preview.is_empty() {
+                prompt_preview
+            } else {
+                reply_preview
+            };
+            Some(BotCallDisplayKind::Reply {
+                responder_name: peer,
+                preview,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_bot_call_events(tool_events: &[BotChatToolEventPayload]) -> Vec<BotCallDisplayKind> {
+    tool_events
+        .iter()
+        .filter_map(parse_bot_call_event)
+        .collect()
+}
+
+pub type BotCallToggleHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+pub fn render_bot_call_row(
+    id: (&'static str, usize),
+    item: &BotCallDisplayKind,
+    expanded: bool,
+    palette: &'static ThemePalette,
+    on_toggle: Option<BotCallToggleHandler>,
+) -> AnyElement {
+    match item {
+        BotCallDisplayKind::Outgoing {
+            mode_label,
+            target_name,
+            preview,
+            pending,
+        } => {
+            let mut label = format!("➤ {mode_label} {target_name}");
+            if !preview.is_empty() {
+                label.push_str(" · ");
+                label.push_str(preview);
+            }
+            let mut row = div()
+                .id(id)
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(label),
+                );
+            if *pending {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(radius::PILL))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.needs))
+                        .child("대기"),
+                );
+            }
+            row.into_any_element()
+        }
+        BotCallDisplayKind::Incoming {
+            sender_name,
+            mode_label,
+            preview,
+        } => {
+            let avatar = resolve_bot_avatar(None, sender_name, palette.agents.len());
+            let header = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(render_resolved_bot_avatar(
+                            &avatar,
+                            palette,
+                            None,
+                            18.0,
+                            palette.s2,
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(sender_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(if preview.is_empty() {
+                                    mode_label.clone()
+                                } else {
+                                    preview.clone()
+                                }),
+                        ),
+                )
+                .child(icon_svg(
+                    if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    12.0,
+                    Hsla::from(rgb(palette.fg3)),
+                ));
+
+            let mut card = div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            if let Some(toggle) = on_toggle {
+                card = card
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_click(move |_, win, app| toggle(win, app));
+            }
+            card = card.child(header);
+            if expanded && !preview.is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("{mode_label} · {preview}")),
+                );
+            }
+            card.into_any_element()
+        }
+        BotCallDisplayKind::Reply {
+            responder_name,
+            preview,
+        } => {
+            let avatar = resolve_bot_avatar(None, responder_name, palette.agents.len());
+            let summary_line = if preview.is_empty() {
+                "Re: 응답".to_string()
+            } else {
+                format!("Re: {preview}")
+            };
+            let mut card = div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            if let Some(toggle) = on_toggle {
+                card = card
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_click(move |_, win, app| toggle(win, app));
+            }
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(render_resolved_bot_avatar(
+                                &avatar,
+                                palette,
+                                None,
+                                18.0,
+                                palette.s2,
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(responder_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(summary_line),
+                            ),
+                    )
+                    .child(icon_svg(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        12.0,
+                        Hsla::from(rgb(palette.fg3)),
+                    )),
+            );
+            if expanded && !preview.is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(preview.clone()),
+                );
+            }
+            card.into_any_element()
+        }
+    }
+}
+
+fn is_mention_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | '.' | '!' | '?' | ':' | ';' | ')' | ']' | '}')
+}
+
+pub fn parse_mention_segments(text: &str, bot_names: &[&str]) -> Vec<MentionSegment> {
+    let mut sorted_names: Vec<&str> = bot_names
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    sorted_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+
+    let mut segments = Vec::new();
+    let mut plain_start = 0usize;
+    let mut ix = 0usize;
+
+    while ix < text.len() {
+        let rest = &text[ix..];
+        let at_boundary = ix == 0
+            || text[..ix]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+
+        if at_boundary && rest.starts_with('@') {
+            let after_at = &rest[1..];
+            let matched = sorted_names.iter().find_map(|name| {
+                let candidate = after_at.get(..name.len())?;
+                if !candidate.eq_ignore_ascii_case(name) {
+                    return None;
+                }
+                let next_ch = after_at[name.len()..].chars().next();
+                if next_ch.is_none_or(is_mention_boundary) {
+                    Some(1 + name.len())
+                } else {
+                    None
+                }
+            });
+            let fallback_len = if matched.is_none() && sorted_names.is_empty() {
+                let tok_len = after_at
+                    .char_indices()
+                    .find(|(_, c)| is_mention_boundary(*c))
+                    .map(|(i, _)| i)
+                    .unwrap_or(after_at.len());
+                (tok_len > 0).then_some(1 + tok_len)
+            } else {
+                None
+            };
+            if let Some(token_len) = matched.or(fallback_len) {
+                if ix > plain_start {
+                    segments.push(MentionSegment::Text(text[plain_start..ix].to_string()));
+                }
+                segments.push(MentionSegment::Mention(text[ix..ix + token_len].to_string()));
+                ix += token_len;
+                plain_start = ix;
+                continue;
+            }
+        }
+
+        let step = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        ix += step;
+    }
+
+    if plain_start < text.len() {
+        segments.push(MentionSegment::Text(text[plain_start..].to_string()));
+    }
+    if segments.is_empty() && !text.is_empty() {
+        segments.push(MentionSegment::Text(text.to_string()));
+    }
+    segments
+}
+
+pub fn render_user_message_with_mentions(
+    text: &str,
+    candidates: &[BotMentionCandidate],
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let names: Vec<&str> = candidates
+        .iter()
+        .flat_map(|c| {
+            [c.display_name.as_str(), c.slug.as_str()]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .collect();
+
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
+    for line in text.split('\n') {
+        let segments = parse_mention_segments(line, &names);
+        let mut line_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.0))
+            .gap_y(px(2.0));
+        for segment in segments {
+            match segment {
+                MentionSegment::Mention(token) => {
+                    line_row = line_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(radius::PILL))
+                            .bg(palette.tint_bg(palette.ember))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.ember))
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ember))
+                            .child(token),
+                    );
+                }
+                MentionSegment::Text(chunk) => {
+                    let trimmed = chunk.trim();
+                    if !trimmed.is_empty() {
+                        line_row = line_row.child(
+                            div()
+                                .text_size(px(13.0))
+                                .line_height(px(21.0))
+                                .text_color(rgb(palette.fg))
+                                .child(trimmed.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        container = container.child(line_row);
+    }
+    container.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_candidates() -> Vec<BotMentionCandidate> {
+        vec![
+            BotMentionCandidate {
+                bot_id: "bot-research".to_string(),
+                display_name: "자료 조사·모니터링 봇".to_string(),
+                slug: "research-watch".to_string(),
+                role: "자료 조사".to_string(),
+                avatar_key: None,
+            },
+            BotMentionCandidate {
+                bot_id: "bot-coding".to_string(),
+                display_name: "코딩".to_string(),
+                slug: "coding".to_string(),
+                role: "코딩 · 전 프로젝트 재사용".to_string(),
+                avatar_key: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn extracts_utf8_at_mention_queries_and_rejects_emails_or_midword() {
+        assert_eq!(extract_at_mention_query("", 0), None);
+        assert_eq!(extract_at_mention_query("@", 1), Some((0..1, "".to_string())));
+        let ko = "@코";
+        assert_eq!(
+            extract_at_mention_query(ko, ko.len()),
+            Some((0..ko.len(), "코".to_string()))
+        );
+        let mid = "안녕 @자료";
+        assert_eq!(
+            extract_at_mention_query(mid, mid.len()),
+            Some((7..mid.len(), "자료".to_string()))
+        );
+        assert_eq!(
+            extract_at_mention_query("메일 user@example.com", "메일 user@example.com".len()),
+            None
+        );
+        assert_eq!(
+            extract_at_mention_query("word@bot", "word@bot".len()),
+            None
+        );
+        assert_eq!(
+            extract_at_mention_query("@코딩 다음 단어", "@코딩 다음 단어".len()),
+            None
+        );
+
+        let korean_mid_byte = "@코".len() - 1;
+        assert!(extract_at_mention_query("@코", korean_mid_byte).is_some());
+    }
+
+    #[test]
+    fn filters_and_applies_at_mention_candidates_utf8_safely() {
+        let candidates = sample_candidates();
+        assert_eq!(filter_mention_candidates(&candidates, "").len(), 2);
+        let ko_match = filter_mention_candidates(&candidates, "코");
+        assert_eq!(ko_match.len(), 1);
+        assert_eq!(ko_match[0].bot_id, "bot-coding");
+
+        let slug_match = filter_mention_candidates(&candidates, "RESEARCH");
+        assert_eq!(slug_match.len(), 1);
+        assert_eq!(slug_match[0].bot_id, "bot-research");
+
+        let text = "안녕 @코 확인해줘";
+        let query_end = "안녕 @코".len();
+        let (range, query) = extract_at_mention_query(text, query_end).expect("active query");
+        assert_eq!(query, "코");
+        let (next, next_cursor) = apply_at_mention(text, range, "코딩");
+        assert_eq!(next, "안녕 @코딩  확인해줘");
+        assert_eq!(&next[..next_cursor], "안녕 @코딩 ");
+    }
+
+    #[test]
+    fn parses_bot_call_events_for_outgoing_incoming_and_reply() {
+        let events = vec![
+            BotChatToolEventPayload {
+                tool: "bot_handoff".to_string(),
+                action_class: None,
+                status: "awaiting_approval".to_string(),
+                summary: Some(
+                    r#"{"kind":"outgoing","mode":"ask","peerBotName":"리서치 봇","promptPreview":"PR 상태 확인"}"#.to_string(),
+                ),
+                approval_id: Some("apr-1".to_string()),
+            },
+            BotChatToolEventPayload {
+                tool: "bot_handoff".to_string(),
+                action_class: None,
+                status: "allowed".to_string(),
+                summary: Some(
+                    r#"{"kind":"outgoing","mode":"delegate","peerBotName":"코딩","promptPreview":"테스트 고쳐줘"}"#.to_string(),
+                ),
+                approval_id: None,
+            },
+            BotChatToolEventPayload {
+                tool: "bot_handoff".to_string(),
+                action_class: None,
+                status: "allowed".to_string(),
+                summary: Some(
+                    r#"{"kind":"incoming","mode":"notify","peerBotName":"운영 봇","promptPreview":"배포 완료"}"#.to_string(),
+                ),
+                approval_id: None,
+            },
+            BotChatToolEventPayload {
+                tool: "bot_handoff".to_string(),
+                action_class: None,
+                status: "allowed".to_string(),
+                summary: Some(
+                    r#"{"kind":"reply","mode":"ask","peerBotName":"리서치 봇","replyPreview":"모두 통과했습니다"}"#.to_string(),
+                ),
+                approval_id: None,
+            },
+            BotChatToolEventPayload {
+                tool: "list_registered_projects".to_string(),
+                action_class: None,
+                status: "allowed".to_string(),
+                summary: Some("1 project".to_string()),
+                approval_id: None,
+            },
+        ];
+
+        let parsed = parse_bot_call_events(&events);
+        assert_eq!(
+            parsed,
+            vec![
+                BotCallDisplayKind::Outgoing {
+                    mode_label: "질문 대상".to_string(),
+                    target_name: "리서치 봇".to_string(),
+                    preview: "PR 상태 확인".to_string(),
+                    pending: true,
+                },
+                BotCallDisplayKind::Outgoing {
+                    mode_label: "일 넘기기 대상".to_string(),
+                    target_name: "코딩".to_string(),
+                    preview: "테스트 고쳐줘".to_string(),
+                    pending: false,
+                },
+                BotCallDisplayKind::Incoming {
+                    sender_name: "운영 봇".to_string(),
+                    mode_label: "소식 전달".to_string(),
+                    preview: "배포 완료".to_string(),
+                },
+                BotCallDisplayKind::Reply {
+                    responder_name: "리서치 봇".to_string(),
+                    preview: "모두 통과했습니다".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_mention_segments_without_corrupting_emails() {
+        let segments = parse_mention_segments(
+            "@자료 조사·모니터링 봇 user@example.com 확인 @코딩",
+            &["자료 조사·모니터링 봇", "코딩"],
+        );
+        assert_eq!(
+            segments,
+            vec![
+                MentionSegment::Mention("@자료 조사·모니터링 봇".to_string()),
+                MentionSegment::Text(" user@example.com 확인 ".to_string()),
+                MentionSegment::Mention("@코딩".to_string()),
+            ]
+        );
+    }
+}

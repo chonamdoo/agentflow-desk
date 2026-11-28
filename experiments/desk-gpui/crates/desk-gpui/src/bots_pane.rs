@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,11 +50,17 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    motion, primary_action_style, radius, status_badge, status_pill,
+    motion, primary_action_style, radius, spacing, status_badge, status_pill,
 };
 use crate::thread_pane::{
     MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_composer_stop_button,
     render_inline_markdown,
+};
+use crate::ui_components::{
+    BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotMentionCandidate,
+    MentionSegment, apply_at_mention, extract_at_mention_query, filter_mention_candidates,
+    parse_bot_call_events, parse_mention_segments, render_bot_call_row, render_bot_mention_popup,
+    render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -221,6 +227,7 @@ pub struct BotChatMessageView {
     pub content: String,
     pub created_label: Option<String>,
     pub work_titles: Vec<String>,
+    pub tool_events: Vec<BotChatToolEventPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1208,6 +1215,10 @@ pub struct BotsPane {
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
     optimistic_bot_models: HashMap<String, ModelSelection>,
+    mention_candidates: Vec<BotMentionCandidate>,
+    mention_active_index: usize,
+    mention_dismissed_start: Option<usize>,
+    expanded_bot_calls: HashSet<String>,
     submitted_inline_a2ui_labels: HashMap<String, String>,
     inline_a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
     last_inline_a2ui_submit: Option<String>,
@@ -1304,6 +1315,10 @@ impl BotsPane {
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
             optimistic_bot_models: HashMap::new(),
+            mention_candidates: Vec::new(),
+            mention_active_index: 0,
+            mention_dismissed_start: None,
+            expanded_bot_calls: HashSet::new(),
             submitted_inline_a2ui_labels: HashMap::new(),
             inline_a2ui_toggle_overrides: HashMap::new(),
             last_inline_a2ui_submit: None,
@@ -1333,6 +1348,67 @@ impl BotsPane {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
+        cx.notify();
+    }
+
+    pub fn set_mention_candidates(
+        &mut self,
+        candidates: Vec<BotMentionCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mention_candidates != candidates {
+            self.mention_candidates = candidates;
+            self.mention_active_index = 0;
+            cx.notify();
+        }
+    }
+
+    fn reset_mention_nav(&mut self) {
+        self.mention_active_index = 0;
+        self.mention_dismissed_start = None;
+    }
+
+    fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
+        if self.is_input_disabled() || self.composer.is_composing() || self.search_focused {
+            return None;
+        }
+        let cursor_byte = self.composer.selected_range().end;
+        let (range, query) = extract_at_mention_query(self.composer.text(), cursor_byte)?;
+        if self.mention_dismissed_start == Some(range.start) {
+            return None;
+        }
+        let filtered: Vec<BotMentionCandidate> =
+            filter_mention_candidates(&self.mention_candidates, &query)
+                .into_iter()
+                .cloned()
+                .collect();
+        if filtered.is_empty() {
+            return None;
+        }
+        let active_ix = self.mention_active_index.min(filtered.len() - 1);
+        Some((range, filtered, active_ix))
+    }
+
+    fn apply_mention_pick(
+        &mut self,
+        range: Range<usize>,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.selected_bot_id.clone();
+        self.auto_fill.mark_manual_edit(active_id.as_deref());
+        let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, display_name);
+        set_composer_text(&mut self.composer, &next_text);
+        self.composer.set_cursor_utf8(next_cursor);
+        self.reset_mention_nav();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn toggle_bot_call_expanded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_bot_calls.remove(&key) {
+            self.expanded_bot_calls.insert(key);
+        }
         cx.notify();
     }
 
@@ -1483,6 +1559,7 @@ impl BotsPane {
                 content: cleaned_delta,
                 created_label: Some("응답 중".to_string()),
                 work_titles: Vec::new(),
+                tool_events: Vec::new(),
             });
         }
         self.request_scroll_to_bottom_if_following(bot_id);
@@ -1526,6 +1603,7 @@ impl BotsPane {
                 content: final_content,
                 created_label: None,
                 work_titles: Vec::new(),
+                tool_events: Vec::new(),
             });
         }
         let now = self.now_ms();
@@ -3062,6 +3140,45 @@ impl BotsPane {
         if self.is_input_disabled() {
             return;
         }
+        if !ks.modifiers.shift
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && let Some((range, filtered, active_ix)) = self.active_mention_popup()
+        {
+            let count = filtered.len();
+            match ks.key.as_str() {
+                "up" => {
+                    self.mention_active_index = if active_ix == 0 {
+                        count - 1
+                    } else {
+                        active_ix - 1
+                    };
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.mention_active_index = (active_ix + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" => {
+                    let display_name = filtered[active_ix].display_name.clone();
+                    self.apply_mention_pick(range, &display_name, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.mention_dismissed_start = Some(range.start);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let active_id = self.selected_bot_id.clone();
         match ks.key.as_str() {
             "enter" => {
@@ -3071,6 +3188,7 @@ impl BotsPane {
                 if ks.modifiers.shift {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.composer.insert_newline();
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_submit(cx);
@@ -3084,6 +3202,7 @@ impl BotsPane {
                 }
                 if self.composer.backspace() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -3095,6 +3214,7 @@ impl BotsPane {
                 }
                 if self.composer.delete() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
+                    self.reset_mention_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -3214,6 +3334,7 @@ impl EntityInputHandler for BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(range_utf16, text);
+        self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -3243,6 +3364,7 @@ impl EntityInputHandler for BotsPane {
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        self.reset_mention_nav();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -4022,6 +4144,34 @@ impl Render for BotsPane {
             root = root.child(render_model_picker_anchored_overlay(bounds, popover));
         }
 
+        if let Some((replace_range, filtered, active_ix)) = self.active_mention_popup() {
+            let refs: Vec<&BotMentionCandidate> = filtered.iter().collect();
+            let pane_for_hover = cx.entity().clone();
+            let pane_for_pick = cx.entity().clone();
+            root = root.child(render_bot_mention_popup(
+                "bots-mention-popup",
+                &refs,
+                active_ix,
+                self.composer_bounds,
+                palette,
+                Arc::new(move |ix, app| {
+                    pane_for_hover.update(app, |this, cx| {
+                        if this.mention_active_index != ix {
+                            this.mention_active_index = ix;
+                            cx.notify();
+                        }
+                    });
+                }),
+                Arc::new(move |picked, window, app| {
+                    let range = replace_range.clone();
+                    pane_for_pick.update(app, |this, cx| {
+                        this.apply_mention_pick(range, &picked.display_name, cx);
+                        this.focus_handle.focus(window);
+                    });
+                }),
+            ));
+        }
+
         root
     }
 }
@@ -4644,6 +4794,8 @@ impl BotsPane {
                     palette,
                     self.text_selection.clone(),
                     self.focus_handle.clone(),
+                    &self.mention_candidates,
+                    &self.expanded_bot_calls,
                     &self.submitted_inline_a2ui_labels,
                     &self.inline_a2ui_toggle_overrides,
                     &self.inline_a2ui_tx,
@@ -5055,12 +5207,17 @@ impl BotsPane {
             .overflow_y_scroll()
             .track_scroll(&self.runs_scroll)
             .px(px(24.0))
-            .pb(px(40.0))
+            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
             .flex()
             .flex_col()
             .items_center()
             .child(feed_inner)
-            .child(div().h(px(32.0)).w_full().flex_shrink_0());
+            .child(
+                div()
+                    .h(px(spacing::CHAT_TAIL_BREATHING_PX))
+                    .w_full()
+                    .flex_shrink_0(),
+            );
 
         let mut section = div()
             .flex_1()
@@ -5587,8 +5744,8 @@ impl BotsPane {
             .flex_shrink_0()
             .w_full()
             .px(px(24.0))
-            .pt(px(6.0))
-            .pb(px(20.0))
+            .pt(px(spacing::COMPOSER_TOP_GAP_PX))
+            .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
             .flex()
             .justify_center()
             .child(wrapper.child(card))
@@ -7971,6 +8128,8 @@ fn render_chat_message_bubble(
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
+    mention_candidates: &[BotMentionCandidate],
+    expanded_bot_calls: &HashSet<String>,
     submitted_inline_a2ui_labels: &HashMap<String, String>,
     inline_a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
     inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
@@ -7981,6 +8140,17 @@ fn render_chat_message_bubble(
 
     if is_user {
         let user_content = read_firing(&msg.content).unwrap_or(msg.content.as_str());
+        let mention_names: Vec<&str> = mention_candidates
+            .iter()
+            .flat_map(|c| {
+                [c.display_name.as_str(), c.slug.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .collect();
+        let has_mentions = parse_mention_segments(user_content, &mention_names)
+            .iter()
+            .any(|seg| matches!(seg, MentionSegment::Mention(_)));
         let copy_id = msg.message_id.clone();
         let copy_content = user_content.to_string();
         let pane_for_copy = pane_entity.clone();
@@ -8015,6 +8185,22 @@ fn render_chat_message_bubble(
                     .child(ts),
             );
         }
+
+        let user_bubble_body = if has_mentions {
+            render_user_message_with_mentions(user_content, mention_candidates, palette)
+        } else {
+            render_selectable_markdown_blocks(
+                ix,
+                0,
+                user_content,
+                palette,
+                rgb(palette.fg),
+                rgb(palette.s1),
+                selection,
+                focus_handle,
+            )
+            .into_any_element()
+        };
 
         return div()
             .id(("bots-chat-msg", ix))
@@ -8053,16 +8239,7 @@ fn render_chat_message_bubble(
                     .text_size(px(13.0))
                     .line_height(px(21.0))
                     .text_color(rgb(palette.fg))
-                    .child(render_selectable_markdown_blocks(
-                        ix,
-                        0,
-                        user_content,
-                        palette,
-                        rgb(palette.fg),
-                        rgb(palette.s1),
-                        selection,
-                        focus_handle,
-                    )),
+                    .child(user_bubble_body),
             )
             .child(footer);
     }
@@ -8153,6 +8330,36 @@ fn render_chat_message_bubble(
 
     for snippet in &untrusted_snippets {
         body = body.child(render_untrusted_web_snippet_card(snippet, palette));
+    }
+
+    let bot_calls = parse_bot_call_events(&msg.tool_events);
+    if !bot_calls.is_empty() {
+        let mut call_list = div().w_full().flex().flex_col().gap(px(6.0));
+        for (call_ix, call) in bot_calls.iter().enumerate() {
+            let call_key = format!("{}:{call_ix}", msg.message_id);
+            let expanded = expanded_bot_calls.contains(&call_key);
+            let on_toggle: Option<BotCallToggleHandler> = match call {
+                BotCallDisplayKind::Outgoing { .. } => None,
+                BotCallDisplayKind::Incoming { .. } | BotCallDisplayKind::Reply { .. } => {
+                    let pane_for_toggle = pane_entity.clone();
+                    let toggle_key = call_key.clone();
+                    Some(Arc::new(move |_, app| {
+                        let k = toggle_key.clone();
+                        pane_for_toggle.update(app, |this, cx| {
+                            this.toggle_bot_call_expanded(k, cx);
+                        });
+                    }))
+                }
+            };
+            call_list = call_list.child(render_bot_call_row(
+                ("bots-call-row", ix * 64 + call_ix),
+                call,
+                expanded,
+                palette,
+                on_toggle,
+            ));
+        }
+        body = body.child(call_list);
     }
 
     for title in &msg.work_titles {
@@ -10118,6 +10325,7 @@ mod tests {
             content: "초안을 정리하고 있습니다".to_string(),
             created_label: Some("응답 중".to_string()),
             work_titles: Vec::new(),
+            tool_events: Vec::new(),
         }];
         let active_turn = BotWorkingTurnState {
             started_at_ms: 1_000,
@@ -10233,6 +10441,7 @@ mod tests {
             content: "답변 작성 중".to_string(),
             created_label: Some("응답 중".to_string()),
             work_titles: Vec::new(),
+            tool_events: Vec::new(),
         }];
         let active_turn = BotWorkingTurnState {
             started_at_ms: 1_000,

@@ -215,6 +215,7 @@ export function ThreadView({
           earlier={history ? undefined : earlier}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
+          contentClassName="pb-12"
         />
       ) : firstMessage ? (
         <FirstMessage input={firstMessage} status={session.status} />
@@ -270,36 +271,38 @@ export function ThreadView({
               </div>
             )}
             <QueuedMessages session={session} running={running} />
-            <SessionComposer
-              session={session}
-              running={running}
-              checking={checking}
-              onMessageSent={() => setScrollSignal((n) => n + 1)}
-              pinnedBanner={
-                pinnedQuestion ? (
-                  <div
-                    className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
-                    data-testid="pinned-question-strip"
-                  >
-                    <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                    <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
-                      Replying to:
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
-                      {pinnedQuestion.questions[0]?.question}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Dismiss pinned question"
-                      onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+            <div className="shrink-0 pt-4 pb-2">
+              <SessionComposer
+                session={session}
+                running={running}
+                checking={checking}
+                onMessageSent={() => setScrollSignal((n) => n + 1)}
+                pinnedBanner={
+                  pinnedQuestion ? (
+                    <div
+                      className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
+                      data-testid="pinned-question-strip"
                     >
-                      <X className="size-3" />
-                    </button>
-                  </div>
-                ) : undefined
-              }
-            />
+                      <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                      <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                        Replying to:
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                        {pinnedQuestion.questions[0]?.question}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Dismiss pinned question"
+                        onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
+                        className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </div>
+                  ) : undefined
+                }
+              />
+            </div>
           </>
         ))}
     </div>
