@@ -466,25 +466,32 @@ fn redact_percent_encoded_url_token(tok: &str, style: MarkerStyle, depth: usize)
         return tok.to_string();
     }
     let mut cur = Cow::Borrowed(tok);
-    for _ in depth..MAX_REDACT_DEPTH {
+    let mut exhausted = true;
+    for _ in 0..MAX_REDACT_DEPTH {
         if !cur.contains('%') {
+            exhausted = false;
             break;
         }
         let decoded = percent_decode_preserving_plus(&cur);
         if decoded == cur {
+            exhausted = false;
             break;
         }
         let redacted = redact_url_userinfo_with_options(&decoded, style, true);
         if redacted != decoded {
+            let next_depth = (depth + 1).min(MAX_REDACT_DEPTH);
             let after_query = redact_embedded_queries_with_depth(
                 &redacted,
                 is_plain_query_boundary,
                 style,
-                depth + 1,
+                next_depth,
             );
-            return redact_remote_image_paths_with_style(&after_query, style, depth + 1);
+            return redact_remote_image_paths_with_style(&after_query, style, next_depth);
         }
         cur = Cow::Owned(decoded);
+    }
+    if exhausted && cur.contains('%') && percent_decode_preserving_plus(&cur) != cur {
+        return style.format(tok);
     }
     tok.to_string()
 }
@@ -1466,6 +1473,31 @@ pub fn redact_uri_path(uri: &http::Uri) -> String {
     )
 }
 
+fn prefix_ends_with_sensitive_key(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let Some(before_sep) = trimmed.strip_suffix(['=', ':']) else {
+        return false;
+    };
+    let key_slice = before_sep.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let token = key_slice
+        .rsplit(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | ';' | ',' | '?' | '#' | '(' | '[' | '{' | '"' | '\''
+                )
+        })
+        .next()
+        .unwrap_or(key_slice);
+    if token.is_empty() {
+        return false;
+    }
+    let decoded = percent_decode_preserving_plus(token);
+    is_sensitive_query_param(&decoded)
+        || is_sensitive_json_key(&decoded)
+        || is_sensitive_header_name(&decoded.to_ascii_lowercase())
+}
+
 pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (name, value) in headers {
@@ -1478,25 +1510,34 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
             } else if trim_json_prefix(raw).starts_with(['{', '[']) {
                 redact_json_like_fail_closed_with_style(raw, MarkerStyle::Static, 0)
             } else if let Some(json_start) = find_prefixed_json_start(raw) {
-                let json_slice = trim_json_both(&raw[json_start..]);
-                if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
-                    let u =
-                        redact_url_userinfo_deep(&raw[..json_start], MarkerStyle::Static, true, 1);
-                    let q = redact_embedded_queries_with_depth(
-                        &u,
-                        is_plain_query_boundary,
-                        MarkerStyle::Static,
-                        1,
-                    );
-                    let prefix_redacted =
-                        redact_remote_image_paths_with_style(&q, MarkerStyle::Static, 1);
-                    let redacted_val = redact_json_value_with_style(val, MarkerStyle::Static, 1);
-                    match serde_json::to_string(&redacted_val) {
-                        Ok(serialized) => format!("{prefix_redacted}{serialized}"),
-                        Err(_) => "[REDACTED]".to_string(),
+                let prefix = &raw[..json_start];
+                let u = redact_url_userinfo_deep(prefix, MarkerStyle::Static, true, 1);
+                let q = redact_embedded_queries_with_depth(
+                    &u,
+                    is_plain_query_boundary,
+                    MarkerStyle::Static,
+                    1,
+                );
+                let prefix_redacted =
+                    redact_remote_image_paths_with_style(&q, MarkerStyle::Static, 1);
+                if prefix_ends_with_sensitive_key(prefix) {
+                    if prefix_redacted.ends_with("[REDACTED]") {
+                        prefix_redacted
+                    } else {
+                        format!("{prefix_redacted}[REDACTED]")
                     }
                 } else {
-                    "[REDACTED]".to_string()
+                    let json_slice = trim_json_both(&raw[json_start..]);
+                    if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+                        let redacted_val =
+                            redact_json_value_with_style(val, MarkerStyle::Static, 1);
+                        match serde_json::to_string(&redacted_val) {
+                            Ok(serialized) => format!("{prefix_redacted}{serialized}"),
+                            Err(_) => "[REDACTED]".to_string(),
+                        }
+                    } else {
+                        "[REDACTED]".to_string()
+                    }
                 }
             } else {
                 let u = redact_url_userinfo_deep(raw, MarkerStyle::Static, true, 0);
@@ -3317,6 +3358,98 @@ mod tests {
         assert_eq!(
             out.get("x-event-broken").map(String::as_str),
             Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn redacts_multi_encoded_url_userinfo_at_nested_json_depth() {
+        let payload = serde_json::json!({
+            "a": { "b": { "c": { "d": { "e": { "f": {
+                "url": "https%3A%2F%2Fuser%253Apass%2540host.example/cb"
+            }}}}}}
+        });
+        let redacted = redact_json_value_with_style(payload, MarkerStyle::Static, 0);
+        let serialized = serde_json::to_string(&redacted).expect("serialize");
+        assert!(
+            !serialized.contains("pass"),
+            "leaked password at nested JSON depth: {serialized}"
+        );
+        assert!(
+            serialized.contains("[REDACTED"),
+            "missing redaction marker at nested JSON depth: {serialized}"
+        );
+    }
+
+    #[test]
+    fn redacts_over_depth_percent_encoded_url_fail_closed_and_preserves_benign() {
+        let mut encoded = "https://user:pass@host.example/path".to_string();
+        for _ in 0..10 {
+            encoded = encoded
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+                .replace('@', "%40");
+        }
+        let redacted = redact_sensitive_text(&format!("next={encoded} note=foo%20bar"));
+        assert!(
+            !redacted.contains("pass"),
+            "leaked secret across 10 percent-decode layers: {redacted}"
+        );
+        assert!(
+            !redacted.contains(&encoded),
+            "left 10-layer encoded secret token unredacted: {redacted}"
+        );
+        assert!(
+            redacted.contains("[REDACTED"),
+            "missing fail-closed marker on over-depth url token: {redacted}"
+        );
+        assert!(
+            redacted.contains("note=foo%20bar"),
+            "over-redacted benign percent token: {redacted}"
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_key_prefixed_json_in_headers_and_preserves_safe_payload_fields() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-custom", HeaderValue::from_static("token=[123456]"));
+        hdrs.insert(
+            "x-custom-colon",
+            HeaderValue::from_static("api_key: [123456]"),
+        );
+        hdrs.insert(
+            "x-custom-obj",
+            HeaderValue::from_static(r#"api_key={"k":999}"#),
+        );
+        hdrs.insert(
+            "x-payload",
+            HeaderValue::from_static(r#"payload={"token":"S3CRET","ok":1}"#),
+        );
+        let out = redact_headers(&hdrs);
+        assert_eq!(
+            out.get("x-custom").map(String::as_str),
+            Some("token=[REDACTED]")
+        );
+        assert_eq!(
+            out.get("x-custom-colon").map(String::as_str),
+            Some("api_key: [REDACTED]")
+        );
+        assert_eq!(
+            out.get("x-custom-obj").map(String::as_str),
+            Some("api_key=[REDACTED]")
+        );
+        let payload = out.get("x-payload").expect("x-payload");
+        assert!(
+            !payload.contains("S3CRET"),
+            "leaked token in payload header: {payload}"
+        );
+        assert!(
+            payload.contains(r#""ok":1"#),
+            "lost safe field in payload header: {payload}"
+        );
+        assert!(
+            payload.contains("[REDACTED]"),
+            "missing redaction marker in payload header: {payload}"
         );
     }
 }

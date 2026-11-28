@@ -650,6 +650,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
             let mut readahead: VecDeque<Bytes> = VecDeque::new();
             let mut readahead_bytes = 0usize;
             let mut eof_or_err: Option<Option<std::io::Error>> = None;
+            let mut buf = [0u8; 4096];
             loop {
                 if let Some(done) = eof_or_err.as_ref()
                     && readahead.is_empty()
@@ -663,15 +664,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
                 let can_read_more =
                     eof_or_err.is_none() && readahead_bytes < MAX_PIPELINED_READAHEAD;
                 if readahead.is_empty() && can_read_more {
-                    let mut buf = vec![0u8; 4096];
                     match read_half.read(&mut buf).await {
                         Ok(0) => {
                             let _ = peer_closed_tx.send(true);
                             eof_or_err = Some(None);
                         }
                         Ok(n) => {
-                            buf.truncate(n);
-                            let chunk = Bytes::from(buf);
+                            let chunk = Bytes::copy_from_slice(&buf[..n]);
                             if tracker.feed(&chunk) {
                                 let next = chunk_watch_tx.borrow().wrapping_add(1);
                                 let _ = chunk_watch_tx.send(next);
@@ -693,7 +692,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
                     }
                     continue;
                 }
-                let mut buf = vec![0u8; 4096];
                 tokio::select! {
                     permit_res = tx.reserve(), if !readahead.is_empty() => {
                         match permit_res {
@@ -713,8 +711,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream<S> {
                                 eof_or_err = Some(None);
                             }
                             Ok(n) => {
-                                buf.truncate(n);
-                                let chunk = Bytes::from(buf);
+                                let chunk = Bytes::copy_from_slice(&buf[..n]);
                                 if tracker.feed(&chunk) {
                                     let next = chunk_watch_tx.borrow().wrapping_add(1);
                                     let _ = chunk_watch_tx.send(next);
