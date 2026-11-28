@@ -2379,6 +2379,655 @@ pub fn format_raw_number_preview_str(path: &str, raw: &str) -> String {
     truncate_preview(raw, DEFAULT_PREVIEW_LIMIT)
 }
 
+const MAX_PERSISTENCE_INSPECT_BYTES: usize = 1024 * 1024;
+const MAX_PERSISTENCE_JSON_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretVerdict {
+    Clean,
+    Sensitive { reason: &'static str },
+    Indeterminate { reason: &'static str },
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !is_token_char(bytes[idx - 1])
+}
+
+fn count_following_bytes(bytes: &[u8], start: usize, pred: fn(u8) -> bool) -> usize {
+    let mut count = 0usize;
+    while start + count < bytes.len() && pred(bytes[start + count]) {
+        count += 1;
+    }
+    count
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn contains_jwt_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 30 < bytes.len() {
+        if is_token_boundary_before(bytes, i) && bytes[i..].starts_with(b"eyJ") {
+            let p1 = count_following_bytes(bytes, i, is_jwt_char);
+            if p1 >= 10 && bytes.get(i + p1) == Some(&b'.') {
+                let s2 = i + p1 + 1;
+                if bytes[s2..].starts_with(b"eyJ") {
+                    let p2 = count_following_bytes(bytes, s2, is_jwt_char);
+                    if p2 >= 10 && bytes.get(s2 + p2) == Some(&b'.') {
+                        let s3 = s2 + p2 + 1;
+                        let p3 = count_following_bytes(bytes, s3, is_jwt_char);
+                        if p3 >= 10 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_bearer_token_for_persistence(raw: &str) -> bool {
+    let mut cur = Cow::Borrowed(raw);
+    for _ in 0..=MAX_REDACT_DEPTH {
+        let bytes = cur.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes.len() - i > 6
+                && is_token_boundary_before(bytes, i)
+                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+                && bytes[i + 6].is_ascii_whitespace()
+            {
+                let mut k = i + 6;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    return true;
+                }
+            }
+        }
+        if !cur.contains('%') {
+            return false;
+        }
+        let decoded = percent_decode_preserving_plus(&cur);
+        if decoded == cur {
+            return false;
+        }
+        cur = Cow::Owned(decoded);
+    }
+    true
+}
+
+fn contains_api_token_prefix(text: &str) -> Option<&'static str> {
+    if text.to_ascii_lowercase().contains("codeden_token_") {
+        return Some("codeden_token");
+    }
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("private_key_material");
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_token_boundary_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        if rest.starts_with(b"cds_") && count_following_bytes(bytes, i + 4, is_token_char) >= 8 {
+            return Some("session_token_prefix");
+        }
+        if (rest.starts_with(b"sk-ant-")
+            || rest.starts_with(b"sk-proj-")
+            || rest.starts_with(b"sk-live-")
+            || rest.starts_with(b"sk-test-"))
+            && count_following_bytes(bytes, i + 3, is_token_char) >= 12
+        {
+            return Some("api_token_prefix");
+        }
+        if rest.starts_with(b"sk-") && count_following_bytes(bytes, i + 3, is_token_char) >= 16 {
+            return Some("api_token_prefix");
+        }
+        for prefix in [
+            b"ghp_".as_slice(),
+            b"gho_".as_slice(),
+            b"ghu_".as_slice(),
+            b"ghs_".as_slice(),
+            b"ghr_".as_slice(),
+        ] {
+            if rest.starts_with(prefix)
+                && count_following_bytes(bytes, i + prefix.len(), |b| {
+                    b.is_ascii_alphanumeric() || b == b'_'
+                }) >= 16
+            {
+                return Some("api_token_prefix");
+            }
+        }
+        if rest.starts_with(b"github_pat_")
+            && count_following_bytes(bytes, i + 11, |b| b.is_ascii_alphanumeric() || b == b'_')
+                >= 16
+        {
+            return Some("api_token_prefix");
+        }
+        if rest.starts_with(b"glpat-")
+            && count_following_bytes(bytes, i + 6, is_token_char) >= 16
+        {
+            return Some("api_token_prefix");
+        }
+        for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-"] {
+            if rest.starts_with(prefix)
+                && count_following_bytes(bytes, i + 5, is_token_char) >= 10
+            {
+                return Some("api_token_prefix");
+            }
+        }
+        if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
+            && rest.len() >= 20
+            && rest[4..20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && !rest.get(20).is_some_and(|&b| is_token_char(b))
+        {
+            return Some("aws_access_key_id");
+        }
+        i += 1;
+    }
+    if contains_jwt_token(text) {
+        return Some("jwt_token");
+    }
+    None
+}
+
+fn is_token_count_or_budget_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "input_tokens"
+            | "inputtokens"
+            | "output_tokens"
+            | "outputtokens"
+            | "cache_read_tokens"
+            | "cachereadtokens"
+            | "cache_write_tokens"
+            | "cachewritetokens"
+            | "reasoning_tokens"
+            | "reasoningtokens"
+            | "total_tokens"
+            | "totaltokens"
+            | "max_tokens"
+            | "maxtokens"
+            | "token_budget"
+            | "tokenbudget"
+            | "token_cap"
+            | "tokencap"
+            | "memory_token_cap"
+            | "memorytokencap"
+            | "token_count"
+            | "tokencount"
+            | "tokenizer"
+    )
+}
+
+fn is_persistence_sensitive_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_sensitive_header_name(&lower) {
+        return true;
+    }
+    if is_token_count_or_budget_key(&lower) {
+        return false;
+    }
+    if lower.starts_with("has_") || lower.starts_with("is_") || lower.ends_with("_enabled") {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "key"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "accesskey"
+            | "access_key"
+            | "access-key"
+            | "privatekey"
+            | "private_key"
+            | "private-key"
+            | "secretkey"
+            | "secret_key"
+            | "secret-key"
+            | "signingkey"
+            | "signing_key"
+            | "signing-key"
+            | "authkey"
+            | "auth_key"
+            | "auth-key"
+            | "clientkey"
+            | "client_key"
+            | "client-key"
+            | "masterkey"
+            | "master_key"
+            | "master-key"
+            | "sessionkey"
+            | "session_key"
+            | "session-key"
+            | "encryptionkey"
+            | "encryption_key"
+            | "encryption-key"
+            | "sshkey"
+            | "ssh_key"
+            | "ssh-key"
+            | "tlskey"
+            | "tls_key"
+            | "tls-key"
+            | "webhookkey"
+            | "webhook_key"
+            | "webhook-key"
+            | "licensekey"
+            | "license_key"
+            | "license-key"
+            | "authcode"
+            | "auth_code"
+            | "auth-code"
+            | "devicecode"
+            | "device_code"
+            | "device-code"
+            | "passcode"
+            | "verifycode"
+            | "verify_code"
+            | "verify-code"
+            | "vault_ref"
+            | "vaultref"
+            | "passphrase"
+            | "credential"
+            | "credentials"
+    ) {
+        return true;
+    }
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("privatekey")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("ticket")
+        || lower.ends_with("_api_key")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("apikey")
+}
+
+fn is_strict_kv_header_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if is_sensitive_header_name(&lower) {
+        return true;
+    }
+    lower != "key" && is_persistence_sensitive_key(&lower)
+}
+
+fn contains_lone_surrogate_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b'\\'
+            && bytes[i + 1] == b'u'
+            && let Some(code) = bytes.get(i + 2..i + 6).and_then(parse_hex4_bytes)
+        {
+            if (0xD800..=0xDBFF).contains(&code) {
+                let has_low = bytes.get(i + 6..i + 8) == Some(b"\\u")
+                    && bytes
+                        .get(i + 8..i + 12)
+                        .and_then(parse_hex4_bytes)
+                        .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                if !has_low {
+                    return true;
+                }
+                i += 12;
+                continue;
+            }
+            if (0xDC00..=0xDFFF).contains(&code) {
+                return true;
+            }
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_quoted_persistence_sensitive_kv(text: &str) -> bool {
+    if !text.contains('"') || !text.contains(':') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_escaped_quote = bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"');
+        let is_plain_quote = bytes[i] == b'"';
+        if (is_escaped_quote || is_plain_quote)
+            && let Some((after_key, key_decoded)) = scan_plain_quoted_key(text, i, is_escaped_quote)
+        {
+            let mut colon = after_key;
+            while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+                colon += 1;
+            }
+            if bytes.get(colon) == Some(&b':') && is_persistence_sensitive_key(&key_decoded) {
+                let mut val_start = colon + 1;
+                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                    val_start += 1;
+                }
+                let val_end = scan_plain_value_end(text, val_start, is_escaped_quote);
+                if val_end > val_start {
+                    let val_slice = text[val_start..val_end].trim();
+                    let unquoted = val_slice
+                        .strip_prefix("\\\"")
+                        .and_then(|s| s.strip_suffix("\\\""))
+                        .or_else(|| {
+                            val_slice
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                        })
+                        .unwrap_or(val_slice);
+                    if !unquoted.is_empty()
+                        && unquoted != "null"
+                        && unquoted != "[REDACTED]"
+                        && !is_exact_redacted_marker(unquoted)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn has_unquoted_sensitive_header_or_kv(text: &str) -> bool {
+    if !text.contains(':') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let mut k_end = i;
+            while k_end > 0 && matches!(bytes[k_end - 1], b' ' | b'\t') {
+                k_end -= 1;
+            }
+            let mut k_start = k_end;
+            while k_start > 0 {
+                let b = bytes[k_start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    k_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let valid_before = k_start == 0
+                || bytes[k_start - 1].is_ascii_whitespace()
+                || matches!(bytes[k_start - 1], b',' | b';' | b'{' | b'[' | b'(');
+            if k_start < k_end && valid_before {
+                let key = &text[k_start..k_end];
+                let mut v_start = i + 1;
+                while v_start < bytes.len() && matches!(bytes[v_start], b' ' | b'\t') {
+                    v_start += 1;
+                }
+                let mut v_end = v_start;
+                while v_end < bytes.len() && !matches!(bytes[v_end], b'\r' | b'\n') {
+                    v_end += 1;
+                }
+                let rest_of_line = text[v_start..v_end].trim();
+                let is_non_redacted = !rest_of_line.is_empty()
+                    && rest_of_line != "[REDACTED]"
+                    && !is_exact_redacted_marker(rest_of_line)
+                    && !rest_of_line.eq_ignore_ascii_case("null")
+                    && !rest_of_line.eq_ignore_ascii_case("none");
+                if is_non_redacted {
+                    if is_sensitive_header_name(key) {
+                        return true;
+                    }
+                    if is_strict_kv_header_key(key) {
+                        let single_token = !rest_of_line.contains(char::is_whitespace);
+                        let quoted_val = (rest_of_line.starts_with('"')
+                            && rest_of_line.ends_with('"')
+                            && rest_of_line.len() > 2)
+                            || (rest_of_line.starts_with('\'')
+                                && rest_of_line.ends_with('\'')
+                                && rest_of_line.len() > 2);
+                        if single_token || quoted_val {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn looks_like_json_root_start(trimmed: &str) -> bool {
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let after = trim_json_prefix(after_bracket);
+        return after.starts_with(['{', '"', '[']);
+    }
+    false
+}
+
+fn classify_json_error(err: &serde_json::Error, input: &str) -> &'static str {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("surrogate") || contains_lone_surrogate_escape(input) {
+        "lone_surrogate"
+    } else if lower.contains("recursion") {
+        "json_nesting_exceeded"
+    } else {
+        "json_parse_error"
+    }
+}
+
+fn inspect_plain_text_segment(text: &str) -> SecretVerdict {
+    if contains_lone_surrogate_escape(text) {
+        return SecretVerdict::Indeterminate {
+            reason: "lone_surrogate",
+        };
+    }
+    if contains_bearer_token_for_persistence(text) {
+        return SecretVerdict::Sensitive {
+            reason: "bearer_token",
+        };
+    }
+    if let Some(reason) = contains_api_token_prefix(text) {
+        return SecretVerdict::Sensitive { reason };
+    }
+    if has_quoted_persistence_sensitive_kv(text) {
+        return SecretVerdict::Sensitive {
+            reason: "sensitive_quoted_key",
+        };
+    }
+    if has_unquoted_sensitive_header_or_kv(text) {
+        return SecretVerdict::Sensitive {
+            reason: "sensitive_header_or_key",
+        };
+    }
+    if redact_url_userinfo_deep(text, MarkerStyle::Sha256, false, 0) != text {
+        return SecretVerdict::Sensitive {
+            reason: "url_userinfo",
+        };
+    }
+    if redact_embedded_queries_with_depth(text, is_plain_query_boundary, MarkerStyle::Sha256, 0)
+        != text
+    {
+        return SecretVerdict::Sensitive {
+            reason: "sensitive_query_param",
+        };
+    }
+    if redact_remote_image_paths_with_depth(text, 0) != text {
+        return SecretVerdict::Sensitive {
+            reason: "remote_image_grant",
+        };
+    }
+    SecretVerdict::Clean
+}
+
+fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
+    if depth > MAX_PERSISTENCE_JSON_DEPTH {
+        return SecretVerdict::Indeterminate {
+            reason: "json_nesting_exceeded",
+        };
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key_verdict = inspect_text_inner(k, depth + 1);
+                if key_verdict != SecretVerdict::Clean {
+                    return key_verdict;
+                }
+                if is_persistence_sensitive_key(k) {
+                    let has_secret_value = match v {
+                        Value::Null | Value::Bool(_) => false,
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            !trimmed.is_empty()
+                                && trimmed != "[REDACTED]"
+                                && !is_exact_redacted_marker(trimmed)
+                        }
+                        Value::Number(_) => true,
+                        Value::Array(arr) => !arr.is_empty(),
+                        Value::Object(obj) => !obj.is_empty(),
+                    };
+                    if has_secret_value {
+                        return SecretVerdict::Sensitive {
+                            reason: "sensitive_json_key",
+                        };
+                    }
+                }
+                let val_verdict = inspect_json_value(v, depth + 1);
+                if val_verdict != SecretVerdict::Clean {
+                    return val_verdict;
+                }
+            }
+            SecretVerdict::Clean
+        }
+        Value::Array(items) => {
+            for item in items {
+                let item_verdict = inspect_json_value(item, depth + 1);
+                if item_verdict != SecretVerdict::Clean {
+                    return item_verdict;
+                }
+            }
+            SecretVerdict::Clean
+        }
+        Value::String(s) => inspect_text_inner(s, depth + 1),
+        Value::Null | Value::Bool(_) | Value::Number(_) => SecretVerdict::Clean,
+    }
+}
+
+fn inspect_text_inner(text: &str, depth: usize) -> SecretVerdict {
+    if depth > MAX_PERSISTENCE_JSON_DEPTH {
+        return SecretVerdict::Indeterminate {
+            reason: "json_nesting_exceeded",
+        };
+    }
+    if text.len() > MAX_PERSISTENCE_INSPECT_BYTES {
+        return SecretVerdict::Indeterminate {
+            reason: "input_size_exceeded",
+        };
+    }
+    if text.is_empty() {
+        return SecretVerdict::Clean;
+    }
+    let trimmed_start = trim_json_prefix(text);
+    if marker_len_at(trimmed_start, 0) == Some(trimmed_start.trim_end().len()) {
+        return SecretVerdict::Clean;
+    }
+    if looks_like_json_root_start(trimmed_start) {
+        let trimmed = trim_json_both(text);
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => inspect_json_value(&val, depth + 1),
+            Err(err) => SecretVerdict::Indeterminate {
+                reason: classify_json_error(&err, trimmed),
+            },
+        };
+    }
+    if let Some(json_start) = find_prefixed_json_start(text)
+        && json_start > 0
+    {
+        let prefix = &text[..json_start];
+        let prefix_verdict = inspect_plain_text_segment(prefix);
+        if prefix_verdict != SecretVerdict::Clean {
+            return prefix_verdict;
+        }
+        let json_slice = trim_json_both(&text[json_start..]);
+        let parsed = match serde_json::from_str::<Value>(json_slice) {
+            Ok(val) => val,
+            Err(err) => {
+                return SecretVerdict::Indeterminate {
+                    reason: classify_json_error(&err, json_slice),
+                };
+            }
+        };
+        if prefix_ends_with_sensitive_key(prefix) {
+            let trimmed_prefix = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if let Some(before_sep) = trimmed_prefix.strip_suffix(['=', ':']) {
+                let key_tok = before_sep
+                    .trim_end()
+                    .rsplit(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '?' | '#'))
+                    .next()
+                    .unwrap_or("");
+                if is_persistence_sensitive_key(key_tok) {
+                    return SecretVerdict::Sensitive {
+                        reason: "sensitive_prefixed_json_key",
+                    };
+                }
+            }
+        }
+        return inspect_json_value(&parsed, depth + 1);
+    }
+    inspect_plain_text_segment(text)
+}
+
+pub fn inspect_text_for_persistence(text: &str) -> SecretVerdict {
+    inspect_text_inner(text, 0)
+}
+
+pub fn inspect_json_for_persistence(text: &str) -> SecretVerdict {
+    if text.len() > MAX_PERSISTENCE_INSPECT_BYTES {
+        return SecretVerdict::Indeterminate {
+            reason: "input_size_exceeded",
+        };
+    }
+    let trimmed = trim_json_both(text);
+    if trimmed.is_empty() {
+        return SecretVerdict::Indeterminate {
+            reason: "json_parse_error",
+        };
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => inspect_json_value(&val, 0),
+        Err(err) => SecretVerdict::Indeterminate {
+            reason: classify_json_error(&err, trimmed),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -3450,6 +4099,207 @@ mod tests {
         assert!(
             payload.contains("[REDACTED]"),
             "missing redaction marker in payload header: {payload}"
+        );
+    }
+
+    #[test]
+    fn persistence_inspection_allows_clean_text_and_clean_json() {
+        for clean_text in [
+            "",
+            "Plain meeting notes for tomorrow.",
+            "[2026-11-28] Sprint planning and review notes",
+            "Contact alice@example.com for design feedback",
+            "https://example.com/docs?monkey=VISIBLE&page=2",
+            "progress=100%25&status=ok",
+            "password: must be at least 12 characters long",
+            "Authorization: [REDACTED]",
+            "token=[REDACTED sha256:0123456789ab]",
+            "\"id\": \"note-1\", \"value\": \"hello\", \"code\": 200",
+        ] {
+            assert_eq!(
+                inspect_text_for_persistence(clean_text),
+                SecretVerdict::Clean,
+                "false positive on clean text: {clean_text}"
+            );
+        }
+
+        let clean_json = r#"{
+            "id": "note_42",
+            "title": "[P1] Weekly architecture summary",
+            "value": "all green",
+            "code": "ok",
+            "monkey": "visible",
+            "inputTokens": 1200,
+            "outputTokens": 450,
+            "tokenBudget": 8192,
+            "has_token": true,
+            "password": null,
+            "apiKey": "",
+            "tags": ["rust", "policy", "sqlite"],
+            "nested": {
+                "emoji": "\ud83d\ude00",
+                "metrics": { "total_tokens": 1650, "redacted": "[REDACTED]" }
+            }
+        }"#;
+        assert_eq!(inspect_json_for_persistence(clean_json), SecretVerdict::Clean);
+        assert_eq!(inspect_text_for_persistence(clean_json), SecretVerdict::Clean);
+    }
+
+    #[test]
+    fn persistence_inspection_scans_full_long_string_to_canary_at_end() {
+        let padding = "clean sentence without secrets. ".repeat(16_384);
+        assert!(padding.len() > 500_000);
+        assert_eq!(inspect_text_for_persistence(&padding), SecretVerdict::Clean);
+
+        for tail_canary in [
+            "Authorization: Bearer CANARY_TAIL_SECRET",
+            "https://alice:CANARY_PW@example.com/api",
+            "https://example.com/cb?ok=1&api_key=CANARY_QUERY",
+            "sk-proj-canary1234567890abcdef",
+            "x-api-key: CANARY_HDR_END",
+            "\"secret\": \"CANARY_QUOTED_END\"",
+        ] {
+            let full = format!("{padding}{tail_canary}");
+            let start = Instant::now();
+            let verdict = inspect_text_for_persistence(&full);
+            assert!(start.elapsed() < Duration::from_millis(500));
+            assert!(
+                matches!(verdict, SecretVerdict::Sensitive { .. }),
+                "missed tail canary '{tail_canary}': got {verdict:?}"
+            );
+        }
+
+        let oversized = "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES + 1);
+        assert_eq!(
+            inspect_text_for_persistence(&oversized),
+            SecretVerdict::Indeterminate {
+                reason: "input_size_exceeded"
+            }
+        );
+        let oversized_json = format!("{{\"k\":\"{}\"}}", "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES));
+        assert_eq!(
+            inspect_json_for_persistence(&oversized_json),
+            SecretVerdict::Indeterminate {
+                reason: "input_size_exceeded"
+            }
+        );
+    }
+
+    #[test]
+    fn persistence_inspection_catches_nested_json_queries_tokens_and_headers() {
+        let sensitive_json_cases = [
+            r#"{"outer":{"inner":{"deep":{"token":"CANARY_NESTED"}}}}"#,
+            r#"{"msg":"{\"api_key\":\"CANARY_ESCAPED_JSON\"}"}"#,
+            r#"{"headers":{"X-Api-Key":"CANARY_HEADER"}}"#,
+            r#"{"headers":{"cookie":"sid=CANARY_COOKIE"}}"#,
+            r#"{"url":"https://user:CANARY_PASS@service.example.com/hook"}"#,
+            r#"{"items":[{"url":"https://cb.example/?redirect=https%3A%2F%2Fx%2F%3Fsecret%3DCANARY_Q"}]}"#,
+            r#"{"https://u:CANARY_KEY_USER@host.example":true}"#,
+            r#"{"note":"prefix sk-live-1234567890abcdef suffix"}"#,
+            r#"{"note":"cds_0123456789abcdef0123456789abcdef"}"#,
+            r#"{"note":"ghp_1234567890abcdef123456"}"#,
+            r#"{"note":"AKIAIOSFODNN7EXAMPLE"}"#,
+            r#"{"note":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"}"#,
+            r#"{"note":"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"}"#,
+        ];
+        for case in sensitive_json_cases {
+            assert!(
+                matches!(inspect_json_for_persistence(case), SecretVerdict::Sensitive { .. }),
+                "expected Sensitive for json: {case}"
+            );
+            assert!(
+                matches!(inspect_text_for_persistence(case), SecretVerdict::Sensitive { .. }),
+                "expected Sensitive for text: {case}"
+            );
+        }
+
+        for plain_secret in [
+            "Bearer abcdef123456",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "x-telegram-bot-api-secret-token: tg_secret",
+            "https://example.com/cb?%74oken=RAW_TOK",
+            "https://example.com/api/remote-image/grant-secret-1",
+            "codeden_token_live_xyz",
+            "xoxb-1234567890-abcdefghij",
+            "password: hunter2",
+        ] {
+            assert!(
+                matches!(
+                    inspect_text_for_persistence(plain_secret),
+                    SecretVerdict::Sensitive { .. }
+                ),
+                "expected Sensitive for plain text: {plain_secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn persistence_inspection_fails_closed_on_malformed_surrogate_and_deep_nesting() {
+        for bad_json in [
+            "",
+            "   ",
+            "not json",
+            r#"{"ok":1,"#,
+            r#"{"a":1} trailing"#,
+            r#"{"n":1e400}"#,
+        ] {
+            assert!(
+                matches!(
+                    inspect_json_for_persistence(bad_json),
+                    SecretVerdict::Indeterminate { .. }
+                ),
+                "expected Indeterminate for malformed json: {bad_json}"
+            );
+        }
+
+        for surrogate in [
+            r#"{"s":"\ud800"}"#,
+            r#"{"s":"\udfff"}"#,
+            r#"{"ok":"hi","bad":"\uD83D"}"#,
+        ] {
+            assert_eq!(
+                inspect_json_for_persistence(surrogate),
+                SecretVerdict::Indeterminate {
+                    reason: "lone_surrogate"
+                }
+            );
+            assert_eq!(
+                inspect_text_for_persistence(surrogate),
+                SecretVerdict::Indeterminate {
+                    reason: "lone_surrogate"
+                }
+            );
+        }
+
+        assert!(matches!(
+            inspect_text_for_persistence(r#"{"token":"S3CRET""#),
+            SecretVerdict::Indeterminate { .. }
+        ));
+        assert!(matches!(
+            inspect_text_for_persistence(r#"data: {"token":"S3CRET""#),
+            SecretVerdict::Indeterminate { .. }
+        ));
+        assert_eq!(
+            inspect_text_for_persistence(r#"partial escape \ud800 here"#),
+            SecretVerdict::Indeterminate {
+                reason: "lone_surrogate"
+            }
+        );
+
+        let depth_66 = format!("{}1{}", "[".repeat(66), "]".repeat(66));
+        assert_eq!(
+            inspect_json_for_persistence(&depth_66),
+            SecretVerdict::Indeterminate {
+                reason: "json_nesting_exceeded"
+            }
+        );
+
+        let depth_150 = format!("{}1{}", "[".repeat(150), "]".repeat(150));
+        assert_eq!(
+            inspect_json_for_persistence(&depth_150),
+            SecretVerdict::Indeterminate {
+                reason: "json_nesting_exceeded"
+            }
         );
     }
 }
