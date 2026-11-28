@@ -91,6 +91,8 @@ describe("CodeDen MCP endpoint", () => {
       "browser_wait",
       "browser_evaluate",
       "browser_open_dev_server",
+      "list_bots",
+      "dispatch_bot",
       "computer_browser_step",
     ]);
     expect(tools[0]?._meta).toEqual({ "anthropic/alwaysLoad": true });
@@ -111,6 +113,8 @@ describe("CodeDen MCP endpoint", () => {
     expect(pmTools.map((t) => t.name)).toEqual([
       "ask_user",
       "share_to_chat",
+      "list_bots",
+      "dispatch_bot",
       "get_project_status",
       "list_sessions",
       "get_session",

@@ -254,12 +254,27 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
     const activeRegistry =
       claims.sessionId.startsWith("bot:") && deps.botRegistry ? deps.botRegistry : deps.registry;
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: await activeRegistry.listNow(claims.role, {
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const primary = await activeRegistry.listNow(claims.role, {
         projectId: claims.projectId,
         sessionId: claims.sessionId,
-      }),
-    }));
+      });
+      if (
+        claims.sessionId.startsWith("bot:") &&
+        deps.botRegistry &&
+        deps.registry !== deps.botRegistry
+      ) {
+        const extra = (
+          await deps.registry.listNow(claims.role, {
+            projectId: claims.projectId,
+            sessionId: claims.sessionId,
+          })
+        ).filter((t) => t.name === "list_bots" || t.name === "dispatch_bot");
+        const seen = new Set(primary.map((t) => t.name));
+        return { tools: [...primary, ...extra.filter((t) => !seen.has(t.name))] };
+      }
+      return { tools: primary };
+    });
 
     server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       const caller = buildCaller(
@@ -269,7 +284,17 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
       );
       let result: ExtendedToolCallResult;
       try {
-        result = (await activeRegistry.call(
+        const targetRegistry =
+          claims.sessionId.startsWith("bot:") &&
+          deps.botRegistry &&
+          deps.registry !== deps.botRegistry &&
+          (req.params.name === "list_bots" || req.params.name === "dispatch_bot") &&
+          !activeRegistry
+            .forRole(claims.role, { projectId: claims.projectId, sessionId: claims.sessionId })
+            .some((t) => t.name === req.params.name)
+            ? deps.registry
+            : activeRegistry;
+        result = (await targetRegistry.call(
           req.params.name,
           req.params.arguments,
           caller,

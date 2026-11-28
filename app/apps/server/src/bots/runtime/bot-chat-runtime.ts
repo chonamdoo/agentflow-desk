@@ -24,6 +24,7 @@ import {
   type BotProposedToolCall,
   evaluateAndGateBotToolCall,
 } from "./action-policy-gate";
+import { getCurrentBotCallContext, listLoadedBots, runWithBotCallContext } from "./bot-dispatch";
 import {
   type BotChatHistoryMessage,
   type BotModelBindingInfo,
@@ -271,6 +272,7 @@ export interface ExecuteBotChatTurnOptions {
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly vault?: ArtifactVault;
   readonly timeoutMs?: number;
+  readonly initialToolEvents?: readonly BotChatToolEventPayload[];
   readonly now?: () => number;
 }
 
@@ -341,6 +343,32 @@ function buildDiscoveryToolSchemaPrompt(hasProjectCatalog: boolean): string | un
   ].join("\n");
 }
 
+function buildPeerBotCollaborationPrompt(db: DatabaseSync, selfBotId: string): string {
+  const peers = listLoadedBots(db)
+    .filter((peer) => peer.botId !== selfBotId && peer.state === "active")
+    .slice(0, 20);
+  const peerLines =
+    peers.length > 0
+      ? peers.map(
+          (peer) =>
+            `- ${peer.displayName} (slug: ${peer.slug}, 역할: ${sanitizeRoleCopy(peer.role) || peer.role})`,
+        )
+      : ["- 현재 활성화된 동료 봇이 없습니다. 필요 시 `list_bots`로 다시 확인할 수 있습니다."];
+  return [
+    "## 동료 봇 협업 (질문 / 일 넘기기 / 소식 전달)",
+    "- 사용자가 `@<봇이름>`으로 동료 봇을 언급하거나 다른 봇의 역할이 필요할 때 `list_bots`와 `dispatch_bot`을 사용할 수 있습니다.",
+    "- `dispatch_bot`의 `mode`는 세 가지입니다:",
+    '  - `"question"` (질문): 동료 봇에게 묻고 답변(`reply`)을 받아 현재 대화를 이어서 마무리합니다.',
+    '  - `"handoff"` (일 넘기기): 후속 작업을 동료 봇에게 넘기고 즉시 접수 응답을 반환합니다. 결과는 해당 봇 채팅에 표시됩니다.',
+    '  - `"notify"` (소식 전달): 답변을 기다리지 않고 동료 봇 채팅에 알림만 전달합니다.',
+    "- MCP 도구가 제공되면 `list_bots` / `dispatch_bot`을 직접 호출하고, MCP 도구가 없으면 아래 형식의 ```tool_call JSON 블록으로 호출하세요:",
+    '  - 목록 조회: `{"tool":"list_bots","args":{}}`',
+    '  - 봇 호출: `{"tool":"dispatch_bot","args":{"bot":"<표시이름 또는 slug>","prompt":"<요청 내용>","mode":"question"}}`',
+    "- 현재 활성 동료 봇:",
+    ...peerLines,
+  ].join("\n");
+}
+
 function parseModelProposedToolCall(output: string): BotProposedToolCall | null {
   const match = TOOL_CALL_FENCE_RE.exec(output);
   if (!match?.[1]) return null;
@@ -352,6 +380,26 @@ function parseModelProposedToolCall(output: string): BotProposedToolCall | null 
       parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
         ? (parsed.args as Record<string, unknown>)
         : {};
+    if (tool === "list_bots") {
+      return {
+        tool,
+        actionClass: "read_local",
+        reversible: true,
+        target: { kind: "repo", value: "loaded_bots" },
+        args,
+      };
+    }
+    if (tool === "dispatch_bot") {
+      const botRef =
+        typeof args.bot === "string" && args.bot.trim().length > 0 ? args.bot.trim() : "auto";
+      return {
+        tool,
+        actionClass: "read_local",
+        reversible: true,
+        target: { kind: "connector", value: botRef },
+        args,
+      };
+    }
     if (
       tool === "list_registered_projects" ||
       tool === "inspect_project_status" ||
@@ -556,7 +604,7 @@ async function executeSerializedBotChatTurn(
     };
   }
 
-  const toolEvents: BotChatToolEventPayload[] = [];
+  const toolEvents: BotChatToolEventPayload[] = [...(opts.initialToolEvents ?? [])];
   if (opts.proposedAction) {
     const gated = await evaluateAndGateBotToolCall({
       db: opts.db,
@@ -565,10 +613,15 @@ async function executeSerializedBotChatTurn(
       prompt,
       conversationId: conversation.conversationId,
       proposed: opts.proposedAction,
+      projectId: opts.projectId,
+      language: opts.language,
+      modelExecutor: opts.modelExecutor,
       projectCatalog: opts.projectCatalog,
       actionExecutor: opts.actionExecutor,
       broadcaster: opts.broadcaster,
       vault: opts.vault,
+      timeoutMs: opts.timeoutMs,
+      executeChatTurn: executeBotChatTurn,
       nowMs: nowFn(),
     });
     if (gated.kind === "awaiting_approval") {
@@ -667,12 +720,16 @@ async function executeSerializedBotChatTurn(
         reasonCode: gated.reasonCode,
       };
     }
-    toolEvents.push({
-      tool: opts.proposedAction.tool,
-      actionClass: opts.proposedAction.actionClass,
-      status: gated.result.ok ? "allowed" : "failed",
-      summary: gated.result.summary ?? gated.result.errorMessage,
-    });
+    if (gated.result.toolEvents && gated.result.toolEvents.length > 0) {
+      toolEvents.push(...gated.result.toolEvents);
+    } else {
+      toolEvents.push({
+        tool: opts.proposedAction.tool,
+        actionClass: opts.proposedAction.actionClass,
+        status: gated.result.ok ? "allowed" : "failed",
+        summary: gated.result.summary ?? gated.result.errorMessage,
+      });
+    }
     if (!opts.modelExecutor) {
       const content =
         gated.result.summary ??
@@ -714,7 +771,8 @@ async function executeSerializedBotChatTurn(
     }
   }
 
-  if (!opts.modelExecutor) {
+  const modelExecutor = opts.modelExecutor;
+  if (!modelExecutor) {
     return {
       ok: false,
       status: 503,
@@ -742,7 +800,14 @@ async function executeSerializedBotChatTurn(
   const baseInstructions = resolveBotInstructionsMd(opts.db, bot.botId, opts.instructionsMd);
   const memoryBlock = loadActiveMemoryNotesPromptBlock(opts.db, bot.botId, nowMs);
   const discoveryBlock = buildDiscoveryToolSchemaPrompt(Boolean(opts.projectCatalog));
-  const combinedBase = [roleScopeBlock, baseInstructions, memoryBlock, discoveryBlock]
+  const peerCollaborationBlock = buildPeerBotCollaborationPrompt(opts.db, bot.botId);
+  const combinedBase = [
+    roleScopeBlock,
+    baseInstructions,
+    memoryBlock,
+    discoveryBlock,
+    peerCollaborationBlock,
+  ]
     .filter((part): part is string => Boolean(part && part.trim().length > 0))
     .join("\n\n");
   const { instructionsMd: localizedInstructions } = applyUiLocaleInstructions(
@@ -751,6 +816,10 @@ async function executeSerializedBotChatTurn(
   );
   const instructionsMd = withBotA2UiGuidance(localizedInstructions ?? roleScopeBlock);
   const allowedMcpTools = resolveBotAllowedMcpTools(opts.db, bot.botId, opts.allowedMcpTools);
+  const optionalMcpTools =
+    opts.allowedMcpTools !== undefined && opts.allowedMcpTools.length === 0
+      ? undefined
+      : (["list_bots", "dispatch_bot"] as const);
   const binding = resolveBindingForChat(opts.db, bot);
   const botPref = readBotProviderPreferenceFromDb(opts.db, bot.botId);
 
@@ -777,139 +846,169 @@ async function executeSerializedBotChatTurn(
   let reasonCode: string | null = null;
   let pendingApproval: BotChatPendingApprovalView | undefined;
 
-  for (let hop = 0; hop <= MAX_TOOL_HOPS; hop += 1) {
-    if (isEstopFlagActive(opts.db)) {
-      return {
-        ok: false,
-        status: 409,
-        code: "E_ESTOP",
-        statusCode: "estopped",
-        reasonCode: "E_ESTOP",
-        message: "전체 봇 멈춤이 켜져 있어 실행을 중단했습니다.",
-        conversationId: conversation.conversationId,
-        userMessage: appended.userMessage,
-      };
-    }
+  const existingCallCtx = getCurrentBotCallContext(bot.botId);
+  const activeCallChain = existingCallCtx?.callChain?.includes(bot.botId)
+    ? existingCallCtx.callChain
+    : [...(existingCallCtx?.callChain ?? []), bot.botId];
 
-    const hadPriorDelta = deltaSeq > 0;
-    let separatedFromPriorHop = false;
-    const fenceFilter = new ToolCallFenceStreamFilter((cleanChunk) => {
-      if (hadPriorDelta && !separatedFromPriorHop) {
-        separatedFromPriorHop = true;
-        emitDelta(`\n\n${cleanChunk}`);
-        return;
+  const loopFailure = await runWithBotCallContext(
+    {
+      callerBotId: bot.botId,
+      callChain: activeCallChain,
+      onToolEvent: (ev) => {
+        toolEvents.push(ev);
+      },
+    },
+    async (): Promise<ExecuteBotChatTurnResult | null> => {
+      for (let hop = 0; hop <= MAX_TOOL_HOPS; hop += 1) {
+        if (isEstopFlagActive(opts.db)) {
+          return {
+            ok: false,
+            status: 409,
+            code: "E_ESTOP",
+            statusCode: "estopped",
+            reasonCode: "E_ESTOP",
+            message: "전체 봇 멈춤이 켜져 있어 실행을 중단했습니다.",
+            conversationId: conversation.conversationId,
+            userMessage: appended.userMessage,
+          };
+        }
+
+        const hadPriorDelta = deltaSeq > 0;
+        let separatedFromPriorHop = false;
+        const fenceFilter = new ToolCallFenceStreamFilter((cleanChunk) => {
+          if (hadPriorDelta && !separatedFromPriorHop) {
+            separatedFromPriorHop = true;
+            emitDelta(`\n\n${cleanChunk}`);
+            return;
+          }
+          emitDelta(cleanChunk);
+        });
+        let rawOutput: string;
+        try {
+          rawOutput = await modelExecutor.execute({
+            bot,
+            binding,
+            prompt: currentPrompt,
+            history: workingHistory,
+            instructionsMd,
+            allowedMcpTools,
+            ...(optionalMcpTools ? { optionalMcpTools } : {}),
+            ...(botPref?.harness ? { preferredHarness: botPref.harness } : {}),
+            ...(botPref?.model ? { preferredModel: botPref.model } : {}),
+            projectId: opts.projectId,
+            ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+            stream: true,
+            onDelta: (chunk) => {
+              fenceFilter.push(chunk);
+            },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            status: 502,
+            code: "bot_execution_failed",
+            statusCode: "execution_failed",
+            reasonCode: "bot_execution_failed",
+            message: msg,
+            conversationId: conversation.conversationId,
+            userMessage: appended.userMessage,
+          };
+        }
+        fenceFilter.flush();
+        const emittedInHop = fenceFilter.hasEmitted;
+
+        const trimmed = rawOutput.trim();
+        const proposed = hop < MAX_TOOL_HOPS ? parseModelProposedToolCall(trimmed) : null;
+        if (!proposed) {
+          finalReply = stripToolCallFences(trimmed);
+          if (!emittedInHop && finalReply.length > 0) {
+            emitDelta(finalReply);
+          }
+          break;
+        }
+
+        const gated = await evaluateAndGateBotToolCall({
+          db: opts.db,
+          bot,
+          actorId: opts.actorId,
+          prompt,
+          conversationId: conversation.conversationId,
+          proposed,
+          projectId: opts.projectId,
+          language: opts.language,
+          modelExecutor: opts.modelExecutor,
+          projectCatalog: opts.projectCatalog,
+          actionExecutor: opts.actionExecutor,
+          broadcaster: opts.broadcaster,
+          vault: opts.vault,
+          timeoutMs: opts.timeoutMs,
+          executeChatTurn: executeBotChatTurn,
+          nowMs: nowFn(),
+        });
+        if (gated.kind === "awaiting_approval") {
+          linkedRunId = gated.runId;
+          linkedApprovalId = gated.approvalId;
+          statusCode = gated.statusCode;
+          reasonCode = gated.reasonCode;
+          finalReply = gated.summary;
+          pendingApproval = {
+            approvalId: gated.approvalId,
+            actionId: gated.actionId,
+            runId: gated.runId,
+            payloadSha256: gated.payloadSha256,
+            policyEpoch: gated.policyEpoch,
+            expiresAt: gated.expiresAt,
+            statusCode: gated.statusCode,
+            reasonCode: gated.reasonCode,
+            summary: gated.summary,
+          };
+          toolEvents.push({
+            tool: proposed.tool,
+            actionClass: proposed.actionClass,
+            status: "awaiting_approval",
+            summary: gated.summary,
+            approvalId: gated.approvalId,
+          });
+          if (!emittedInHop) emitDelta(finalReply);
+          break;
+        }
+        if (gated.kind === "denied") {
+          statusCode = gated.statusCode;
+          reasonCode = gated.reasonCode;
+          finalReply = gated.summary;
+          toolEvents.push({
+            tool: proposed.tool,
+            actionClass: proposed.actionClass,
+            status: "denied",
+            summary: gated.summary,
+          });
+          if (!emittedInHop) emitDelta(finalReply);
+          break;
+        }
+        if (gated.result.toolEvents && gated.result.toolEvents.length > 0) {
+          toolEvents.push(...gated.result.toolEvents);
+        } else {
+          toolEvents.push({
+            tool: proposed.tool,
+            actionClass: proposed.actionClass,
+            status: gated.result.ok ? "allowed" : "failed",
+            summary: gated.result.summary ?? gated.result.errorMessage,
+          });
+        }
+        workingHistory = [
+          ...workingHistory,
+          { role: "user", content: currentPrompt },
+          { role: "assistant", content: trimmed },
+        ];
+        currentPrompt = `[Host tool result for ${proposed.tool}]:\n${JSON.stringify(gated.result.output ?? gated.result)}\n\nAnswer the user concisely using this host-verified data.`;
       }
-      emitDelta(cleanChunk);
-    });
-    let rawOutput: string;
-    try {
-      rawOutput = await opts.modelExecutor.execute({
-        bot,
-        binding,
-        prompt: currentPrompt,
-        history: workingHistory,
-        instructionsMd,
-        allowedMcpTools,
-        ...(botPref?.harness ? { preferredHarness: botPref.harness } : {}),
-        ...(botPref?.model ? { preferredModel: botPref.model } : {}),
-        projectId: opts.projectId,
-        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-        stream: true,
-        onDelta: (chunk) => {
-          fenceFilter.push(chunk);
-        },
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        status: 502,
-        code: "bot_execution_failed",
-        statusCode: "execution_failed",
-        reasonCode: "bot_execution_failed",
-        message: msg,
-        conversationId: conversation.conversationId,
-        userMessage: appended.userMessage,
-      };
-    }
-    fenceFilter.flush();
-    const emittedInHop = fenceFilter.hasEmitted;
-
-    const trimmed = rawOutput.trim();
-    const proposed = hop < MAX_TOOL_HOPS ? parseModelProposedToolCall(trimmed) : null;
-    if (!proposed) {
-      finalReply = stripToolCallFences(trimmed);
-      if (!emittedInHop && finalReply.length > 0) {
-        emitDelta(finalReply);
-      }
-      break;
-    }
-
-    const gated = await evaluateAndGateBotToolCall({
-      db: opts.db,
-      bot,
-      actorId: opts.actorId,
-      prompt,
-      conversationId: conversation.conversationId,
-      proposed,
-      projectCatalog: opts.projectCatalog,
-      actionExecutor: opts.actionExecutor,
-      broadcaster: opts.broadcaster,
-      vault: opts.vault,
-      nowMs: nowFn(),
-    });
-    if (gated.kind === "awaiting_approval") {
-      linkedRunId = gated.runId;
-      linkedApprovalId = gated.approvalId;
-      statusCode = gated.statusCode;
-      reasonCode = gated.reasonCode;
-      finalReply = gated.summary;
-      pendingApproval = {
-        approvalId: gated.approvalId,
-        actionId: gated.actionId,
-        runId: gated.runId,
-        payloadSha256: gated.payloadSha256,
-        policyEpoch: gated.policyEpoch,
-        expiresAt: gated.expiresAt,
-        statusCode: gated.statusCode,
-        reasonCode: gated.reasonCode,
-        summary: gated.summary,
-      };
-      toolEvents.push({
-        tool: proposed.tool,
-        actionClass: proposed.actionClass,
-        status: "awaiting_approval",
-        summary: gated.summary,
-        approvalId: gated.approvalId,
-      });
-      if (!emittedInHop) emitDelta(finalReply);
-      break;
-    }
-    if (gated.kind === "denied") {
-      statusCode = gated.statusCode;
-      reasonCode = gated.reasonCode;
-      finalReply = gated.summary;
-      toolEvents.push({
-        tool: proposed.tool,
-        actionClass: proposed.actionClass,
-        status: "denied",
-        summary: gated.summary,
-      });
-      if (!emittedInHop) emitDelta(finalReply);
-      break;
-    }
-    toolEvents.push({
-      tool: proposed.tool,
-      actionClass: proposed.actionClass,
-      status: gated.result.ok ? "allowed" : "failed",
-      summary: gated.result.summary ?? gated.result.errorMessage,
-    });
-    workingHistory = [
-      ...workingHistory,
-      { role: "user", content: currentPrompt },
-      { role: "assistant", content: trimmed },
-    ];
-    currentPrompt = `[Host tool result for ${proposed.tool}]:\n${JSON.stringify(gated.result.output ?? gated.result)}\n\nAnswer the user concisely using this host-verified data.`;
+      return null;
+    },
+  );
+  if (loopFailure) {
+    return loopFailure;
   }
 
   const assistantMessage = appendAssistantChatMessage(opts.db, {

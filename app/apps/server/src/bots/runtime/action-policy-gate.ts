@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { BotChatToolEventPayload } from "@codeden/contracts";
 import {
   type ActionAmount,
   type ActionClass,
@@ -31,6 +32,13 @@ import { readActiveVitestFaults } from "../core/vitest-fault-harness";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
 import {
+  type BotCallMode,
+  type ExecuteBotChatTurnRunner,
+  executeCrossBotDispatch,
+  listLoadedBots,
+} from "./bot-dispatch";
+import type { BotModelExecutor } from "./bot-live-run";
+import {
   appendPromptChunks,
   createBotRunRuntime,
   hasSqliteTable,
@@ -46,6 +54,11 @@ import {
   type ProjectCatalogPort,
 } from "./project-discovery";
 import { runInSavepointTx } from "./run-fsm";
+
+const BOT_COLLABORATION_REGISTERED_TOOLS: readonly RegisteredTool[] = Object.freeze([
+  { tool: "list_bots", class: "read_local", reversible: true },
+  { tool: "dispatch_bot", class: "read_local", reversible: true },
+]);
 
 export interface BotProposedToolCall {
   readonly tool: string;
@@ -69,6 +82,7 @@ export interface ActionExecutionResult {
   readonly uncertain?: boolean;
   readonly errorCode?: string;
   readonly errorMessage?: string;
+  readonly toolEvents?: readonly BotChatToolEventPayload[];
 }
 
 export type BotActionExecutor = (input: {
@@ -170,6 +184,9 @@ function buildBotPolicySnapshotFromDb(
   for (const tool of PROJECT_DISCOVERY_REGISTERED_TOOLS) {
     registeredToolsMap.set(tool.tool, tool);
   }
+  for (const tool of BOT_COLLABORATION_REGISTERED_TOOLS) {
+    registeredToolsMap.set(tool.tool, tool);
+  }
   for (const tool of extraRegisteredTools) {
     registeredToolsMap.set(tool.tool, tool);
   }
@@ -208,15 +225,114 @@ function describePendingActionForOwner(proposed: BotProposedToolCall): string {
 async function runHostOrCustomAction(input: {
   readonly db: DatabaseSync;
   readonly botId: string;
+  readonly actorId?: string;
   readonly runId: string;
   readonly actionId: string;
   readonly tool: string;
   readonly actionClass: ActionClass;
   readonly target: ActionTarget;
   readonly args: Readonly<Record<string, unknown>>;
+  readonly projectId?: string;
+  readonly language?: string;
+  readonly modelExecutor?: BotModelExecutor;
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly vault?: ArtifactVault;
+  readonly timeoutMs?: number;
+  readonly executeChatTurn?: ExecuteBotChatTurnRunner;
 }): Promise<ActionExecutionResult> {
+  if (input.tool === "list_bots") {
+    const bots = listLoadedBots(input.db).map((b) => ({
+      botId: b.botId,
+      slug: b.slug,
+      displayName: b.displayName,
+      kind: b.kind,
+      role: b.role,
+      state: b.state,
+      autonomyLevel: b.autonomyLevel,
+      capabilities: b.capabilities,
+      routines: b.routines.map((r) => ({
+        routineId: r.routineId,
+        triggerKind: r.triggerKind,
+        state: r.state,
+        watchDisabled: r.watchDisabled,
+      })),
+    }));
+    return {
+      ok: true,
+      output: { bots },
+      summary: `활성/등록된 봇 ${bots.length}개를 조회했습니다.`,
+    };
+  }
+  if (input.tool === "dispatch_bot") {
+    const prompt = typeof input.args.prompt === "string" ? input.args.prompt.trim() : "";
+    if (prompt.length === 0) {
+      return {
+        ok: false,
+        errorCode: "invalid_prompt",
+        errorMessage: "dispatch_bot requires a non-empty prompt",
+      };
+    }
+    const rawMode = typeof input.args.mode === "string" ? input.args.mode.trim() : "question";
+    const mode: BotCallMode =
+      rawMode === "handoff" || rawMode === "notify" || rawMode === "question"
+        ? rawMode
+        : "question";
+    const bot =
+      typeof input.args.bot === "string" && input.args.bot.trim().length > 0
+        ? input.args.bot.trim()
+        : undefined;
+    const projectId =
+      typeof input.args.projectId === "string" && input.args.projectId.trim().length > 0
+        ? input.args.projectId.trim()
+        : input.projectId;
+    const callChain = Array.isArray(input.args.callChain)
+      ? input.args.callChain.filter((item): item is string => typeof item === "string")
+      : undefined;
+    const res = await executeCrossBotDispatch({
+      db: input.db,
+      bot,
+      prompt,
+      mode,
+      projectId,
+      actorId: input.actorId ?? `bot:${input.botId}`,
+      callerBotId: input.botId,
+      callerRole: "agent",
+      callChain,
+      language: input.language,
+      modelExecutor: input.modelExecutor,
+      projectCatalog: input.projectCatalog,
+      actionExecutor: input.actionExecutor,
+      broadcaster: input.broadcaster,
+      vault: input.vault,
+      timeoutMs: input.timeoutMs,
+      recordCallerConversationNote: false,
+      skipContextOnToolEvent: true,
+      executeChatTurn: input.executeChatTurn,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorCode: res.code,
+        errorMessage: res.message,
+        output: res,
+        ...(res.toolEvents ? { toolEvents: res.toolEvents } : {}),
+      };
+    }
+    const summary =
+      res.mode === "question"
+        ? `${res.bot.displayName}에게 질문해 답변을 받았습니다.`
+        : res.mode === "handoff"
+          ? res.message
+          : `${res.bot.displayName}에게 소식을 전달했습니다.`;
+    return {
+      ok: true,
+      output: res,
+      summary,
+      toolEvents: res.toolEvents,
+    };
+  }
   if (input.tool === "list_registered_projects") {
     if (!input.projectCatalog) {
       return {
@@ -304,10 +420,15 @@ export async function evaluateAndGateBotToolCall(input: {
   readonly conversationId?: string;
   readonly proposed: BotProposedToolCall;
   readonly extraRegisteredTools?: readonly RegisteredTool[];
+  readonly projectId?: string;
+  readonly language?: string;
+  readonly modelExecutor?: BotModelExecutor;
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly vault?: ArtifactVault;
+  readonly timeoutMs?: number;
+  readonly executeChatTurn?: ExecuteBotChatTurnRunner;
   readonly nowMs?: number;
 }): Promise<GatedActionOutcome> {
   const nowMs = input.nowMs ?? Date.now();
@@ -320,6 +441,7 @@ export async function evaluateAndGateBotToolCall(input: {
   const extraTools: RegisteredTool[] = [...(input.extraRegisteredTools ?? [])];
   if (
     !PROJECT_DISCOVERY_REGISTERED_TOOLS.some((t) => t.tool === input.proposed.tool) &&
+    !BOT_COLLABORATION_REGISTERED_TOOLS.some((t) => t.tool === input.proposed.tool) &&
     !extraTools.some((t) => t.tool === input.proposed.tool) &&
     input.proposed.reversible !== null
   ) {
@@ -375,14 +497,22 @@ export async function evaluateAndGateBotToolCall(input: {
     const result = await runHostOrCustomAction({
       db: input.db,
       botId: input.bot.botId,
+      actorId: input.actorId,
       runId: "chat_direct",
       actionId,
       tool: input.proposed.tool,
       actionClass: input.proposed.actionClass,
       target: input.proposed.target,
       args: input.proposed.args,
+      projectId: input.projectId,
+      language: input.language,
+      modelExecutor: input.modelExecutor,
       projectCatalog: input.projectCatalog,
       actionExecutor: input.actionExecutor,
+      broadcaster: input.broadcaster,
+      vault: input.vault,
+      timeoutMs: input.timeoutMs,
+      executeChatTurn: input.executeChatTurn,
     });
     return {
       kind: "allowed",

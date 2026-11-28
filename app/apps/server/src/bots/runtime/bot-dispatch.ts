@@ -1,15 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { BotChatToolEventPayload } from "@codeden/contracts";
 import type { BotRecord } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import {
   detectInternalDisclosureQuery,
   INTERNAL_DISCLOSURE_REFUSAL_KO,
 } from "../../security/internal-disclosure-guard";
+import { appendAssistantChatMessage, ensureBotConversation } from "../core/bot-chat-store";
 import { loadBotCapabilities } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
+import type { BotActionExecutor } from "./action-policy-gate";
+import type { BotModelExecutor } from "./bot-live-run";
 import {
   buildPromptPreview,
   createBotRunRuntime,
@@ -21,6 +26,7 @@ import {
   storeDeliverableArtifact,
   validateRunnableBot,
 } from "./bot-run-shared";
+import type { ProjectCatalogPort } from "./project-discovery";
 import { runInSavepointTx } from "./run-fsm";
 
 export {
@@ -568,7 +574,12 @@ function scoreBotForPrompt(
 
 export function resolveTargetBot(
   db: DatabaseSync,
-  opts: { readonly bot?: string; readonly prompt: string; readonly projectId?: string },
+  opts: {
+    readonly bot?: string;
+    readonly prompt: string;
+    readonly projectId?: string;
+    readonly excludeBotIds?: readonly string[];
+  },
 ):
   | { readonly ok: true; readonly bot: BotRecord; readonly matchedBy: "explicit" | "auto" }
   | {
@@ -627,7 +638,8 @@ export function resolveTargetBot(
       message: "No loaded bots available",
     };
   }
-  const activeBots = nonArchived.filter((b) => b.state === "active");
+  const excluded = new Set(opts.excludeBotIds ?? []);
+  const activeBots = nonArchived.filter((b) => b.state === "active" && !excluded.has(b.botId));
   if (activeBots.length === 0) {
     return {
       ok: false,
@@ -890,5 +902,727 @@ export function toggleBotRoutine(opts: {
     routineId,
     state: paused ? "paused" : "active",
     paused,
+  };
+}
+
+export const MAX_BOT_CALL_DEPTH = 3;
+
+export type BotCallMode = "question" | "handoff" | "notify";
+
+export interface BotCallContext {
+  readonly callerBotId?: string;
+  readonly callChain: readonly string[];
+  readonly onToolEvent?: (event: BotChatToolEventPayload) => void;
+}
+
+export interface BotCallSummaryPayload {
+  readonly kind: "outgoing" | "incoming" | "reply";
+  readonly mode: BotCallMode;
+  readonly peerBotId: string;
+  readonly peerBotName: string;
+  readonly peerAvatar: string | null;
+  readonly promptPreview: string;
+  readonly replyPreview?: string;
+}
+
+export interface CrossBotSummaryView {
+  readonly botId: string;
+  readonly slug: string;
+  readonly displayName: string;
+  readonly role: string;
+  readonly autonomyLevel: number;
+}
+
+export type ExecuteBotChatTurnRunner = (opts: {
+  readonly db: DatabaseSync;
+  readonly botId: string;
+  readonly prompt: string;
+  readonly actorId: string;
+  readonly conversationId?: string;
+  readonly projectId?: string;
+  readonly language?: string;
+  readonly modelExecutor?: BotModelExecutor;
+  readonly projectCatalog?: ProjectCatalogPort;
+  readonly actionExecutor?: BotActionExecutor;
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly vault?: ArtifactVault;
+  readonly timeoutMs?: number;
+  readonly initialToolEvents?: readonly BotChatToolEventPayload[];
+  readonly now?: () => number;
+}) => Promise<
+  | {
+      readonly ok: true;
+      readonly conversationId: string;
+      readonly assistantMessage: { readonly content: string };
+    }
+  | {
+      readonly ok: false;
+      readonly status: 404 | 409 | 502 | 503;
+      readonly code: string;
+      readonly statusCode?: string;
+      readonly reasonCode?: string;
+      readonly message: string;
+    }
+>;
+
+export interface ExecuteCrossBotDispatchOptions {
+  readonly db: DatabaseSync;
+  readonly bot?: string;
+  readonly prompt: string;
+  readonly mode?: BotCallMode;
+  readonly projectId?: string;
+  readonly actorId: string;
+  readonly callerBotId?: string;
+  readonly callerRole?: string;
+  readonly sessionId?: string | null;
+  readonly callChain?: readonly string[];
+  readonly language?: string;
+  readonly modelExecutor?: BotModelExecutor;
+  readonly projectCatalog?: ProjectCatalogPort;
+  readonly actionExecutor?: BotActionExecutor;
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly vault?: ArtifactVault;
+  readonly timeoutMs?: number;
+  readonly now?: () => number;
+  readonly recordCallerConversationNote?: boolean;
+  readonly skipContextOnToolEvent?: boolean;
+  readonly executeChatTurn?: ExecuteBotChatTurnRunner;
+}
+
+export type ExecuteCrossBotDispatchResult =
+  | {
+      readonly ok: true;
+      readonly dispatched: true;
+      readonly mode: "question";
+      readonly matchedBy: "explicit" | "auto";
+      readonly bot: CrossBotSummaryView;
+      readonly reply: string;
+      readonly conversationId: string;
+      readonly toolEvents: readonly BotChatToolEventPayload[];
+    }
+  | {
+      readonly ok: true;
+      readonly dispatched: true;
+      readonly mode: "handoff";
+      readonly accepted: true;
+      readonly matchedBy: "explicit" | "auto";
+      readonly bot: CrossBotSummaryView;
+      readonly conversationId: string;
+      readonly message: string;
+      readonly toolEvents: readonly BotChatToolEventPayload[];
+    }
+  | {
+      readonly ok: true;
+      readonly dispatched: true;
+      readonly mode: "notify";
+      readonly delivered: true;
+      readonly matchedBy: "explicit" | "auto";
+      readonly bot: CrossBotSummaryView;
+      readonly conversationId: string;
+      readonly toolEvents: readonly BotChatToolEventPayload[];
+    }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 404 | 409 | 502 | 503;
+      readonly code: string;
+      readonly message: string;
+      readonly toolEvents?: readonly BotChatToolEventPayload[];
+    };
+
+const botCallStorage = new AsyncLocalStorage<BotCallContext>();
+const activeCallStacksByBotId = new Map<string, BotCallContext[]>();
+
+export function parseCallerBotIdFromSessionId(
+  sessionId: string | null | undefined,
+): string | undefined {
+  if (!sessionId) return undefined;
+  const match = /^bot:([a-zA-Z0-9_-]{1,128})(?::|$)/.exec(sessionId.trim());
+  return match?.[1];
+}
+
+export function getCurrentBotCallContext(callerBotIdHint?: string): BotCallContext | undefined {
+  const fromAsync = botCallStorage.getStore();
+  if (fromAsync) return fromAsync;
+  const normalized = callerBotIdHint?.trim();
+  if (!normalized) return undefined;
+  const stack = activeCallStacksByBotId.get(normalized);
+  return stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
+}
+
+export async function runWithBotCallContext<T>(
+  ctx: BotCallContext,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = ctx.callerBotId?.trim();
+  if (key) {
+    const stack = activeCallStacksByBotId.get(key) ?? [];
+    stack.push(ctx);
+    activeCallStacksByBotId.set(key, stack);
+  }
+  try {
+    return await botCallStorage.run(ctx, fn);
+  } finally {
+    if (key) {
+      const stack = activeCallStacksByBotId.get(key);
+      if (stack) {
+        const idx = stack.lastIndexOf(ctx);
+        if (idx !== -1) stack.splice(idx, 1);
+        if (stack.length === 0) activeCallStacksByBotId.delete(key);
+      }
+    }
+  }
+}
+
+function resolveBotAvatarSeed(db: DatabaseSync, bot: BotRecord): string {
+  if (!hasSqliteTable(db, "bots")) return bot.slug;
+  const cols = db.prepare("PRAGMA table_info(bots)").all() as Array<{ readonly name: string }>;
+  if (!cols.some((c) => c.name === "avatar_seed")) return bot.slug;
+  const row = db.prepare("SELECT avatar_seed FROM bots WHERE bot_id = ?").get(bot.botId) as
+    | { readonly avatar_seed?: string | null }
+    | undefined;
+  const seed = row?.avatar_seed?.trim();
+  return seed && seed.length > 0 ? seed : bot.slug;
+}
+
+function truncatePreview(raw: string, maxChars: number): string {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (maxChars <= 0) return "";
+  if (normalized.length <= maxChars) return normalized;
+  if (maxChars <= 3) return normalized.slice(0, maxChars);
+  return `${normalized.slice(0, maxChars - 3)}...`;
+}
+
+export function serializeBotCallSummary(payload: BotCallSummaryPayload): string {
+  let promptLimit = 140;
+  let replyLimit = payload.replyPreview !== undefined ? 140 : 0;
+  for (let i = 0; i < 6; i += 1) {
+    const candidate = {
+      kind: payload.kind,
+      mode: payload.mode,
+      peerBotId: payload.peerBotId,
+      peerBotName: payload.peerBotName,
+      peerAvatar: payload.peerAvatar,
+      promptPreview: truncatePreview(payload.promptPreview, promptLimit),
+      ...(payload.replyPreview !== undefined
+        ? { replyPreview: truncatePreview(payload.replyPreview, replyLimit) }
+        : {}),
+    };
+    const serialized = JSON.stringify(candidate);
+    if (serialized.length <= 512) return serialized;
+    promptLimit = Math.max(16, Math.floor(promptLimit / 2));
+    if (payload.replyPreview !== undefined) {
+      replyLimit = Math.max(16, Math.floor(replyLimit / 2));
+    }
+  }
+  return JSON.stringify({
+    kind: payload.kind,
+    mode: payload.mode,
+    peerBotId: payload.peerBotId.slice(0, 48),
+    peerBotName: payload.peerBotName.slice(0, 48),
+    peerAvatar: payload.peerAvatar ? payload.peerAvatar.slice(0, 48) : null,
+    promptPreview: truncatePreview(payload.promptPreview, 40),
+    ...(payload.replyPreview !== undefined
+      ? { replyPreview: truncatePreview(payload.replyPreview, 40) }
+      : {}),
+  }).slice(0, 512);
+}
+
+export function validateBotCallLoopGuard(opts: {
+  readonly callerBotId?: string;
+  readonly callChain?: readonly string[];
+  readonly targetBotId?: string;
+  readonly sessionId?: string | null;
+}):
+  | { readonly ok: true; readonly callerBotId?: string; readonly callChain: readonly string[] }
+  | { readonly ok: false; readonly status: 409; readonly code: string; readonly message: string } {
+  const fromSession = parseCallerBotIdFromSessionId(opts.sessionId);
+  const callerHint = opts.callerBotId?.trim() || fromSession;
+  const activeCtx = getCurrentBotCallContext(callerHint);
+  const effectiveCallerBotId = callerHint || activeCtx?.callerBotId;
+  const baseChain =
+    opts.callChain && opts.callChain.length > 0
+      ? [...opts.callChain]
+      : activeCtx?.callChain
+        ? [...activeCtx.callChain]
+        : effectiveCallerBotId
+          ? [effectiveCallerBotId]
+          : [];
+  const effectiveChain =
+    effectiveCallerBotId && !baseChain.includes(effectiveCallerBotId)
+      ? [...baseChain, effectiveCallerBotId]
+      : baseChain;
+
+  if (effectiveChain.length >= MAX_BOT_CALL_DEPTH) {
+    return {
+      ok: false,
+      status: 409,
+      code: "bot_call_depth_exceeded",
+      message: `Bot-to-bot call depth limit (${MAX_BOT_CALL_DEPTH}) exceeded`,
+    };
+  }
+  if (opts.targetBotId) {
+    if (effectiveCallerBotId && effectiveCallerBotId === opts.targetBotId) {
+      return {
+        ok: false,
+        status: 409,
+        code: "bot_call_self_rejected",
+        message: `Bot '${opts.targetBotId}' cannot invoke itself`,
+      };
+    }
+    if (effectiveChain.includes(opts.targetBotId)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "bot_call_cycle_rejected",
+        message: `Cyclic bot-to-bot call to '${opts.targetBotId}' rejected`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    ...(effectiveCallerBotId ? { callerBotId: effectiveCallerBotId } : {}),
+    callChain: effectiveChain,
+  };
+}
+
+function recordCallerOutgoingEvent(opts: {
+  readonly db: DatabaseSync;
+  readonly callerBot: BotRecord | null;
+  readonly targetDisplayName: string;
+  readonly mode: BotCallMode;
+  readonly event: BotChatToolEventPayload;
+  readonly extraEvents?: readonly BotChatToolEventPayload[];
+  readonly activeCtx?: BotCallContext;
+  readonly projectId?: string;
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly recordConversationNote: boolean;
+  readonly skipContextOnToolEvent: boolean;
+  readonly nowMs: number;
+}): void {
+  const allEvents = [opts.event, ...(opts.extraEvents ?? [])];
+  if (!opts.skipContextOnToolEvent && opts.activeCtx?.onToolEvent) {
+    for (const ev of allEvents) {
+      opts.activeCtx.onToolEvent(ev);
+    }
+    return;
+  }
+  if (!opts.recordConversationNote || !opts.callerBot) return;
+  const conv = ensureBotConversation(opts.db, {
+    botId: opts.callerBot.botId,
+    title: opts.callerBot.displayName,
+    nowMs: opts.nowMs,
+  });
+  const noteText =
+    opts.mode === "question"
+      ? `${opts.targetDisplayName}에게 질문했습니다.`
+      : opts.mode === "handoff"
+        ? `${opts.targetDisplayName}에게 일을 넘겼습니다.`
+        : `${opts.targetDisplayName}에게 소식을 전달했습니다.`;
+  const msg = appendAssistantChatMessage(opts.db, {
+    conversationId: conv.conversationId,
+    botId: opts.callerBot.botId,
+    role: "assistant",
+    content: noteText,
+    linkedProjectId: opts.projectId ?? null,
+    statusCode: opts.event.status === "failed" ? "tool_failed" : "completed",
+    reasonCode: `bot_call_${opts.mode}`,
+    toolEvents: allEvents,
+    nowMs: opts.nowMs,
+  });
+  opts.broadcaster?.emitChatDone({
+    botId: opts.callerBot.botId,
+    conversationId: conv.conversationId,
+    messageId: msg.messageId,
+    seq: msg.seq,
+    role: "assistant",
+    content: msg.content,
+    statusCode: msg.statusCode ?? "completed",
+    reasonCode: msg.reasonCode,
+    linkedProjectId: opts.projectId ?? null,
+    toolEvents: allEvents,
+  });
+}
+
+async function resolveDefaultChatTurnRunner(): Promise<ExecuteBotChatTurnRunner> {
+  const mod = await import("./bot-chat-runtime");
+  return mod.executeBotChatTurn;
+}
+
+export async function executeCrossBotDispatch(
+  opts: ExecuteCrossBotDispatchOptions,
+): Promise<ExecuteCrossBotDispatchResult> {
+  const nowFn = opts.now ?? Date.now;
+  const nowMs = nowFn();
+  const mode: BotCallMode = opts.mode ?? "question";
+  const prompt = opts.prompt.trim();
+  if (prompt.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_prompt",
+      message: "Prompt must not be empty",
+    };
+  }
+
+  const preGuard = validateBotCallLoopGuard({
+    callerBotId: opts.callerBotId,
+    callChain: opts.callChain,
+    sessionId: opts.sessionId,
+  });
+  if (!preGuard.ok) {
+    return preGuard;
+  }
+
+  const resolved = resolveTargetBot(opts.db, {
+    bot: opts.bot,
+    prompt,
+    projectId: opts.projectId,
+    excludeBotIds: preGuard.callChain,
+  });
+  if (!resolved.ok) {
+    return resolved;
+  }
+  const target = resolved.bot;
+  if (target.state !== "active") {
+    return {
+      ok: false,
+      status: 409,
+      code: target.state === "estopped" ? "E_ESTOP" : "bot_paused",
+      message: `Bot '${target.displayName}' is currently ${target.state}`,
+    };
+  }
+
+  const targetGuard = validateBotCallLoopGuard({
+    callerBotId: preGuard.callerBotId,
+    callChain: preGuard.callChain,
+    targetBotId: target.botId,
+    sessionId: opts.sessionId,
+  });
+  if (!targetGuard.ok) {
+    return targetGuard;
+  }
+
+  const botStore = new BotStore(opts.db, { skipSchemaInit: true, now: nowFn });
+  const callerBot = targetGuard.callerBotId ? botStore.getBot(targetGuard.callerBotId) : null;
+  const activeCtx = getCurrentBotCallContext(targetGuard.callerBotId);
+  const callerPeerId = callerBot?.botId ?? (opts.callerRole === "pm" ? "pm" : "orchestrator");
+  const callerPeerName = callerBot?.displayName ?? (opts.callerRole === "pm" ? "PM" : "AgentFlow");
+  const callerPeerAvatar = callerBot ? resolveBotAvatarSeed(opts.db, callerBot) : null;
+  const targetAvatar = resolveBotAvatarSeed(opts.db, target);
+
+  const botSummary: CrossBotSummaryView = {
+    botId: target.botId,
+    slug: target.slug,
+    displayName: target.displayName,
+    role: target.role,
+    autonomyLevel: target.autonomyLevel,
+  };
+  const nextChain = [...targetGuard.callChain, target.botId];
+  const targetConv = ensureBotConversation(opts.db, {
+    botId: target.botId,
+    title: target.displayName,
+    nowMs,
+  });
+  const incomingEvent: BotChatToolEventPayload = {
+    tool: "bot_call_incoming",
+    actionClass: "read_local",
+    status: "allowed",
+    summary: serializeBotCallSummary({
+      kind: "incoming",
+      mode,
+      peerBotId: callerPeerId,
+      peerBotName: callerPeerName,
+      peerAvatar: callerPeerAvatar,
+      promptPreview: prompt,
+    }),
+  };
+
+  if (mode === "notify") {
+    const notifyMsg = appendAssistantChatMessage(opts.db, {
+      conversationId: targetConv.conversationId,
+      botId: target.botId,
+      role: "system",
+      content: `[${callerPeerName}의 소식] ${prompt}`,
+      linkedProjectId: opts.projectId ?? null,
+      statusCode: "completed",
+      reasonCode: "bot_notify_received",
+      toolEvents: [incomingEvent],
+      nowMs,
+    });
+    opts.broadcaster?.emitChatDone({
+      botId: target.botId,
+      conversationId: targetConv.conversationId,
+      messageId: notifyMsg.messageId,
+      seq: notifyMsg.seq,
+      role: "system",
+      content: notifyMsg.content,
+      statusCode: "completed",
+      reasonCode: "bot_notify_received",
+      linkedProjectId: opts.projectId ?? null,
+      toolEvents: [incomingEvent],
+    });
+    const outgoingEvent: BotChatToolEventPayload = {
+      tool: "bot_call_outgoing",
+      actionClass: "read_local",
+      status: "allowed",
+      summary: serializeBotCallSummary({
+        kind: "outgoing",
+        mode: "notify",
+        peerBotId: target.botId,
+        peerBotName: target.displayName,
+        peerAvatar: targetAvatar,
+        promptPreview: prompt,
+      }),
+    };
+    recordCallerOutgoingEvent({
+      db: opts.db,
+      callerBot,
+      targetDisplayName: target.displayName,
+      mode: "notify",
+      event: outgoingEvent,
+      activeCtx,
+      projectId: opts.projectId,
+      broadcaster: opts.broadcaster,
+      recordConversationNote: opts.recordCallerConversationNote ?? true,
+      skipContextOnToolEvent: opts.skipContextOnToolEvent ?? false,
+      nowMs,
+    });
+    return {
+      ok: true,
+      dispatched: true,
+      mode: "notify",
+      delivered: true,
+      matchedBy: resolved.matchedBy,
+      bot: botSummary,
+      conversationId: targetConv.conversationId,
+      toolEvents: [outgoingEvent],
+    };
+  }
+
+  const runChatTurn = opts.executeChatTurn ?? (await resolveDefaultChatTurnRunner());
+
+  if (mode === "handoff") {
+    const handoffMsg = appendAssistantChatMessage(opts.db, {
+      conversationId: targetConv.conversationId,
+      botId: target.botId,
+      role: "system",
+      content: `[${callerPeerName}의 일 넘기기] ${prompt}`,
+      linkedProjectId: opts.projectId ?? null,
+      statusCode: "accepted",
+      reasonCode: "bot_handoff_received",
+      toolEvents: [incomingEvent],
+      nowMs,
+    });
+    opts.broadcaster?.emitChatDone({
+      botId: target.botId,
+      conversationId: targetConv.conversationId,
+      messageId: handoffMsg.messageId,
+      seq: handoffMsg.seq,
+      role: "system",
+      content: handoffMsg.content,
+      statusCode: "accepted",
+      reasonCode: "bot_handoff_received",
+      linkedProjectId: opts.projectId ?? null,
+      toolEvents: [incomingEvent],
+    });
+    const outgoingEvent: BotChatToolEventPayload = {
+      tool: "bot_call_outgoing",
+      actionClass: "read_local",
+      status: "allowed",
+      summary: serializeBotCallSummary({
+        kind: "outgoing",
+        mode: "handoff",
+        peerBotId: target.botId,
+        peerBotName: target.displayName,
+        peerAvatar: targetAvatar,
+        promptPreview: prompt,
+      }),
+    };
+    recordCallerOutgoingEvent({
+      db: opts.db,
+      callerBot,
+      targetDisplayName: target.displayName,
+      mode: "handoff",
+      event: outgoingEvent,
+      activeCtx,
+      projectId: opts.projectId,
+      broadcaster: opts.broadcaster,
+      recordConversationNote: opts.recordCallerConversationNote ?? true,
+      skipContextOnToolEvent: opts.skipContextOnToolEvent ?? false,
+      nowMs,
+    });
+    void runWithBotCallContext({ callerBotId: target.botId, callChain: nextChain }, () =>
+      runChatTurn({
+        db: opts.db,
+        botId: target.botId,
+        prompt: `[${callerPeerName}의 요청]\n${prompt}`,
+        actorId: opts.actorId,
+        conversationId: targetConv.conversationId,
+        projectId: opts.projectId,
+        language: opts.language,
+        modelExecutor: opts.modelExecutor,
+        projectCatalog: opts.projectCatalog,
+        actionExecutor: opts.actionExecutor,
+        broadcaster: opts.broadcaster,
+        vault: opts.vault,
+        timeoutMs: opts.timeoutMs,
+        now: opts.now,
+      }),
+    )
+      .then((res) => {
+        if (!res.ok) {
+          const statusCode = res.statusCode ?? "execution_failed";
+          const reasonCode = res.reasonCode ?? res.code;
+          const failMsg = appendAssistantChatMessage(opts.db, {
+            conversationId: targetConv.conversationId,
+            botId: target.botId,
+            role: "assistant",
+            content: res.message,
+            linkedProjectId: opts.projectId ?? null,
+            statusCode,
+            reasonCode,
+            toolEvents: [],
+            nowMs: nowFn(),
+          });
+          opts.broadcaster?.emitChatDone({
+            botId: target.botId,
+            conversationId: targetConv.conversationId,
+            messageId: failMsg.messageId,
+            seq: failMsg.seq,
+            role: "assistant",
+            content: failMsg.content,
+            statusCode,
+            reasonCode,
+            linkedProjectId: opts.projectId ?? null,
+          });
+        }
+      })
+      .catch((err) => {
+        console.error("Background cross-bot handoff failed", err);
+      });
+    return {
+      ok: true,
+      dispatched: true,
+      mode: "handoff",
+      accepted: true,
+      matchedBy: resolved.matchedBy,
+      bot: botSummary,
+      conversationId: targetConv.conversationId,
+      message: `${target.displayName}에게 일을 넘겼습니다. 결과는 해당 봇 채팅에 표시됩니다.`,
+      toolEvents: [outgoingEvent],
+    };
+  }
+
+  const questionRes = await runWithBotCallContext(
+    { callerBotId: target.botId, callChain: nextChain },
+    () =>
+      runChatTurn({
+        db: opts.db,
+        botId: target.botId,
+        prompt: callerBot ? `[${callerPeerName}의 질문]\n${prompt}` : prompt,
+        actorId: opts.actorId,
+        conversationId: targetConv.conversationId,
+        projectId: opts.projectId,
+        language: opts.language,
+        modelExecutor: opts.modelExecutor,
+        projectCatalog: opts.projectCatalog,
+        actionExecutor: opts.actionExecutor,
+        broadcaster: opts.broadcaster,
+        vault: opts.vault,
+        timeoutMs: opts.timeoutMs,
+        initialToolEvents: [incomingEvent],
+        now: opts.now,
+      }),
+  );
+
+  if (!questionRes.ok) {
+    const failedOutgoing: BotChatToolEventPayload = {
+      tool: "bot_call_outgoing",
+      actionClass: "read_local",
+      status: "failed",
+      summary: serializeBotCallSummary({
+        kind: "outgoing",
+        mode: "question",
+        peerBotId: target.botId,
+        peerBotName: target.displayName,
+        peerAvatar: targetAvatar,
+        promptPreview: prompt,
+      }),
+    };
+    recordCallerOutgoingEvent({
+      db: opts.db,
+      callerBot,
+      targetDisplayName: target.displayName,
+      mode: "question",
+      event: failedOutgoing,
+      activeCtx,
+      projectId: opts.projectId,
+      broadcaster: opts.broadcaster,
+      recordConversationNote: opts.recordCallerConversationNote ?? true,
+      skipContextOnToolEvent: opts.skipContextOnToolEvent ?? false,
+      nowMs: nowFn(),
+    });
+    return {
+      ok: false,
+      status: questionRes.status,
+      code: questionRes.code,
+      message: questionRes.message,
+      toolEvents: [failedOutgoing],
+    };
+  }
+
+  const reply = questionRes.assistantMessage.content;
+  const outgoingEvent: BotChatToolEventPayload = {
+    tool: "bot_call_outgoing",
+    actionClass: "read_local",
+    status: "allowed",
+    summary: serializeBotCallSummary({
+      kind: "outgoing",
+      mode: "question",
+      peerBotId: target.botId,
+      peerBotName: target.displayName,
+      peerAvatar: targetAvatar,
+      promptPreview: prompt,
+      replyPreview: reply,
+    }),
+  };
+  const replyEvent: BotChatToolEventPayload = {
+    tool: "bot_call_reply",
+    actionClass: "read_local",
+    status: "allowed",
+    summary: serializeBotCallSummary({
+      kind: "reply",
+      mode: "question",
+      peerBotId: target.botId,
+      peerBotName: target.displayName,
+      peerAvatar: targetAvatar,
+      promptPreview: prompt,
+      replyPreview: reply,
+    }),
+  };
+  recordCallerOutgoingEvent({
+    db: opts.db,
+    callerBot,
+    targetDisplayName: target.displayName,
+    mode: "question",
+    event: outgoingEvent,
+    extraEvents: [replyEvent],
+    activeCtx,
+    projectId: opts.projectId,
+    broadcaster: opts.broadcaster,
+    recordConversationNote: opts.recordCallerConversationNote ?? true,
+    skipContextOnToolEvent: opts.skipContextOnToolEvent ?? false,
+    nowMs: nowFn(),
+  });
+
+  return {
+    ok: true,
+    dispatched: true,
+    mode: "question",
+    matchedBy: resolved.matchedBy,
+    bot: botSummary,
+    reply,
+    conversationId: questionRes.conversationId,
+    toolEvents: [outgoingEvent, replyEvent],
   };
 }

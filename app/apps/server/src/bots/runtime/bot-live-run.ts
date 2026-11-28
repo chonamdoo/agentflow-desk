@@ -221,6 +221,7 @@ export interface BotModelExecutionRequest {
   readonly ownerMessages?: readonly string[];
   readonly instructionsMd?: string;
   readonly allowedMcpTools?: readonly string[];
+  readonly optionalMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly preferredHarness?: string | null;
   readonly preferredModel?: string | null;
@@ -442,7 +443,9 @@ export function readBotProviderPreferenceFromDb(
         ? parsed.harness.trim()
         : null;
     const model =
-      typeof parsed.model === "string" && parsed.model.trim().length > 0 ? parsed.model.trim() : null;
+      typeof parsed.model === "string" && parsed.model.trim().length > 0
+        ? parsed.model.trim()
+        : null;
     if (!harness && !model) return null;
     return { harness, model };
   } catch {
@@ -462,10 +465,14 @@ function resolveLiveExecutionTarget(
     readonly enforceExpectedBinding?: boolean;
   },
 ): { readonly providerId: string; readonly model?: string } {
-  const prefHarnessRaw = !preferred?.enforceExpectedBinding ? preferred?.harness?.trim() : undefined;
+  const prefHarnessRaw = !preferred?.enforceExpectedBinding
+    ? preferred?.harness?.trim()
+    : undefined;
   const prefHarness =
     prefHarnessRaw && prefHarnessRaw.toLowerCase() !== "auto" ? prefHarnessRaw : undefined;
-  const prefModel = !preferred?.enforceExpectedBinding ? preferred?.model?.trim() || undefined : undefined;
+  const prefModel = !preferred?.enforceExpectedBinding
+    ? preferred?.model?.trim() || undefined
+    : undefined;
 
   if (prefHarness) {
     const mappedPref = resolveProviderIdForHarness(prefHarness) ?? prefHarness;
@@ -720,6 +727,14 @@ export function createRunnerBotModelExecutor(
         attemptModel: string | undefined,
         accountId: string | undefined,
       ): Promise<string> => {
+        const providerCaps = capabilitiesByProvider.get(providerId);
+        const attemptAllowedMcpTools =
+          providerCaps?.mcp === true &&
+          req.optionalMcpTools &&
+          req.optionalMcpTools.length > 0 &&
+          !allowedMcpTools.includes("*")
+            ? [...new Set([...allowedMcpTools, ...req.optionalMcpTools])]
+            : allowedMcpTools;
         const oneShotRequestId = randomUUID();
         const onAbort = () => {
           void oneShot.abort?.(oneShotRequestId).catch((abortErr) => {
@@ -734,7 +749,7 @@ export function createRunnerBotModelExecutor(
           }
         }
         const mintedMcpToken =
-          allowedMcpTools.length > 0 && options?.mcpTokens
+          attemptAllowedMcpTools.length > 0 && options?.mcpTokens
             ? options.mcpTokens.mint({
                 role: "agent",
                 sessionId: `bot:${req.bot.botId}:${oneShotRequestId}`,
@@ -760,7 +775,7 @@ export function createRunnerBotModelExecutor(
               ...(req.history && req.history.length > 0 ? { messages: req.history } : {}),
               ...(req.stream ? { stream: true } : {}),
               ...(attemptModel ? { model: attemptModel } : {}),
-              allowedMcpTools,
+              allowedMcpTools: attemptAllowedMcpTools,
               ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
               ...(acctEnv
                 ? {
@@ -4118,13 +4133,14 @@ export async function executeBotRunLive(
           stepPlan.enforceBindingSpec && binding
             ? buildExpectedBindingForRecord(binding, opts.expectedBinding)
             : opts.expectedBinding;
-        const botPref = !expectedBinding
-          ? readBotProviderPreferenceFromDb(db, bot.botId)
-          : null;
+        const botPref = !expectedBinding ? readBotProviderPreferenceFromDb(db, bot.botId) : null;
         const prefHarness =
           botPref?.harness && botPref.harness.toLowerCase() !== "auto" ? botPref.harness : null;
         const effectiveHarness = prefHarness ?? binding?.harness ?? null;
-        const effectiveModel = (prefHarness ? botPref?.model : (botPref?.model ?? binding?.model)) ?? binding?.model ?? null;
+        const effectiveModel =
+          (prefHarness ? botPref?.model : (botPref?.model ?? binding?.model)) ??
+          binding?.model ??
+          null;
         const isHttpTextStep = isHttpTextHarness(effectiveHarness);
         const effectiveAllowedMcpTools = isHttpTextStep ? [] : allowedMcpTools;
 
@@ -4183,6 +4199,11 @@ export async function executeBotRunLive(
             : {}),
           ...(stepInstructionsMd !== undefined ? { instructionsMd: stepInstructionsMd } : {}),
           allowedMcpTools: effectiveAllowedMcpTools,
+          ...(!opts.dryRun &&
+          !isHttpTextStep &&
+          !(opts.allowedMcpTools !== undefined && opts.allowedMcpTools.length === 0)
+            ? { optionalMcpTools: ["list_bots", "dispatch_bot"] }
+            : {}),
           ...(expectedBinding ? { expectedBinding } : {}),
           ...(botPref?.harness ? { preferredHarness: botPref.harness } : {}),
           ...(botPref?.model ? { preferredModel: botPref.model } : {}),
