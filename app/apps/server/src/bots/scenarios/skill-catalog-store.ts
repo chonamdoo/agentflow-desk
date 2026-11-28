@@ -52,6 +52,32 @@ export interface BotRunSkillActivationRecord {
   readonly activatedAt: number;
 }
 
+export interface SkillPinRef {
+  readonly gitCommit: string;
+  readonly treeSha256: string;
+  readonly pinnedBy: "owner";
+  readonly pinnedAt: number;
+}
+
+export interface SkillPinConflict {
+  readonly botId: string;
+  readonly skillId: string;
+  readonly reason: "pin_mismatch" | "missing_in_bot_skills" | "missing_in_catalog";
+  readonly botSkillsPin: SkillPinRef | null;
+  readonly catalogPin: SkillPinRef | null;
+}
+
+export class SkillPinConflictError extends Error {
+  readonly code = "E_SKILL_PIN_CONFLICT" as const;
+  readonly conflict: SkillPinConflict;
+
+  constructor(conflict: SkillPinConflict, message: string) {
+    super(message);
+    this.name = "SkillPinConflictError";
+    this.conflict = conflict;
+  }
+}
+
 const P45_SKILL_CATALOG_TABLES = [
   "bot_skill_catalog",
   "bot_skill_script_approvals",
@@ -120,6 +146,15 @@ export function ensureP45SkillCatalogSchema(db: DatabaseSync): void {
   });
 }
 
+interface RawBotSkillRow {
+  readonly bot_id: string;
+  readonly skill_id: string;
+  readonly git_commit: string;
+  readonly tree_sha256: string;
+  readonly pinned_by: "owner";
+  readonly pinned_at: number;
+}
+
 interface RawCatalogRow {
   readonly bot_id: string;
   readonly skill_id: string;
@@ -158,14 +193,75 @@ interface RawActivationRow {
   readonly activated_at: number;
 }
 
-function mapCatalogRow(row: RawCatalogRow): BotSkillCatalogRecord {
+function toPinRef(row: {
+  readonly git_commit: string;
+  readonly tree_sha256: string;
+  readonly pinned_by: "owner";
+  readonly pinned_at: number;
+}): SkillPinRef {
+  return Object.freeze({
+    gitCommit: row.git_commit,
+    treeSha256: row.tree_sha256,
+    pinnedBy: row.pinned_by,
+    pinnedAt: row.pinned_at,
+  });
+}
+
+function detectPinConflict(
+  botId: string,
+  skillId: string,
+  botSkillRow: RawBotSkillRow | undefined,
+  catalogRow: RawCatalogRow | undefined,
+): SkillPinConflict | null {
+  if (!botSkillRow && !catalogRow) {
+    return null;
+  }
+  if (botSkillRow && !catalogRow) {
+    return {
+      botId,
+      skillId,
+      reason: "missing_in_catalog",
+      botSkillsPin: toPinRef(botSkillRow),
+      catalogPin: null,
+    };
+  }
+  if (!botSkillRow && catalogRow) {
+    return {
+      botId,
+      skillId,
+      reason: "missing_in_bot_skills",
+      botSkillsPin: null,
+      catalogPin: toPinRef(catalogRow),
+    };
+  }
+  if (
+    botSkillRow &&
+    catalogRow &&
+    (botSkillRow.git_commit !== catalogRow.git_commit ||
+      botSkillRow.tree_sha256 !== catalogRow.tree_sha256)
+  ) {
+    return {
+      botId,
+      skillId,
+      reason: "pin_mismatch",
+      botSkillsPin: toPinRef(botSkillRow),
+      catalogPin: toPinRef(catalogRow),
+    };
+  }
+  return null;
+}
+
+function mapCatalogRow(
+  row: RawCatalogRow,
+  authoritativePin?: RawBotSkillRow,
+): BotSkillCatalogRecord {
   const rawManifest = JSON.parse(row.manifest_json) as unknown[];
   const manifest = rawManifest.map((entry) => SkillManifestEntrySchema.parse(entry));
   return Object.freeze({
     botId: row.bot_id,
     skillId: row.skill_id,
-    gitCommit: row.git_commit,
-    treeSha256: row.tree_sha256,
+    gitCommit: authoritativePin ? authoritativePin.git_commit : row.git_commit,
+    treeSha256: authoritativePin ? authoritativePin.tree_sha256 : row.tree_sha256,
     name: row.name,
     description: row.description,
     triggers: Object.freeze(JSON.parse(row.triggers_json) as string[]),
@@ -174,8 +270,8 @@ function mapCatalogRow(row: RawCatalogRow): BotSkillCatalogRecord {
     manifest: Object.freeze(manifest),
     instructionsBytes: row.instructions_bytes,
     origin: row.origin,
-    pinnedBy: row.pinned_by,
-    pinnedAt: row.pinned_at,
+    pinnedBy: authoritativePin ? authoritativePin.pinned_by : row.pinned_by,
+    pinnedAt: authoritativePin ? authoritativePin.pinned_at : row.pinned_at,
   });
 }
 
@@ -220,6 +316,56 @@ export class SkillCatalogStore {
     }
   }
 
+  private hasBotSkillsTable(): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_skills'")
+        .get(),
+    );
+  }
+
+  private readBotSkillRow(botId: string, skillId: string): RawBotSkillRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM bot_skills WHERE bot_id = ? AND skill_id = ?")
+      .get(botId, skillId) as RawBotSkillRow | undefined;
+  }
+
+  private readCatalogRow(botId: string, skillId: string): RawCatalogRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM bot_skill_catalog WHERE bot_id = ? AND skill_id = ?")
+      .get(botId, skillId) as RawCatalogRow | undefined;
+  }
+
+  listPinConflicts(botId: string): readonly SkillPinConflict[] {
+    if (!this.hasBotSkillsTable()) {
+      return Object.freeze([]);
+    }
+    const botSkillRows = this.db
+      .prepare("SELECT * FROM bot_skills WHERE bot_id = ? ORDER BY skill_id ASC")
+      .all(botId) as unknown as RawBotSkillRow[];
+    const catalogRows = this.db
+      .prepare("SELECT * FROM bot_skill_catalog WHERE bot_id = ? ORDER BY skill_id ASC")
+      .all(botId) as unknown as RawCatalogRow[];
+
+    const botSkillById = new Map(botSkillRows.map((row) => [row.skill_id, row]));
+    const catalogById = new Map(catalogRows.map((row) => [row.skill_id, row]));
+    const allSkillIds = [...new Set([...botSkillById.keys(), ...catalogById.keys()])].sort();
+
+    const conflicts: SkillPinConflict[] = [];
+    for (const skillId of allSkillIds) {
+      const conflict = detectPinConflict(
+        botId,
+        skillId,
+        botSkillById.get(skillId),
+        catalogById.get(skillId),
+      );
+      if (conflict) {
+        conflicts.push(conflict);
+      }
+    }
+    return Object.freeze(conflicts);
+  }
+
   pinSkillMetadata(input: {
     readonly botId: string;
     readonly skillId: string;
@@ -254,8 +400,62 @@ export class SkillCatalogStore {
     }
 
     return runInP45SavepointTx(this.db, () => {
-      const existing = this.getSkill(input.botId, input.skillId);
-      if (!existing) {
+      const hasBotSkills = this.hasBotSkillsTable();
+      const existingBotSkill = hasBotSkills
+        ? this.readBotSkillRow(input.botId, input.skillId)
+        : undefined;
+      const existingCatalog = this.readCatalogRow(input.botId, input.skillId);
+
+      if (hasBotSkills) {
+        if (
+          existingBotSkill &&
+          existingCatalog &&
+          (existingBotSkill.git_commit !== existingCatalog.git_commit ||
+            existingBotSkill.tree_sha256 !== existingCatalog.tree_sha256)
+        ) {
+          throw new SkillPinConflictError(
+            {
+              botId: input.botId,
+              skillId: input.skillId,
+              reason: "pin_mismatch",
+              botSkillsPin: toPinRef(existingBotSkill),
+              catalogPin: toPinRef(existingCatalog),
+            },
+            `Conflicting pins between bot_skills and bot_skill_catalog for (${input.botId}, ${input.skillId})`,
+          );
+        }
+        if (
+          existingBotSkill &&
+          !existingCatalog &&
+          (existingBotSkill.git_commit !== input.gitCommit ||
+            existingBotSkill.tree_sha256 !== input.treeSha256)
+        ) {
+          throw new SkillPinConflictError(
+            {
+              botId: input.botId,
+              skillId: input.skillId,
+              reason: "pin_mismatch",
+              botSkillsPin: toPinRef(existingBotSkill),
+              catalogPin: null,
+            },
+            `Authoritative pin in bot_skills for (${input.botId}, ${input.skillId}) conflicts with requested pin`,
+          );
+        }
+        if (!existingBotSkill && existingCatalog) {
+          throw new SkillPinConflictError(
+            {
+              botId: input.botId,
+              skillId: input.skillId,
+              reason: "missing_in_bot_skills",
+              botSkillsPin: null,
+              catalogPin: toPinRef(existingCatalog),
+            },
+            `Catalog entry exists without authoritative pin in bot_skills for (${input.botId}, ${input.skillId})`,
+          );
+        }
+      }
+
+      if (!existingCatalog && !existingBotSkill) {
         const countRow = this.db
           .prepare("SELECT COUNT(*) AS cnt FROM bot_skill_catalog WHERE bot_id = ?")
           .get(input.botId) as { readonly cnt: number };
@@ -264,6 +464,38 @@ export class SkillCatalogStore {
             `Bot '${input.botId}' reached max pinned skills limit (${P45_SKILL_LIMITS.maxCatalogSkillsPerBot})`,
           );
         }
+      }
+
+      const authoritativePinnedAt =
+        existingBotSkill &&
+        existingBotSkill.git_commit === input.gitCommit &&
+        existingBotSkill.tree_sha256 === input.treeSha256
+          ? existingBotSkill.pinned_at
+          : input.pinnedAt;
+
+      if (
+        hasBotSkills &&
+        (!existingBotSkill ||
+          existingBotSkill.git_commit !== input.gitCommit ||
+          existingBotSkill.tree_sha256 !== input.treeSha256)
+      ) {
+        this.db
+          .prepare(
+            `INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at)
+             VALUES (?, ?, ?, ?, 'owner', ?)
+             ON CONFLICT(bot_id, skill_id) DO UPDATE SET
+               git_commit = excluded.git_commit,
+               tree_sha256 = excluded.tree_sha256,
+               pinned_by = 'owner',
+               pinned_at = excluded.pinned_at`,
+          )
+          .run(
+            input.botId,
+            input.skillId,
+            input.gitCommit,
+            input.treeSha256,
+            authoritativePinnedAt,
+          );
       }
 
       this.db
@@ -300,10 +532,10 @@ export class SkillCatalogStore {
           canonicalJson(input.manifest),
           input.instructionsBytes,
           input.origin,
-          input.pinnedAt,
+          authoritativePinnedAt,
         );
 
-      if (existing && existing.treeSha256 !== input.treeSha256) {
+      if (existingCatalog && existingCatalog.tree_sha256 !== input.treeSha256) {
         this.db
           .prepare("DELETE FROM bot_skill_script_approvals WHERE bot_id = ? AND skill_id = ?")
           .run(input.botId, input.skillId);
@@ -316,17 +548,82 @@ export class SkillCatalogStore {
   }
 
   getSkill(botId: string, skillId: string): BotSkillCatalogRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM bot_skill_catalog WHERE bot_id = ? AND skill_id = ?")
-      .get(botId, skillId) as RawCatalogRow | undefined;
-    return row ? mapCatalogRow(row) : null;
+    const catalogRow = this.readCatalogRow(botId, skillId);
+    if (!this.hasBotSkillsTable()) {
+      return catalogRow ? mapCatalogRow(catalogRow) : null;
+    }
+    const botSkillRow = this.readBotSkillRow(botId, skillId);
+    const conflict = detectPinConflict(botId, skillId, botSkillRow, catalogRow);
+    if (conflict) {
+      throw new SkillPinConflictError(
+        conflict,
+        `Skill pin conflict (${conflict.reason}) for (${botId}, ${skillId}) between bot_skills and bot_skill_catalog`,
+      );
+    }
+    if (!catalogRow || !botSkillRow) {
+      return null;
+    }
+    return mapCatalogRow(catalogRow, botSkillRow);
   }
 
   listSkillsForBot(botId: string): readonly BotSkillCatalogRecord[] {
-    const rows = this.db
+    const catalogRows = this.db
       .prepare("SELECT * FROM bot_skill_catalog WHERE bot_id = ? ORDER BY skill_id ASC")
       .all(botId) as unknown as RawCatalogRow[];
-    return Object.freeze(rows.map(mapCatalogRow));
+    if (!this.hasBotSkillsTable()) {
+      return Object.freeze(catalogRows.map((row) => mapCatalogRow(row)));
+    }
+    const botSkillRows = this.db
+      .prepare("SELECT * FROM bot_skills WHERE bot_id = ? ORDER BY skill_id ASC")
+      .all(botId) as unknown as RawBotSkillRow[];
+    const botSkillById = new Map(botSkillRows.map((row) => [row.skill_id, row]));
+    const catalogById = new Map(catalogRows.map((row) => [row.skill_id, row]));
+    const allSkillIds = [...new Set([...botSkillById.keys(), ...catalogById.keys()])].sort();
+
+    const records: BotSkillCatalogRecord[] = [];
+    for (const skillId of allSkillIds) {
+      const botSkillRow = botSkillById.get(skillId);
+      const catalogRow = catalogById.get(skillId);
+      const conflict = detectPinConflict(botId, skillId, botSkillRow, catalogRow);
+      if (conflict) {
+        throw new SkillPinConflictError(
+          conflict,
+          `Skill pin conflict (${conflict.reason}) for (${botId}, ${skillId}) between bot_skills and bot_skill_catalog`,
+        );
+      }
+      if (catalogRow && botSkillRow) {
+        records.push(mapCatalogRow(catalogRow, botSkillRow));
+      }
+    }
+    return Object.freeze(records);
+  }
+
+  private assertAuthoritativeTreePinIfPresent(
+    botId: string,
+    skillId: string,
+    treeSha256: string,
+  ): void {
+    if (!this.hasBotSkillsTable()) {
+      return;
+    }
+    const existing = this.getSkill(botId, skillId);
+    if (existing && existing.treeSha256 !== treeSha256) {
+      throw new SkillPinConflictError(
+        {
+          botId,
+          skillId,
+          reason: "pin_mismatch",
+          botSkillsPin: {
+            gitCommit: existing.gitCommit,
+            treeSha256: existing.treeSha256,
+            pinnedBy: existing.pinnedBy,
+            pinnedAt: existing.pinnedAt,
+          },
+          catalogPin: null,
+        },
+        `treeSha256 mismatch against authoritative bot_skills pin for (${botId}, ${skillId})`,
+      );
+    }
   }
 
   recordScriptApproval(input: {
@@ -339,6 +636,7 @@ export class SkillCatalogStore {
     readonly approvedAt: number;
   }): BotSkillScriptApprovalRecord {
     return runInP45SavepointTx(this.db, () => {
+      this.assertAuthoritativeTreePinIfPresent(input.botId, input.skillId, input.treeSha256);
       this.db
         .prepare(
           `INSERT INTO bot_skill_script_approvals (
@@ -418,6 +716,7 @@ export class SkillCatalogStore {
     readonly activatedAt: number;
   }): BotRunSkillActivationRecord {
     return runInP45SavepointTx(this.db, () => {
+      this.assertAuthoritativeTreePinIfPresent(input.botId, input.skillId, input.treeSha256);
       const existing = this.getActivation(input.runId, input.botId, input.skillId);
       if (existing) return existing;
       const maxRow = this.db
