@@ -275,17 +275,26 @@ describe("Settings.af.workflowDefaults", () => {
     });
     expect(effortWithoutModel).toEqual({ provider: "claude", model: null, effort: null });
 
+    const virtualDefault = AfWorkflowModelDefault.parse({
+      provider: "claude",
+      model: "  DEFAULT  ",
+      effort: "high",
+    });
+    expect(virtualDefault).toEqual({ provider: "claude", model: null, effort: null });
+
     const full = Settings.parse({
       af: {
         workflowDefaults: {
           "core-stage1": { provider: "claude", model: "  opus  ", effort: "high" },
           "fast-flow": { provider: "codex", model: null, effort: "max" },
+          bugfix: { provider: "codex", model: "default", effort: "medium" },
         },
       },
     });
     expect(full.af.workflowDefaults).toEqual({
       "core-stage1": { provider: "claude", model: "opus", effort: "high" },
       "fast-flow": { provider: "codex", model: null, effort: null },
+      bugfix: { provider: "codex", model: null, effort: null },
     });
     expect(Settings.parse(JSON.parse(JSON.stringify(full)))).toEqual(full);
 

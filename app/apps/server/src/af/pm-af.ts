@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import {
   type AfScope,
   type AfWorkflowModelDefault,
+  normalizeAfModelValue,
   normalizeWorkflowDefaultKey,
   type Project,
   type Session,
@@ -314,11 +315,22 @@ function resolvePmWorkflowDefault(
   const map =
     settings?.af?.workflowDefaults ??
     SettingsStore.read(join(homeDir, "settings.json")).af.workflowDefaults;
-  if (Object.hasOwn(map, key)) return map[key];
-  for (const [entryKey, entryVal] of Object.entries(map)) {
-    if (normalizeWorkflowDefaultKey(entryKey) === key) return entryVal;
+  let matched: AfWorkflowModelDefault | undefined;
+  if (Object.hasOwn(map, key)) {
+    matched = map[key];
+  } else {
+    for (const [entryKey, entryVal] of Object.entries(map)) {
+      if (normalizeWorkflowDefaultKey(entryKey) === key) {
+        matched = entryVal;
+        break;
+      }
+    }
   }
-  return undefined;
+  if (!matched) return undefined;
+  const normalizedModel = normalizeAfModelValue(matched.model);
+  return normalizedModel === null
+    ? { provider: matched.provider, model: null, effort: null }
+    : { ...matched, model: normalizedModel };
 }
 
 export async function startAfPmCard(opts: {

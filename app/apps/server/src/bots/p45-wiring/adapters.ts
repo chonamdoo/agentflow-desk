@@ -30,6 +30,7 @@ import {
   type McpFileUploadRequiredWire,
   type McpProtocolVersion,
   type McpTaskStatus,
+  normalizeAfModelValue,
   type RunnerCommandResult,
   type Settings,
 } from "@codeden/contracts";
@@ -809,8 +810,15 @@ export function createRealAfControlBridgeAdapter(opts: {
         }
       }
 
-      const workerModel = input.workerModel?.trim() || undefined;
-      const workerEffort = input.workerEffort?.trim() || undefined;
+      const rawWorkerModel = input.workerModel?.trim() || undefined;
+      const workerModel =
+        rawWorkerModel !== undefined
+          ? (normalizeAfModelValue(rawWorkerModel) ?? undefined)
+          : undefined;
+      const workerEffort =
+        rawWorkerModel !== undefined && workerModel === undefined
+          ? undefined
+          : input.workerEffort?.trim() || undefined;
       if (workerModel !== undefined && !SAFE_DELEGATION_OPTION_RE.test(workerModel)) {
         throw new AfSubmitError({
           kind: "deterministic_refusal",

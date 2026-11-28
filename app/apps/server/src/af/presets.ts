@@ -4,6 +4,7 @@ import {
   type AfPresetSummary,
   AfPresetSummarySchema,
   AutonomyLevel,
+  normalizeAfModelValue,
   ReasoningEffort,
 } from "@codeden/contracts";
 import { SCOPE_TIER_BY_PROVIDER, scopeTierForProvider } from "@codeden/providers";
@@ -53,7 +54,7 @@ const PresetEntrySchema = z
       .refine((provider) => scopeTierForProvider(provider) === "scoped", {
         message: "Preset provider must be a scoped af provider",
       }),
-    model: SafeModelSchema.optional(),
+    model: SafeModelSchema.transform((v) => normalizeAfModelValue(v) ?? undefined).optional(),
     effort: ReasoningEffort.optional(),
     autonomy: AutonomyLevel.optional(),
     exec_args: z.array(SafeExecArgSchema).optional(),

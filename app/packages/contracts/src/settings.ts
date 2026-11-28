@@ -104,10 +104,23 @@ export const AfProgressSettings = z.object({
 });
 export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
 
+export function normalizeAfModelValue(model: string | null | undefined): string | null {
+  if (typeof model !== "string") return null;
+  const trimmed = model.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === "default") return null;
+  return trimmed;
+}
+
 export const AfWorkflowModelDefault = z
   .object({
     provider: z.enum(["claude", "codex"]).nullable().default(null),
-    model: z.string().trim().min(1).nullable().default(null),
+    model: z
+      .string()
+      .trim()
+      .min(1)
+      .nullable()
+      .default(null)
+      .transform((value) => normalizeAfModelValue(value)),
     effort: ReasoningEffort.nullable().default(null),
   })
   .transform((value) => (value.model === null ? { ...value, effort: null } : value));

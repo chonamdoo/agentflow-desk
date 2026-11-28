@@ -5,6 +5,7 @@ import {
   AfTextDecisionArgv,
   afActionChoiceKey,
   afActionKey,
+  normalizeAfModelValue,
 } from "@codeden/contracts";
 import type { z } from "zod";
 import { isAfdeskBOff } from "../afdesk-flags";
@@ -150,6 +151,32 @@ const HOLD_MODE_FLAGS: Readonly<Record<HoldMode, string>> = Object.freeze({
   clear: "--clear",
 });
 
+function normalizeStartModelSpecs(rawModel: StartInput["model"]): {
+  readonly entries: string[];
+  readonly hadModelInput: boolean;
+} {
+  if (rawModel === undefined) return { entries: [], hadModelInput: false };
+  const models = Array.isArray(rawModel) ? rawModel : [rawModel];
+  const entries: string[] = [];
+  for (const raw of models) {
+    const trimmed = raw.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) {
+      if (normalizeAfModelValue(trimmed) === null) continue;
+      entries.push(trimmed);
+      continue;
+    }
+    const role = trimmed.slice(0, eq).trim();
+    const normalized = normalizeAfModelValue(trimmed.slice(eq + 1));
+    if (normalized === null) {
+      if (role.length === 0) entries.push(trimmed);
+      continue;
+    }
+    entries.push(`${role}=${normalized}`);
+  }
+  return { entries, hadModelInput: true };
+}
+
 function buildStartS2Args(input: StartInput | PmStartInput): string[] {
   const args: string[] = [];
   if (input.composition !== undefined) args.push("--composition", input.composition);
@@ -158,26 +185,29 @@ function buildStartS2Args(input: StartInput | PmStartInput): string[] {
   if (input.reason !== undefined) args.push("--reason", input.reason);
   if (input.spec !== undefined) args.push("--spec", input.spec);
   if (input.profile !== undefined) args.push("--profile", input.profile);
-  if (input.model !== undefined) {
+  const { entries: modelEntries, hadModelInput } = normalizeStartModelSpecs(input.model);
+  const emittedModelRoles = new Set<string>();
+  if (modelEntries.length > 0) {
     if (input.managed !== true) {
       throw badRequest(
         "Direct model is not supported for unmanaged af start; configure worker model and effort via a preset in presets.json",
         "af_preset_required",
       );
     }
-    const models = Array.isArray(input.model) ? input.model : [input.model];
-    for (const model of models) {
-      if (!model.includes("=")) {
+    for (const model of modelEntries) {
+      const eq = model.indexOf("=");
+      if (eq <= 0) {
         throw badRequest(
           "Bare --model is not supported; use worker=<model> for managed runs or a preset in presets.json",
           "af_preset_required",
         );
       }
+      emittedModelRoles.add(model.slice(0, eq));
       args.push("--model", model);
     }
   }
   if (input.effort !== undefined) {
-    if (input.managed !== true || input.model === undefined) {
+    if (input.managed !== true || !hadModelInput) {
       throw badRequest(
         "Direct effort requires managed mode and --model; configure worker effort via a preset in presets.json",
         "af_effort_requires_model",
@@ -185,13 +215,17 @@ function buildStartS2Args(input: StartInput | PmStartInput): string[] {
     }
     const efforts = Array.isArray(input.effort) ? input.effort : [input.effort];
     for (const effort of efforts) {
-      if (!effort.includes("=")) {
+      const trimmed = effort.trim();
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) {
         throw badRequest(
           "Bare --effort is not supported; use worker=<level> with --model worker=<model>",
           "af_effort_requires_model",
         );
       }
-      args.push("--effort", effort);
+      const role = trimmed.slice(0, eq).trim();
+      if (!emittedModelRoles.has(role)) continue;
+      args.push("--effort", `${role}=${trimmed.slice(eq + 1).trim()}`);
     }
   }
   if (input.allowDirty === true) args.push("--allow-dirty");
