@@ -120,7 +120,6 @@ export const HarnessIdSchema = z.enum([
   "claude-code",
   "codex",
   "agy",
-  "opencode",
   "gemini",
   "grok",
   "ollama",
