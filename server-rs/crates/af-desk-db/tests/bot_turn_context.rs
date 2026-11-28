@@ -1,0 +1,565 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use af_desk_db::bot_policy::{ActionClass, ToolRoute};
+use af_desk_db::bot_turn_context::{
+    BindingSnapshot, NativeSessionCacheKey, PreparedTurnContext, ReconstructedMessage,
+    TurnObservationCheck,
+};
+use af_desk_db::write::sha256_lower_hex;
+use af_desk_db::write_bots::{
+    AppendMemoryNoteInput, PinBotSkillInput, RecordToolIntentInput, RecordToolReceiptInput,
+};
+use af_desk_db::{DbError, DeskDb};
+use rusqlite::params;
+use serde_json::{Value, json};
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn seed_bot_with_binding(db: &DeskDb, bot_id: &str) {
+    db.upsert_provider_binding(
+        "bind-a",
+        &json!({
+            "harness": "claude-code",
+            "model": "claude-sonnet-4-5",
+            "authMode": "host_cli_login"
+        }),
+    )
+    .expect("create binding A");
+
+    db.upsert_provider_binding(
+        "bind-b",
+        &json!({
+            "harness": "grok",
+            "model": "grok-3",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:provider.grok.apiKey"
+        }),
+    )
+    .expect("create binding B");
+
+    db.create_bot(&json!({
+        "botId": bot_id,
+        "slug": bot_id,
+        "displayName": "Context Bot",
+        "kind": "specialist",
+        "role": "research",
+        "autonomyLevel": 1,
+        "bindingId": "bind-a"
+    }))
+    .expect("create bot");
+}
+
+#[test]
+fn provider_swap_invalidates_native_cache_while_preserving_identity_memory_skills_and_conversation()
+{
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-ctx");
+
+    db.upsert_bot_chat_turn(
+        "bot-ctx",
+        &json!({
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-1",
+            "content": "Summarize quarterly metrics"
+        }),
+    )
+    .expect("seed chat turn");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-ctx",
+        note_id: "note-a",
+        title: "Quarter Format",
+        body: "Always report revenue in USD",
+        pinned: true,
+        priority: 10,
+        expires_at: None,
+        scope_ref: Some("proj-alpha"),
+    })
+    .expect("append memory note-a");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-ctx",
+        note_id: "note-other-scope",
+        title: "Other Scope",
+        body: "Restricted to beta project",
+        pinned: false,
+        priority: 5,
+        expires_at: None,
+        scope_ref: Some("proj-beta"),
+    })
+    .expect("append memory note-other-scope");
+
+    let commit40 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let tree64 = sha256_lower_hex(b"skill-tree-v1");
+    db.pin_bot_skill(PinBotSkillInput {
+        bot_id: "bot-ctx",
+        skill_id: "skill-metrics",
+        git_commit: commit40,
+        tree_sha256: &tree64,
+        name: "Metrics Skill",
+        description: "Formats metrics",
+        triggers: &[],
+        allowed_tools: &[],
+        version: Some("1.0.0"),
+        manifest: &json!([]),
+        instructions_bytes: 64,
+        origin: "owner",
+    })
+    .expect("pin skill");
+
+    let tools_order_1 = json!([
+        { "tool": "read_project_file", "schemaSha256": sha256_lower_hex(b"read-schema") },
+        { "tool": "list_bots", "schemaSha256": sha256_lower_hex(b"list-schema") }
+    ]);
+    let tools_order_2 = json!([
+        { "tool": "list_bots", "schemaSha256": sha256_lower_hex(b"list-schema") },
+        { "tool": "read_project_file", "schemaSha256": sha256_lower_hex(b"read-schema") }
+    ]);
+
+    let prep_a_val = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-1",
+                "allowedScopes": ["proj-alpha"],
+                "tools": tools_order_1
+            }),
+        )
+        .expect("prepare turn context on provider A");
+    let prep_a: PreparedTurnContext =
+        serde_json::from_value(prep_a_val).expect("deserialize PreparedTurnContext");
+
+    assert_eq!(prep_a.bot_id, "bot-ctx");
+    assert_eq!(prep_a.attempt, 1);
+    assert!(!prep_a.cache_hit);
+    assert_eq!(prep_a.cache_miss_reason.as_deref(), Some("no_cached_key"));
+    assert_eq!(prep_a.binding.harness, "claude-code");
+    assert_eq!(prep_a.binding.model, "claude-sonnet-4-5");
+    assert_eq!(prep_a.memory_note_ids, vec!["note-a".to_string()]);
+    assert_eq!(prep_a.active_skill_ids, vec!["skill-metrics".to_string()]);
+    assert_eq!(prep_a.reconstructed_messages.len(), 2);
+
+    let hit_val = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-1",
+                "allowedScopes": ["proj-alpha"],
+                "tools": tools_order_2,
+                "cachedKey": prep_a.cache_key
+            }),
+        )
+        .expect("prepare cache hit with reordered identical tools");
+    let hit: PreparedTurnContext = serde_json::from_value(hit_val).expect("deserialize hit");
+    assert!(hit.cache_hit);
+    assert!(hit.cache_miss_reason.is_none());
+    assert_eq!(hit.attempt, 2);
+    assert_eq!(hit.toolset_sha256, prep_a.toolset_sha256);
+    assert!(hit.reconstructed_messages.is_empty());
+
+    let bot_before = db.get_bot("bot-ctx").expect("get bot");
+    let gen_before = bot_before["bindingGeneration"].as_i64().unwrap();
+    db.switch_bot_binding("bot-ctx", "bind-b", gen_before)
+        .expect("swap provider A -> B");
+
+    let prep_b_val = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-2",
+                "allowedScopes": ["proj-alpha"],
+                "tools": tools_order_1,
+                "cachedKey": prep_a.cache_key
+            }),
+        )
+        .expect("prepare turn context after swap to B");
+    let prep_b: PreparedTurnContext = serde_json::from_value(prep_b_val).expect("deserialize B");
+
+    assert!(!prep_b.cache_hit);
+    assert_eq!(
+        prep_b.cache_miss_reason.as_deref(),
+        Some("binding_generation_changed")
+    );
+    let snap_b: BindingSnapshot = prep_b.binding;
+    assert_eq!(snap_b.bot_id, "bot-ctx");
+    assert_eq!(snap_b.harness, "grok");
+    assert_eq!(snap_b.model, "grok-3");
+    assert_eq!(snap_b.binding_generation, gen_before + 1);
+    assert_eq!(prep_b.memory_pack_sha256, prep_a.memory_pack_sha256);
+    assert_eq!(prep_b.skillset_sha256, prep_a.skillset_sha256);
+    assert_eq!(prep_b.toolset_sha256, prep_a.toolset_sha256);
+    assert_eq!(prep_b.reconstructed_messages.len(), 2);
+
+    let miss_toolset = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-3",
+                "allowedScopes": ["proj-alpha"],
+                "tools": [{ "tool": "other_tool" }],
+                "cachedKey": prep_b.cache_key
+            }),
+        )
+        .expect("toolset change invalidates cache");
+    assert_eq!(miss_toolset["cacheHit"], false);
+    assert_eq!(miss_toolset["cacheMissReason"], "toolset_changed");
+
+    let miss_restart = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-4",
+                "allowedScopes": ["proj-alpha"],
+                "tools": tools_order_1,
+                "cachedKey": prep_b.cache_key,
+                "restarted": true
+            }),
+        )
+        .expect("restart invalidates cache");
+    assert_eq!(miss_restart["cacheHit"], false);
+    assert_eq!(miss_restart["cacheMissReason"], "process_restarted");
+
+    let miss_thread_loss = db
+        .prepare_bot_turn_context(
+            "bot-ctx",
+            &json!({
+                "conversationId": "conv-1",
+                "turnKey": "turn-5",
+                "allowedScopes": ["proj-alpha"],
+                "tools": tools_order_1,
+                "cachedKey": prep_b.cache_key,
+                "threadLost": true
+            }),
+        )
+        .expect("thread loss invalidates cache");
+    assert_eq!(miss_thread_loss["cacheHit"], false);
+    assert_eq!(miss_thread_loss["cacheMissReason"], "thread_lost");
+}
+
+#[test]
+fn excluded_harnesses_remain_rejected_during_turn_context_preparation() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-ex");
+
+    for bad in ["opencode", "omp", "pi"] {
+        db.with_conn(|conn| {
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-bad', ?1, 'm1', 'none')",
+                [bad],
+            )?;
+            conn.execute(
+                "UPDATE bots SET binding_id = 'bind-bad' WHERE bot_id = 'bot-ex'",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+            Ok(())
+        })
+        .expect("force seed excluded harness");
+
+        let err = db
+            .prepare_bot_turn_context("bot-ex", &json!({ "turnKey": "t-bad" }))
+            .expect_err("excluded harness must fail closed");
+        assert!(matches!(
+            err,
+            DbError::InvalidInput {
+                code: "unsupported_harness",
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn neutral_reconstruction_strips_vendor_metadata_and_preserves_chronological_order() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-recon");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+             VALUES ('conv-r', 'bot-recon', 'Test', 100, 100)",
+            [],
+        )?;
+        let events_m2 = json!([
+            {
+                "type": "thinking",
+                "thinking": "secret chain of thought"
+            },
+            {
+                "tool": "read_project_file",
+                "status": "allowed",
+                "summary": "Read config",
+                "resume_token": "vendor-res-999",
+                "root_thread_id": "vendor-thr-888",
+                "reasoning": "hidden reasoning",
+                "reasoningBlocks": [{ "text": "hidden" }],
+                "native_tool_call_id": "ntc_123",
+                "tool_use_id": "toolu_456",
+                "toolCallId": "tc_789",
+                "nested": {
+                    "providerCallId": "pc_000",
+                    "safeField": "keep-me"
+                }
+            }
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO bot_chat_messages \
+             (message_id, conversation_id, bot_id, seq, role, content, tool_events_json, created_at) \
+             VALUES ('m2', 'conv-r', 'bot-recon', 2, 'assistant', \
+                     '<think>internal chain</think><|channel>thought hidden<channel|>Final answer<turn|>', \
+                     ?1, 200)",
+            [events_m2],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_chat_messages \
+             (message_id, conversation_id, bot_id, seq, role, content, created_at) \
+             VALUES ('m1', 'conv-r', 'bot-recon', 1, 'user', 'First question', 200)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed messages with vendor fields out of insert order");
+
+    let prep_val = db
+        .prepare_bot_turn_context(
+            "bot-recon",
+            &json!({ "conversationId": "conv-r", "turnKey": "t-recon" }),
+        )
+        .expect("prepare neutral context");
+    let prep: PreparedTurnContext = serde_json::from_value(prep_val).expect("deserialize");
+    let msgs: Vec<ReconstructedMessage> = prep.reconstructed_messages;
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].seq, 1);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].content, "First question");
+
+    assert_eq!(msgs[1].seq, 2);
+    assert_eq!(msgs[1].role, "assistant");
+    assert_eq!(msgs[1].content, "Final answer");
+    assert_eq!(msgs[1].tool_events.len(), 1);
+    let ev_str = serde_json::to_string(&msgs[1].tool_events).expect("serialize tool_events");
+    assert!(!ev_str.contains("resume_token"));
+    assert!(!ev_str.contains("root_thread_id"));
+    assert!(!ev_str.contains("reasoning"));
+    assert!(!ev_str.contains("thinking"));
+    assert!(!ev_str.contains("native_tool_call_id"));
+    assert!(!ev_str.contains("tool_use_id"));
+    assert!(!ev_str.contains("toolCallId"));
+    assert!(!ev_str.contains("providerCallId"));
+    assert!(ev_str.contains("safeField"));
+    assert!(ev_str.contains("keep-me"));
+}
+
+#[test]
+fn turn_contexts_persist_without_prompt_text_and_increment_attempt_monotonically() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-persist");
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-persist",
+        note_id: "secret-free-note",
+        title: "Title",
+        body: "UNIQUE_RENDERED_MEMORY_BODY_CANARY",
+        pinned: true,
+        priority: 1,
+        expires_at: None,
+        scope_ref: None,
+    })
+    .expect("append memory");
+
+    db.upsert_bot_chat_turn(
+        "bot-persist",
+        &json!({
+            "conversationId": "conv-p",
+            "clientMessageId": "cm-p1",
+            "content": "UNIQUE_CHAT_PROMPT_CANARY"
+        }),
+    )
+    .expect("seed chat");
+
+    for expected_attempt in 1..=3 {
+        let out = db
+            .prepare_bot_turn_context(
+                "bot-persist",
+                &json!({
+                    "conversationId": "conv-p",
+                    "turnKey": "logical-turn-1",
+                    "counterRevision": 2
+                }),
+            )
+            .expect("prepare attempt");
+        assert_eq!(out["attempt"], expected_attempt);
+        assert_eq!(out["counterRevision"], 2);
+        assert!(out["inputTokenBound"].as_i64().unwrap() > 0);
+    }
+
+    let listed = db
+        .list_bot_turn_contexts("bot-persist", Some("logical-turn-1"))
+        .expect("list turn contexts");
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0]["attempt"], 1);
+    assert_eq!(listed[1]["attempt"], 2);
+    assert_eq!(listed[2]["attempt"], 3);
+
+    let serialized = serde_json::to_string(&listed).expect("serialize listed rows");
+    assert!(!serialized.contains("UNIQUE_RENDERED_MEMORY_BODY_CANARY"));
+    assert!(!serialized.contains("UNIQUE_CHAT_PROMPT_CANARY"));
+
+    let key: NativeSessionCacheKey = serde_json::from_value(
+        db.prepare_bot_turn_context(
+            "bot-persist",
+            &json!({ "conversationId": "conv-p", "turnKey": "logical-turn-2" }),
+        )
+        .expect("prepare turn 2")["cacheKey"]
+            .clone(),
+    )
+    .expect("cache key");
+    assert_eq!(key.conversation_prefix_len, 2);
+}
+
+#[test]
+fn turn_observation_rejects_stale_generations_and_flags_unreceipted_in_flight_calls_uncertain() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-obs");
+
+    let intent = db
+        .record_bot_tool_intent(RecordToolIntentInput {
+            call_id: Some("call-inflight-1"),
+            bot_id: "bot-obs",
+            turn_key: "turn-obs-1",
+            slot: 0,
+            step_id: None,
+            tool_name: "read_project_file",
+            action_class: ActionClass::ReadLocal,
+            route: ToolRoute::Host,
+            schema_sha256: &sha256_lower_hex(b"schema"),
+            payload_sha256: &sha256_lower_hex(b"payload"),
+            policy_epoch: 1,
+            binding_generation: 1,
+        })
+        .expect("record intent");
+    let call_id = intent["callId"].as_str().unwrap().to_string();
+
+    db.switch_bot_binding("bot-obs", "bind-b", 1)
+        .expect("swap A -> B (bumps binding_generation and policy_epoch to 2)");
+
+    let stale_bind_err = db
+        .validate_turn_observation_generation("bot-obs", 1, 2, Some(&call_id))
+        .expect_err("stale binding_generation must fail with Conflict");
+    assert!(matches!(
+        stale_bind_err,
+        DbError::Conflict {
+            code: "stale_binding_generation",
+            ..
+        }
+    ));
+
+    let stale_epoch_err = db
+        .validate_turn_observation_generation("bot-obs", 2, 1, Some(&call_id))
+        .expect_err("stale policy_epoch must fail with Conflict");
+    assert!(matches!(
+        stale_epoch_err,
+        DbError::Conflict {
+            code: "stale_policy_epoch",
+            ..
+        }
+    ));
+
+    let uncertain_val = db
+        .validate_turn_observation_generation("bot-obs", 2, 2, Some(&call_id))
+        .expect("live generation with unreceipted intent succeeds as uncertain");
+    let uncertain: TurnObservationCheck =
+        serde_json::from_value(uncertain_val).expect("deserialize TurnObservationCheck");
+    assert!(uncertain.valid);
+    assert!(uncertain.uncertain);
+    assert!(uncertain.reconcile_only);
+    assert!(!uncertain.redispatch_allowed);
+    assert!(uncertain.receipt_outcome.is_none());
+
+    db.record_bot_tool_receipt(RecordToolReceiptInput {
+        call_id: Some(&call_id),
+        bot_id: "bot-obs",
+        turn_key: None,
+        slot: None,
+        expected_payload_sha256: None,
+        outcome: "succeeded",
+        result_sha256: &sha256_lower_hex(b"done"),
+        result_ref: None,
+        external_effect_ref: None,
+    })
+    .expect("record receipt");
+
+    let settled_val = db
+        .validate_turn_observation_generation("bot-obs", 2, 2, Some(&call_id))
+        .expect("receipted intent is no longer uncertain");
+    let settled: TurnObservationCheck =
+        serde_json::from_value(settled_val).expect("deserialize settled");
+    assert!(settled.valid);
+    assert!(!settled.uncertain);
+    assert!(!settled.reconcile_only);
+    assert!(!settled.redispatch_allowed);
+    assert_eq!(settled.receipt_outcome.as_deref(), Some("succeeded"));
+}
+
+#[test]
+fn skill_pin_vs_catalog_conflict_fails_closed() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-sk");
+
+    let c1 = "0123456789abcdef0123456789abcdef01234567";
+    let t1 = sha256_lower_hex(b"tree-1");
+    let t2 = sha256_lower_hex(b"tree-2");
+
+    db.pin_bot_skill(PinBotSkillInput {
+        bot_id: "bot-sk",
+        skill_id: "sk-1",
+        git_commit: c1,
+        tree_sha256: &t1,
+        name: "Skill 1",
+        description: "Desc",
+        triggers: &[],
+        allowed_tools: &[],
+        version: None,
+        manifest: &json!([]),
+        instructions_bytes: 32,
+        origin: "owner",
+    })
+    .expect("pin skill");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_skill_catalog SET tree_sha256 = ?1 WHERE bot_id = 'bot-sk' AND skill_id = 'sk-1'",
+            params![&t2],
+        )?;
+        Ok(())
+    })
+    .expect("introduce split-brain pin conflict");
+
+    let err = db
+        .prepare_bot_turn_context("bot-sk", &json!({ "turnKey": "t-conflict" }))
+        .expect_err("split-brain bot_skills vs bot_skill_catalog must fail closed");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "skill_pin_conflict",
+            ..
+        }
+    ));
+
+    let empty_contexts: Vec<Value> = db
+        .list_bot_turn_contexts("bot-sk", None)
+        .expect("list turn contexts");
+    assert!(empty_contexts.is_empty());
+}
