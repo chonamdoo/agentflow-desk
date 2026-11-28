@@ -142,6 +142,13 @@ const FAST = [
   "apps/web",
   "apps/cli",
   {
+    test: {
+      name: "@codeden/skills-mcp",
+      root: "apps/skills-mcp",
+      ...SPAWNS_PROCESSES,
+    },
+  },
+  {
     test: { name: "scripts", root: "scripts", include: ["**/*.test.mjs"], ...SPAWNS_PROCESSES },
   },
   {

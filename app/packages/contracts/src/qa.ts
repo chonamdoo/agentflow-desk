@@ -188,6 +188,19 @@ export const QaNodeReportRequest = z.object({
 });
 export type QaNodeReportRequest = z.infer<typeof QaNodeReportRequest>;
 
+export function selectLatestQaAttemptsByPlatform<T extends Pick<QaAttempt, "platform" | "attempt">>(
+  attempts: readonly T[],
+): Map<QaPlatform, T> {
+  const latestByPlatform = new Map<QaPlatform, T>();
+  for (const item of attempts) {
+    const prev = latestByPlatform.get(item.platform);
+    if (!prev || item.attempt > prev.attempt) {
+      latestByPlatform.set(item.platform, item);
+    }
+  }
+  return latestByPlatform;
+}
+
 /**
  * Overall display verdict across `requiredPlatforms` (§8.8):
  * `PASS` only when every required platform's latest attempt reported `PASS`;
@@ -199,16 +212,7 @@ export function computeQaOverallVerdict(
 ): QaVerdict | "queued" {
   if (requiredPlatforms.length === 0) return "BLOCKED";
 
-  const latestByPlatform = new Map<
-    QaPlatform,
-    Pick<QaAttempt, "platform" | "attempt" | "state" | "result">
-  >();
-  for (const item of attempts) {
-    const prev = latestByPlatform.get(item.platform);
-    if (!prev || item.attempt > prev.attempt) {
-      latestByPlatform.set(item.platform, item);
-    }
-  }
+  const latestByPlatform = selectLatestQaAttemptsByPlatform(attempts);
 
   let hasFail = false;
   let hasBlocked = false;
@@ -217,7 +221,12 @@ export function computeQaOverallVerdict(
 
   for (const platform of requiredPlatforms) {
     const latest = latestByPlatform.get(platform);
-    const status = latest?.state === "unknown" ? "unknown" : latest?.result?.status;
+    const status =
+      latest?.state === "unknown"
+        ? "unknown"
+        : latest?.state === "reported"
+          ? latest.result?.status
+          : undefined;
     if (status === "PASS") continue;
     allPass = false;
     if (status === "FAIL") hasFail = true;

@@ -226,6 +226,7 @@ export interface BotModelExecutionRequest {
   readonly preferredHarness?: string | null;
   readonly preferredModel?: string | null;
   readonly requiredCapabilities?: readonly string[];
+  readonly toolMode?: "none";
   readonly projectId?: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -308,6 +309,7 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly preferredHarness?: string | null;
   readonly preferredModel?: string | null;
   readonly requiredCapabilities?: readonly string[];
+  readonly toolMode?: "none";
   readonly bindingIdOverride?: string;
   readonly timeoutMs?: number;
   readonly codingDelegation?: BotCodingDelegationOptions;
@@ -598,12 +600,64 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+function resolveEffectiveRequiredCapabilities(
+  requiredCapabilities?: readonly string[],
+  toolMode?: "none",
+): readonly string[] | undefined {
+  if (toolMode !== "none") return requiredCapabilities;
+  return [...new Set([...(requiredCapabilities ?? []), "textOnlyOneShot"])];
+}
+
+function assertProviderAttemptCapabilities(opts: {
+  readonly providerId: string;
+  readonly binding: BotModelBindingInfo | null;
+  readonly allowedMcpTools?: readonly string[];
+  readonly requiredCapabilities?: readonly string[];
+  readonly toolMode?: "none";
+  readonly capabilitiesByProvider: ReadonlyMap<string, ProviderCapabilities>;
+}): void {
+  const caps = opts.capabilitiesByProvider.get(opts.providerId);
+  if (opts.binding !== null && opts.capabilitiesByProvider.size > 0 && !caps) {
+    throw new BotModelExecutionError(
+      "capability_unavailable",
+      `Capabilities for provider '${opts.providerId}' cannot be confirmed`,
+    );
+  }
+  if (opts.toolMode === "none" && opts.allowedMcpTools && opts.allowedMcpTools.length > 0) {
+    throw new BotModelExecutionError(
+      "capability_unavailable",
+      "toolMode 'none' cannot be combined with allowedMcpTools",
+    );
+  }
+  if (opts.allowedMcpTools && opts.allowedMcpTools.length > 0 && caps?.mcp !== true) {
+    throw new BotModelExecutionError(
+      "capability_unavailable",
+      `Provider '${opts.providerId}' does not support required capability 'mcp'`,
+    );
+  }
+  const effectiveRequired = resolveEffectiveRequiredCapabilities(
+    opts.requiredCapabilities,
+    opts.toolMode,
+  );
+  if (effectiveRequired && effectiveRequired.length > 0) {
+    for (const cap of effectiveRequired) {
+      if (caps?.[cap as keyof ProviderCapabilities] !== true) {
+        throw new BotModelExecutionError(
+          "capability_unavailable",
+          `Provider '${opts.providerId}' does not support required capability '${cap}'`,
+        );
+      }
+    }
+  }
+}
+
 function validateExpectedBindingAndCapabilities(opts: {
   readonly target: { readonly providerId: string; readonly model?: string };
   readonly binding: BotModelBindingInfo | null;
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly allowedMcpTools?: readonly string[];
   readonly requiredCapabilities?: readonly string[];
+  readonly toolMode?: "none";
   readonly capabilitiesByProvider: ReadonlyMap<string, ProviderCapabilities>;
 }): void {
   const { target, binding, expectedBinding } = opts;
@@ -637,29 +691,14 @@ function validateExpectedBindingAndCapabilities(opts: {
     }
   }
 
-  const caps = opts.capabilitiesByProvider.get(target.providerId);
-  if (opts.binding !== null && opts.capabilitiesByProvider.size > 0 && !caps) {
-    throw new BotModelExecutionError(
-      "capability_unavailable",
-      `Capabilities for provider '${target.providerId}' cannot be confirmed`,
-    );
-  }
-  if (opts.allowedMcpTools && opts.allowedMcpTools.length > 0 && caps?.mcp !== true) {
-    throw new BotModelExecutionError(
-      "capability_unavailable",
-      `Provider '${target.providerId}' does not support required capability 'mcp'`,
-    );
-  }
-  if (opts.requiredCapabilities && opts.requiredCapabilities.length > 0) {
-    for (const cap of opts.requiredCapabilities) {
-      if (caps?.[cap as keyof ProviderCapabilities] !== true) {
-        throw new BotModelExecutionError(
-          "capability_unavailable",
-          `Provider '${target.providerId}' does not support required capability '${cap}'`,
-        );
-      }
-    }
-  }
+  assertProviderAttemptCapabilities({
+    providerId: target.providerId,
+    binding: opts.binding,
+    allowedMcpTools: opts.allowedMcpTools,
+    requiredCapabilities: opts.requiredCapabilities,
+    toolMode: opts.toolMode,
+    capabilitiesByProvider: opts.capabilitiesByProvider,
+  });
 }
 
 export function withBotA2UiGuidance(systemPrompt: string): string {
@@ -714,11 +753,21 @@ export function createRunnerBotModelExecutor(
         expectedBinding: req.expectedBinding,
         allowedMcpTools: req.allowedMcpTools,
         requiredCapabilities: req.requiredCapabilities,
+        toolMode: req.toolMode,
         capabilitiesByProvider,
       });
       const timeoutMs = resolveBotOneShotTimeoutMs(req.timeoutMs);
       const primaryModel = target.model;
-      const allowedMcpTools = req.allowedMcpTools !== undefined ? [...req.allowedMcpTools] : [];
+      const allowedMcpTools =
+        req.toolMode === "none"
+          ? []
+          : req.allowedMcpTools !== undefined
+            ? [...req.allowedMcpTools]
+            : [];
+      const effectiveRequiredCapabilities = resolveEffectiveRequiredCapabilities(
+        req.requiredCapabilities,
+        req.toolMode,
+      );
       let streamedAnyDelta = false;
       let streamedLastProvider = target.providerId;
 
@@ -727,14 +776,24 @@ export function createRunnerBotModelExecutor(
         attemptModel: string | undefined,
         accountId: string | undefined,
       ): Promise<string> => {
+        assertProviderAttemptCapabilities({
+          providerId,
+          binding: req.binding,
+          allowedMcpTools: req.allowedMcpTools,
+          requiredCapabilities: req.requiredCapabilities,
+          toolMode: req.toolMode,
+          capabilitiesByProvider,
+        });
         const providerCaps = capabilitiesByProvider.get(providerId);
         const attemptAllowedMcpTools =
-          providerCaps?.mcp === true &&
-          req.optionalMcpTools &&
-          req.optionalMcpTools.length > 0 &&
-          !allowedMcpTools.includes("*")
-            ? [...new Set([...allowedMcpTools, ...req.optionalMcpTools])]
-            : allowedMcpTools;
+          req.toolMode === "none"
+            ? []
+            : providerCaps?.mcp === true &&
+                req.optionalMcpTools &&
+                req.optionalMcpTools.length > 0 &&
+                !allowedMcpTools.includes("*")
+              ? [...new Set([...allowedMcpTools, ...req.optionalMcpTools])]
+              : allowedMcpTools;
         const oneShotRequestId = randomUUID();
         const onAbort = () => {
           void oneShot.abort?.(oneShotRequestId).catch((abortErr) => {
@@ -749,7 +808,7 @@ export function createRunnerBotModelExecutor(
           }
         }
         const mintedMcpToken =
-          attemptAllowedMcpTools.length > 0 && options?.mcpTokens
+          req.toolMode !== "none" && attemptAllowedMcpTools.length > 0 && options?.mcpTokens
             ? options.mcpTokens.mint({
                 role: "agent",
                 sessionId: `bot:${req.bot.botId}:${oneShotRequestId}`,
@@ -776,6 +835,7 @@ export function createRunnerBotModelExecutor(
               ...(req.stream ? { stream: true } : {}),
               ...(attemptModel ? { model: attemptModel } : {}),
               allowedMcpTools: attemptAllowedMcpTools,
+              ...(req.toolMode ? { toolMode: req.toolMode } : {}),
               ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
               ...(acctEnv
                 ? {
@@ -786,7 +846,7 @@ export function createRunnerBotModelExecutor(
                 : {}),
               timeoutMs,
               oneShotRequestId,
-            }),
+            } as Parameters<typeof oneShot.oneShot>[1]),
             req.signal,
           );
           streamedLastProvider = providerId;
@@ -812,7 +872,7 @@ export function createRunnerBotModelExecutor(
                 accountId: boundAccountId,
                 model: primaryModel,
               },
-              requiredCapabilities: req.requiredCapabilities as
+              requiredCapabilities: effectiveRequiredCapabilities as
                 | readonly (keyof ProviderCapabilities)[]
                 | undefined,
               requireOneShot: true,
@@ -1312,6 +1372,8 @@ function isToolPermittedByConnection(
 
 const BOT_BROWSER_READ_SET: ReadonlySet<string> = new Set(BOT_BROWSER_READ_TOOLS);
 const BOT_BROWSER_INTERACT_SET: ReadonlySet<string> = new Set(BOT_BROWSER_INTERACT_TOOLS);
+const HOST_ONLY_CAPABILITIES: ReadonlySet<string> = new Set(["qa.read"]);
+const HOST_ONLY_TOOLS: ReadonlySet<string> = new Set(["get_qa_request"]);
 
 function isBuiltinBotBrowserToolPermitted(
   ownerCapabilities: ReadonlyMap<string, { readonly connectorId?: string }>,
@@ -1343,7 +1405,7 @@ export function resolveBotAllowedMcpTools(
   const ownerCapabilities = new Map<string, { readonly connectorId?: string }>();
   for (const r of capRows) {
     const cap = r.capability.trim();
-    if (cap.length === 0) continue;
+    if (cap.length === 0 || HOST_ONLY_CAPABILITIES.has(cap)) continue;
     let connectorId: string | undefined;
     if (typeof r.scope_json === "string" && r.scope_json.trim().startsWith("{")) {
       const parsed = JSON.parse(r.scope_json) as { readonly connectorId?: unknown };
@@ -1387,17 +1449,20 @@ export function resolveBotAllowedMcpTools(
       .prepare("SELECT allowed_tools_json FROM bot_skill_catalog WHERE bot_id = ?")
       .all(botId) as Array<{ allowed_tools_json: string }>;
     for (const r of skillRows) {
-      const parsedTools = parseJsonStringArray(r.allowed_tools_json);
+      const parsedTools = parseJsonStringArray(r.allowed_tools_json)
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && !HOST_ONLY_TOOLS.has(item));
       if (parsedTools.length > 0) {
         hasSkillToolScope = true;
         for (const item of parsedTools) {
-          skillToolPatterns.add(item.trim());
+          skillToolPatterns.add(item);
         }
       }
     }
   }
 
   const checkToolIntersection = (toolName: string): boolean => {
+    if (HOST_ONLY_CAPABILITIES.has(toolName) || HOST_ONLY_TOOLS.has(toolName)) return false;
     const isBuiltinBrowser =
       BOT_BROWSER_READ_SET.has(toolName) || BOT_BROWSER_INTERACT_SET.has(toolName);
     let matchedOwner = false;
@@ -1456,7 +1521,7 @@ export function resolveBotAllowedMcpTools(
       for (const t of BOT_BROWSER_READ_TOOLS) candidates.add(t);
     } else if (cap === BOT_BROWSER_INTERACT_CAPABILITY) {
       for (const t of BOT_BROWSER_INTERACT_TOOLS) candidates.add(t);
-    } else if (cap !== "*" && !cap.endsWith(".*")) {
+    } else if (!HOST_ONLY_CAPABILITIES.has(cap) && cap !== "*" && !cap.endsWith(".*")) {
       candidates.add(cap);
     }
   }
@@ -1541,8 +1606,12 @@ export function createFakeHarnessModelExecutor(opts: {
           );
         }
       }
-      if (req.requiredCapabilities && opts.availableCapabilities) {
-        for (const cap of req.requiredCapabilities) {
+      const effectiveRequiredCaps = resolveEffectiveRequiredCapabilities(
+        req.requiredCapabilities,
+        req.toolMode,
+      );
+      if (effectiveRequiredCaps && opts.availableCapabilities) {
+        for (const cap of effectiveRequiredCaps) {
           if (opts.availableCapabilities[cap] !== true) {
             throw new BotModelExecutionError(
               "capability_unavailable",
@@ -1550,6 +1619,12 @@ export function createFakeHarnessModelExecutor(opts: {
             );
           }
         }
+      }
+      if (req.toolMode === "none" && req.allowedMcpTools && req.allowedMcpTools.length > 0) {
+        throw new BotModelExecutionError(
+          "capability_unavailable",
+          "toolMode 'none' cannot be combined with allowedMcpTools",
+        );
       }
       if (req.allowedMcpTools && req.allowedMcpTools.length > 0 && opts.availableCapabilities) {
         if (opts.availableCapabilities.mcp === false) {
@@ -1609,7 +1684,7 @@ export function createFakeHarnessModelExecutor(opts: {
             } else if (turn.event.type === "deliverable_draft") {
               outputs.push(turn.event.content);
             } else if (turn.event.type === "tool_call") {
-              const allowedTools = req.allowedMcpTools ?? [];
+              const allowedTools = req.toolMode === "none" ? [] : (req.allowedMcpTools ?? []);
               const toolName = turn.event.toolName;
               const permitted = allowedTools.some((pattern) => matchesToolGrant(pattern, toolName));
               if (!permitted) {
@@ -4210,6 +4285,7 @@ export async function executeBotRunLive(
           ...(mergedRequiredCapabilities
             ? { requiredCapabilities: mergedRequiredCapabilities }
             : {}),
+          ...(opts.toolMode ? { toolMode: opts.toolMode } : {}),
           projectId,
           ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
           signal: abortController.signal,
