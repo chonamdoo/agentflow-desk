@@ -854,10 +854,15 @@ async function startServerWithLock(
     getContainment: af.getContainment,
     getDoctorScope: af.getDoctorScope,
     onAfterOp: (op) => {
-      if (op === "project-add" || op === "project-remove" || op === "hold-global") {
+      if (
+        op === "project-add" ||
+        op === "project-remove" ||
+        op === "hold-global" ||
+        op === "install"
+      ) {
         af.invalidateDoctorScope();
       }
-      if (op === "project-add" || op === "project-remove") {
+      if (op === "project-add" || op === "project-remove" || op === "install") {
         return projector?.refresh();
       }
       void projector?.refresh();

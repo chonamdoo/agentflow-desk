@@ -606,7 +606,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       {
         op: "install",
         body: { project: "proj-1" },
-        expectedArgv: ["install", "--project", "proj-1"],
+        expectedArgv: ["install", "--root", "/tmp/af-repos/proj-1"],
         expectedCwd: "/tmp/af-repos/proj-1",
         expectedTimeoutMs: 60_000,
       },

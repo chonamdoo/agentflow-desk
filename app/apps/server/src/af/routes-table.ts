@@ -507,7 +507,7 @@ const ROUTE_DEFINITIONS = {
       argv:
         "path" in input
           ? ["install", "--root", input.path, "--remove-v1-registrations"]
-          : ["install", "--project", input.project],
+          : ["install", "--root", ctx.cwd],
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,

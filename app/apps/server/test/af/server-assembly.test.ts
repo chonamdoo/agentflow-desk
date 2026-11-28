@@ -435,4 +435,120 @@ describe("server af assembly and integration", () => {
       customDb.close();
     }
   });
+
+  it("install runs af install --root <projectDir> and awaits projection refresh before returning 200", async () => {
+    const projectDir = join(home, "my-project");
+    let currentCapabilities = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"];
+    const refreshRelease = createDeferredLike();
+    let installRefreshBlocked = false;
+
+    const customDb = new ProjectionDb(join(home, "install-projection.db"));
+    const applyBoard = (caps: string[]) =>
+      customDb.applySnapshot({
+        schema: "af-board/1",
+        state_root: "/var/af/state",
+        projects: [
+          {
+            id: "p1",
+            path: projectDir,
+            kit: {
+              version: caps.includes("afdesk/5") ? "2.0.0-alpha.5" : "2.0.0-alpha.2",
+              digest: caps.includes("afdesk/5") ? "sha256-new" : "sha256-old",
+              capabilities: caps,
+              differs_from_machine: !caps.includes("afdesk/5"),
+            },
+            board: { cards: [], runs: [] },
+          },
+        ],
+      });
+    applyBoard(currentCapabilities);
+
+    const installCalls: AfCall[] = [];
+    const s = await startServer({
+      port: 0,
+      dataDir: join(home, "srv-install-data"),
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      projectionDb: customDb,
+      afInvoker: async (call) => {
+        installCalls.push(call);
+        if (call.argv[0] === "install") {
+          currentCapabilities = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"];
+          installRefreshBlocked = true;
+          return { code: 0, stdout: "installed\n", stderr: "", timedOut: false };
+        }
+        if (call.argv[0] === "status" && call.argv.includes("--board")) {
+          if (installRefreshBlocked) {
+            await refreshRelease.promise;
+          }
+          applyBoard(currentCapabilities);
+          return boardResult(customDb);
+        }
+        return fakeInvoker(call);
+      },
+      testMode: true,
+    });
+
+    try {
+      await vi.waitFor(() => expect(s.getProjectionSnapshot?.()).not.toBeNull());
+
+      const beforeRes = await fetch(`${s.url}/api/af/compositions?project=p1`, { headers: auth });
+      expect(beforeRes.status).toBe(200);
+      const beforeJson = (await beforeRes.json()) as {
+        kit: { supportsCustomWorkflows: boolean; capabilities: string[] };
+      };
+      expect(beforeJson.kit.supportsCustomWorkflows).toBe(false);
+
+      let installSettled = false;
+      const installPromise = fetch(`${s.url}/api/af/install`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: "p1" }),
+      }).then((res) => {
+        installSettled = true;
+        return res;
+      });
+
+      await vi.waitFor(() => expect(installRefreshBlocked).toBe(true));
+      await Promise.resolve();
+      expect(installSettled).toBe(false);
+
+      refreshRelease.resolve();
+      const installRes = await installPromise;
+      expect(installRes.status).toBe(200);
+      expect(installCalls.find((c) => c.argv[0] === "install")).toMatchObject({
+        argv: ["install", "--root", projectDir],
+        cwd: projectDir,
+        kind: "write",
+        human: true,
+      });
+
+      const afterRes = await fetch(`${s.url}/api/af/compositions?project=p1`, { headers: auth });
+      expect(afterRes.status).toBe(200);
+      const afterJson = (await afterRes.json()) as {
+        kit: {
+          supportsCustomWorkflows: boolean;
+          capabilities: string[];
+          differsFromMachine: boolean | null;
+        };
+      };
+      expect(afterJson.kit.supportsCustomWorkflows).toBe(true);
+      expect(afterJson.kit.capabilities).toContain("afdesk/5");
+      expect(afterJson.kit.differsFromMachine).toBe(false);
+    } finally {
+      refreshRelease.resolve();
+      await s.close();
+      customDb.close();
+    }
+  });
 });
+
+function createDeferredLike(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}

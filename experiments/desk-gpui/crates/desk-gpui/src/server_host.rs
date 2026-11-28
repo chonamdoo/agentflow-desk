@@ -36,6 +36,12 @@ const PORT_CANDIDATES: [u16; 2] = [DEFAULT_SERVER_PORT, 0];
 const NODE_EXE_NAME: &str = "node.exe";
 #[cfg(not(windows))]
 const NODE_EXE_NAME: &str = "node";
+#[cfg(windows)]
+const AF_EXE_NAME: &str = "af.exe";
+#[cfg(not(windows))]
+const AF_EXE_NAME: &str = "af";
+
+static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Options controlling local AgentFlow Desk server discovery and automatic startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +526,13 @@ async fn spawn_and_wait_for_server_with_ports(
     } else {
         ports
     };
+    let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
+    let enriched_path = build_server_path(
+        std::env::var_os("PATH").as_deref(),
+        bundled_bin_dir.as_deref(),
+        node_bin,
+    );
+    sync_bundled_af_if_present(bundled_bin_dir.as_deref(), &enriched_path);
 
     for (idx, &port) in candidates.iter().enumerate() {
         let has_fallback = idx + 1 < candidates.len();
@@ -527,12 +540,6 @@ async fn spawn_and_wait_for_server_with_ports(
         rotate_log_if_oversized(&log_path);
         let (stdout_file, stderr_file, log_start_offset) = open_server_log(&log_path)?;
 
-        let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
-        let enriched_path = build_server_path(
-            std::env::var_os("PATH").as_deref(),
-            bundled_bin_dir.as_deref(),
-            node_bin,
-        );
         let args = build_server_args(server_entry, home_dir, port);
 
         let mut command = Command::new(node_bin);
@@ -872,6 +879,395 @@ fn bundled_af_bin_dir(current_exe: Option<&Path>) -> Option<PathBuf> {
         return Some(fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf()));
     }
     None
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolsLockDoc {
+    schema: Option<u64>,
+    af: Option<ToolsLockAfEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolsLockAfEntry {
+    path: Option<String>,
+    sha256: Option<String>,
+}
+
+fn sync_bundled_af_if_present(bundled_bin_dir: Option<&Path>, enriched_path: &OsStr) {
+    let Some(dir) = bundled_bin_dir else {
+        return;
+    };
+    if let Err(err) = sync_bundled_af_with(
+        dir,
+        std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
+        Some(enriched_path),
+    ) {
+        eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err:#}");
+    }
+}
+
+fn sync_bundled_af_with(
+    bundled_bin_dir: &Path,
+    explicit_state_root: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Result<()> {
+    let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
+    if !is_executable_file(&bundled_af) {
+        return Ok(());
+    }
+    let bundled_bytes = fs::read(&bundled_af)
+        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))?;
+    let sha256 = sha256_hex(&bundled_bytes);
+    let sha8 = &sha256[..8];
+    let state_root = resolve_state_root_for_af(&bundled_af, explicit_state_root)?;
+    let version = probe_af_version(&bundled_af);
+    let target_af = state_root
+        .join("install")
+        .join(format!("{version}-{sha8}"))
+        .join(AF_EXE_NAME);
+
+    if is_tools_lock_current(&state_root, &target_af, &sha256) {
+        return Ok(());
+    }
+
+    install_bundled_af_binary(&target_af, &bundled_bytes, &sha256)?;
+
+    let mut resolve_cmd = Command::new(&target_af);
+    resolve_cmd
+        .args(["tools", "resolve", "--af"])
+        .arg(&target_af)
+        .env("AGENT_FLOW_STATE_ROOT", &state_root)
+        .stdin(Stdio::null());
+    if let Some(path_val) = path_env {
+        resolve_cmd.env("PATH", path_val);
+    }
+    let output = resolve_cmd.output().with_context(|| {
+        format!(
+            "failed to run {} tools resolve --af {}",
+            target_af.display(),
+            target_af.display()
+        )
+    })?;
+    if !output.status.success() && !is_tools_lock_current(&state_root, &target_af, &sha256) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!(
+            "tools resolve exited with {}{}",
+            output.status,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn resolve_state_root_for_af(
+    bundled_af: &Path,
+    explicit_state_root: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(raw) = explicit_state_root {
+        let raw_str = raw.to_string_lossy();
+        let trimmed = raw_str.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if !path.is_absolute() {
+                bail!("AGENT_FLOW_STATE_ROOT must be absolute: {trimmed}");
+            }
+            return Ok(path);
+        }
+    }
+    let output = Command::new(bundled_af)
+        .arg("state-root")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to execute {} state-root", bundled_af.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("{} state-root failed ({}): {stderr}", bundled_af.display(), output.status);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_state_root_output(&stdout)
+        .with_context(|| format!("invalid state-root output from {}: {}", bundled_af.display(), stdout.trim()))
+}
+
+fn parse_state_root_output(stdout: &str) -> Option<PathBuf> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(path) = parse_state_root_json(trimmed) {
+        return Some(path);
+    }
+    for line in trimmed.lines().rev() {
+        let candidate = line.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(path) = parse_state_root_json(candidate) {
+            return Some(path);
+        }
+    }
+    let first_line = trimmed.lines().next()?.trim();
+    let path = PathBuf::from(first_line);
+    path.is_absolute().then_some(path)
+}
+
+fn parse_state_root_json(raw: &str) -> Option<PathBuf> {
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    for key in ["resolved", "state_root", "stateRoot"] {
+        if let Some(candidate) = value.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_absolute() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_af_version(bundled_af: &Path) -> String {
+    let Ok(output) = Command::new(bundled_af)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return "unknown".to_string();
+    };
+    if !output.status.success() {
+        return "unknown".to_string();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_af_version_output(&stdout)
+}
+
+fn parse_af_version_output(stdout: &str) -> String {
+    let Some(first_line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return "unknown".to_string();
+    };
+    let candidate = first_line
+        .strip_prefix("af ")
+        .unwrap_or(first_line)
+        .trim();
+    if candidate.is_empty()
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate.contains("..")
+        || candidate.contains('\0')
+        || candidate.chars().any(char::is_whitespace)
+    {
+        return "unknown".to_string();
+    }
+    candidate.to_string()
+}
+
+fn is_tools_lock_current(state_root: &Path, target_af: &Path, expected_sha256: &str) -> bool {
+    let lock_path = state_root.join("tools.lock.json");
+    let Ok(raw) = fs::read_to_string(&lock_path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<ToolsLockDoc>(&raw) else {
+        return false;
+    };
+    if doc.schema != Some(1) {
+        return false;
+    }
+    let Some(af) = doc.af else {
+        return false;
+    };
+    let Some(locked_path_str) = af.path.as_deref() else {
+        return false;
+    };
+    let locked_path = Path::new(locked_path_str);
+    if !locked_path.is_absolute() {
+        return false;
+    }
+    if locked_path.parent().and_then(Path::file_name) == Some(OsStr::new("current")) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(locked_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    if !paths_equivalent(locked_path, target_af) {
+        return false;
+    }
+    if !af
+        .sha256
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha256))
+    {
+        return false;
+    }
+    if !is_executable_file(locked_path) {
+        return false;
+    }
+    fs::read(locked_path)
+        .ok()
+        .is_some_and(|bytes| sha256_hex(&bytes) == expected_sha256)
+}
+
+fn install_bundled_af_binary(
+    target_af: &Path,
+    bundled_bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<()> {
+    let version_dir = target_af
+        .parent()
+        .context("target af path has no parent directory")?;
+    fs::create_dir_all(version_dir)
+        .with_context(|| format!("failed to create {}", version_dir.display()))?;
+
+    if let Ok(meta) = fs::symlink_metadata(target_af) {
+        if meta.is_file()
+            && !meta.file_type().is_symlink()
+            && fs::read(target_af)
+                .ok()
+                .is_some_and(|bytes| sha256_hex(&bytes) == expected_sha256)
+        {
+            set_executable_permissions(target_af)?;
+            return Ok(());
+        }
+        if meta.is_dir() {
+            fs::remove_dir_all(target_af)
+                .with_context(|| format!("failed to remove directory {}", target_af.display()))?;
+        }
+    }
+
+    let seq = BUNDLED_AF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = version_dir.join(format!(".af.{}.{}.tmp", std::process::id(), seq));
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bundled_bytes)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+        drop(file);
+        set_executable_permissions(&tmp_path)?;
+        fs::rename(&tmp_path, target_af).with_context(|| {
+            format!(
+                "failed to move {} into {}",
+                tmp_path.display(),
+                target_af.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn set_executable_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("failed to chmod 0755 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
 }
 
 fn default_system_node_candidates() -> Vec<PathBuf> {
@@ -2239,5 +2635,128 @@ while true; do sleep 1; done
             .recv_timeout(Duration::from_secs(2))
             .expect("signal callback should fire promptly");
         assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sha256_hex_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_bundled_af_installs_real_binary_and_updates_stale_tools_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("sync-bundled-af");
+        let bundled_dir = root.join("Resources/bin");
+        let state_root = root.join("state");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        let calls_log = state_root.join("resolve-calls.log");
+        let expected_sha_file = state_root.join("expected.sha256");
+        let bundled_af = bundled_dir.join("af");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  printf 'af 2.0.0-alpha.5\n'
+  exit 0
+fi
+if [ "$1" = "tools" ] && [ "$2" = "resolve" ] && [ "$3" = "--af" ]; then
+  target="$4"
+  echo "$target" >> "{calls_log}"
+  sha="$(cat "{expected_sha_file}")"
+  cat > "{state_root}/tools.lock.json" <<EOF
+{{"schema":1,"af":{{"path":"$target","sha256":"$sha","version":"2.0.0-alpha.5"}}}}
+EOF
+  exit 2
+fi
+exit 1
+"#,
+            state_root = state_root.display(),
+            calls_log = calls_log.display(),
+            expected_sha_file = expected_sha_file.display(),
+        );
+        write_executable(&bundled_af, &script);
+        let bundled_bytes = fs::read(&bundled_af).unwrap();
+        let bundled_sha = sha256_hex(&bundled_bytes);
+        fs::write(&expected_sha_file, &bundled_sha).unwrap();
+
+        let old_af = state_root.join("install/2.0.0-alpha.2-06ffaa40/af");
+        write_executable(&old_af, "#!/bin/sh\nexit 0\n");
+        fs::write(
+            state_root.join("tools.lock.json"),
+            serde_json::json!({
+                "schema": 1,
+                "af": {
+                    "path": old_af.display().to_string(),
+                    "sha256": "0".repeat(64),
+                    "version": "2.0.0-alpha.2"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("sync should upgrade stale tools.lock.json");
+
+        let expected_target = state_root
+            .join("install")
+            .join(format!("2.0.0-alpha.5-{}", &bundled_sha[..8]))
+            .join("af");
+        let target_meta = fs::symlink_metadata(&expected_target).expect("target af installed");
+        assert!(target_meta.is_file());
+        assert!(!target_meta.file_type().is_symlink());
+        assert_eq!(target_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&expected_target).unwrap(), bundled_bytes);
+
+        let lock_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(state_root.join("tools.lock.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            lock_json["af"]["path"].as_str(),
+            Some(expected_target.to_string_lossy().as_ref())
+        );
+        assert_eq!(lock_json["af"]["sha256"].as_str(), Some(bundled_sha.as_str()));
+
+        let logged_calls = fs::read_to_string(&calls_log).unwrap();
+        assert_eq!(logged_calls.lines().count(), 1);
+
+        sync_bundled_af_with(&bundled_dir, None, None)
+            .expect("second sync should be a no-op via state-root command");
+        let logged_calls_after = fs::read_to_string(&calls_log).unwrap();
+        assert_eq!(logged_calls_after.lines().count(), 1);
+
+        fs::remove_file(&expected_target).unwrap();
+        std::os::unix::fs::symlink(&bundled_af, &expected_target).unwrap();
+        assert!(
+            fs::symlink_metadata(&expected_target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        sync_bundled_af_with(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("sync should replace symlink target with real file");
+        let replaced_meta = fs::symlink_metadata(&expected_target).unwrap();
+        assert!(replaced_meta.is_file());
+        assert!(!replaced_meta.file_type().is_symlink());
+
+        let broken_dir = root.join("broken/bin");
+        write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
+        sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
