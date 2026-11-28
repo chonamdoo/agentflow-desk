@@ -3,6 +3,9 @@
 mod add_account_modal;
 mod add_bot_modal;
 mod add_project_modal;
+mod af_start_modal;
+mod af_workflow_codec;
+mod af_workflow_modal;
 mod backend;
 mod banners;
 mod bench;
@@ -60,6 +63,8 @@ use gpui::{
 use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::add_project_modal::{AddProjectModal, AddProjectPaste};
+use crate::af_start_modal::{AfStartModalCallbacks, AfStartModalPaste, AfStartTaskModal};
+use crate::af_workflow_modal::{AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste};
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
@@ -351,6 +356,13 @@ struct DeskApp {
     workflow_modal: Entity<WorkflowModal>,
     show_workflow_modal: bool,
     pending_workflow_focus: bool,
+    af_workflow_modal: Entity<AfWorkflowModal>,
+    show_af_workflow_modal: bool,
+    pending_af_workflow_focus: bool,
+    af_start_modal: Entity<AfStartTaskModal>,
+    show_af_start_modal: bool,
+    pending_af_start_focus: bool,
+    af_compositions_by_project: HashMap<String, desk_protocol::AfCompositionListResponse>,
     add_account_modal: Entity<AddAccountModal>,
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
@@ -1184,6 +1196,70 @@ impl DeskApp {
             )
         });
 
+        let backend_af_wf_refresh = backend.clone();
+        let backend_af_wf_check = backend.clone();
+        let backend_af_wf_save = backend.clone();
+        let backend_af_wf_delete = backend.clone();
+        let backend_af_wf_kit = backend.clone();
+        let af_wf_close_tx = backend.ui_tx.clone();
+        let af_workflow_modal = cx.new(|cx| {
+            AfWorkflowModal::new(
+                cx,
+                AfWorkflowModalCallbacks {
+                    on_refresh: Arc::new(move |pid| {
+                        backend_af_wf_refresh.list_af_compositions(pid);
+                    }),
+                    on_check: Arc::new(move |pid, yaml| {
+                        backend_af_wf_check.check_af_composition(pid, yaml);
+                    }),
+                    on_save: Arc::new(move |id, req| {
+                        backend_af_wf_save.save_af_composition(id, req);
+                    }),
+                    on_delete: Arc::new(move |pid, id| {
+                        backend_af_wf_delete.delete_af_composition(pid, id);
+                    }),
+                    on_install_kit: Arc::new(move |pid| {
+                        backend_af_wf_kit.install_project_kit(pid);
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = af_wf_close_tx.try_send(BackendMsg::CloseAfWorkflowModal);
+                    }),
+                },
+            )
+        });
+
+        let backend_af_start_submit = backend.clone();
+        let backend_af_start_kit = backend.clone();
+        let af_start_edit_tx = backend.ui_tx.clone();
+        let af_start_tasks_tx = backend.ui_tx.clone();
+        let af_start_close_tx = backend.ui_tx.clone();
+        let af_start_modal = cx.new(|cx| {
+            AfStartTaskModal::new(
+                cx,
+                AfStartModalCallbacks {
+                    on_submit: Arc::new(move |req| {
+                        backend_af_start_submit.start_af_run(req);
+                    }),
+                    on_open_workflow_editor: Arc::new(move |pid, select_id| {
+                        let _ = af_start_edit_tx.try_send(BackendMsg::CloseAfStartModal);
+                        let _ = af_start_edit_tx.try_send(BackendMsg::OpenAfWorkflowModal {
+                            project_id: pid,
+                            select_id,
+                        });
+                    }),
+                    on_install_kit: Arc::new(move |pid| {
+                        backend_af_start_kit.install_project_kit(pid);
+                    }),
+                    on_open_tasks_pr: Arc::new(move || {
+                        let _ = af_start_tasks_tx.try_send(BackendMsg::CloseAfStartModal);
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = af_start_close_tx.try_send(BackendMsg::CloseAfStartModal);
+                    }),
+                },
+            )
+        });
+
         let backend_wiz_upsert = backend.clone();
         let backend_wiz_oauth_start = backend.clone();
         let backend_wiz_oauth_complete = backend.clone();
@@ -1276,6 +1352,13 @@ impl DeskApp {
             workflow_modal,
             show_workflow_modal: false,
             pending_workflow_focus: false,
+            af_workflow_modal,
+            show_af_workflow_modal: false,
+            pending_af_workflow_focus: false,
+            af_start_modal,
+            show_af_start_modal: false,
+            pending_af_start_focus: false,
+            af_compositions_by_project: HashMap::new(),
             add_account_modal,
             show_add_account_modal: false,
             pending_add_account_focus: false,
@@ -2650,6 +2733,9 @@ impl DeskApp {
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
+                if !self.af_compositions_by_project.contains_key(&project_id) {
+                    self.backend.list_af_compositions(project_id.clone());
+                }
                 self.diff_manual_override = None;
                 if !self.bench_enabled {
                     self.show_diff_pane = false;
@@ -3634,6 +3720,212 @@ impl DeskApp {
                     modal.state.error_message = None;
                     cx.notify();
                 });
+                cx.notify();
+            }
+            BackendMsg::OpenAfWorkflowModal {
+                project_id,
+                select_id,
+            } => {
+                let project_name = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| project_id.clone());
+                let cached = self.af_compositions_by_project.get(&project_id).cloned();
+                self.show_af_workflow_modal = true;
+                self.pending_af_workflow_focus = true;
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal
+                        .state
+                        .reset_for_project(project_id.clone(), project_name);
+                    if let Some(sel) = select_id {
+                        modal.state.selected_id = Some(sel);
+                    }
+                    if let Some(list) = cached {
+                        modal.state.apply_list_response(list);
+                    }
+                    cx.notify();
+                });
+                self.backend.list_af_compositions(project_id);
+                cx.notify();
+            }
+            BackendMsg::CloseAfWorkflowModal => {
+                self.show_af_workflow_modal = false;
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal.state.busy = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::AfCompositionsLoaded { project_id, result } => {
+                match result {
+                    Ok(list) => {
+                        let list_val = *list;
+                        self.af_compositions_by_project
+                            .insert(project_id.clone(), list_val.clone());
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.apply_list_response(list_val.clone());
+                                cx.notify();
+                            }
+                        });
+                        self.af_start_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.apply_compositions(list_val);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.loading = false;
+                                modal.state.error_notice_ko = Some(
+                                    "작업 흐름 목록을 불러오지 못했습니다. 새로고침해 주세요."
+                                        .to_string(),
+                                );
+                                modal.state.raw_diagnostic_detail = Some(err.clone());
+                                cx.notify();
+                            }
+                        });
+                        self.af_start_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.loading_compositions = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::AfCompositionChecked(res) => {
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal.state.apply_check_result(res.map(|b| *b));
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::AfCompositionSaved { project_id, result } => {
+                let saved_ok = matches!(
+                    result.as_deref(),
+                    Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))
+                );
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal.state.apply_save_result(result.map(|b| *b));
+                    cx.notify();
+                });
+                if saved_ok {
+                    self.backend.list_af_compositions(project_id);
+                }
+                cx.notify();
+            }
+            BackendMsg::AfCompositionDeleted { project_id, result } => {
+                let deleted_ok = result.is_ok();
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    modal.state.apply_delete_result(result);
+                    cx.notify();
+                });
+                if deleted_ok {
+                    self.backend.list_af_compositions(project_id);
+                }
+                cx.notify();
+            }
+            BackendMsg::OpenAfStartModal { project_id } => {
+                if !self.surface_state.can_start_work() {
+                    self.server_error = Some(if !self.surface_state.connection.connected {
+                        "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
+                    } else {
+                        "재개 대기 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
+                            .to_string()
+                    });
+                    cx.notify();
+                    return;
+                }
+                let project_name = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| project_id.clone());
+                let default_provider = self
+                    .project_defaults
+                    .get(&project_id)
+                    .and_then(|d| d.provider.clone())
+                    .unwrap_or_else(|| "claude".to_string());
+                let cached = self.af_compositions_by_project.get(&project_id).cloned();
+                self.show_af_start_modal = true;
+                self.pending_af_start_focus = true;
+                self.af_start_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_project(
+                        project_id.clone(),
+                        project_name,
+                        default_provider,
+                    );
+                    if let Some(list) = cached {
+                        modal.state.apply_compositions(list);
+                    }
+                    cx.notify();
+                });
+                self.backend.list_af_compositions(project_id);
+                cx.notify();
+            }
+            BackendMsg::CloseAfStartModal => {
+                self.show_af_start_modal = false;
+                self.af_start_modal.update(cx, |modal, cx| {
+                    modal.state.submitting = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::AfRunStarted(res) => {
+                let mut should_close = false;
+                self.af_start_modal.update(cx, |modal, cx| {
+                    should_close = modal.state.apply_start_result(res);
+                    cx.notify();
+                });
+                if should_close {
+                    self.show_af_start_modal = false;
+                    self.project_tab = ProjectTab::TasksPr;
+                    self.action_notice = Some(("새 작업을 시작했습니다.".to_string(), false));
+                }
+                cx.notify();
+            }
+            BackendMsg::AfKitInstalled { project_id, result } => {
+                match result {
+                    Ok(()) => {
+                        self.action_notice =
+                            Some(("프로젝트 엔진을 업데이트했습니다.".to_string(), false));
+                        self.af_start_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.refusal_banner = None;
+                                cx.notify();
+                            }
+                        });
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.status_notice_ko =
+                                    Some("프로젝트 엔진을 업데이트했습니다.".to_string());
+                                cx.notify();
+                            }
+                        });
+                        self.backend.list_af_compositions(project_id);
+                    }
+                    Err(err) => {
+                        self.action_notice =
+                            Some(("프로젝트 엔진을 업데이트하지 못했습니다.".to_string(), true));
+                        self.af_workflow_modal.update(cx, |modal, cx| {
+                            if modal.state.project_id == project_id {
+                                modal.state.error_notice_ko = Some(
+                                    "프로젝트 엔진을 업데이트하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요."
+                                        .to_string(),
+                                );
+                                modal.state.raw_diagnostic_detail = Some(err.clone());
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::WorkflowSaved(res) => match res {
@@ -5123,6 +5415,14 @@ impl DeskApp {
             p.theme_mode = mode;
             cx.notify();
         });
+        self.af_workflow_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.af_start_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
         self.connections_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
@@ -6109,6 +6409,54 @@ impl DeskApp {
                             )
                         },
                     )
+                    .when_some(project.as_ref().map(|p| p.id.clone()), |d, pid_for_wf| {
+                        let custom_count = self
+                            .af_compositions_by_project
+                            .get(&pid_for_wf)
+                            .map(|c| c.customs.len())
+                            .unwrap_or(0);
+                        d.child(
+                            div()
+                                .id("project-workflows-btn")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.surface_elevated))
+                                .hover(|s| s.bg(rgb(palette.surface_popover)))
+                                .border_1()
+                                .border_color(rgba(palette.border_subtle))
+                                .text_color(rgb(palette.text_primary))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.ui_tx.try_send(
+                                        BackendMsg::OpenAfWorkflowModal {
+                                            project_id: pid_for_wf.clone(),
+                                            select_id: None,
+                                        },
+                                    );
+                                    cx.notify();
+                                }))
+                                .child("작업 흐름")
+                                .when(custom_count > 0, |btn| {
+                                    btn.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded_full()
+                                            .bg(rgb(palette.surface_sunk))
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(palette.text_secondary))
+                                            .child(custom_count.to_string()),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("project-new-task-btn")
@@ -6168,8 +6516,156 @@ impl DeskApp {
                 .w_full()
                 .child(self.thread_pane.clone()),
             ProjectTab::TasksPr => {
+                let project_id_for_tab = project
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .or_else(|| self.active_project_id.clone());
+                let cached_flows = project_id_for_tab
+                    .as_deref()
+                    .and_then(|pid| self.af_compositions_by_project.get(pid))
+                    .cloned();
+                let workflows_strip = project_id_for_tab.clone().map(|pid| {
+                    let mut strip = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .p(px(10.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0));
+
+                    let mut flow_list = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("작업 흐름"),
+                        );
+
+                    if let Some(list) = &cached_flows {
+                        for (cidx, item) in list.customs.iter().take(4).enumerate() {
+                            let pid_chip = pid.clone();
+                            let sel_id = item.id.clone();
+                            flow_list = flow_list.child(
+                                div()
+                                    .id(("project-tasks-custom-flow", cidx))
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(radius::PILL))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::OpenAfWorkflowModal {
+                                                project_id: pid_chip.clone(),
+                                                select_id: Some(sel_id.clone()),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(item.id.clone()),
+                            );
+                        }
+                        if list.customs.is_empty() {
+                            flow_list = flow_list.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("내장 흐름 {}종 사용 가능", list.builtins.len())),
+                            );
+                        }
+                    } else {
+                        flow_list = flow_list.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("기본 개발 흐름 외 저장소 흐름을 편집·실행할 수 있습니다."),
+                        );
+                    }
+
+                    let pid_edit = pid.clone();
+                    let pid_start = pid;
+                    strip = strip.child(flow_list).child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("project-tasks-workflows-open")
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::OpenAfWorkflowModal {
+                                                project_id: pid_edit.clone(),
+                                                select_id: None,
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("흐름 편집"),
+                            )
+                            .child(
+                                div()
+                                    .id("project-tasks-start-run-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(action_bg)
+                                    .text_color(action_fg)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::OpenAfStartModal {
+                                                project_id: pid_start.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
+                                    .child("새 작업 시작"),
+                            ),
+                    );
+                    strip
+                });
+
                 let tasks = project.map(|p| p.tasks).unwrap_or_default();
                 if tasks.is_empty() {
+                    let pid_empty_start = project_id_for_tab.clone();
+                    let pid_empty_wf = project_id_for_tab;
                     div()
                         .flex_1()
                         .min_h_0()
@@ -6192,33 +6688,75 @@ impl DeskApp {
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(
-                                    "새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다.",
+                                    "작업 흐름을 선택해 새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다.",
                                 ),
                         )
                         .child(
                             div()
-                                .id("project-empty-new-task-btn")
                                 .mt(px(4.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_color(action_fg)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .shadow(palette.lift_1())
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let pid = this.active_project_id.clone();
-                                    this.begin_new_project_task(pid, Some(window), cx);
-                                }))
-                                .child(icon_svg(IconName::Plus, 12.0, Hsla::from(action_fg)))
-                                .child("새 작업 시작"),
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("project-empty-new-task-btn")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .text_color(action_fg)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .shadow(palette.lift_1())
+                                        .hover(|s| s.shadow(palette.lift_2()))
+                                        .active(|s| s.shadow(palette.lift_1()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(pid) = pid_empty_start.clone() {
+                                                let _ = this.backend.ui_tx.try_send(
+                                                    BackendMsg::OpenAfStartModal {
+                                                        project_id: pid,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            } else {
+                                                let pid = this.active_project_id.clone();
+                                                this.begin_new_project_task(pid, Some(window), cx);
+                                            }
+                                        }))
+                                        .child(icon_svg(IconName::Plus, 12.0, Hsla::from(action_fg)))
+                                        .child("새 작업 시작"),
+                                )
+                                .when_some(pid_empty_wf, |row, pid| {
+                                    row.child(
+                                        div()
+                                            .id("project-empty-workflows-btn")
+                                            .px(px(12.0))
+                                            .py(px(7.0))
+                                            .rounded(px(radius::MD))
+                                            .bg(rgb(palette.s2))
+                                            .hover(|s| s.bg(rgb(palette.s3)))
+                                            .border_1()
+                                            .border_color(rgba(palette.line2))
+                                            .text_color(rgb(palette.fg))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.backend.ui_tx.try_send(
+                                                    BackendMsg::OpenAfWorkflowModal {
+                                                        project_id: pid.clone(),
+                                                        select_id: None,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("작업 흐름 편집"),
+                                    )
+                                }),
                         )
                 } else {
                     let task_len = tasks.len();
@@ -6432,6 +6970,7 @@ impl DeskApp {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
+                        .when_some(workflows_strip, |d, strip| d.child(strip))
                         .child(grouped)
                         .child(div().h(px(36.0)).w_full().flex_shrink_0());
 
@@ -7639,6 +8178,14 @@ impl Render for DeskApp {
             self.pending_workflow_focus = false;
             self.workflow_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_af_workflow_focus {
+            self.pending_af_workflow_focus = false;
+            self.af_workflow_modal.read(cx).focus(window);
+        }
+        if self.pending_af_start_focus {
+            self.pending_af_start_focus = false;
+            self.af_start_modal.read(cx).focus(window);
+        }
         if self.pending_wizard_focus {
             self.pending_wizard_focus = false;
             self.connect_wizard_modal.read(cx).focus_handle.focus(window);
@@ -8030,6 +8577,34 @@ impl Render for DeskApp {
                     .child(self.workflow_modal.clone()),
             );
         }
+        if self.show_af_workflow_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .p(px(24.0))
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.af_workflow_modal.clone()),
+            );
+        }
+        if self.show_af_start_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .p(px(24.0))
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.af_start_modal.clone()),
+            );
+        }
         if self.show_connect_wizard {
             root = root.child(
                 div()
@@ -8140,6 +8715,8 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", McpInstallPaste, Some("McpInstallModal")),
         KeyBinding::new("secondary-v", RoutineModalPaste, Some("RoutineModal")),
         KeyBinding::new("secondary-v", WorkflowModalPaste, Some("WorkflowModal")),
+        KeyBinding::new("secondary-v", AfWorkflowModalPaste, Some("AfWorkflowModal")),
+        KeyBinding::new("secondary-v", AfStartModalPaste, Some("AfStartTaskModal")),
         KeyBinding::new("secondary-v", WizardPaste, Some("ConnectWizardModal")),
         KeyBinding::new("secondary-v", AddAccountPaste, Some("AddAccountModal")),
         KeyBinding::new("secondary-v", TaskFilterPaste, Some("TaskListPane")),

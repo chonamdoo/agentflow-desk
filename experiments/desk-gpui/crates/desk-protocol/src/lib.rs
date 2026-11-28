@@ -53,10 +53,16 @@ pub use a2ui::{
     resolve_bound_value, resolve_json_pointer, set_json_pointer, validate_and_classify_a2ui_surface,
 };
 pub use af_ops::{
-    AbortTarget, AfAbortOutcome, AfKitSummary, AfOperationResult, AfProjectRef,
-    AfProjectRegistration, AfProjectRemoveOutcome, CloneProjectResponse, ProjectAddFailure,
+    AbortTarget, AfAbortOutcome, AfCheckCompositionRequest, AfCheckCompositionResponse,
+    AfCompositionDetailResponse, AfCompositionDisposition, AfCompositionExpandedEdge,
+    AfCompositionExpandedNode, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
+    AfCompositionListResponse, AfCompositionNodeSummary, AfCompositionSource,
+    AfDeleteCompositionResponse, AfKitSummary, AfOperationResult, AfProjectRef,
+    AfProjectRegistration, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
+    AfSaveCompositionRequest, AfSaveCompositionResponse, AfStartRefusalDiagnostic,
+    AfStartRunOutcome, AfStartRunRequest, CloneProjectResponse, ProjectAddFailure,
     V1RegistrationDiagnostic, classify_project_remove_op, parse_af_abort_outcome,
-    parse_v1_registration_refusal, validate_project_id,
+    parse_v1_registration_refusal, validate_composition_id, validate_project_id,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,

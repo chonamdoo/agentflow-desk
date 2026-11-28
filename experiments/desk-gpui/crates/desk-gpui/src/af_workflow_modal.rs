@@ -1,0 +1,2901 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::{
+    AfCheckCompositionResponse, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
+    AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest,
+    validate_composition_id,
+};
+use gpui::{
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::af_workflow_codec::{
+    ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfV2GraphDraft,
+    BUILTIN_APPROVAL_LOCK_NOTICE_KO, MODEL_DEFAULT_FALLBACK_HINT_KO, MODEL_PRIORITY_SUMMARY_KO,
+    MODEL_PRIORITY_TITLE_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO, builtin_flow_label_ko,
+    clone_template_yaml_with_id, fallback_builtin_template_yaml, format_finding_diagnostic_line,
+    format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
+    parse_v2_composition_yaml, serialize_v2_composition_yaml,
+};
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    status_pill,
+};
+
+actions!(desk_af_workflow_modal, [AfWorkflowModalPaste]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfWorkflowTab {
+    #[default]
+    Stages,
+    YamlRaw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfWorkflowInputField {
+    #[default]
+    CustomId,
+    PromptRef,
+    YamlRaw,
+}
+
+#[derive(Clone)]
+pub struct AfWorkflowModalCallbacks {
+    pub on_refresh: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_check: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_save: Arc<dyn Fn(String, AfSaveCompositionRequest) + Send + Sync>,
+    pub on_delete: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AfWorkflowModalState {
+    pub project_id: String,
+    pub project_name: String,
+    pub kit: AfCompositionKitStatus,
+    pub has_live_runs: bool,
+    pub active_run_count: u32,
+    pub builtins: Vec<AfCompositionItem>,
+    pub customs: Vec<AfCompositionItem>,
+    pub selected_id: Option<String>,
+    pub selected_is_builtin: bool,
+    pub selected_is_new_draft: bool,
+    pub expected_sha256: Option<String>,
+    pub active_tab: AfWorkflowTab,
+    pub active_field: AfWorkflowInputField,
+    pub custom_id_composer: ComposerBuffer,
+    pub prompt_ref_composer: ComposerBuffer,
+    pub yaml_composer: ComposerBuffer,
+    pub parsed_graph: Option<AfV2GraphDraft>,
+    pub selected_stage_idx: usize,
+    pub yaml_parse_error: Option<String>,
+    pub yaml_edited_raw: bool,
+    pub form_edited: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub check_result: Option<AfCheckCompositionResponse>,
+    pub status_notice_ko: Option<String>,
+    pub error_notice_ko: Option<String>,
+    pub conflict_notice_ko: Option<String>,
+    pub conflict_remote_sha256: Option<String>,
+    pub raw_diagnostic_detail: Option<String>,
+    pub diagnostics_open: bool,
+}
+
+impl AfWorkflowModalState {
+    pub fn reset_for_project(&mut self, project_id: String, project_name: String) {
+        self.project_id = project_id;
+        self.project_name = project_name;
+        self.loading = true;
+        self.busy = false;
+        self.active_tab = AfWorkflowTab::Stages;
+        self.active_field = AfWorkflowInputField::CustomId;
+        self.check_result = None;
+        self.status_notice_ko = None;
+        self.error_notice_ko = None;
+        self.conflict_notice_ko = None;
+        self.conflict_remote_sha256 = None;
+        self.raw_diagnostic_detail = None;
+        self.diagnostics_open = false;
+        self.yaml_parse_error = None;
+    }
+
+    pub fn apply_list_response(&mut self, resp: AfCompositionListResponse) {
+        self.loading = false;
+        self.project_id = resp.project;
+        self.kit = resp.kit;
+        self.has_live_runs = resp.has_live_runs;
+        self.active_run_count = resp.active_run_count;
+        self.builtins = resp.builtins;
+        self.customs = resp.customs;
+
+        if self.selected_is_new_draft {
+            return;
+        }
+        let target_id = self.selected_id.clone();
+        if let Some(id) = target_id {
+            if let Some(custom) = self.customs.iter().find(|c| c.id == id).cloned() {
+                self.load_composition_item(&custom);
+                return;
+            }
+            if let Some(builtin) = self.builtins.iter().find(|b| b.id == id).cloned() {
+                self.load_composition_item(&builtin);
+                return;
+            }
+        }
+        if let Some(first_custom) = self.customs.first().cloned() {
+            self.load_composition_item(&first_custom);
+        } else if let Some(core) = self
+            .builtins
+            .iter()
+            .find(|b| b.id == "core-stage1")
+            .or_else(|| self.builtins.first())
+            .cloned()
+        {
+            self.load_composition_item(&core);
+        }
+    }
+
+    pub fn load_composition_item(&mut self, item: &AfCompositionItem) {
+        self.selected_id = Some(item.id.clone());
+        self.selected_is_builtin = item.source == AfCompositionSource::Builtin || item.read_only;
+        self.selected_is_new_draft = false;
+        self.expected_sha256 = item.sha256.clone();
+        self.custom_id_composer.clear();
+        self.custom_id_composer.replace_text_in_range(None, &item.id);
+        let raw_yaml = item
+            .yaml
+            .clone()
+            .or_else(|| fallback_builtin_template_yaml(&item.id).map(str::to_string))
+            .unwrap_or_default();
+        self.set_raw_yaml_without_reformat(&raw_yaml);
+        self.check_result = if !item.errors.is_empty()
+            || item.digest_expanded.is_some()
+            || item.fuel_bound.is_some()
+        {
+            Some(AfCheckCompositionResponse {
+                ok: item.valid && item.errors.is_empty(),
+                digest: item.sha256.clone(),
+                digest_expanded: item.digest_expanded.clone(),
+                fuel_bound: item.fuel_bound,
+                entry: None,
+                graph_id: Some(item.id.clone()),
+                version: Some(1),
+                disposition: item.disposition,
+                errors: item.errors.clone(),
+                nodes: item.nodes.clone(),
+                edges: item.edges.clone(),
+            })
+        } else {
+            None
+        };
+        self.status_notice_ko = None;
+        self.error_notice_ko = None;
+        self.conflict_notice_ko = None;
+        self.conflict_remote_sha256 = None;
+        self.raw_diagnostic_detail = build_raw_diagnostic_from_check(self.check_result.as_ref());
+        self.diagnostics_open = false;
+    }
+
+    pub fn clone_builtin_template(&mut self, builtin_id: &str) {
+        let base_yaml = self
+            .builtins
+            .iter()
+            .find(|b| b.id == builtin_id)
+            .and_then(|b| b.yaml.as_deref())
+            .or_else(|| fallback_builtin_template_yaml(builtin_id))
+            .unwrap_or_else(|| fallback_builtin_template_yaml("core-stage1").unwrap_or(""));
+        let new_id = self.suggest_unique_custom_id(builtin_id);
+        let cloned_yaml = clone_template_yaml_with_id(base_yaml, &new_id);
+
+        self.selected_id = Some(new_id.clone());
+        self.selected_is_builtin = false;
+        self.selected_is_new_draft = true;
+        self.expected_sha256 = None;
+        self.custom_id_composer.clear();
+        self.custom_id_composer.replace_text_in_range(None, &new_id);
+        self.set_raw_yaml_without_reformat(&cloned_yaml);
+        self.active_tab = AfWorkflowTab::Stages;
+        self.active_field = AfWorkflowInputField::CustomId;
+        self.check_result = None;
+        self.error_notice_ko = None;
+        self.conflict_notice_ko = None;
+        self.conflict_remote_sha256 = None;
+        self.raw_diagnostic_detail = None;
+        self.status_notice_ko = Some(format!(
+            "'{}' 템플릿을 복제했습니다. 이름과 단계를 확인한 뒤 저장해 주세요.",
+            builtin_flow_label_ko(builtin_id)
+        ));
+    }
+
+    fn suggest_unique_custom_id(&self, base: &str) -> String {
+        let candidate = format!("{base}-custom");
+        if !self.customs.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        for idx in 2..=99 {
+            let next = format!("{base}-custom-{idx}");
+            if !self.customs.iter().any(|c| c.id == next) {
+                return next;
+            }
+        }
+        format!("{base}-custom-next")
+    }
+
+    fn set_raw_yaml_without_reformat(&mut self, raw: &str) {
+        self.yaml_composer.clear();
+        self.yaml_composer.replace_text_in_range(None, raw);
+        self.yaml_edited_raw = false;
+        self.form_edited = false;
+        match parse_v2_composition_yaml(raw) {
+            Ok(graph) => {
+                self.parsed_graph = Some(graph);
+                self.yaml_parse_error = None;
+                self.selected_stage_idx = 0;
+                self.sync_prompt_ref_from_selected();
+            }
+            Err(err) => {
+                self.parsed_graph = None;
+                self.yaml_parse_error = Some(err);
+                self.selected_stage_idx = 0;
+                self.prompt_ref_composer.clear();
+            }
+        }
+    }
+
+    pub fn switch_tab(&mut self, next: AfWorkflowTab) {
+        if self.active_tab == next {
+            return;
+        }
+        match next {
+            AfWorkflowTab::YamlRaw => {
+                if self.form_edited
+                    && let Some(graph) = &self.parsed_graph
+                {
+                    let serialized = serialize_v2_composition_yaml(graph);
+                    self.yaml_composer.clear();
+                    self.yaml_composer.replace_text_in_range(None, &serialized);
+                    self.form_edited = false;
+                    self.yaml_edited_raw = false;
+                }
+                self.active_tab = AfWorkflowTab::YamlRaw;
+                self.active_field = AfWorkflowInputField::YamlRaw;
+            }
+            AfWorkflowTab::Stages => {
+                if self.yaml_edited_raw {
+                    match parse_v2_composition_yaml(self.yaml_composer.text()) {
+                        Ok(graph) => {
+                            self.parsed_graph = Some(graph);
+                            self.yaml_parse_error = None;
+                            self.yaml_edited_raw = false;
+                            self.selected_stage_idx = self.selected_stage_idx.min(
+                                self.parsed_graph
+                                    .as_ref()
+                                    .map(|g| g.nodes.len().saturating_sub(1))
+                                    .unwrap_or(0),
+                            );
+                            self.sync_prompt_ref_from_selected();
+                            self.active_tab = AfWorkflowTab::Stages;
+                        }
+                        Err(err) => {
+                            self.yaml_parse_error = Some(err);
+                            self.error_notice_ko = Some(YAML_INVALID_FORM_LOCK_KO.to_string());
+                        }
+                    }
+                } else {
+                    self.active_tab = AfWorkflowTab::Stages;
+                }
+            }
+        }
+    }
+
+    pub fn active_composer(&self) -> &ComposerBuffer {
+        match self.active_field {
+            AfWorkflowInputField::CustomId => &self.custom_id_composer,
+            AfWorkflowInputField::PromptRef => &self.prompt_ref_composer,
+            AfWorkflowInputField::YamlRaw => &self.yaml_composer,
+        }
+    }
+
+    pub fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
+        match self.active_field {
+            AfWorkflowInputField::CustomId => &mut self.custom_id_composer,
+            AfWorkflowInputField::PromptRef => &mut self.prompt_ref_composer,
+            AfWorkflowInputField::YamlRaw => &mut self.yaml_composer,
+        }
+    }
+
+    pub fn mark_active_field_edited(&mut self) {
+        match self.active_field {
+            AfWorkflowInputField::YamlRaw => {
+                self.yaml_edited_raw = true;
+            }
+            AfWorkflowInputField::CustomId => {
+                if !self.selected_is_builtin {
+                    let next_id = self.custom_id_composer.text().trim().to_string();
+                    if !next_id.is_empty() {
+                        if let Some(graph) = &mut self.parsed_graph {
+                            graph.id = next_id.clone();
+                        }
+                        if self.yaml_parse_error.is_none() {
+                            let updated =
+                                clone_template_yaml_with_id(self.yaml_composer.text(), &next_id);
+                            self.yaml_composer.clear();
+                            self.yaml_composer.replace_text_in_range(None, &updated);
+                        }
+                    }
+                }
+            }
+            AfWorkflowInputField::PromptRef => {
+                self.apply_prompt_ref_to_selected();
+            }
+        }
+    }
+
+    pub fn sync_prompt_ref_from_selected(&mut self) {
+        self.prompt_ref_composer.clear();
+        if let Some(node) = self
+            .parsed_graph
+            .as_ref()
+            .and_then(|g| g.nodes.get(self.selected_stage_idx))
+            && let Some(prompt_ref) = &node.prompt_ref
+        {
+            self.prompt_ref_composer
+                .replace_text_in_range(None, prompt_ref);
+        }
+    }
+
+    pub fn apply_prompt_ref_to_selected(&mut self) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        let val = self.prompt_ref_composer.text().trim().to_string();
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(self.selected_stage_idx)
+        {
+            node.prompt_ref = (!val.is_empty()).then_some(val);
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn commit_form_to_yaml(&mut self) {
+        if self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &self.parsed_graph {
+            let serialized = serialize_v2_composition_yaml(graph);
+            self.yaml_composer.clear();
+            self.yaml_composer.replace_text_in_range(None, &serialized);
+            self.form_edited = false;
+            self.yaml_edited_raw = false;
+        }
+    }
+
+    pub fn add_stage(&mut self, kind: AfStageKind) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        let Some(graph) = &mut self.parsed_graph else {
+            return;
+        };
+        let base = kind.wire_name();
+        let mut node_id = base.to_string();
+        let mut suffix = 2u32;
+        while graph.nodes.iter().any(|n| n.id == node_id) {
+            node_id = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let node = kind.default_node_draft(node_id.clone());
+        let insert_idx = graph
+            .nodes
+            .iter()
+            .position(|n| n.kind == AfStageKind::Done)
+            .unwrap_or(graph.nodes.len());
+        graph.nodes.insert(insert_idx, node);
+        graph.ensure_default_routes_for(&node_id, &kind);
+        self.selected_stage_idx = insert_idx;
+        self.sync_prompt_ref_from_selected();
+        self.commit_form_to_yaml();
+    }
+
+    pub fn remove_selected_stage(&mut self, idx: usize) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        let Some(graph) = &mut self.parsed_graph else {
+            return;
+        };
+        if graph.nodes.len() <= 1 || idx >= graph.nodes.len() {
+            return;
+        }
+        let removed_id = graph.nodes.remove(idx).id;
+        graph.routes.retain(|(from, _)| from != &removed_id);
+        self.selected_stage_idx = self
+            .selected_stage_idx
+            .min(graph.nodes.len().saturating_sub(1));
+        self.sync_prompt_ref_from_selected();
+        self.commit_form_to_yaml();
+    }
+
+    pub fn toggle_collector(&mut self, idx: usize) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(idx)
+        {
+            node.collector = !node.collector;
+            if node.collector && node.rounds_max.is_none() {
+                node.rounds_max = Some(RoundsMaxValue::Count(3));
+            } else if !node.collector {
+                node.rounds_max = None;
+            }
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn adjust_rounds_max(&mut self, idx: usize, delta: i32) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(idx)
+        {
+            node.collector = true;
+            let current = match node.rounds_max {
+                Some(RoundsMaxValue::Count(n)) => n as i32,
+                _ => 3,
+            };
+            let clamped = (current + delta).clamp(1, 10) as u32;
+            node.rounds_max = Some(RoundsMaxValue::Count(clamped));
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn set_rounds_max_policy_default(&mut self, idx: usize) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(idx)
+        {
+            node.collector = true;
+            let policy_key = if node.kind == AfStageKind::Plan {
+                "policy.max_plan_revs"
+            } else {
+                "policy.review_rounds_max"
+            };
+            node.rounds_max = Some(RoundsMaxValue::Policy(policy_key.to_string()));
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn adjust_min_approvals(&mut self, idx: usize, delta: i32) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(idx)
+        {
+            let current = node.min_approvals.unwrap_or(2) as i32;
+            node.min_approvals = Some((current + delta).clamp(2, 5) as u32);
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn change_stage_kind(&mut self, idx: usize, new_kind: AfStageKind) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && let Some(node) = graph.nodes.get_mut(idx)
+        {
+            let node_id = node.id.clone();
+            node.kind = new_kind.clone();
+            node.phase = new_kind.default_phase().map(str::to_string);
+            node.max_tasks = matches!(new_kind, AfStageKind::Plan).then_some(1);
+            node.workspace =
+                matches!(new_kind, AfStageKind::AgentStep).then(|| "integration".to_string());
+            if matches!(new_kind, AfStageKind::AgentStep) && node.prompt_ref.is_none() {
+                node.prompt_ref = Some("prompts/work.md".to_string());
+            } else if !matches!(new_kind, AfStageKind::AgentStep) {
+                node.prompt_ref = None;
+            }
+            node.scope =
+                matches!(new_kind, AfStageKind::Verify | AfStageKind::Review).then(|| "run".to_string());
+            node.min_approvals = matches!(new_kind, AfStageKind::Review).then_some(2);
+            node.disposition = matches!(new_kind, AfStageKind::Done).then(|| "pr".to_string());
+            graph.ensure_default_routes_for(&node_id, &new_kind);
+            self.sync_prompt_ref_from_selected();
+            self.commit_form_to_yaml();
+        }
+    }
+
+    pub fn cycle_route_target(&mut self, from_node: &str, key: &str, is_rework: bool) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        let Some(graph) = &mut self.parsed_graph else {
+            return;
+        };
+        let mut candidates: Vec<String> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.id != from_node)
+            .map(|n| n.id.clone())
+            .collect();
+        if matches!(key, "error" | "base_red") {
+            candidates.push("@blocked".to_string());
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let current = graph
+            .routes_for(from_node)
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| r.target.as_str())
+            .unwrap_or("");
+        let pos = candidates
+            .iter()
+            .position(|c| c == current)
+            .map(|i| (i + 1) % candidates.len())
+            .unwrap_or(0);
+        let next_target = candidates[pos].clone();
+        graph.set_route(from_node, key, next_target.clone());
+        if is_rework && next_target != "@blocked" {
+            graph.enable_collector_for(&next_target);
+        }
+        self.commit_form_to_yaml();
+    }
+
+    pub fn enable_collector_by_name(&mut self, node_id: &str) {
+        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
+            return;
+        }
+        if let Some(graph) = &mut self.parsed_graph
+            && graph.enable_collector_for(node_id)
+        {
+            self.commit_form_to_yaml();
+            self.status_notice_ko = Some(format!(
+                "'{node_id}' 단계의 반복 허용을 켰습니다. 다시 검사해 주세요."
+            ));
+        }
+    }
+
+    pub fn current_yaml_for_io(&mut self) -> String {
+        self.yaml_composer.unmark_text();
+        self.yaml_composer.text().to_string()
+    }
+
+    pub fn build_save_request(&mut self) -> Result<(String, AfSaveCompositionRequest), String> {
+        if self.selected_is_builtin {
+            return Err("내장 흐름은 읽기 전용입니다. 먼저 복제해 새 이름으로 저장해 주세요.".to_string());
+        }
+        self.custom_id_composer.unmark_text();
+        let raw_id = self.custom_id_composer.text().trim().to_string();
+        let clean_id = validate_composition_id(&raw_id).map_err(|_| {
+            "흐름 이름은 영문 소문자·숫자·하이픈만 사용할 수 있습니다 (예: two-phase)."
+                .to_string()
+        })?;
+        if matches!(
+            clean_id.as_str(),
+            "core-stage1"
+                | "bugfix"
+                | "refactor"
+                | "figure-out"
+                | "doc-stage1"
+                | "parallel"
+                | "orchestrate"
+        ) {
+            return Err("내장 흐름과 같은 이름은 사용할 수 없습니다. 다른 이름을 입력해 주세요.".to_string());
+        }
+        let yaml = self.current_yaml_for_io();
+        if yaml.trim().is_empty() {
+            return Err("저장할 YAML 내용이 비어 있습니다.".to_string());
+        }
+        let expected_sha256 = if self.selected_is_new_draft {
+            Some(None)
+        } else {
+            self.expected_sha256.clone().map(Some)
+        };
+        Ok((
+            clean_id,
+            AfSaveCompositionRequest {
+                project: self.project_id.clone(),
+                yaml,
+                expected_sha256,
+            },
+        ))
+    }
+
+    pub fn apply_check_result(&mut self, result: Result<AfCheckCompositionResponse, String>) {
+        self.busy = false;
+        match result {
+            Ok(check) => {
+                self.raw_diagnostic_detail = build_raw_diagnostic_from_check(Some(&check));
+                if check.ok {
+                    self.status_notice_ko = Some("작업 흐름 검사를 통과했습니다.".to_string());
+                    self.error_notice_ko = None;
+                } else {
+                    self.status_notice_ko = None;
+                    self.error_notice_ko = Some(
+                        check
+                            .errors
+                            .first()
+                            .map(format_finding_summary_ko)
+                            .unwrap_or_else(|| {
+                                "작업 흐름 검사에서 오류가 발견되었습니다.".to_string()
+                            }),
+                    );
+                }
+                self.check_result = Some(check);
+            }
+            Err(err) => {
+                self.status_notice_ko = None;
+                self.error_notice_ko =
+                    Some("작업 흐름 검사를 실행하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string());
+                self.raw_diagnostic_detail = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_save_result(
+        &mut self,
+        result: Result<desk_protocol::AfSaveCompositionOutcome, String>,
+    ) {
+        self.busy = false;
+        match result {
+            Ok(desk_protocol::AfSaveCompositionOutcome::Saved(saved)) => {
+                self.selected_id = Some(saved.id.clone());
+                self.selected_is_builtin = false;
+                self.selected_is_new_draft = false;
+                self.expected_sha256 = Some(saved.sha256.clone());
+                self.conflict_notice_ko = None;
+                self.conflict_remote_sha256 = None;
+                self.raw_diagnostic_detail = build_raw_diagnostic_from_check(Some(&saved.check));
+                if saved.check.ok {
+                    self.status_notice_ko = Some(format!(
+                        "'{}' 흐름을 저장하고 검사를 통과했습니다.",
+                        saved.id
+                    ));
+                    self.error_notice_ko = None;
+                } else {
+                    self.status_notice_ko = Some(format!(
+                        "'{}' 흐름을 저장했지만 검사 오류가 남아 있습니다.",
+                        saved.id
+                    ));
+                    self.error_notice_ko = saved.check.errors.first().map(format_finding_summary_ko);
+                }
+                self.check_result = Some(saved.check);
+            }
+            Ok(desk_protocol::AfSaveCompositionOutcome::Conflict {
+                current_sha256,
+                message,
+            }) => {
+                self.status_notice_ko = None;
+                self.conflict_remote_sha256 = current_sha256.clone();
+                self.conflict_notice_ko = Some(
+                    "저장소 파일이 외부에서 변경되었습니다. 새로고침으로 최신 내용을 확인한 뒤 다시 저장해 주세요."
+                        .to_string(),
+                );
+                self.raw_diagnostic_detail = Some(format!(
+                    "conflict: {message} (remote={})",
+                    current_sha256.as_deref().unwrap_or("none")
+                ));
+            }
+            Err(err) => {
+                self.status_notice_ko = None;
+                self.error_notice_ko =
+                    Some("작업 흐름을 저장하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요.".to_string());
+                self.raw_diagnostic_detail = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_delete_result(&mut self, result: Result<String, String>) {
+        self.busy = false;
+        match result {
+            Ok(deleted_id) => {
+                self.selected_id = None;
+                self.selected_is_new_draft = false;
+                self.expected_sha256 = None;
+                self.check_result = None;
+                self.error_notice_ko = None;
+                self.conflict_notice_ko = None;
+                self.status_notice_ko = Some(format!("'{deleted_id}' 흐름을 삭제했습니다."));
+            }
+            Err(err) => {
+                self.status_notice_ko = None;
+                self.error_notice_ko = Some("작업 흐름을 삭제하지 못했습니다.".to_string());
+                self.raw_diagnostic_detail = Some(err);
+            }
+        }
+    }
+}
+
+fn build_raw_diagnostic_from_check(check: Option<&AfCheckCompositionResponse>) -> Option<String> {
+    let check = check?;
+    let mut lines = Vec::new();
+    if let Some(d) = &check.digest_expanded {
+        lines.push(format!("digest_expanded={d}"));
+    }
+    if let Some(fuel) = check.fuel_bound {
+        lines.push(format!("fuel_bound={fuel}"));
+    }
+    for f in &check.errors {
+        lines.push(format_finding_diagnostic_line(f));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+pub struct AfWorkflowModal {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub state: AfWorkflowModalState,
+    cursor_blink: CursorBlink,
+    id_bounds: Option<Bounds<Pixels>>,
+    id_caret_x: Option<Pixels>,
+    prompt_bounds: Option<Bounds<Pixels>>,
+    prompt_caret_x: Option<Pixels>,
+    yaml_bounds: Option<Bounds<Pixels>>,
+    yaml_caret_pos: Option<Point<Pixels>>,
+    body_scroll: ScrollHandle,
+    callbacks: AfWorkflowModalCallbacks,
+}
+
+impl AfWorkflowModal {
+    pub fn new(cx: &mut Context<Self>, callbacks: AfWorkflowModalCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            state: AfWorkflowModalState::default(),
+            cursor_blink: CursorBlink::default(),
+            id_bounds: None,
+            id_caret_x: None,
+            prompt_bounds: None,
+            prompt_caret_x: None,
+            yaml_bounds: None,
+            yaml_caret_pos: None,
+            body_scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    fn switch_field(
+        &mut self,
+        field: AfWorkflowInputField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.active_composer_mut().unmark_text();
+        self.state.active_field = field;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn trigger_check(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy || self.state.project_id.trim().is_empty() {
+            return;
+        }
+        let yaml = self.state.current_yaml_for_io();
+        if yaml.trim().is_empty() {
+            self.state.error_notice_ko = Some("검사할 YAML 내용이 비어 있습니다.".to_string());
+            cx.notify();
+            return;
+        }
+        self.state.busy = true;
+        self.state.error_notice_ko = None;
+        (self.callbacks.on_check)(self.state.project_id.clone(), yaml);
+        cx.notify();
+    }
+
+    fn trigger_save(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy || self.state.project_id.trim().is_empty() {
+            return;
+        }
+        match self.state.build_save_request() {
+            Ok((id, req)) => {
+                self.state.busy = true;
+                self.state.error_notice_ko = None;
+                self.state.conflict_notice_ko = None;
+                (self.callbacks.on_save)(id, req);
+                cx.notify();
+            }
+            Err(msg) => {
+                self.state.error_notice_ko = Some(msg);
+                cx.notify();
+            }
+        }
+    }
+
+    fn trigger_delete(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy
+            || self.state.selected_is_builtin
+            || self.state.selected_is_new_draft
+            || self.state.project_id.trim().is_empty()
+        {
+            return;
+        }
+        let Some(id) = self.state.selected_id.clone() else {
+            return;
+        };
+        self.state.busy = true;
+        self.state.error_notice_ko = None;
+        (self.callbacks.on_delete)(self.state.project_id.clone(), id);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
+        let active_field = self.state.active_field;
+        let is_read_only = self.state.selected_is_builtin;
+        match ks.key.as_str() {
+            "escape" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().unmark_text();
+                (self.callbacks.on_close)();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if active_field == AfWorkflowInputField::YamlRaw && !is_read_only {
+                    self.state.yaml_composer.insert_newline();
+                    self.state.mark_active_field_edited();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "tab" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if active_field == AfWorkflowInputField::YamlRaw && !is_read_only {
+                    self.state.yaml_composer.replace_text_in_range(None, "  ");
+                    self.state.mark_active_field_edited();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "backspace" => {
+                if self.state.active_composer().is_composing() || is_read_only {
+                    return;
+                }
+                if self.state.active_composer_mut().backspace() {
+                    self.state.mark_active_field_edited();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.state.active_composer().is_composing() || is_read_only {
+                    return;
+                }
+                if self.state.active_composer_mut().delete() {
+                    self.state.mark_active_field_edited();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "left" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_paste(
+        &mut self,
+        _: &AfWorkflowModalPaste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_is_builtin {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let normalized = if self.state.active_field == AfWorkflowInputField::YamlRaw {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text.replace(['\r', '\n'], " ")
+            };
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, &normalized);
+            self.state.mark_active_field_edited();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+}
+
+impl Focusable for AfWorkflowModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for AfWorkflowModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.state
+            .active_composer()
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.state.active_composer().selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.state.active_composer().marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_composer_mut().unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_is_builtin {
+            return;
+        }
+        self.state
+            .active_composer_mut()
+            .replace_text_in_range(range_utf16, text);
+        self.state.mark_active_field_edited();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_is_builtin {
+            return;
+        }
+        self.state
+            .active_composer_mut()
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        self.state.mark_active_field_edited();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        match self.state.active_field {
+            AfWorkflowInputField::CustomId => {
+                let base = self.id_bounds.unwrap_or(element_bounds);
+                let x = self.id_caret_x.unwrap_or_else(|| base.left() + px(10.0));
+                Some(Bounds::new(
+                    gpui::point(x, base.top() + px(8.0)),
+                    size(px(12.0), px(18.0)),
+                ))
+            }
+            AfWorkflowInputField::PromptRef => {
+                let base = self.prompt_bounds.unwrap_or(element_bounds);
+                let x = self
+                    .prompt_caret_x
+                    .unwrap_or_else(|| base.left() + px(10.0));
+                Some(Bounds::new(
+                    gpui::point(x, base.top() + px(8.0)),
+                    size(px(12.0), px(18.0)),
+                ))
+            }
+            AfWorkflowInputField::YamlRaw => {
+                let base = self.yaml_bounds.unwrap_or(element_bounds);
+                let pos = self
+                    .yaml_caret_pos
+                    .unwrap_or_else(|| gpui::point(base.left() + px(10.0), base.top() + px(10.0)));
+                Some(Bounds::new(pos, size(px(12.0), px(18.0))))
+            }
+        }
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct AfSingleLineInputHook {
+    modal: Entity<AfWorkflowModal>,
+    field: AfWorkflowInputField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    modal_focused: bool,
+    read_only: bool,
+}
+
+impl IntoElement for AfSingleLineInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for AfSingleLineInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(34.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let single_line = self.text.replace('\n', " ");
+        let display: SharedString = if single_line.is_empty() {
+            self.placeholder.into()
+        } else {
+            single_line.clone().into()
+        };
+        let color = if single_line.is_empty() || self.read_only {
+            rgb(self.palette.fg3).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(crate::theme::MONO_FONT_FAMILY);
+        let runs = build_ime_text_runs(
+            &display,
+            &self.text,
+            self.marked.as_ref(),
+            font,
+            color,
+            self.palette,
+        );
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let field = self.field;
+        self.modal.update(cx, |m, _| match field {
+            AfWorkflowInputField::CustomId => {
+                m.id_bounds = Some(bounds);
+                m.id_caret_x = Some(caret_x);
+            }
+            AfWorkflowInputField::PromptRef => {
+                m.prompt_bounds = Some(bounds);
+                m.prompt_caret_x = Some(caret_x);
+            }
+            AfWorkflowInputField::YamlRaw => {}
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active && !self.read_only {
+            let focus_handle = self.modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
+            let _ = line.paint(origin, px(18.0), window, cx);
+            if self.is_active && self.modal_focused && !self.read_only {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(self.text.len())
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+struct AfYamlEditorHook {
+    modal: Entity<AfWorkflowModal>,
+    palette: &'static ThemePalette,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    modal_focused: bool,
+    read_only: bool,
+}
+
+impl IntoElement for AfYamlEditorHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+struct YamlPrepaint {
+    lines: Vec<gpui::ShapedLine>,
+    caret_pos: Option<Point<Pixels>>,
+}
+
+impl gpui::Element for AfYamlEditorHook {
+    type RequestLayoutState = ();
+    type PrepaintState = YamlPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let line_count = self.text.split('\n').count().max(12);
+        let height_px = (line_count as f32 * 18.0 + 20.0).max(240.0);
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(height_px).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let font = gpui::font(crate::theme::MONO_FONT_FAMILY);
+        let color: gpui::Hsla = if self.read_only {
+            rgb(self.palette.fg2).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let cursor_utf8 = self.selected.end.min(self.text.len());
+        let mut shaped_lines = Vec::new();
+        let mut caret_pos = None;
+        let mut offset = 0usize;
+
+        for (line_idx, raw_line) in self.text.split('\n').enumerate() {
+            let line_start = offset;
+            let line_end = line_start + raw_line.len();
+            let display: SharedString = if raw_line.is_empty() {
+                " ".into()
+            } else {
+                raw_line.to_string().into()
+            };
+            let local_marked = self.marked.as_ref().and_then(|m| {
+                let s = m.start.max(line_start);
+                let e = m.end.min(line_end);
+                (e > s).then_some((s - line_start)..(e - line_start))
+            });
+            let runs = build_ime_text_runs(
+                &display,
+                raw_line,
+                local_marked.as_ref(),
+                font.clone(),
+                color,
+                self.palette,
+            );
+            let shaped = window
+                .text_system()
+                .shape_line(display, px(11.5), &runs, None);
+            if caret_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
+                let col = (cursor_utf8 - line_start).min(raw_line.len());
+                let x = bounds.left() + px(10.0) + shaped.x_for_index(col);
+                let y = bounds.top() + px(10.0) + px(line_idx as f32 * 18.0);
+                caret_pos = Some(gpui::point(x, y));
+            }
+            shaped_lines.push(shaped);
+            offset = line_end + 1;
+        }
+
+        self.modal.update(cx, |m, _| {
+            m.yaml_bounds = Some(bounds);
+            m.yaml_caret_pos = caret_pos;
+        });
+
+        YamlPrepaint {
+            lines: shaped_lines,
+            caret_pos,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active && !self.read_only {
+            let focus_handle = self.modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
+        }
+        for (idx, line) in prepaint.lines.iter().enumerate() {
+            let origin = gpui::point(
+                bounds.left() + px(10.0),
+                bounds.top() + px(10.0) + px(idx as f32 * 18.0),
+            );
+            let _ = line.paint(origin, px(18.0), window, cx);
+        }
+        if self.is_active
+            && self.modal_focused
+            && !self.read_only
+            && let Some(pos) = prepaint.caret_pos
+        {
+            window.paint_quad(gpui::fill(
+                Bounds::new(pos, size(px(2.0), px(15.0))),
+                rgb(self.palette.term_cursor),
+            ));
+        }
+    }
+}
+
+fn build_ime_text_runs(
+    display: &SharedString,
+    raw_text: &str,
+    marked: Option<&Range<usize>>,
+    font: gpui::Font,
+    color: gpui::Hsla,
+    palette: &'static ThemePalette,
+) -> Vec<TextRun> {
+    if !raw_text.is_empty()
+        && let Some(marked) = marked
+    {
+        let m_start = marked.start.min(display.len());
+        let m_end = marked.end.min(display.len());
+        let mut r = Vec::new();
+        if m_start > 0 {
+            r.push(TextRun {
+                len: m_start,
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        if m_end > m_start {
+            r.push(TextRun {
+                len: m_end - m_start,
+                font: font.clone(),
+                color: rgb(palette.fg).into(),
+                background_color: Some(rgba(palette.ime_bg).into()),
+                underline: Some(UnderlineStyle {
+                    color: Some(rgb(palette.term_cursor).into()),
+                    thickness: px(2.0),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            });
+        }
+        if display.len() > m_end {
+            r.push(TextRun {
+                len: display.len() - m_end,
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        return r;
+    }
+    vec![TextRun {
+        len: display.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }]
+}
+
+impl Render for AfWorkflowModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let is_focused = self.focus_handle.is_focused(window);
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !self.state.busy && window.is_window_active(),
+            cx,
+        );
+        let (action_bg, action_fg) = primary_action_style(palette, !self.state.busy);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let on_close_header = self.callbacks.on_close.clone();
+        let on_close_footer = self.callbacks.on_close.clone();
+        let on_refresh = self.callbacks.on_refresh.clone();
+        let on_install_kit = self.callbacks.on_install_kit.clone();
+        let project_id = self.state.project_id.clone();
+        let project_id_for_kit = self.state.project_id.clone();
+
+        let header = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("작업 흐름 편집"),
+                    )
+                    .when(!self.state.project_name.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(self.state.project_name.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("af-wf-refresh")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !project_id.is_empty() {
+                                    on_refresh(project_id.clone());
+                                }
+                            })
+                            .child(if self.state.loading {
+                                "불러오는 중…"
+                            } else {
+                                "새로고침"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("af-wf-close")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_header())
+                            .child("✕"),
+                    ),
+            );
+
+        let mut scroll = div()
+            .id("af-workflow-modal-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .pb(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(ACTIVE_RUN_IMMUTABILITY_NOTICE_KO),
+                )
+                .when(self.state.has_live_runs, |d| {
+                    d.child(status_pill(
+                        palette,
+                        "●",
+                        format!("실행 중 {}건", self.state.active_run_count.max(1)),
+                        StatusTone::Running,
+                    ))
+                }),
+        );
+
+        if !self.state.loading && !self.state.kit.supports_custom_workflows {
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.needs))
+                            .child("이 프로젝트의 작업 엔진이 구버전이라 사용자 정의 흐름 실행 전 업데이트가 필요합니다."),
+                    )
+                    .child(
+                        div()
+                            .id("af-wf-upgrade-kit")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !project_id_for_kit.is_empty() {
+                                    on_install_kit(project_id_for_kit.clone());
+                                }
+                            })
+                            .child("프로젝트 엔진 업데이트"),
+                    ),
+            );
+        }
+
+        let mut clone_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("기본 템플릿에서 복제:"),
+            );
+        for (idx, tpl_id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
+            let tpl = (*tpl_id).to_string();
+            clone_bar = clone_bar.child(
+                div()
+                    .id(("af-wf-clone", idx))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.clone_builtin_template(&tpl);
+                        cx.notify();
+                    }))
+                    .child(format!("+ {}", builtin_flow_label_ko(tpl_id))),
+            );
+        }
+        scroll = scroll.child(clone_bar);
+
+        let mut selector_col = div()
+            .w_full()
+            .flex_shrink_0()
+            .p(px(10.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        let mut builtin_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("내장 흐름 (읽기 전용)"),
+        );
+        for (idx, item) in self.state.builtins.iter().cloned().enumerate() {
+            let active =
+                self.state.selected_is_builtin && self.state.selected_id.as_deref() == Some(item.id.as_str());
+            let label = item.label.clone();
+            builtin_row = builtin_row.child(
+                div()
+                    .id(("af-wf-builtin-item", idx))
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(radius::PILL))
+                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.load_composition_item(&item);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        selector_col = selector_col.child(builtin_row);
+
+        let mut custom_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("이 저장소의 흐름"),
+        );
+        if self.state.customs.is_empty() {
+            custom_row = custom_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("아직 저장된 사용자 정의 흐름이 없습니다. 위에서 기본 템플릿을 복제해 시작하세요."),
+            );
+        } else {
+            for (idx, item) in self.state.customs.iter().cloned().enumerate() {
+                let active = !self.state.selected_is_builtin
+                    && !self.state.selected_is_new_draft
+                    && self.state.selected_id.as_deref() == Some(item.id.as_str());
+                let badge = if item.valid { "✓" } else { "!" };
+                let label = format!("{} {badge}", item.id);
+                custom_row = custom_row.child(
+                    div()
+                        .id(("af-wf-custom-item", idx))
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(radius::PILL))
+                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else if !item.valid {
+                            danger_border
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(if !item.valid {
+                            danger_fg
+                        } else if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.load_composition_item(&item);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+        }
+        selector_col = selector_col.child(custom_row);
+        scroll = scroll.child(selector_col);
+
+        let id_active = self.state.active_field == AfWorkflowInputField::CustomId;
+        let tab_stages_active = self.state.active_tab == AfWorkflowTab::Stages;
+        let tab_yaml_active = self.state.active_tab == AfWorkflowTab::YamlRaw;
+
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("af-wf-tab-stages")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(if tab_stages_active {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.s2)
+                                })
+                                .border_1()
+                                .border_color(if tab_stages_active {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if tab_stages_active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.switch_tab(AfWorkflowTab::Stages);
+                                    cx.notify();
+                                }))
+                                .child("단계 구성"),
+                        )
+                        .child(
+                            div()
+                                .id("af-wf-tab-yaml")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(if tab_yaml_active {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.s2)
+                                })
+                                .border_1()
+                                .border_color(if tab_yaml_active {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if tab_yaml_active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.switch_tab(AfWorkflowTab::YamlRaw);
+                                    cx.notify();
+                                }))
+                                .child("YAML 원문"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("흐름 이름"),
+                        )
+                        .child(
+                            div()
+                                .id("af-wf-id-input")
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(if id_active && is_focused && !self.state.selected_is_builtin {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                })
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.switch_field(
+                                            AfWorkflowInputField::CustomId,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(AfSingleLineInputHook {
+                                    modal: cx.entity(),
+                                    field: AfWorkflowInputField::CustomId,
+                                    palette,
+                                    placeholder: "예: two-phase",
+                                    text: self.state.custom_id_composer.text().to_string(),
+                                    selected: self.state.custom_id_composer.selected_range(),
+                                    marked: self.state.custom_id_composer.marked_range(),
+                                    is_active: id_active,
+                                    modal_focused: caret_visible,
+                                    read_only: self.state.selected_is_builtin,
+                                }),
+                        ),
+                ),
+        );
+
+        if let Some(conflict_msg) = &self.state.conflict_notice_ko {
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.needs))
+                    .child(conflict_msg.clone()),
+            );
+        }
+
+        if let Some(err_msg) = &self.state.error_notice_ko {
+            let findings: Vec<AfCompositionFinding> = self
+                .state
+                .check_result
+                .as_ref()
+                .map(|c| c.errors.clone())
+                .unwrap_or_default();
+            let mut banner = div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .child(err_msg.clone()),
+                );
+            for (fidx, finding) in findings.iter().take(4).enumerate() {
+                if let Some(cycle) = &finding.cycle
+                    && !cycle.is_empty()
+                {
+                    let target_stage = cycle[0].clone();
+                    let cycle_text = cycle.join(" → ");
+                    banner = banner.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::PILL))
+                                    .bg(rgb(palette.s2))
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg))
+                                    .child(cycle_text),
+                            )
+                            .when(!self.state.selected_is_builtin, |d| {
+                                d.child(
+                                    div()
+                                        .id(("af-wf-fix-collector", fidx))
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s3))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.enable_collector_by_name(&target_stage);
+                                            cx.notify();
+                                        }))
+                                        .child("반복 허용 켜기"),
+                                )
+                            }),
+                    );
+                }
+            }
+            scroll = scroll.child(banner);
+        }
+
+        if let Some(status_msg) = &self.state.status_notice_ko {
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg))
+                    .child(status_msg.clone()),
+            );
+        }
+
+        if tab_stages_active {
+            scroll = scroll.child(self.render_stages_tab(palette, is_focused, caret_visible, cx));
+        } else {
+            let yaml_active = self.state.active_field == AfWorkflowInputField::YamlRaw;
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .when_some(self.state.yaml_parse_error.clone(), |d, parse_err| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_size(px(11.0))
+                                .text_color(danger_fg)
+                                .child(parse_err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("af-wf-yaml-editor")
+                            .w_full()
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if yaml_active && is_focused && !self.state.selected_is_builtin {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(AfWorkflowInputField::YamlRaw, window, cx);
+                                }),
+                            )
+                            .child(AfYamlEditorHook {
+                                modal: cx.entity(),
+                                palette,
+                                text: self.state.yaml_composer.text().to_string(),
+                                selected: self.state.yaml_composer.selected_range(),
+                                marked: self.state.yaml_composer.marked_range(),
+                                is_active: yaml_active,
+                                modal_focused: caret_visible,
+                                read_only: self.state.selected_is_builtin,
+                            }),
+                    ),
+            );
+        }
+
+        if let Some(raw_diag) = &self.state.raw_diagnostic_detail {
+            let diag_open = self.state.diagnostics_open;
+            let mut diag_box = div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("af-wf-diag-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.diagnostics_open = !this.state.diagnostics_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("문제 해결 정보"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .child(if diag_open {
+                                    "접기 ▾"
+                                } else {
+                                    "펼치기 ▸"
+                                }),
+                        ),
+                );
+            if diag_open {
+                diag_box = diag_box.child(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.sunk))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(raw_diag.clone()),
+                );
+            }
+            scroll = scroll.child(diag_box);
+        }
+
+        let can_save = !self.state.selected_is_builtin && !self.state.busy;
+        let can_delete =
+            !self.state.selected_is_builtin && !self.state.selected_is_new_draft && !self.state.busy;
+
+        let footer = div()
+            .flex_shrink_0()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(can_delete, |d| {
+                        d.child(
+                            div()
+                                .id("af-wf-delete-btn")
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(px(radius::MD))
+                                .bg(danger_bg)
+                                .border_1()
+                                .border_color(danger_border)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_delete(cx);
+                                }))
+                                .child("삭제"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("af-wf-cancel-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_footer())
+                            .child("닫기"),
+                    )
+                    .child(
+                        div()
+                            .id("af-wf-check-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_check(cx);
+                            }))
+                            .child(if self.state.busy { "처리 중…" } else { "검사" }),
+                    )
+                    .child(
+                        div()
+                            .id("af-wf-save-btn")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(if can_save { action_bg } else { rgb(palette.s2) })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if can_save { action_fg } else { rgb(palette.fg3) })
+                            .when(can_save, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_save(cx);
+                                }))
+                            })
+                            .child("저장"),
+                    ),
+            );
+
+        div()
+            .id("af-workflow-modal")
+            .relative()
+            .key_context("AfWorkflowModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(720.0))
+            .max_h(px(680.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header)
+            .child(scroll)
+            .child(footer)
+    }
+}
+
+impl AfWorkflowModal {
+    fn render_stages_tab(
+        &self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, _) = danger_pill_colors(palette);
+        let mut container = div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0));
+
+        if let Some(graph) = &self.state.parsed_graph {
+            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(6.0));
+            let node_count = graph.nodes.len();
+            for (idx, node) in graph.nodes.iter().enumerate() {
+                let selected = idx == self.state.selected_stage_idx;
+                let routes_summary = graph
+                    .routes_for(&node.id)
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{} → {}",
+                            format_route_key_ko(&r.key),
+                            format_route_target_ko(&r.target)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+
+                let mut row = div()
+                    .id(("af-stage-row", idx))
+                    .w_full()
+                    .p(px(9.0))
+                    .rounded(px(radius::LG))
+                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.sunk) })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.selected_stage_idx = idx;
+                        this.state.sync_prompt_ref_from_selected();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(format!("{}. {}", idx + 1, node.id)),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        "•",
+                                        node.display_kind_ko(),
+                                        StatusTone::Idle,
+                                    ))
+                                    .when(node.collector, |d| {
+                                        let label = match &node.rounds_max {
+                                            Some(rm) => format!("반복 허용 · {}", rm.label_ko()),
+                                            None => "반복 허용".to_string(),
+                                        };
+                                        d.child(status_pill(
+                                            palette,
+                                            "↻",
+                                            label,
+                                            StatusTone::Running,
+                                        ))
+                                    })
+                                    .when_some(node.min_approvals, |d, min_app| {
+                                        d.child(status_pill(
+                                            palette,
+                                            "✓",
+                                            format!("최소 승인 {min_app}명"),
+                                            StatusTone::Done,
+                                        ))
+                                    }),
+                            )
+                            .when(!routes_summary.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(routes_summary),
+                                )
+                            }),
+                    );
+
+                if !self.state.selected_is_builtin && node_count > 1 {
+                    row = row.child(
+                        div()
+                            .id(("af-stage-del", idx))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(radius::SM))
+                            .bg(danger_bg)
+                            .text_size(px(10.5))
+                            .text_color(danger_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.remove_selected_stage(idx);
+                                cx.notify();
+                            }))
+                            .child("삭제"),
+                    );
+                }
+                list = list.child(row);
+            }
+            container = container.child(list);
+
+            if !self.state.selected_is_builtin
+                && let Some(sel) = graph.nodes.get(self.state.selected_stage_idx)
+            {
+                let sel_idx = self.state.selected_stage_idx;
+                let sel_id = sel.id.clone();
+                let mut inspector = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("선택한 단계 설정: {sel_id}")),
+                    );
+
+                let mut kind_chips = div().w_full().flex().flex_wrap().gap(px(5.0));
+                for (kidx, kind) in AfStageKind::CUSTOM_STAGE1_ALL.iter().enumerate() {
+                    let active = sel.kind == *kind;
+                    let target_kind = kind.clone();
+                    kind_chips = kind_chips.child(
+                        div()
+                            .id(("af-stage-kind-chip", kidx))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(radius::SM))
+                            .bg(if active { rgb(palette.s3) } else { rgb(palette.sunk) })
+                            .border_1()
+                            .border_color(if active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.change_stage_kind(sel_idx, target_kind.clone());
+                                cx.notify();
+                            }))
+                            .child(kind.label_ko()),
+                    );
+                }
+                inspector = inspector.child(kind_chips);
+
+                inspector = inspector.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("af-stage-collector-toggle")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(radius::SM))
+                                .bg(if sel.collector {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.sunk)
+                                })
+                                .border_1()
+                                .border_color(if sel.collector {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.toggle_collector(sel_idx);
+                                    cx.notify();
+                                }))
+                                .child(if sel.collector {
+                                    "반복 허용: 켜짐"
+                                } else {
+                                    "반복 허용: 꺼짐"
+                                }),
+                        )
+                        .when(sel.collector, |d| {
+                            let rm_label = sel
+                                .rounds_max
+                                .as_ref()
+                                .map(RoundsMaxValue::label_ko)
+                                .unwrap_or_else(|| "최대 3회".to_string());
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(format!("최대 반복 횟수: {rm_label}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("af-stage-rounds-dec")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s3))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.adjust_rounds_max(sel_idx, -1);
+                                                cx.notify();
+                                            }))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("af-stage-rounds-inc")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s3))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.adjust_rounds_max(sel_idx, 1);
+                                                cx.notify();
+                                            }))
+                                            .child("+"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("af-stage-rounds-policy")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.sunk))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(palette.fg2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.set_rounds_max_policy_default(sel_idx);
+                                                cx.notify();
+                                            }))
+                                            .child("정책 기본"),
+                                    ),
+                            )
+                        })
+                        .when(sel.kind == AfStageKind::Review, |d| {
+                            let min_app = sel.min_approvals.unwrap_or(2);
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(format!("최소 승인 수: {min_app}명")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("af-stage-approvals-dec")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s3))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.adjust_min_approvals(sel_idx, -1);
+                                                cx.notify();
+                                            }))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("af-stage-approvals-inc")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s3))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.adjust_min_approvals(sel_idx, 1);
+                                                cx.notify();
+                                            }))
+                                            .child("+"),
+                                    ),
+                            )
+                        }),
+                );
+
+                if sel.kind == AfStageKind::AgentStep {
+                    let prompt_active = self.state.active_field == AfWorkflowInputField::PromptRef;
+                    inspector = inspector.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("안내 문서 경로"),
+                            )
+                            .child(
+                                div()
+                                    .id("af-stage-prompt-ref")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.sunk))
+                                    .border_1()
+                                    .border_color(if prompt_active && is_focused {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line2)
+                                    })
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_field(
+                                                AfWorkflowInputField::PromptRef,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(AfSingleLineInputHook {
+                                        modal: cx.entity(),
+                                        field: AfWorkflowInputField::PromptRef,
+                                        palette,
+                                        placeholder: "예: prompts/work.md",
+                                        text: self.state.prompt_ref_composer.text().to_string(),
+                                        selected: self.state.prompt_ref_composer.selected_range(),
+                                        marked: self.state.prompt_ref_composer.marked_range(),
+                                        is_active: prompt_active,
+                                        modal_focused: caret_visible,
+                                        read_only: false,
+                                    }),
+                            ),
+                    );
+                }
+
+                let specs = sel.kind.outcome_specs();
+                if !specs.is_empty() {
+                    let mut routes_box = div().w_full().flex().flex_wrap().gap(px(6.0));
+                    for (ridx, (raw_key, label_ko, is_rework)) in specs.iter().enumerate() {
+                        let current_target = graph
+                            .routes_for(&sel_id)
+                            .iter()
+                            .find(|r| r.key == *raw_key)
+                            .map(|r| format_route_target_ko(&r.target))
+                            .unwrap_or_else(|| "미지정".to_string());
+                        let from_clone = sel_id.clone();
+                        let key_clone = (*raw_key).to_string();
+                        let rework_flag = *is_rework;
+                        routes_box = routes_box.child(
+                            div()
+                                .id(("af-stage-route-btn", ridx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.sunk))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.cycle_route_target(
+                                        &from_clone,
+                                        &key_clone,
+                                        rework_flag,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(format!("{label_ko}: {current_target} ↻")),
+                        );
+                    }
+                    inspector = inspector.child(routes_box);
+                }
+
+                container = container.child(inspector);
+
+                let mut add_palette = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("단계 추가:"),
+                    );
+                for (aidx, kind) in AfStageKind::CUSTOM_STAGE1_ALL.iter().enumerate() {
+                    let add_kind = kind.clone();
+                    add_palette = add_palette.child(
+                        div()
+                            .id(("af-stage-add", aidx))
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.add_stage(add_kind.clone());
+                                cx.notify();
+                            }))
+                            .child(format!("+ {}", kind.label_ko())),
+                    );
+                }
+                container = container.child(add_palette);
+            }
+        } else {
+            container = container.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child(YAML_INVALID_FORM_LOCK_KO),
+            );
+        }
+
+        container = container.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(MODEL_PRIORITY_TITLE_KO),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg))
+                        .child(MODEL_PRIORITY_SUMMARY_KO),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(MODEL_DEFAULT_FALLBACK_HINT_KO),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(BUILTIN_APPROVAL_LOCK_NOTICE_KO),
+                ),
+        );
+
+        container
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::af_workflow_codec::BUILTIN_TEMPLATE_CORE_STAGE1;
+
+    fn sample_builtin_item() -> AfCompositionItem {
+        AfCompositionItem {
+            id: "core-stage1".to_string(),
+            selector: "core-stage1".to_string(),
+            source: AfCompositionSource::Builtin,
+            read_only: true,
+            cloneable: true,
+            label: "기본 개발 흐름".to_string(),
+            summary: "표준 개발 흐름".to_string(),
+            disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
+            rel_path: None,
+            yaml: Some(BUILTIN_TEMPLATE_CORE_STAGE1.to_string()),
+            sha256: Some("a".repeat(64)),
+            valid: true,
+            digest_expanded: None,
+            fuel_bound: Some(110),
+            errors: Vec::new(),
+            nodes: None,
+            edges: None,
+            nodes_summary: None,
+            has_active_run: Some(false),
+        }
+    }
+
+    #[test]
+    fn no_op_tab_switch_preserves_exact_raw_yaml_bytes() {
+        let mut state = AfWorkflowModalState::default();
+        let raw_with_comments = format!("# 사용자 주석 보존\n{BUILTIN_TEMPLATE_CORE_STAGE1}");
+        let mut item = sample_builtin_item();
+        item.yaml = Some(raw_with_comments.clone());
+        state.load_composition_item(&item);
+
+        state.switch_tab(AfWorkflowTab::YamlRaw);
+        state.switch_tab(AfWorkflowTab::Stages);
+        state.switch_tab(AfWorkflowTab::YamlRaw);
+
+        assert_eq!(state.yaml_composer.text(), raw_with_comments);
+    }
+
+    #[test]
+    fn invalid_yaml_blocks_form_tab_overwrite() {
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.clone_builtin_template("core-stage1");
+        state.switch_tab(AfWorkflowTab::YamlRaw);
+
+        let broken = "id: broken\nnodes:\n  work: {kind: spec\n";
+        state.yaml_composer.clear();
+        state.yaml_composer.replace_text_in_range(None, broken);
+        state.yaml_edited_raw = true;
+
+        state.switch_tab(AfWorkflowTab::Stages);
+        assert_eq!(state.active_tab, AfWorkflowTab::YamlRaw);
+        assert!(state.yaml_parse_error.is_some());
+        assert_eq!(state.yaml_composer.text(), broken);
+    }
+
+    #[test]
+    fn cloning_builtin_creates_editable_custom_draft_with_new_id() {
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.clone_builtin_template("core-stage1");
+
+        assert!(!state.selected_is_builtin);
+        assert!(state.selected_is_new_draft);
+        assert_eq!(state.custom_id_composer.text(), "core-stage1-custom");
+        assert!(state.yaml_composer.text().starts_with("id: core-stage1-custom\n"));
+
+        let (id, req) = state.build_save_request().expect("valid save payload");
+        assert_eq!(id, "core-stage1-custom");
+        assert_eq!(req.expected_sha256, Some(None));
+    }
+
+    #[test]
+    fn rounds_max_is_clamped_to_1_through_10() {
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.clone_builtin_template("core-stage1");
+
+        let work_idx = state
+            .parsed_graph
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .position(|n| n.id == "work")
+            .unwrap();
+        state.adjust_rounds_max(work_idx, 50);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[work_idx].rounds_max,
+            Some(RoundsMaxValue::Count(10))
+        );
+        state.adjust_rounds_max(work_idx, -50);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[work_idx].rounds_max,
+            Some(RoundsMaxValue::Count(1))
+        );
+    }
+}

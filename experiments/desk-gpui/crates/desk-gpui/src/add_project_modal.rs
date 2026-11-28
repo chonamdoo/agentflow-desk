@@ -1389,6 +1389,7 @@ mod tests {
                 origin: None,
                 run: None,
                 registration: None,
+                diagnostic: None,
             },
             "/Users/dev/ai_bot_trading",
         )
@@ -1428,6 +1429,7 @@ mod tests {
                 origin: None,
                 run: None,
                 registration: None,
+                diagnostic: None,
             },
             "/Users/dev/ai_bot_trading",
         )

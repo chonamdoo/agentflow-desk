@@ -1,0 +1,1326 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::{
+    AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
+    AfStartRunRequest,
+};
+use gpui::{
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+
+use crate::af_workflow_codec::{
+    StartRefusalActionKind, StartRefusalBannerKo, builtin_flow_label_ko, format_start_refusal_ko,
+    parse_v2_composition_yaml,
+};
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    status_pill,
+};
+
+actions!(desk_af_start_modal, [AfStartModalPaste]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfStartProviderChoice {
+    #[default]
+    FollowDefault,
+    Claude,
+    Codex,
+}
+
+impl AfStartProviderChoice {
+    pub const ALL: [Self; 3] = [Self::FollowDefault, Self::Claude, Self::Codex];
+
+    pub fn label_ko(self, default_provider: &str) -> String {
+        match self {
+            Self::FollowDefault => {
+                let resolved = normalize_coding_provider(default_provider);
+                let display = if resolved == "codex" { "Codex" } else { "Claude" };
+                format!("기본값 따름 ({display})")
+            }
+            Self::Claude => "Claude".to_string(),
+            Self::Codex => "Codex".to_string(),
+        }
+    }
+
+    pub fn resolve_wire_provider(self, default_provider: &str) -> String {
+        match self {
+            Self::FollowDefault => normalize_coding_provider(default_provider).to_string(),
+            Self::Claude => "claude".to_string(),
+            Self::Codex => "codex".to_string(),
+        }
+    }
+}
+
+fn normalize_coding_provider(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("codex") {
+        "codex"
+    } else {
+        "claude"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfStartInputField {
+    #[default]
+    Title,
+    Task,
+}
+
+#[derive(Clone)]
+pub struct AfStartModalCallbacks {
+    pub on_submit: Arc<dyn Fn(AfStartRunRequest) + Send + Sync>,
+    pub on_open_workflow_editor: Arc<dyn Fn(String, Option<String>) + Send + Sync>,
+    pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_open_tasks_pr: Arc<dyn Fn() + Send + Sync>,
+    pub on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AfStartModalState {
+    pub project_id: String,
+    pub project_name: String,
+    pub default_provider: String,
+    pub builtins: Vec<AfCompositionItem>,
+    pub customs: Vec<AfCompositionItem>,
+    pub selected_selector: String,
+    pub provider_choice: AfStartProviderChoice,
+    pub active_field: AfStartInputField,
+    pub title_composer: ComposerBuffer,
+    pub task_composer: ComposerBuffer,
+    pub loading_compositions: bool,
+    pub submitting: bool,
+    pub validation_error_ko: Option<String>,
+    pub refusal_banner: Option<StartRefusalBannerKo>,
+    pub diagnostics_open: bool,
+}
+
+impl AfStartModalState {
+    pub fn reset_for_project(
+        &mut self,
+        project_id: String,
+        project_name: String,
+        default_provider: String,
+    ) {
+        self.project_id = project_id;
+        self.project_name = project_name;
+        self.default_provider = normalize_coding_provider(&default_provider).to_string();
+        self.selected_selector = "core-stage1".to_string();
+        self.provider_choice = AfStartProviderChoice::FollowDefault;
+        self.active_field = AfStartInputField::Title;
+        self.title_composer.clear();
+        self.task_composer.clear();
+        self.loading_compositions = true;
+        self.submitting = false;
+        self.validation_error_ko = None;
+        self.refusal_banner = None;
+        self.diagnostics_open = false;
+    }
+
+    pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
+        self.loading_compositions = false;
+        self.builtins = resp.builtins;
+        self.customs = resp.customs;
+        let still_exists = self
+            .all_flows()
+            .any(|item| item.selector == self.selected_selector);
+        if !still_exists {
+            self.selected_selector = self
+                .builtins
+                .iter()
+                .find(|b| b.id == "core-stage1")
+                .or_else(|| self.builtins.first())
+                .or_else(|| self.customs.first())
+                .map(|item| item.selector.clone())
+                .unwrap_or_else(|| "core-stage1".to_string());
+        }
+    }
+
+    pub fn all_flows(&self) -> impl Iterator<Item = &AfCompositionItem> {
+        self.builtins.iter().chain(self.customs.iter())
+    }
+
+    pub fn selected_flow(&self) -> Option<&AfCompositionItem> {
+        self.all_flows()
+            .find(|item| item.selector == self.selected_selector)
+    }
+
+    pub fn selected_stage_summary_ko(&self) -> Option<String> {
+        let item = self.selected_flow()?;
+        if let Some(yaml) = &item.yaml
+            && let Ok(parsed) = parse_v2_composition_yaml(yaml)
+        {
+            return Some(parsed.summarize_stages_ko());
+        }
+        if let Some(nodes) = &item.nodes_summary
+            && !nodes.is_empty()
+        {
+            return Some(
+                nodes
+                    .iter()
+                    .map(|n| crate::af_workflow_codec::AfStageKind::from_wire(&n.kind).label_ko())
+                    .collect::<Vec<_>>()
+                    .join(" → "),
+            );
+        }
+        Some(item.summary.clone())
+    }
+
+    pub fn active_composer(&self) -> &ComposerBuffer {
+        match self.active_field {
+            AfStartInputField::Title => &self.title_composer,
+            AfStartInputField::Task => &self.task_composer,
+        }
+    }
+
+    pub fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
+        match self.active_field {
+            AfStartInputField::Title => &mut self.title_composer,
+            AfStartInputField::Task => &mut self.task_composer,
+        }
+    }
+
+    pub fn build_request(&mut self) -> Result<AfStartRunRequest, String> {
+        self.title_composer.unmark_text();
+        self.task_composer.unmark_text();
+        let title = self.title_composer.text().trim().to_string();
+        if title.is_empty() {
+            return Err("작업 제목을 입력해 주세요.".to_string());
+        }
+        let task = self.task_composer.text().trim().to_string();
+        let task_text = if task.is_empty() { title.clone() } else { task };
+        if task_text.starts_with('-') {
+            return Err("작업 내용은 '-'로 시작할 수 없습니다.".to_string());
+        }
+        let composition = if self.selected_selector.trim().is_empty() {
+            "core-stage1".to_string()
+        } else {
+            self.selected_selector.trim().to_string()
+        };
+        Ok(AfStartRunRequest {
+            project: self.project_id.clone(),
+            title,
+            provider: self
+                .provider_choice
+                .resolve_wire_provider(&self.default_provider),
+            task: task_text,
+            composition: Some(composition),
+            model: None,
+            effort: None,
+            managed: None,
+            allow_dirty: None,
+            reuse_existing_worktree: None,
+            no_approval: None,
+        })
+    }
+
+    pub fn apply_start_result(&mut self, result: Result<AfStartRunOutcome, String>) -> bool {
+        self.submitting = false;
+        match result {
+            Ok(AfStartRunOutcome::Started(_)) => {
+                self.validation_error_ko = None;
+                self.refusal_banner = None;
+                self.diagnostics_open = false;
+                true
+            }
+            Ok(AfStartRunOutcome::Refused {
+                diagnostic, stderr, ..
+            }) => {
+                self.validation_error_ko = None;
+                self.refusal_banner = Some(format_start_refusal_ko(&diagnostic, &stderr));
+                self.diagnostics_open = false;
+                false
+            }
+            Err(err) => {
+                self.validation_error_ko = None;
+                self.refusal_banner = Some(StartRefusalBannerKo {
+                    summary_ko: "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요."
+                        .to_string(),
+                    action_label_ko: None,
+                    action_kind: StartRefusalActionKind::None,
+                    finding_summaries_ko: Vec::new(),
+                    raw_detail: err,
+                });
+                self.diagnostics_open = false;
+                false
+            }
+        }
+    }
+}
+
+pub struct AfStartTaskModal {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub state: AfStartModalState,
+    cursor_blink: CursorBlink,
+    title_bounds: Option<Bounds<Pixels>>,
+    title_caret_x: Option<Pixels>,
+    task_bounds: Option<Bounds<Pixels>>,
+    task_caret_x: Option<Pixels>,
+    body_scroll: ScrollHandle,
+    callbacks: AfStartModalCallbacks,
+}
+
+impl AfStartTaskModal {
+    pub fn new(cx: &mut Context<Self>, callbacks: AfStartModalCallbacks) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            state: AfStartModalState::default(),
+            cursor_blink: CursorBlink::default(),
+            title_bounds: None,
+            title_caret_x: None,
+            task_bounds: None,
+            task_caret_x: None,
+            body_scroll: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    fn switch_field(
+        &mut self,
+        field: AfStartInputField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.active_composer_mut().unmark_text();
+        self.state.active_field = field;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        match self.state.build_request() {
+            Ok(req) => {
+                self.state.submitting = true;
+                self.state.validation_error_ko = None;
+                self.state.refusal_banner = None;
+                (self.callbacks.on_submit)(req);
+                cx.notify();
+            }
+            Err(msg) => {
+                self.state.validation_error_ko = Some(msg);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().unmark_text();
+                (self.callbacks.on_close)();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.submit(cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "backspace" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if self.state.active_composer_mut().backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                if self.state.active_composer_mut().delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "left" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "right" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                if self.state.active_composer().is_composing() {
+                    return;
+                }
+                self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, _: &AfStartModalPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let single = text.replace(['\r', '\n'], " ");
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, &single);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+}
+
+impl Focusable for AfStartTaskModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for AfStartTaskModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.state
+            .active_composer()
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.state.active_composer().selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.state.active_composer().marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_composer_mut().unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_text_in_range(range_utf16, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (base, caret_x) = match self.state.active_field {
+            AfStartInputField::Title => (self.title_bounds, self.title_caret_x),
+            AfStartInputField::Task => (self.task_bounds, self.task_caret_x),
+        };
+        let base = base.unwrap_or(element_bounds);
+        let x = caret_x.unwrap_or_else(|| base.left() + px(10.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(8.0)),
+            size(px(12.0), px(18.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct AfStartFieldHook {
+    modal: Entity<AfStartTaskModal>,
+    field: AfStartInputField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    modal_focused: bool,
+}
+
+impl IntoElement for AfStartFieldHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for AfStartFieldHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(36.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let single_line = self.text.replace('\n', " ");
+        let display: SharedString = if single_line.is_empty() {
+            self.placeholder.into()
+        } else {
+            single_line.clone().into()
+        };
+        let color: gpui::Hsla = if single_line.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(".SystemUIFont");
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let field = self.field;
+        self.modal.update(cx, |m, _| match field {
+            AfStartInputField::Title => {
+                m.title_bounds = Some(bounds);
+                m.title_caret_x = Some(caret_x);
+            }
+            AfStartInputField::Task => {
+                m.task_bounds = Some(bounds);
+                m.task_caret_x = Some(caret_x);
+            }
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(9.0));
+            let _ = line.paint(origin, px(18.0), window, cx);
+            if self.is_active && self.modal_focused {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(self.text.len())
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+impl Render for AfStartTaskModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let is_focused = self.focus_handle.is_focused(window);
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !self.state.submitting && window.is_window_active(),
+            cx,
+        );
+        let (action_bg, action_fg) = primary_action_style(palette, !self.state.submitting);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let on_close_header = self.callbacks.on_close.clone();
+        let on_close_footer = self.callbacks.on_close.clone();
+        let on_edit_flow = self.callbacks.on_open_workflow_editor.clone();
+        let on_install_kit = self.callbacks.on_install_kit.clone();
+        let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
+        let project_id = self.state.project_id.clone();
+
+        let mut scroll = div()
+            .id("af-start-modal-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .pb(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if let Some(err) = &self.state.validation_error_ko {
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        if let Some(banner) = self.state.refusal_banner.clone() {
+            let pid_for_action = project_id.clone();
+            let sel_flow_id = self.state.selected_flow().map(|f| f.id.clone());
+            let diag_open = self.state.diagnostics_open;
+            let mut box_el = div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(10.0))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger_fg)
+                        .child(banner.summary_ko.clone()),
+                );
+
+            for finding_ko in &banner.finding_summaries_ko {
+                box_el = box_el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg))
+                        .child(format!("• {finding_ko}")),
+                );
+            }
+
+            if let Some(action_label) = banner.action_label_ko {
+                let kind = banner.action_kind;
+                let edit_cb = on_edit_flow.clone();
+                let kit_cb = on_install_kit.clone();
+                let tasks_cb = on_open_tasks_pr.clone();
+                box_el = box_el.child(
+                    div().flex().items_center().gap(px(6.0)).child(
+                        div()
+                            .id("af-start-refusal-action")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| match kind {
+                                StartRefusalActionKind::EditWorkflow => {
+                                    edit_cb(pid_for_action.clone(), sel_flow_id.clone());
+                                }
+                                StartRefusalActionKind::InstallKit => {
+                                    kit_cb(pid_for_action.clone());
+                                }
+                                StartRefusalActionKind::OpenTasksPr => {
+                                    tasks_cb();
+                                }
+                                StartRefusalActionKind::None => {}
+                            })
+                            .child(action_label),
+                    ),
+                );
+            }
+
+            box_el = box_el.child(
+                div()
+                    .id("af-start-diag-toggle")
+                    .pt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.diagnostics_open = !this.state.diagnostics_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("문제 해결 정보"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(if diag_open {
+                                "접기 ▾"
+                            } else {
+                                "펼치기 ▸"
+                            }),
+                    ),
+            );
+            if diag_open {
+                box_el = box_el.child(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.sunk))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(banner.raw_detail),
+                );
+            }
+            scroll = scroll.child(box_el);
+        }
+
+        let title_active = self.state.active_field == AfStartInputField::Title;
+        let task_active = self.state.active_field == AfStartInputField::Task;
+
+        scroll = scroll
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("작업 제목"),
+                    )
+                    .child(
+                        div()
+                            .id("af-start-title-box")
+                            .w_full()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if title_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(AfStartInputField::Title, window, cx);
+                                }),
+                            )
+                            .child(AfStartFieldHook {
+                                modal: cx.entity(),
+                                field: AfStartInputField::Title,
+                                palette,
+                                placeholder: "예: 카드 목록 필터 개선",
+                                text: self.state.title_composer.text().to_string(),
+                                selected: self.state.title_composer.selected_range(),
+                                marked: self.state.title_composer.marked_range(),
+                                is_active: title_active,
+                                modal_focused: caret_visible,
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("작업 내용"),
+                    )
+                    .child(
+                        div()
+                            .id("af-start-task-box")
+                            .w_full()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if task_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(AfStartInputField::Task, window, cx);
+                                }),
+                            )
+                            .child(AfStartFieldHook {
+                                modal: cx.entity(),
+                                field: AfStartInputField::Task,
+                                palette,
+                                placeholder: "비워 두면 작업 제목을 그대로 전달합니다",
+                                text: self.state.task_composer.text().to_string(),
+                                selected: self.state.task_composer.selected_range(),
+                                marked: self.state.task_composer.marked_range(),
+                                is_active: task_active,
+                                modal_focused: caret_visible,
+                            }),
+                    ),
+            );
+
+        let mut flow_picker = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("작업 흐름 선택"),
+                    )
+                    .child({
+                        let pid = project_id.clone();
+                        let edit_cb = on_edit_flow.clone();
+                        let sel_id = self.state.selected_flow().map(|f| f.id.clone());
+                        div()
+                            .id("af-start-open-wf-editor")
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                edit_cb(pid.clone(), sel_id.clone());
+                            })
+                            .child("작업 흐름 편집")
+                    }),
+            );
+
+        let mut flow_chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+        if self.state.builtins.is_empty() && self.state.customs.is_empty() {
+            for (idx, id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
+                let active = self.state.selected_selector == *id;
+                let sel_val = (*id).to_string();
+                flow_chips = flow_chips.child(
+                    div()
+                        .id(("af-start-fallback-flow", idx))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(radius::MD))
+                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_selector = sel_val.clone();
+                            cx.notify();
+                        }))
+                        .child(builtin_flow_label_ko(id)),
+                );
+            }
+        } else {
+            let items: Vec<AfCompositionItem> = self.state.all_flows().cloned().collect();
+            for (idx, item) in items.into_iter().enumerate() {
+                let active = self.state.selected_selector == item.selector;
+                let selector = item.selector.clone();
+                let is_custom = item.source == AfCompositionSource::Custom;
+                let label = if is_custom {
+                    format!("{} (이 저장소)", item.id)
+                } else {
+                    item.label.clone()
+                };
+                flow_chips = flow_chips.child(
+                    div()
+                        .id(("af-start-flow-chip", idx))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(radius::MD))
+                        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else if !item.valid {
+                            danger_border
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if !item.valid {
+                            danger_fg
+                        } else if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_selector = selector.clone();
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+        }
+        flow_picker = flow_picker.child(flow_chips);
+
+        if let Some(summary) = self.state.selected_stage_summary_ko() {
+            flow_picker = flow_picker.child(
+                div()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child(summary),
+            );
+        }
+        scroll = scroll.child(flow_picker);
+
+        let mut provider_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (pidx, choice) in AfStartProviderChoice::ALL.iter().copied().enumerate() {
+            let active = self.state.provider_choice == choice;
+            provider_row = provider_row.child(
+                div()
+                    .id(("af-start-provider", pidx))
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::MD))
+                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active { rgb(palette.fg) } else { rgb(palette.fg2) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.provider_choice = choice;
+                        cx.notify();
+                    }))
+                    .child(choice.label_ko(&self.state.default_provider)),
+            );
+        }
+
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("실행 프로바이더 (선택)"),
+                )
+                .child(provider_row),
+        );
+
+        div()
+            .id("af-start-task-modal")
+            .relative()
+            .key_context("AfStartTaskModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(600.0))
+            .max_h(px(640.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("새 작업 시작"),
+                            )
+                            .when(!self.state.project_name.is_empty(), |d| {
+                                d.child(status_pill(
+                                    palette,
+                                    "•",
+                                    self.state.project_name.clone(),
+                                    StatusTone::Idle,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("af-start-modal-close")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_header())
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("작업 흐름과 프로바이더를 확인한 뒤 시작합니다. 보내는 순간 작업 흐름이 고정됩니다."),
+            )
+            .child(scroll)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("af-start-cancel")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_footer())
+                            .child("취소"),
+                    )
+                    .child(
+                        div()
+                            .id("af-start-submit")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit(cx);
+                            }))
+                            .child(if self.state.submitting {
+                                "시작하는 중…"
+                            } else {
+                                "시작하기"
+                            }),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_protocol::{AfCompositionFinding, AfStartRefusalDiagnostic};
+
+    #[test]
+    fn start_modal_builds_af_start_request_with_selected_composition_and_provider() {
+        let mut state = AfStartModalState::default();
+        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "codex".to_string());
+        state
+            .title_composer
+            .replace_text_in_range(None, "커스텀 흐름 적용");
+        state.selected_selector = ".agent-flow/compositions/two-phase.yaml".to_string();
+
+        let req = state.build_request().expect("valid start request");
+        assert_eq!(req.project, "proj-1");
+        assert_eq!(req.provider, "codex");
+        assert_eq!(
+            req.composition.as_deref(),
+            Some(".agent-flow/compositions/two-phase.yaml")
+        );
+
+        state.provider_choice = AfStartProviderChoice::Claude;
+        let req2 = state.build_request().expect("override provider");
+        assert_eq!(req2.provider, "claude");
+    }
+
+    #[test]
+    fn start_modal_surfaces_422_and_409_refusal_banners_with_collapsed_diagnostics() {
+        let mut state = AfStartModalState::default();
+        state.reset_for_project("proj-1".to_string(), "Desk".to_string(), "claude".to_string());
+
+        let closed = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
+            status: 422,
+            diagnostic: AfStartRefusalDiagnostic::CompositionInvalid {
+                exit_code: 2,
+                message: "invalid".to_string(),
+                errors: Some(vec![AfCompositionFinding {
+                    code: "V14".to_string(),
+                    path: Some("nodes.work.rounds_max".to_string()),
+                    message: "rounds_max 11 is outside 1..10".to_string(),
+                    cycle: None,
+                    related: None,
+                }]),
+            },
+            stdout: String::new(),
+            stderr: "af: composition_invalid".to_string(),
+        }));
+        assert!(!closed);
+        assert!(!state.diagnostics_open);
+        let banner = state.refusal_banner.as_ref().expect("refusal banner");
+        assert_eq!(banner.action_kind, StartRefusalActionKind::EditWorkflow);
+        assert!(!banner.summary_ko.contains("V14"));
+        assert!(banner.raw_detail.contains("V14"));
+
+        let closed_old = state.apply_start_result(Ok(AfStartRunOutcome::Refused {
+            status: 409,
+            diagnostic: AfStartRefusalDiagnostic::KitTooOld {
+                exit_code: 78,
+                message: "need afdesk/5".to_string(),
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        assert!(!closed_old);
+        assert_eq!(
+            state.refusal_banner.as_ref().unwrap().action_kind,
+            StartRefusalActionKind::InstallKit
+        );
+    }
+}

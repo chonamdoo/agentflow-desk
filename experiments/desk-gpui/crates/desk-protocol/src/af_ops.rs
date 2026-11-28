@@ -9,6 +9,7 @@ use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
 const AF_PROJECT_ADD_TIMEOUT: Duration = Duration::from_secs(60);
+const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const PROJECT_CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const V1_KIT_MARKER: &str = "a v1 installation (.agent-flow/kit.json) is present";
@@ -350,6 +351,328 @@ pub struct CloneProjectResponse {
     pub path: String,
 }
 
+/// Static validation finding emitted by `af` when checking or rejecting a v2 YAML composition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionFinding {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related: Option<Vec<String>>,
+}
+
+/// Structured pre-genesis refusal diagnostic returned by `POST /api/af/start` (`CONTRACTS.md` §7.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum AfStartRefusalDiagnostic {
+    #[serde(rename_all = "camelCase")]
+    CompositionInvalid {
+        exit_code: i32,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        errors: Option<Vec<AfCompositionFinding>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    KitTooOld { exit_code: i32, message: String },
+    #[serde(rename_all = "camelCase")]
+    KitUpgradeBlocked { exit_code: i32, message: String },
+}
+
+impl AfStartRefusalDiagnostic {
+    /// Returns the wire refusal code identifier.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CompositionInvalid { .. } => "composition_invalid",
+            Self::KitTooOld { .. } => "kit_too_old",
+            Self::KitUpgradeBlocked { .. } => "kit_upgrade_blocked",
+        }
+    }
+
+    /// Returns the process exit code paired with this refusal.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::CompositionInvalid { exit_code, .. }
+            | Self::KitTooOld { exit_code, .. }
+            | Self::KitUpgradeBlocked { exit_code, .. } => *exit_code,
+        }
+    }
+
+    /// Returns the raw diagnostic message from the server.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::CompositionInvalid { message, .. }
+            | Self::KitTooOld { message, .. }
+            | Self::KitUpgradeBlocked { message, .. } => message,
+        }
+    }
+
+    /// Returns composition validation findings when `code == "composition_invalid"`.
+    pub fn findings(&self) -> &[AfCompositionFinding] {
+        match self {
+            Self::CompositionInvalid {
+                errors: Some(errors),
+                ..
+            } => errors.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
+/// Request payload for `POST /api/af/start` (`routes-schemas.ts` `StartSchema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfStartRunRequest {
+    pub project: String,
+    pub title: String,
+    pub provider: String,
+    pub task: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_dirty: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_existing_worktree: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_approval: Option<bool>,
+}
+
+/// Origin of a workflow composition entry (`builtin` vs repository `custom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfCompositionSource {
+    Builtin,
+    Custom,
+}
+
+/// Terminal completion disposition of a v2 composition graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfCompositionDisposition {
+    Pr,
+    Report,
+}
+
+/// Compact stage metadata suitable for flow selectors and list rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionNodeSummary {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub collector: bool,
+}
+
+/// Normalized node emitted by `af decl check composition` (`expanded.nodes[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionExpandedNode {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub collector: bool,
+    #[serde(default)]
+    pub rounds_max: Option<Value>,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Normalized directed transition emitted by `af decl check composition` (`expanded.edges[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionExpandedEdge {
+    pub from: String,
+    pub key: String,
+    pub to: String,
+    pub edge_class: String,
+    #[serde(default)]
+    pub collector: Option<String>,
+    #[serde(default)]
+    pub generated: bool,
+}
+
+/// Project kit capability summary for custom workflow readiness checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionKitStatus {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub supports_custom_workflows: bool,
+    #[serde(default)]
+    pub differs_from_machine: Option<bool>,
+}
+
+/// Single built-in or repository custom v2 composition entry returned by the server API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionItem {
+    pub id: String,
+    pub selector: String,
+    pub source: AfCompositionSource,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub cloneable: bool,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub disposition: Option<AfCompositionDisposition>,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
+    pub yaml: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default)]
+    pub digest_expanded: Option<String>,
+    #[serde(default)]
+    pub fuel_bound: Option<u32>,
+    #[serde(default)]
+    pub errors: Vec<AfCompositionFinding>,
+    #[serde(default)]
+    pub nodes: Option<Vec<AfCompositionExpandedNode>>,
+    #[serde(default)]
+    pub edges: Option<Vec<AfCompositionExpandedEdge>>,
+    #[serde(default)]
+    pub nodes_summary: Option<Vec<AfCompositionNodeSummary>>,
+    #[serde(default)]
+    pub has_active_run: Option<bool>,
+}
+
+/// Response returned by `GET /api/af/compositions?project=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionListResponse {
+    pub project: String,
+    pub kit: AfCompositionKitStatus,
+    #[serde(default)]
+    pub has_live_runs: bool,
+    #[serde(default)]
+    pub active_run_count: u32,
+    #[serde(default)]
+    pub builtins: Vec<AfCompositionItem>,
+    #[serde(default)]
+    pub customs: Vec<AfCompositionItem>,
+}
+
+/// Response returned by `GET /api/af/compositions/:id?project=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCompositionDetailResponse {
+    pub project: String,
+    pub kit: AfCompositionKitStatus,
+    #[serde(default)]
+    pub has_live_runs: bool,
+    #[serde(default)]
+    pub active_run_count: u32,
+    pub item: AfCompositionItem,
+}
+
+/// Request payload for `POST /api/af/compositions/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCheckCompositionRequest {
+    pub project: String,
+    pub yaml: String,
+}
+
+/// Response payload for `POST /api/af/compositions/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfCheckCompositionResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub digest_expanded: Option<String>,
+    #[serde(default)]
+    pub fuel_bound: Option<u32>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub graph_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub disposition: Option<AfCompositionDisposition>,
+    #[serde(default)]
+    pub errors: Vec<AfCompositionFinding>,
+    #[serde(default)]
+    pub nodes: Option<Vec<AfCompositionExpandedNode>>,
+    #[serde(default)]
+    pub edges: Option<Vec<AfCompositionExpandedEdge>>,
+}
+
+/// Request payload for `PUT /api/af/compositions/:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfSaveCompositionRequest {
+    pub project: String,
+    pub yaml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<Option<String>>,
+}
+
+/// Response payload for `PUT /api/af/compositions/:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfSaveCompositionResponse {
+    pub id: String,
+    pub selector: String,
+    pub rel_path: String,
+    pub sha256: String,
+    pub check: AfCheckCompositionResponse,
+}
+
+/// Structured outcome for `PUT /api/af/compositions/:id`, distinguishing external-edit drift (409).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfSaveCompositionOutcome {
+    Saved(Box<AfSaveCompositionResponse>),
+    Conflict {
+        current_sha256: Option<String>,
+        message: String,
+    },
+}
+
+/// Response payload for `DELETE /api/af/compositions/:id?project=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfDeleteCompositionResponse {
+    pub deleted: bool,
+    pub id: String,
+    pub rel_path: String,
+}
+
+/// Structured outcome of `POST /api/af/start`, preserving `422`/`409` refusal diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfStartRunOutcome {
+    Started(Box<AfOperationResult>),
+    Refused {
+        status: u16,
+        diagnostic: AfStartRefusalDiagnostic,
+        stdout: String,
+        stderr: String,
+    },
+}
+
 /// Wire payload returned by Desk's `POST /api/af/:op` routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,6 +692,8 @@ pub struct AfOperationResult {
     pub run: Option<String>,
     #[serde(default)]
     pub registration: Option<AfProjectRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<AfStartRefusalDiagnostic>,
 }
 
 /// Classified Model 12 outcome of an `af abort` request.
@@ -476,6 +801,69 @@ struct ProjectAddBody<'a> {
 #[derive(Serialize)]
 struct ProjectRemoveBody<'a> {
     id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ProjectScopedBody<'a> {
+    project: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AfStartRefusalEnvelope {
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    diagnostic: Option<AfStartRefusalDiagnostic>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AfCompositionConflictEnvelope {
+    #[serde(default)]
+    current_sha256: Option<String>,
+    #[serde(default)]
+    error: Option<AfWireErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct AfWireErrorDetail {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Validates and trims a composition slug against `^[a-z0-9][a-z0-9-]{0,63}$`.
+pub fn validate_composition_id(raw: &str) -> Result<String, DeskError> {
+    if raw.contains('\0') {
+        return Err(DeskError::InvalidConfig(
+            "composition id must not contain NUL bytes".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+    {
+        return Err(DeskError::InvalidConfig(
+            "composition id must start with a lowercase letter or digit and be 1..=64 bytes"
+                .to_string(),
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(DeskError::InvalidConfig(
+            "composition id may contain only lowercase ASCII letters, digits, and hyphens"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Classified outcome of a `POST /api/af/project-remove` operation.
@@ -1008,6 +1396,262 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Upgrades or installs the project kit via `POST /api/af/install` with `{ "project": id }`.
+    pub async fn install_project_kit(
+        &self,
+        project_id: &str,
+    ) -> Result<AfOperationResult, DeskError> {
+        let clean_id = validate_project_id(project_id)?;
+        let endpoint = self.config().http_url("api/af/install")?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .json(&ProjectScopedBody { project: &clean_id })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Starts an `af` coding run via `POST /api/af/start`, distinct from chat `start_session`.
+    pub async fn start_af_run(
+        &self,
+        request: &AfStartRunRequest,
+    ) -> Result<AfStartRunOutcome, DeskError> {
+        let project = validate_project_id(&request.project)?;
+        let title = request.title.trim();
+        let task = request.task.trim();
+        let provider = request.provider.trim();
+        if title.is_empty() || title.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "start run title must be non-empty".to_string(),
+            ));
+        }
+        if task.is_empty() || task.starts_with('-') || task.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "start run task must be non-empty and must not start with '-'".to_string(),
+            ));
+        }
+        if provider.is_empty() || provider.starts_with('-') || provider.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "start run provider must be non-empty and must not start with '-'".to_string(),
+            ));
+        }
+        let body = AfStartRunRequest {
+            project,
+            title: title.to_string(),
+            provider: provider.to_string(),
+            task: task.to_string(),
+            composition: request
+                .composition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            model: request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            effort: request
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            managed: request.managed,
+            allow_dirty: request.allow_dirty,
+            reuse_existing_worktree: request.reuse_existing_worktree,
+            no_approval: request.no_approval,
+        };
+        let endpoint = self.config().http_url("api/af/start")?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .timeout(AF_START_RUN_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        if status.is_success() {
+            let op: AfOperationResult = serde_json::from_slice(&bytes)?;
+            return Ok(AfStartRunOutcome::Started(Box::new(op)));
+        }
+        let status_code = status.as_u16();
+        if matches!(status_code, 409 | 422)
+            && let Ok(env) = serde_json::from_slice::<AfStartRefusalEnvelope>(&bytes)
+            && let Some(diagnostic) = env.diagnostic
+        {
+            return Ok(AfStartRunOutcome::Refused {
+                status: status_code,
+                diagnostic,
+                stdout: env.stdout,
+                stderr: env.stderr,
+            });
+        }
+        let message = String::from_utf8_lossy(&bytes).into_owned();
+        Err(DeskError::HttpStatus {
+            status: status_code,
+            message,
+        })
+    }
+
+    /// Lists built-in and custom compositions for a project (`GET /api/af/compositions?project=<id>`).
+    pub async fn list_af_compositions(
+        &self,
+        project_id: &str,
+    ) -> Result<AfCompositionListResponse, DeskError> {
+        let clean_project = validate_project_id(project_id)?;
+        let mut endpoint = self.config().http_url("api/af/compositions")?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("project", &clean_project);
+        let response = self
+            .authorized_request(Method::GET, endpoint)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Reads a single built-in or custom composition (`GET /api/af/compositions/:id?project=<id>`).
+    pub async fn get_af_composition(
+        &self,
+        project_id: &str,
+        id: &str,
+    ) -> Result<AfCompositionDetailResponse, DeskError> {
+        let clean_project = validate_project_id(project_id)?;
+        let clean_id = validate_composition_id(id)?;
+        let mut endpoint = self
+            .config()
+            .http_url(&format!("api/af/compositions/{clean_id}"))?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("project", &clean_project);
+        let response = self
+            .authorized_request(Method::GET, endpoint)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Validates draft v2 YAML bytes via Desk server (`POST /api/af/compositions/check`).
+    pub async fn check_af_composition(
+        &self,
+        project_id: &str,
+        yaml: &str,
+    ) -> Result<AfCheckCompositionResponse, DeskError> {
+        let clean_project = validate_project_id(project_id)?;
+        if yaml.trim().is_empty() || yaml.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "composition yaml must be non-empty UTF-8 without NUL bytes".to_string(),
+            ));
+        }
+        let endpoint = self.config().http_url("api/af/compositions/check")?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .json(&AfCheckCompositionRequest {
+                project: clean_project,
+                yaml: yaml.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Saves a custom composition atomically via Desk server (`PUT /api/af/compositions/:id`).
+    pub async fn save_af_composition(
+        &self,
+        id: &str,
+        request: &AfSaveCompositionRequest,
+    ) -> Result<AfSaveCompositionOutcome, DeskError> {
+        let clean_id = validate_composition_id(id)?;
+        let clean_project = validate_project_id(&request.project)?;
+        if request.yaml.trim().is_empty() || request.yaml.contains('\0') {
+            return Err(DeskError::InvalidConfig(
+                "composition yaml must be non-empty UTF-8 without NUL bytes".to_string(),
+            ));
+        }
+        let endpoint = self
+            .config()
+            .http_url(&format!("api/af/compositions/{clean_id}"))?;
+        let body = AfSaveCompositionRequest {
+            project: clean_project,
+            yaml: request.yaml.clone(),
+            expected_sha256: request.expected_sha256.clone(),
+        };
+        let response = self
+            .authorized_request(Method::PUT, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        if status.is_success() {
+            let saved: AfSaveCompositionResponse = serde_json::from_slice(&bytes)?;
+            return Ok(AfSaveCompositionOutcome::Saved(Box::new(saved)));
+        }
+        let status_code = status.as_u16();
+        if status_code == 409
+            && let Ok(env) = serde_json::from_slice::<AfCompositionConflictEnvelope>(&bytes)
+            && env
+                .error
+                .as_ref()
+                .and_then(|e| e.code.as_deref())
+                .is_none_or(|c| c == "composition_conflict")
+        {
+            let message = env
+                .error
+                .and_then(|e| e.message)
+                .unwrap_or_else(|| "Composition changed on disk".to_string());
+            return Ok(AfSaveCompositionOutcome::Conflict {
+                current_sha256: env.current_sha256,
+                message,
+            });
+        }
+        let message = String::from_utf8_lossy(&bytes).into_owned();
+        Err(DeskError::HttpStatus {
+            status: status_code,
+            message,
+        })
+    }
+
+    /// Deletes a repository custom composition (`DELETE /api/af/compositions/:id?project=<id>`).
+    pub async fn delete_af_composition(
+        &self,
+        project_id: &str,
+        id: &str,
+    ) -> Result<AfDeleteCompositionResponse, DeskError> {
+        let clean_project = validate_project_id(project_id)?;
+        let clean_id = validate_composition_id(id)?;
+        let mut endpoint = self
+            .config()
+            .http_url(&format!("api/af/compositions/{clean_id}"))?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("project", &clean_project);
+        let response = self
+            .authorized_request(Method::DELETE, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Sends a pinned abort request (`POST /api/af/abort-run` or `POST /api/af/abort`).
     pub async fn post_af_abort(
         &self,
@@ -1072,6 +1716,7 @@ mod tests {
             origin: None,
             run: None,
             registration: None,
+            diagnostic: None,
         }
     }
 
@@ -1497,6 +2142,384 @@ mod tests {
 
         let result = client.remove_af_project("proj-42").await.unwrap();
         assert_eq!(classify_project_remove_op(&result), AfProjectRemoveOutcome::Removed);
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn start_refusal_diagnostic_round_trips_wire_contract() {
+        let invalid_json = serde_json::json!({
+            "code": "composition_invalid",
+            "exitCode": 2,
+            "message": "Fix the custom v2 YAML composition validation errors and retry `af start`.",
+            "errors": [
+                {
+                    "code": "V07",
+                    "path": "nodes.work",
+                    "message": "cycle without a rework edge into a collector",
+                    "cycle": ["work", "verify", "review"],
+                    "related": ["#178"]
+                }
+            ]
+        });
+        let parsed: AfStartRefusalDiagnostic = serde_json::from_value(invalid_json.clone()).unwrap();
+        assert_eq!(parsed.code(), "composition_invalid");
+        assert_eq!(parsed.exit_code(), 2);
+        assert_eq!(parsed.findings().len(), 1);
+        assert_eq!(parsed.findings()[0].code, "V07");
+        assert_eq!(
+            parsed.findings()[0].cycle.as_deref(),
+            Some(&["work".to_string(), "verify".to_string(), "review".to_string()][..])
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), invalid_json);
+
+        let kit_old_json = serde_json::json!({
+            "code": "kit_too_old",
+            "exitCode": 78,
+            "message": "Run `af install` for this repository after unfinished runs settle."
+        });
+        let kit_old: AfStartRefusalDiagnostic = serde_json::from_value(kit_old_json.clone()).unwrap();
+        assert_eq!(kit_old.code(), "kit_too_old");
+        assert_eq!(kit_old.exit_code(), 78);
+        assert!(kit_old.findings().is_empty());
+        assert_eq!(serde_json::to_value(&kit_old).unwrap(), kit_old_json);
+
+        let blocked_json = serde_json::json!({
+            "code": "kit_upgrade_blocked",
+            "exitCode": 78,
+            "message": "Finish or abort unfinished runs in this repository."
+        });
+        let blocked: AfStartRefusalDiagnostic = serde_json::from_value(blocked_json.clone()).unwrap();
+        assert_eq!(blocked.code(), "kit_upgrade_blocked");
+        assert_eq!(blocked.exit_code(), 78);
+        assert_eq!(serde_json::to_value(&blocked).unwrap(), blocked_json);
+    }
+
+    #[tokio::test]
+    async fn start_af_run_handles_200_422_409_and_install_project_kit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "POST /api/af/start HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "code": 0,
+                        "stdout": "requested req-1\n",
+                        "stderr": "",
+                        "timedOut": false,
+                        "requested": "req-1",
+                        "origin": "card:c1"
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/af/start HTTP/1.1",
+                    "422 Unprocessable Entity",
+                    serde_json::json!({
+                        "code": 2,
+                        "stdout": "",
+                        "stderr": "af: composition_invalid: V14",
+                        "timedOut": false,
+                        "diagnostic": {
+                            "code": "composition_invalid",
+                            "exitCode": 2,
+                            "message": "invalid composition",
+                            "errors": [
+                                {
+                                    "code": "V14",
+                                    "path": "nodes.work.rounds_max",
+                                    "message": "rounds_max 11 is outside 1..10"
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/af/start HTTP/1.1",
+                    "409 Conflict",
+                    serde_json::json!({
+                        "code": 78,
+                        "stdout": "",
+                        "stderr": "af: kit_too_old: requires afdesk/5",
+                        "timedOut": false,
+                        "diagnostic": {
+                            "code": "kit_too_old",
+                            "exitCode": 78,
+                            "message": "upgrade kit"
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/af/install HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "code": 0,
+                        "stdout": "installed\n",
+                        "stderr": "",
+                        "timedOut": false
+                    })
+                    .to_string(),
+                ),
+            ];
+
+            for (expected_line, status_text, resp_body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with(expected_line),
+                    "expected {expected_line}, got: {req_text}"
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let req = AfStartRunRequest {
+            project: "proj-1".to_string(),
+            title: "카드 목록 개선".to_string(),
+            provider: "claude".to_string(),
+            task: "필터를 개선한다".to_string(),
+            composition: Some(".agent-flow/compositions/two-phase.yaml".to_string()),
+            model: None,
+            effort: None,
+            managed: None,
+            allow_dirty: None,
+            reuse_existing_worktree: None,
+            no_approval: None,
+        };
+
+        match client.start_af_run(&req).await.unwrap() {
+            AfStartRunOutcome::Started(op) => {
+                assert_eq!(op.code, 0);
+                assert_eq!(op.requested.as_deref(), Some("req-1"));
+            }
+            other => panic!("expected Started, got {other:?}"),
+        }
+
+        match client.start_af_run(&req).await.unwrap() {
+            AfStartRunOutcome::Refused {
+                status, diagnostic, ..
+            } => {
+                assert_eq!(status, 422);
+                assert_eq!(diagnostic.code(), "composition_invalid");
+                assert_eq!(diagnostic.findings()[0].code, "V14");
+            }
+            other => panic!("expected Refused 422, got {other:?}"),
+        }
+
+        match client.start_af_run(&req).await.unwrap() {
+            AfStartRunOutcome::Refused {
+                status, diagnostic, ..
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(diagnostic.code(), "kit_too_old");
+            }
+            other => panic!("expected Refused 409, got {other:?}"),
+        }
+
+        let install_res = client.install_project_kit("proj-1").await.unwrap();
+        assert_eq!(install_res.code, 0);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compositions_crud_and_check_round_trip_matches_server_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_a_srv = sha_a.clone();
+        let sha_b_srv = sha_b.clone();
+
+        let server = tokio::spawn(async move {
+            let calls = [
+                (
+                    "GET /api/af/compositions?project=proj-1 HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "project": "proj-1",
+                        "kit": {
+                            "version": "2.0.0-alpha.2",
+                            "capabilities": ["afdesk/1", "afdesk/5"],
+                            "supportsCustomWorkflows": true,
+                            "differsFromMachine": false
+                        },
+                        "hasLiveRuns": false,
+                        "activeRunCount": 0,
+                        "builtins": [
+                            {
+                                "id": "core-stage1",
+                                "selector": "core-stage1",
+                                "source": "builtin",
+                                "readOnly": true,
+                                "cloneable": true,
+                                "label": "기본 개발 흐름",
+                                "summary": "요구사항부터 PR 완료까지 표준 흐름",
+                                "disposition": "pr",
+                                "relPath": null,
+                                "yaml": "id: core-stage1\n",
+                                "sha256": sha_a_srv,
+                                "valid": true,
+                                "errors": []
+                            }
+                        ],
+                        "customs": []
+                    })
+                    .to_string(),
+                ),
+                (
+                    "POST /api/af/compositions/check HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": true,
+                        "digest": sha_a_srv,
+                        "digestExpanded": sha_b_srv,
+                        "fuelBound": 110,
+                        "entry": "spec",
+                        "graphId": "two-phase",
+                        "version": 1,
+                        "disposition": "pr",
+                        "errors": []
+                    })
+                    .to_string(),
+                ),
+                (
+                    "PUT /api/af/compositions/two-phase HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "id": "two-phase",
+                        "selector": ".agent-flow/compositions/two-phase.yaml",
+                        "relPath": ".agent-flow/compositions/two-phase.yaml",
+                        "sha256": sha_b_srv,
+                        "check": {
+                            "ok": true,
+                            "digestExpanded": sha_b_srv,
+                            "fuelBound": 120,
+                            "errors": []
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "PUT /api/af/compositions/two-phase HTTP/1.1",
+                    "409 Conflict",
+                    serde_json::json!({
+                        "error": {
+                            "code": "composition_conflict",
+                            "message": "file modified externally"
+                        },
+                        "currentSha256": sha_b_srv
+                    })
+                    .to_string(),
+                ),
+                (
+                    "DELETE /api/af/compositions/two-phase?project=proj-1 HTTP/1.1",
+                    "200 OK",
+                    serde_json::json!({
+                        "deleted": true,
+                        "id": "two-phase",
+                        "relPath": ".agent-flow/compositions/two-phase.yaml"
+                    })
+                    .to_string(),
+                ),
+            ];
+
+            for (expected_line, status_text, resp_body) in calls {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with(expected_line),
+                    "expected {expected_line}, got: {req_text}"
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        assert!(validate_composition_id("../evil").is_err());
+        assert!(validate_composition_id("-flag").is_err());
+        assert!(validate_composition_id("Upper").is_err());
+        assert_eq!(validate_composition_id("two-phase").unwrap(), "two-phase");
+
+        let list = client.list_af_compositions("proj-1").await.unwrap();
+        assert!(list.kit.supports_custom_workflows);
+        assert_eq!(list.builtins.len(), 1);
+        assert_eq!(list.builtins[0].id, "core-stage1");
+
+        let checked = client
+            .check_af_composition("proj-1", "id: two-phase\n")
+            .await
+            .unwrap();
+        assert!(checked.ok);
+        assert_eq!(checked.fuel_bound, Some(110));
+
+        let saved = client
+            .save_af_composition(
+                "two-phase",
+                &AfSaveCompositionRequest {
+                    project: "proj-1".to_string(),
+                    yaml: "id: two-phase\n".to_string(),
+                    expected_sha256: Some(None),
+                },
+            )
+            .await
+            .unwrap();
+        match saved {
+            AfSaveCompositionOutcome::Saved(res) => {
+                assert_eq!(res.id, "two-phase");
+                assert_eq!(res.sha256, sha_b);
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+
+        let conflict = client
+            .save_af_composition(
+                "two-phase",
+                &AfSaveCompositionRequest {
+                    project: "proj-1".to_string(),
+                    yaml: "id: two-phase\n".to_string(),
+                    expected_sha256: Some(Some(sha_a)),
+                },
+            )
+            .await
+            .unwrap();
+        match conflict {
+            AfSaveCompositionOutcome::Conflict { current_sha256, .. } => {
+                assert_eq!(current_sha256.as_deref(), Some(sha_b.as_str()));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        let deleted = client
+            .delete_af_composition("proj-1", "two-phase")
+            .await
+            .unwrap();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.id, "two-phase");
 
         server.await.unwrap();
     }

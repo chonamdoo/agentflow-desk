@@ -6,8 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, AfProjectRemoveOutcome,
-    ApprovalDecider, ApprovalDecision,
+    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, AfCheckCompositionResponse,
+    AfCompositionListResponse, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
+    AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest, ApprovalDecider,
+    ApprovalDecision,
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
     BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
@@ -296,6 +298,33 @@ pub enum BackendMsg {
     CloseAddAccountModal,
     OpenSettingsFromToast,
     DismissFailoverToast,
+    OpenAfWorkflowModal {
+        project_id: String,
+        select_id: Option<String>,
+    },
+    CloseAfWorkflowModal,
+    AfCompositionsLoaded {
+        project_id: String,
+        result: Result<Box<AfCompositionListResponse>, String>,
+    },
+    AfCompositionChecked(Result<Box<AfCheckCompositionResponse>, String>),
+    AfCompositionSaved {
+        project_id: String,
+        result: Result<Box<AfSaveCompositionOutcome>, String>,
+    },
+    AfCompositionDeleted {
+        project_id: String,
+        result: Result<String, String>,
+    },
+    OpenAfStartModal {
+        project_id: String,
+    },
+    CloseAfStartModal,
+    AfRunStarted(Result<AfStartRunOutcome, String>),
+    AfKitInstalled {
+        project_id: String,
+        result: Result<(), String>,
+    },
 }
 
 pub enum PtyCommand {
@@ -2493,6 +2522,139 @@ impl BackendController {
             let outcome = parse_af_abort_outcome(client.post_af_abort(&target).await);
             let _ = tx
                 .send(BackendMsg::AbortOutcome { card_key, outcome })
+                .await;
+        });
+    }
+
+    pub fn list_af_compositions(&self, project_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfCompositionsLoaded {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_af_compositions(&project_id)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfCompositionsLoaded {
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn check_af_composition(&self, project_id: String, yaml: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfCompositionChecked(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .check_af_composition(&project_id, &yaml)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::AfCompositionChecked(res)).await;
+        });
+    }
+
+    pub fn save_af_composition(&self, id: String, req: AfSaveCompositionRequest) {
+        let project_id = req.project.clone();
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfCompositionSaved {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .save_af_composition(&id, &req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfCompositionSaved {
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn delete_af_composition(&self, project_id: String, id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfCompositionDeleted {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .delete_af_composition(&project_id, &id)
+                .await
+                .map(|r| r.id)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::AfCompositionDeleted {
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn start_af_run(&self, req: AfStartRunRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfRunStarted(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.start_af_run(&req).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::AfRunStarted(res)).await;
+        });
+    }
+
+    pub fn install_project_kit(&self, project_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfKitInstalled {
+                project_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.install_project_kit(&project_id).await {
+                Ok(op) if op.code == 0 && !op.timed_out => Ok(()),
+                Ok(op) => Err(if !op.stderr.trim().is_empty() {
+                    op.stderr.trim().to_string()
+                } else {
+                    format!("프로젝트 엔진 업데이트에 실패했습니다 (종료 코드 {}).", op.code)
+                }),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::AfKitInstalled {
+                    project_id,
+                    result: res,
+                })
                 .await;
         });
     }
