@@ -605,6 +605,8 @@ impl McpMarketplacePane {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -644,6 +646,7 @@ impl McpMarketplacePane {
                     )
                     .child(
                         div()
+                            .w_full()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.fg2))
                             .child(card.summary_ko),
@@ -1257,11 +1260,10 @@ impl Render for McpMarketplacePane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
-            .px(px(16.0))
-            .pt(px(16.0))
-            .pb(px(24.0))
+            .p(px(16.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -1270,7 +1272,14 @@ impl Render for McpMarketplacePane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(MarketplaceWidthProbe { pane: cx.entity() })
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .child(MarketplaceWidthProbe { pane: cx.entity() }),
+            )
             .child(
                 div()
                     .w_full()

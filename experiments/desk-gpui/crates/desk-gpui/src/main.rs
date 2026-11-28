@@ -399,7 +399,6 @@ struct DeskApp {
     action_notice: Option<(String, bool)>,
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
-    settings_diagnostics_open: bool,
     factory_settings: desk_protocol::FactorySettings,
     factory_settings_busy: bool,
     factory_settings_error: Option<String>,
@@ -425,9 +424,6 @@ struct DeskApp {
     pty_bootstrap_done: bool,
     server_error: Option<String>,
     is_standalone_server: bool,
-    last_seq: u64,
-    last_ws_state: String,
-    last_resync_count: u64,
 }
 
 impl DeskApp {
@@ -1328,7 +1324,6 @@ impl DeskApp {
             action_notice: None,
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
-            settings_diagnostics_open: false,
             factory_settings: desk_protocol::FactorySettings::default(),
             factory_settings_busy: false,
             factory_settings_error: None,
@@ -1354,9 +1349,6 @@ impl DeskApp {
             pty_bootstrap_done: false,
             server_error: initial_server_error.clone(),
             is_standalone_server: initial_is_standalone,
-            last_seq: 0,
-            last_ws_state: "connecting".to_string(),
-            last_resync_count: 0,
         };
 
         if let Some(sid) = args.session_id.clone()
@@ -4249,9 +4241,6 @@ impl DeskApp {
         .to_string();
         let resync_count = state.resync_count;
         let last_error = state.last_error.clone();
-        self.last_seq = seq;
-        self.last_ws_state = ws_label.clone();
-        self.last_resync_count = resync_count;
 
         let mut runs = Vec::new();
         let mut sessions = Vec::new();
@@ -6717,7 +6706,6 @@ impl DeskApp {
         } else {
             status_pill(palette, "●", "정상", StatusTone::Done)
         };
-        let diag_open = self.settings_diagnostics_open;
 
         let web_sections: &[(&str, &str, &str)] = &[
             ("일반", "앱 기본 환경과 작업 경로", "/settings"),
@@ -7073,6 +7061,7 @@ impl DeskApp {
         };
 
         let mut settings_column = div()
+            .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
             .flex()
@@ -7241,85 +7230,7 @@ impl DeskApp {
                     .child(web_links_box),
             );
 
-        let mut diag_card = div()
-            .relative()
-            .w_full()
-            .max_w(px(760.0))
-            .flex_shrink_0()
-            .p(px(16.0))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.surface_card))
-            .border_1()
-            .border_color(rgba(palette.border_subtle))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("settings-diagnostics-toggle")
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(radius::MD))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .active(|s| s.bg(rgb(palette.s3)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_diagnostics_open = !this.settings_diagnostics_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text_secondary))
-                            .child("문제 해결 정보"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.text_tertiary))
-                            .child(if diag_open {
-                                "접기 ▾"
-                            } else {
-                                "펼치기 ▸"
-                            }),
-                    ),
-            );
-
-        if diag_open {
-            diag_card = diag_card.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.surface_sunk))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(11.0))
-                    .text_color(rgb(palette.text_tertiary))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(format!("sync seq: {}", self.last_seq))
-                    .child(format!("ws state: {}", self.last_ws_state))
-                    .child(format!("resync count: {}", self.last_resync_count))
-                    .child(format!(
-                        "server mode: {}",
-                        if self.is_standalone_server {
-                            "standalone"
-                        } else {
-                            "attached"
-                        }
-                    )),
-            );
-        }
-
         settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
-        settings_column = settings_column.child(diag_card);
 
         let scroll = div()
             .id("settings-body-scroll")
