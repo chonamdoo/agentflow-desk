@@ -136,22 +136,26 @@ pub struct WsUpgradeOpts<'a> {
 
 impl UpstreamTarget {
     pub fn parse(raw: &str) -> Result<Self, ProxyConfigError> {
-        let uri: Uri = raw
-            .trim()
+        let trimmed = raw.trim();
+        let redacted = || crate::shadow_log::redact_url_value(trimmed);
+        let uri: Uri = trimmed
             .parse()
-            .map_err(|_| ProxyConfigError::InvalidUrl(raw.to_string()))?;
+            .map_err(|_| ProxyConfigError::InvalidUrl(redacted()))?;
         let scheme = uri
             .scheme_str()
-            .ok_or_else(|| ProxyConfigError::InvalidUrl(raw.to_string()))?;
+            .ok_or_else(|| ProxyConfigError::InvalidUrl(redacted()))?;
         if !scheme.eq_ignore_ascii_case("http") {
             return Err(ProxyConfigError::UnsupportedScheme(scheme.to_string()));
         }
         let authority = uri
             .authority()
-            .ok_or_else(|| ProxyConfigError::InvalidUrl(raw.to_string()))?;
+            .ok_or_else(|| ProxyConfigError::InvalidUrl(redacted()))?;
+        if authority.as_str().contains('@') {
+            return Err(ProxyConfigError::InvalidUrl(redacted()));
+        }
         let host = authority.host().to_string();
         if host.is_empty() {
-            return Err(ProxyConfigError::InvalidUrl(raw.to_string()));
+            return Err(ProxyConfigError::InvalidUrl(redacted()));
         }
         let port = authority.port_u16().unwrap_or(80);
         let base_path = uri.path().trim_end_matches('/').to_string();

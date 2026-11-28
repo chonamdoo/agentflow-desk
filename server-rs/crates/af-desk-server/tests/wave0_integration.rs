@@ -37,7 +37,6 @@ use af_desk_server::config::{
 use af_desk_server::http1::{
     MAX_HEADER_BYTES, read_http1_body, read_http1_head, write_buffered_response,
 };
-use af_desk_server::idna::{nfc, normalize_uts46_host, punycode_decode_label};
 use af_desk_server::lock::{DeskServerLock, LockError, interpret_kill_probe};
 use af_desk_server::proxy::{
     UpstreamTarget, WsUpgradeOpts, forward_websocket_upgrade, rewrite_csp_host,
@@ -47,8 +46,8 @@ use af_desk_server::proxy::{
 use af_desk_server::routes_wave0::command_resume_handler_with_budgets;
 use af_desk_server::routes_wave0::{HostResumeResponse, ResumeHandler};
 use af_desk_server::server::{
-    MAX_CONCURRENT_CONNECTIONS, ServerState, handle_connection, serve_with_shutdown_limit,
-    spawn_server,
+    MAX_CONCURRENT_CONNECTIONS, ServerState, dispatch_accepted_stream, handle_connection,
+    serve_with_shutdown_limit, spawn_server,
 };
 use af_desk_server::shadow_log::{redact_headers, redact_uri_path};
 
@@ -7352,38 +7351,6 @@ async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk
         }
     }
 
-    assert_eq!(nfc("e\u{0301}"), "\u{00E9}");
-    assert_eq!(nfc("\u{1100}\u{1161}"), "\u{AC00}");
-    assert_eq!(
-        normalize_uts46_host("e%CC%81.example"),
-        Some("xn--9ca.example".to_string())
-    );
-    assert_eq!(
-        normalize_uts46_host("%C3%A9.example"),
-        Some("xn--9ca.example".to_string())
-    );
-    assert_eq!(
-        normalize_uts46_host("XN--BCHER-KVA.example"),
-        Some("xn--bcher-kva.example".to_string())
-    );
-    assert!(punycode_decode_label("xn--a").is_none());
-    assert!(punycode_decode_label("xn--cafe-dma").is_none());
-    assert!(punycode_decode_label("xn--1ug").is_none());
-    for bad_host in [
-        "a%E2%80%8Db.example",
-        "%E2%80%8B.example",
-        "%EF%BB%BF.example",
-        "xn--a.example",
-        "%C2%A0a.example",
-        "%EF%BF%BD.example",
-        "%C2%85a.example",
-    ] {
-        assert!(
-            normalize_uts46_host(bad_host).is_none(),
-            "expected normalize_uts46_host to reject {bad_host}"
-        );
-    }
-
     assert_eq!(MAX_HEADER_BYTES, 16 * 1024);
     const {
         assert!(MAX_CONCURRENT_CONNECTIONS <= 1024);
@@ -7458,7 +7425,18 @@ async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk
         );
     }
 
-    for good_abs_host in ["e%CC%81.example", "%C3%A9.example", "xn--9ca.example"] {
+    for good_abs_host in [
+        "e%CC%81.example",
+        "%C3%A9.example",
+        "xn--9ca.example",
+        "%EF%BD%8C.example",
+        "a%C2%ADb.example",
+        "a%E2%80%8Bb.example",
+        "a%E2%81%A0b.example",
+        "%E2%80%8B.example",
+        "%EF%BB%BF.example",
+        "%E0%A4%95%E0%A5%8D%E2%80%8D.example",
+    ] {
         let ok = send_raw_http(
             port,
             format!(
@@ -7474,9 +7452,13 @@ async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk
     }
     for bad_abs_host in [
         "a%E2%80%8Db.example",
-        "%E2%80%8B.example",
-        "%EF%BB%BF.example",
+        "%EF%BC%8F.example",
+        "%E2%84%80.example",
+        "%E2%92%88.example",
+        "%D7%90a.example",
         "xn--a.example",
+        "%CC%81.example",
+        "xn--u73e.example",
         "%C2%A0a.example",
         "%EF%BF%BD.example",
     ] {
@@ -7826,4 +7808,338 @@ async fn round52_shadow_grants_userinfo_expect_ws_star_uts46_h2c_keepalive_chunk
     drop(idle2);
     let _ = lim_tx.send(());
     let _ = lim_task.await;
+}
+
+#[tokio::test]
+async fn round53_grants_header_urls_upstream_err_ws_parity_proxy_chunk_timeout_and_accept_403() {
+    for raw_path in [
+        "/api/remote-image/grant-a%3Ffoo/other/grant-a",
+        "/api/remote-image/grant-a%23bar/other/grant-a",
+        "/api/remote-image/grant%09-a%3Ffoo/other/grant%0A-a%23bar",
+        "/api/remote-image/grant-a/other/grant-a%3Ffoo",
+    ] {
+        let uri: http::Uri = raw_path.parse().expect("parse round53 grant uri");
+        let redacted = redact_uri_path(&uri);
+        assert!(
+            !redacted.contains("grant-a") && redacted.contains("[REDACTED sha256:"),
+            "leaked grant in {raw_path} -> {redacted}"
+        );
+    }
+
+    let mut multi_hdrs = HeaderMap::new();
+    multi_hdrs.insert(
+        "content-location",
+        HeaderValue::from_static("https://u1:p1@example.test/x"),
+    );
+    multi_hdrs.insert(
+        "x-origin-url",
+        HeaderValue::from_static("http:/u2:p2@example.test/y"),
+    );
+    multi_hdrs.insert(
+        "x-zero-slash",
+        HeaderValue::from_static("http:u3:p3@example.test/z"),
+    );
+    multi_hdrs.insert(
+        "link",
+        HeaderValue::from_static("<https://u4:p'4@example.test/a?token=sec4>; rel=\"next\""),
+    );
+    let mut tab_hdr_val = Vec::new();
+    tab_hdr_val.extend_from_slice(b"//u5:p5@example.test");
+    multi_hdrs.insert(
+        "x-tab-scheme",
+        HeaderValue::from_static("http:/\t/u6:p6@example.test/w"),
+    );
+    multi_hdrs.insert(
+        "x-proto-tab",
+        HeaderValue::from_bytes(&tab_hdr_val).expect("proto hdr"),
+    );
+    let redacted_multi = redact_headers(&multi_hdrs);
+    for (k, forbidden) in [
+        ("content-location", &["u1", "p1"][..]),
+        ("x-origin-url", &["u2", "p2"][..]),
+        ("x-zero-slash", &["u3", "p3"][..]),
+        ("link", &["u4", "p'4", "sec4"][..]),
+        ("x-tab-scheme", &["u6", "p6"][..]),
+        ("x-proto-tab", &["u5", "p5"][..]),
+    ] {
+        let got = redacted_multi.get(k).expect("header key");
+        assert!(
+            got.contains("[REDACTED]"),
+            "missing redaction in {k}: {got}"
+        );
+        for tok in forbidden {
+            assert!(!got.contains(tok), "leaked {tok} in {k}: {got}");
+        }
+    }
+    assert_eq!(
+        redacted_multi.get("x-origin-url").map(String::as_str),
+        Some("http:/[REDACTED]@example.test/y")
+    );
+    assert_eq!(
+        redacted_multi.get("x-zero-slash").map(String::as_str),
+        Some("http:[REDACTED]@example.test/z")
+    );
+
+    let err_msg = UpstreamTarget::parse("http://alice:s3cr3t@bad host:99999/p?token=tok99")
+        .expect_err("reject bad upstream with userinfo")
+        .to_string();
+    assert!(
+        !err_msg.contains("alice") && !err_msg.contains("s3cr3t") && !err_msg.contains("tok99")
+    );
+    assert!(err_msg.contains("[REDACTED]@bad host:99999"));
+    let userinfo_err = UpstreamTarget::parse("http://alice:s3cr3t@127.0.0.1:4100")
+        .expect_err("reject upstream URL with userinfo")
+        .to_string();
+    assert!(!userinfo_err.contains("alice") && !userinfo_err.contains("s3cr3t"));
+
+    let server = spawn_server(test_config(0, HostMode::Normal), None)
+        .await
+        .expect("spawn round53 normal server");
+    let port = server.port();
+
+    for (host_bytes, target, expected_ws, expected_http) in [
+        (
+            b"localhost/".as_slice(),
+            "*",
+            "HTTP/1.1 400",
+            "HTTP/1.1 400",
+        ),
+        (
+            b"a%E2%80%8Bb".as_slice(),
+            "*",
+            "HTTP/1.1 400",
+            "HTTP/1.1 400",
+        ),
+        ([0xe9u8].as_slice(), "*", "HTTP/1.1 400", "HTTP/1.1 400"),
+        ([0xe9u8].as_slice(), "/", "HTTP/1.1 400", "HTTP/1.1 400"),
+        (b"1.2.3.999".as_slice(), "/", "HTTP/1.1 500", "HTTP/1.1 403"),
+    ] {
+        let ws_raw = send_raw_http(
+            port,
+            &[
+                format!("GET {target} HTTP/1.1\r\nHost: ").as_bytes(),
+                host_bytes,
+                b"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            ]
+            .concat(),
+        )
+        .await;
+        assert!(
+            ws_raw.starts_with(expected_ws),
+            "WS {target} host {:?}: expected {expected_ws}, got: {ws_raw}",
+            String::from_utf8_lossy(host_bytes)
+        );
+        let http_raw = send_raw_http(
+            port,
+            &[
+                format!("GET {target} HTTP/1.1\r\nHost: ").as_bytes(),
+                host_bytes,
+                b"\r\nConnection: close\r\n\r\n",
+            ]
+            .concat(),
+        )
+        .await;
+        assert!(
+            http_raw.starts_with(expected_http),
+            "HTTP {target} host {:?}: expected {expected_http}, got: {http_raw}",
+            String::from_utf8_lossy(host_bytes)
+        );
+    }
+
+    let abs_http_creds = send_raw_http(
+        port,
+        format!(
+            "GET http://user:pass@127.0.0.1:{port}/api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        abs_http_creds.starts_with("HTTP/1.1 200"),
+        "expected 200 on HTTP abs-form with userinfo, got: {abs_http_creds}"
+    );
+    let abs_ws_creds = send_raw_http(
+        port,
+        format!(
+            "GET http://user:pass@127.0.0.1:{port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        abs_ws_creds.starts_with("HTTP/1.1 500"),
+        "expected 500 on WS abs-form with non-empty userinfo, got: {abs_ws_creds}"
+    );
+    let abs_ws_empty_creds = send_raw_http(
+        port,
+        format!(
+            "GET http://:@127.0.0.1:{port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        abs_ws_empty_creds.starts_with("HTTP/1.1 401"),
+        "expected 401 (stripped :@) on WS abs-form with empty userinfo, got: {abs_ws_empty_creds}"
+    );
+
+    server.shutdown().await;
+
+    let accept_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind accept 403 listener");
+    let accept_port = accept_listener.local_addr().expect("accept addr").port();
+    let accept_state = Arc::new(
+        ServerState::from_config(test_config(0, HostMode::Normal), accept_port, None)
+            .await
+            .expect("accept state"),
+    );
+    let accept_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let (conn_res, accept_res) = tokio::join!(
+        TcpStream::connect(("127.0.0.1", accept_port)),
+        accept_listener.accept(),
+    );
+    let mut nl_client = conn_res.expect("connect accept 403");
+    let (accepted_stream, _) = accept_res.expect("accept stream");
+    let mut accept_join = tokio::task::JoinSet::new();
+    dispatch_accepted_stream(
+        accepted_stream,
+        "203.0.113.9".parse().expect("parse non-loopback ip"),
+        &accept_state,
+        &accept_sem,
+        &mut accept_join,
+    );
+    let mut nl_buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), nl_client.read_to_end(&mut nl_buf))
+        .await
+        .expect("read accept 403 timeout")
+        .expect("read accept 403");
+    while accept_join.join_next().await.is_some() {}
+    let accept_403_text = String::from_utf8_lossy(&nl_buf).into_owned();
+    assert!(
+        accept_403_text.starts_with("HTTP/1.1 403")
+            && accept_403_text.contains("Network access is off"),
+        "expected listener-level 403 Network access is off, got: {accept_403_text}"
+    );
+    accept_state.release_lock();
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy chunk timeout upstream");
+    let upstream_port = upstream_listener.local_addr().expect("up addr").port();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = Arc::clone(&seen_paths);
+    let upstream_task = tokio::spawn(async move {
+        let mut join = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                accepted = upstream_listener.accept() => {
+                    let Ok((mut conn, _)) = accepted else { break; };
+                    let paths = Arc::clone(&seen_paths_srv);
+                    join.spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            let Ok(n) = conn.read(&mut tmp).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf);
+                        let req_line = head.lines().next().unwrap_or("");
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        paths.lock().await.push(path.clone());
+                        let body = format!("{{\"path\":\"{path}\"}}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = conn.write_all(resp.as_bytes()).await;
+                        let _ = conn.flush().await;
+                    });
+                }
+            }
+        }
+        join.abort_all();
+    });
+
+    let mut proxy_cfg = test_config(0, HostMode::Normal);
+    proxy_cfg.legacy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    let proxy_srv = spawn_server(proxy_cfg, None)
+        .await
+        .expect("spawn round53 proxy server");
+    let proxy_port = proxy_srv.port();
+
+    let mut mid_chunk_stream = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect mid-chunk proxy");
+    let smuggled_inner = b"20\r\n0\r\n\r\nGET /api/smuggled HTTP/1.1";
+    let chunk_hex = format!("{:x}", smuggled_inner.len());
+    let part1_prefix = format!(
+        "GET /api/first-proxied HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk_hex}\r\n"
+    );
+    let mut part1 = part1_prefix.into_bytes();
+    part1.extend_from_slice(&smuggled_inner[..12]);
+    mid_chunk_stream
+        .write_all(&part1)
+        .await
+        .expect("write mid-chunk part1");
+    mid_chunk_stream
+        .flush()
+        .await
+        .expect("flush mid-chunk part1");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut part2 = smuggled_inner[12..].to_vec();
+    part2.extend_from_slice(
+        format!(
+            "\r\n0\r\n\r\nGET /api/second-real HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mid_chunk_stream
+        .write_all(&part2)
+        .await
+        .expect("write mid-chunk part2");
+    mid_chunk_stream
+        .flush()
+        .await
+        .expect("flush mid-chunk part2");
+    let mut mid_out = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        mid_chunk_stream.read_to_end(&mut mid_out),
+    )
+    .await
+    .expect("read mid-chunk proxy timeout")
+    .expect("read mid-chunk proxy err");
+    let mid_text = String::from_utf8_lossy(&mid_out);
+    assert_eq!(
+        mid_text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OKs across delayed mid-chunk proxied GET, got:\n{mid_text}"
+    );
+    assert!(
+        mid_text.contains("/api/first-proxied")
+            && mid_text.contains("/api/second-real")
+            && !mid_text.contains("/api/smuggled"),
+        "unexpected paths in mid-chunk proxied response:\n{mid_text}"
+    );
+    let recorded = seen_paths.lock().await.clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "/api/first-proxied".to_string(),
+            "/api/second-real".to_string()
+        ]
+    );
+
+    proxy_srv.shutdown().await;
+    let _ = up_tx.send(());
+    let _ = upstream_task.await;
 }

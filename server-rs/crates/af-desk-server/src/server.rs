@@ -288,21 +288,13 @@ where
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
-                let peer_ip = peer_addr.ip();
-                if !is_loopback_ip(peer_ip) {
-                    drop(stream);
-                    continue;
-                }
-                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let conn_state = Arc::clone(&state);
-                let conn_shutdown = state.shutdown_tx.subscribe();
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    handle_connection(stream, peer_ip, conn_state, conn_shutdown).await;
-                });
+                dispatch_accepted_stream(
+                    stream,
+                    peer_addr.ip(),
+                    &state,
+                    &conn_semaphore,
+                    &mut join_set,
+                );
             }
         }
     }
@@ -316,6 +308,47 @@ where
     }
     state.release_lock();
     Ok(())
+}
+
+pub fn dispatch_accepted_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: &Arc<ServerState>,
+    conn_semaphore: &Arc<tokio::sync::Semaphore>,
+    join_set: &mut JoinSet<()>,
+) {
+    let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+        drop(stream);
+        return;
+    };
+    if !is_loopback_ip(peer_ip) {
+        join_set.spawn(async move {
+            let _permit = permit;
+            write_forbidden_network_and_shutdown(stream).await;
+        });
+        return;
+    }
+    let conn_state = Arc::clone(state);
+    let conn_shutdown = state.shutdown_tx.subscribe();
+    join_set.spawn(async move {
+        let _permit = permit;
+        handle_connection(stream, peer_ip, conn_state, conn_shutdown).await;
+    });
+}
+
+async fn write_forbidden_network_and_shutdown<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        write_buffered_response(
+            &mut stream,
+            forbidden_network_response(),
+            false,
+            false,
+            Version::HTTP_11,
+        ),
+    )
+    .await;
+    let _ = stream.shutdown().await;
 }
 
 struct AuthParts {
@@ -333,14 +366,7 @@ pub async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     if !is_loopback_ip(peer_ip) {
-        let _ = write_buffered_response(
-            &mut stream,
-            forbidden_network_response(),
-            false,
-            false,
-            Version::HTTP_11,
-        )
-        .await;
+        write_forbidden_network_and_shutdown(stream).await;
         return;
     }
     let mut buf = Vec::with_capacity(4096);

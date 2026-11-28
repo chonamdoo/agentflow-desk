@@ -5,7 +5,6 @@ pub mod body_limit;
 pub mod boot_hold;
 pub mod config;
 pub mod http1;
-pub mod idna;
 pub mod lock;
 pub mod proxy;
 pub mod routes_wave0;

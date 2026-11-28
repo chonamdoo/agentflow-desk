@@ -273,6 +273,8 @@ fn redact_authority_and_path(scheme_prefix: &str, after_scheme: &str, orig: &str
     }
 }
 
+const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "file"];
+
 fn redact_url_path_portion(base: &str) -> String {
     let cleaned = strip_whatwg_url_ascii_tabs_newlines(base);
     let target = cleaned.as_ref();
@@ -288,6 +290,7 @@ fn redact_url_path_portion(base: &str) -> String {
         && let Some(colon_idx) = target.find(':')
         && !target[..colon_idx].contains(['/', '\\', '?', '#'])
     {
+        let scheme = &target[..colon_idx];
         let rest_after_colon = &target[colon_idx + 1..];
         if rest_after_colon.starts_with("//")
             || rest_after_colon.starts_with("\\\\")
@@ -299,6 +302,12 @@ fn redact_url_path_portion(base: &str) -> String {
                 &rest_after_colon[2..],
                 base,
             );
+        }
+        if SPECIAL_SCHEMES
+            .iter()
+            .any(|special| special.eq_ignore_ascii_case(scheme))
+        {
+            return redact_authority_and_path(&target[..colon_idx + 1], rest_after_colon, base);
         }
     }
     let redacted = redact_path_segments(target);
@@ -335,8 +344,35 @@ fn redact_url_value_with_depth(raw: &str, depth: usize) -> String {
     }
 }
 
-fn redact_url_value(raw: &str) -> String {
+pub fn redact_url_value(raw: &str) -> String {
     redact_url_value_with_depth(raw, 0)
+}
+
+fn is_inline_url_boundary(ch: char) -> bool {
+    matches!(ch, ' ' | '<' | '>' | '"' | ',')
+}
+
+fn redact_non_url_header_value(raw: &str) -> String {
+    if contains_bearer_or_cookie_token(raw) {
+        return "[REDACTED]".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let rest = &raw[idx..];
+        if let Some(ch) = rest.chars().next()
+            && is_inline_url_boundary(ch)
+        {
+            out.push(ch);
+            idx += ch.len_utf8();
+            continue;
+        }
+        let end_rel = rest.find(is_inline_url_boundary).unwrap_or(rest.len());
+        let tok = &rest[..end_rel];
+        out.push_str(&redact_url_value(tok));
+        idx += end_rel;
+    }
+    out
 }
 
 pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -350,7 +386,7 @@ pub fn redact_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
             if matches!(lower.as_str(), "referer" | "location") {
                 redact_url_value(raw)
             } else {
-                raw.to_string()
+                redact_non_url_header_value(raw)
             }
         };
         map.entry(lower)
@@ -589,6 +625,25 @@ fn is_redacted_sha_marker(seg: &str) -> bool {
         && seg[17..29].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn push_grant_variants(seg: &str, grants: &mut Vec<String>) {
+    let mut cur = strip_whatwg_url_ascii_tabs_newlines(seg).into_owned();
+    for _ in 0..=MAX_QUERY_REDACT_DEPTH {
+        let prefix = cur.split(['?', '#']).next().unwrap_or(&cur);
+        if !prefix.is_empty() && !grants.iter().any(|g| g == prefix) {
+            grants.push(prefix.to_string());
+        }
+        if !cur.is_empty() && !grants.iter().any(|g| g == &cur) {
+            grants.push(cur.clone());
+        }
+        let next = strip_whatwg_url_ascii_tabs_newlines(&crate::auth::percent_decode_strict(&cur))
+            .into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+}
+
 fn redact_decoded_path_segments_collecting(
     path: &str,
     preserve_leading_slash: bool,
@@ -614,7 +669,7 @@ fn redact_decoded_path_segments_collecting(
             {
                 out_segments.push(seg.to_string());
             } else {
-                grants.push(seg.to_string());
+                push_grant_variants(seg, grants);
                 let digest = sha256_hex(seg.as_bytes());
                 out_segments.push(format!("[REDACTED sha256:{}]", &digest[..12]));
                 changed = true;
