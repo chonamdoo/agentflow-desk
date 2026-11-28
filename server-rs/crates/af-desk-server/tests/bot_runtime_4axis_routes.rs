@@ -1256,6 +1256,34 @@ async fn phase2_turns_skills_and_materialize_http_end_to_end() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(bad_session_dir["error"]["code"], "path_escape");
 
+    let (st, cross_bot_session_dir) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "sessionDir": data_dir.join("bots/other-bot/session").to_string_lossy(),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(cross_bot_session_dir["error"]["code"], "path_escape");
+
+    let (st, bots_root_as_session) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/bots/bot-disk/home/materialize",
+        Some(json!({
+            "sessionDir": data_dir.join("bots").to_string_lossy(),
+            "approvedSkillSources": { "ops-check": skill_src.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(bots_root_as_session["error"]["code"], "path_escape");
+
     let (st, bad_source_sym) = http_req(
         base,
         token,
