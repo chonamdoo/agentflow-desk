@@ -84,6 +84,12 @@ export const startSession = defineTool({
     provider: ProviderId.optional(),
     model: z.string().min(1).optional(),
     effort: ReasoningEffort.optional(),
+    workKind: z
+      .enum(["coding", "research"])
+      .optional()
+      .describe(
+        "Work classification (default 'coding'): use 'coding' for actual code modifications, bugfixes, features, or PRs; use 'research' for read-only investigation, feasibility checks, or non-coding analysis (skipped on af projects—inspect read-only directly or delegate via list_bots / dispatch_bot).",
+      ),
     conflict: ConflictDecision.optional(),
     reportTo: z
       .enum(["orchestrator"])
@@ -97,6 +103,15 @@ export const startSession = defineTool({
     await assertMayStartOnIssues(services, { caller, sessionId }, project, issuesNamed(input));
     const afProject = findAfProject(services.projectionDb, project);
     if (afProject) {
+      if (input.workKind === "research") {
+        return {
+          status: "skipped_non_coding",
+          workKind: "research",
+          reason: "af_coding_only",
+          message:
+            "Non-coding research/investigation does not start an af coding workflow; inspect read-only directly or delegate via list_bots / dispatch_bot.",
+        };
+      }
       if (input.model !== undefined || input.effort !== undefined) {
         throw badRequest(
           "Direct model and effort overrides are not supported on af-managed projects; configure a preset in presets.json and pass its name as provider instead.",
@@ -114,6 +129,24 @@ export const startSession = defineTool({
         project,
         sessionId,
         input,
+        onPostSettleFailure: (failure) => {
+          services.orchestration.notify(
+            {
+              id: `af.start.failed:${failure.requestId}`,
+              type: "factory.update",
+              projectId: project.id,
+              target: "pm",
+              sessionId: sessionId ?? null,
+              title: `af start failed (${failure.reason})`,
+              data: {
+                event: "failed",
+                text: `af start failed after requested receipt (${failure.reason}, exit=${failure.code ?? "error"}): ${failure.message}`,
+                itemIds: [],
+              },
+            },
+            false,
+          );
+        },
       });
     }
     // `auto` names none, as for the session service. Joining or skipping starts nothing, so it

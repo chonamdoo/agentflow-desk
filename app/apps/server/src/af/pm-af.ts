@@ -6,8 +6,9 @@ import { badRequest, conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
 import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
-import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
+import { AF_PM_ROUTES, type AfInvokerLike, type AfResult, invokeAf } from "./routes-table";
 import {
+  type AfStartRefusalMatch,
   AfToolsError,
   classifyAfStartRefusal,
   isLoginShellPathApplied,
@@ -247,6 +248,53 @@ function requestedReceipt(
   };
 }
 
+const MAX_DIAGNOSTIC_MESSAGE_LEN = 500;
+const SECRET_TOKEN_RE =
+  /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|gh[opusr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]+)\b/g;
+
+export interface AfPostSettleFailure {
+  readonly projectId: string;
+  readonly requestId: string;
+  readonly origin: string;
+  readonly code: number | null;
+  readonly timedOut: boolean;
+  readonly reason: string;
+  readonly message: string;
+  readonly diagnostic?: AfStartRefusalMatch["diagnostic"];
+}
+
+function sanitizeDiagnosticText(raw: string): string {
+  const cleaned = raw.replace(SECRET_TOKEN_RE, "[REDACTED]").trim();
+  if (cleaned.length <= MAX_DIAGNOSTIC_MESSAGE_LEN) return cleaned;
+  return `${cleaned.slice(0, MAX_DIAGNOSTIC_MESSAGE_LEN - 3)}...`;
+}
+
+function classifyFailureOutcome(result: AfResult): {
+  reason: string;
+  message: string;
+  diagnostic?: AfStartRefusalMatch["diagnostic"];
+} {
+  const detail = sanitizeDiagnosticText(result.stderr || result.stdout);
+  const refusal = classifyAfStartRefusal(result);
+  if (refusal) {
+    return {
+      reason: refusal.diagnostic.code,
+      message: detail || `af start refused (${refusal.diagnostic.code})`,
+      diagnostic: refusal.diagnostic,
+    };
+  }
+  if (result.timedOut) {
+    return {
+      reason: "af_start_timeout",
+      message: detail || `af start timed out (exit ${result.code})`,
+    };
+  }
+  return {
+    reason: "af_refused",
+    message: detail || "af start refused",
+  };
+}
+
 export async function startAfPmCard(opts: {
   projectionDb: ProjectionDb;
   afInvoker: AfInvokerLike;
@@ -256,6 +304,7 @@ export async function startAfPmCard(opts: {
   afProject: ProjectionProjectRecord;
   project: Project;
   sessionId: string | null;
+  onPostSettleFailure?: (failure: AfPostSettleFailure) => void | Promise<void>;
   input: {
     prompt: string;
     purpose: string;
@@ -346,6 +395,21 @@ export async function startAfPmCard(opts: {
 
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     let settled = false;
+    const notifyPostSettleFailure = (failure: AfPostSettleFailure): void => {
+      console.error(
+        `af start failed after requested receipt (project=${failure.projectId} requestId=${failure.requestId} origin=${failure.origin} code=${failure.code ?? "null"} reason=${failure.reason}): ${failure.message}`,
+      );
+      if (!opts.onPostSettleFailure) return;
+      Promise.resolve()
+        .then(() => opts.onPostSettleFailure?.(failure))
+        .catch((cbError) => {
+          const detail = sanitizeDiagnosticText(
+            cbError instanceof Error ? cbError.message : String(cbError),
+          );
+          console.error(`af post-settle failure callback error: ${detail}`);
+        });
+    };
+
     const afPromise = Promise.resolve().then(() =>
       invokeAf(opts.afInvoker, {
         ...call,
@@ -369,7 +433,21 @@ export async function startAfPmCard(opts: {
 
     afPromise.then(
       (result) => {
-        if (settled) return;
+        if (settled) {
+          if (result.code === 0 && !result.timedOut) return;
+          const outcome = classifyFailureOutcome(result);
+          notifyPostSettleFailure({
+            projectId: opts.afProject.id,
+            requestId,
+            origin,
+            code: result.code,
+            timedOut: result.timedOut,
+            reason: outcome.reason,
+            message: outcome.message,
+            ...(outcome.diagnostic ? { diagnostic: outcome.diagnostic } : {}),
+          });
+          return;
+        }
         settled = true;
         if (result.code === 0) {
           for (const line of result.stdout.split("\n")) {
@@ -388,28 +466,29 @@ export async function startAfPmCard(opts: {
           resolve(requestedReceipt(opts.input.card ?? origin, requestId, origin));
           return;
         }
-        const refusal = classifyAfStartRefusal(result);
-        if (refusal) {
-          resolve({
-            status: "needs_human",
-            reason: refusal.diagnostic.code,
-            code: result.code,
-            message:
-              (result.stderr || result.stdout).trim() ||
-              `af start refused (${refusal.diagnostic.code})`,
-            diagnostic: refusal.diagnostic,
-          });
-          return;
-        }
+        const outcome = classifyFailureOutcome(result);
         resolve({
           status: "needs_human",
-          reason: "af_refused",
+          reason: outcome.reason,
           code: result.code,
-          message: (result.stderr || result.stdout).trim() || "af start refused",
+          message: outcome.message,
+          ...(outcome.diagnostic ? { diagnostic: outcome.diagnostic } : {}),
         });
       },
       (error) => {
-        if (settled) return;
+        if (settled) {
+          const raw = error instanceof Error ? error.message : String(error);
+          notifyPostSettleFailure({
+            projectId: opts.afProject.id,
+            requestId,
+            origin,
+            code: null,
+            timedOut: false,
+            reason: "af_invoke_error",
+            message: sanitizeDiagnosticText(raw) || "af start rejected after requested receipt",
+          });
+          return;
+        }
         settled = true;
         reject(error);
       },

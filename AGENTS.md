@@ -1,6 +1,6 @@
 # 이 저장소에서 일하는 에이전트를 위한 지침
 
-1. **먼저 읽는다.** `design/SPEC/IMPLEMENTER-GUIDE.md` → `design/SPEC/CONTRACTS.md` → 맡은 단계의 `design/SPEC/M<n>.md`. 배경이 필요할 때만 `design/DESIGN.md`를 본다. 코드 작성·수정·리뷰 시에는 `docs/adr/0001-coding-and-design-principles.md`(기본 점검 기준 10항목·8가지 설계·작성 원칙·주석 금지·UI 레이아웃 실측 검증 원칙)도 함께 지킨다. `agentFlow` 커밋 전에는 변경분만 `sh tools/lint-diff.sh --staged`로 안티패턴·주석 린트를 통과시킨다.
+1. **먼저 읽는다.** `design/SPEC/IMPLEMENTER-GUIDE.md` → `design/SPEC/CONTRACTS.md` → 맡은 단계의 `design/SPEC/M<n>.md`. 배경이 필요할 때만 `design/DESIGN.md`를 본다. 코드 작성·수정·리뷰 시에는 `docs/adr/0001-coding-and-design-principles.md`(기본 점검 기준 10항목·8가지 설계·작성 원칙·주석 금지·UI 레이아웃 실측 검증 원칙)도 함께 지킨다. UI 토큰·공용 컴포넌트 작성·수정 시에는 `docs/adr/0008-design-system-ssot-and-shared-components.md`의 디자인 시스템 SSOT(Web `design-system.ts`·CSS 토큰, GPUI `theme.rs`·`ui_components.rs`)를 따른다. `agentFlow` 커밋 전에는 변경분만 `sh tools/lint-diff.sh --staged`로 안티패턴·주석 린트를 통과시킨다.
 2. **일은 이슈 단위로 한다.** 에픽 이슈의 하위 이슈 하나 = 패키지 하나 = 브랜치 하나 = PR 하나. 하위 이슈 본문의 "수락 명령"과 그 출력을 PR에 붙인다.
 3. **절대 규칙**(전체는 IMPLEMENTER-GUIDE §3에 있다)
    - 상태를 바꾸는 것은 `af` 동사뿐이다. 원장 파일을 직접 고치지 않는다. TypeScript 쪽에 두 번째 코어를 만들지 않는다.

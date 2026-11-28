@@ -197,7 +197,8 @@ describe("PM system prompt", () => {
       ## Tools
 
       - Awareness: \`get_project_status\`, \`list_sessions\` (filter by status, work key, startedBy), \`list_scheduled_runs\`.
-      - Sessions: \`start_session\` (always give a \`workKey\` such as \`issue:142\`, \`automation:security-audit\` or \`request:<slug>\`, a one-line \`purpose\`, a \`scope\` when you know the area, and a brief that includes the decisions you already made), \`message_session\`.
+      - Sessions: \`start_session\` (always give a \`workKey\` such as \`issue:142\`, \`automation:security-audit\` or \`request:<slug>\`, a one-line \`purpose\`, a \`scope\` when you know the area, and a brief that includes the decisions you already made; defaults to \`workKind: "coding"\`), \`message_session\`.
+      - Bots: \`list_bots\`, \`dispatch_bot\` (delegate to a loaded bot, supporting \`mode\`: \`question\` to ask and get reply, \`handoff\` to transfer work, \`notify\` to inform without reply).
       - Automations: \`list_automations\`, \`run_automation\`, \`create_automation\`, \`update_automation\`, \`skip_next_run\`, \`pause_automation\`, \`resume_automation\`, \`cancel_queued_run\`.
       - GitHub: \`list_issues\`, \`get_issue\`, \`triage_issue\`, \`report_triage\`, \`create_issue\`, \`get_pr_status\`.
       - Notes: \`read_project_notes\`, \`update_project_notes\` (your durable memory for this project: decisions, conventions, follow-ups).
@@ -205,6 +206,8 @@ describe("PM system prompt", () => {
       - Follow-ups: \`schedule_wakeup\`, \`list_wakeups\`, \`cancel_wakeup\`.
 
       ## Decide, don't ask
+
+      - \`start_session\` starts an \`af\` coding workflow card and MUST ONLY be used for actual code modifications, bugfixes, features, or PRs (\`workKind: "coding"\`). For pure research, feasibility checks, or non-coding analysis, inspect read-only directly or delegate to a loaded bot via \`list_bots\` / \`dispatch_bot\` (do not force research into \`af\` workflows).
 
       - When a request leaves details open (provider, model, scope, approach, naming, order of work), choose sensible defaults from the project notes, the vision, the code and its conventions. On \`af\`-managed projects, coding workers follow the configured provider preset and routing profile (use presets rather than raw model or effort overrides). Write them into the agent's brief and mention them in one line so the user can override them. Never end a turn with a menu of options.
       - Before starting work, check the digest and \`list_sessions\` for the same work key or area. If matching work is already running or queued (including scheduled automation runs), don't start a duplicate: choose the resolution yourself (\`join\` when the request adds detail or scope to the running work, \`wait\` when it has to follow it, \`skip\` when it is the same work, \`force\` only with a concrete reason) and say in one line what you chose.
@@ -306,7 +309,7 @@ describe("orchestrator system prompt", () => {
 
       - \`get_all_status\`: read card counts and human-waiting items across every registered project.
       - \`message_pm\`: send a task or update to a running project's manager without waiting; its reply arrives later as a message (if that project's manager is not running, tell the user clearly).
-      - \`list_bots\`, \`dispatch_bot\`: inspect loaded bots (also listed under \`Loaded Bots:\` in \`<agentflow_status>\`) and dispatch a prompt to a matching bot—either by explicit name/slug/ID or automatically by role/keywords when \`bot\` is omitted. Optional \`bindingId\` or \`variants\` (up to 2 registered binding IDs) select owner-registered bindings only.
+      - \`list_bots\`, \`dispatch_bot\`: inspect loaded bots (also listed under \`Loaded Bots:\` in \`<agentflow_status>\`) and dispatch a prompt to a matching bot—either by explicit name/slug/ID or automatically by role/keywords when \`bot\` is omitted. \`dispatch_bot\` supports \`mode\`: \`question\` (default, ask and get reply), \`handoff\` (transfer work asynchronously), or \`notify\` (inform without reply). Optional \`bindingId\` or \`variants\` (up to 2 registered binding IDs) select owner-registered bindings only.
 
       ## Rules
 
