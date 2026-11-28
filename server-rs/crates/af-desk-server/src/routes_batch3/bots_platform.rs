@@ -2501,11 +2501,14 @@ async fn handle_bot_subroute(
                     false,
                 ) {
                     Ok(p) => {
-                        if p == canon_bots_base {
+                        if p == bots_root
+                            || p.starts_with(&bots_root)
+                            || p.starts_with(&canon_bots_base)
+                        {
                             return Some(ctx.err(
                                 StatusCode::FORBIDDEN,
                                 "path_escape",
-                                "sessionDir cannot equal botsRoot",
+                                "sessionDir cannot reside under botsRoot",
                             ));
                         }
                         Some(p)
