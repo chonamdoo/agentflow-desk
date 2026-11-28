@@ -943,7 +943,7 @@ impl<'a> JsonTailValidator<'a> {
             }
             visited.push((cur, expected_closer));
             match self.bytes.get(cur) {
-                None => break 'tail expected_closer != Some(b']'),
+                None => break 'tail expected_closer.is_none(),
                 Some(b'}') => {
                     if expected_closer == Some(b']') {
                         break 'tail false;
@@ -1003,6 +1003,27 @@ impl<'a> JsonTailValidator<'a> {
     fn is_valid_after_object_close(&mut self, close_brace_idx: usize) -> bool {
         self.is_valid_tail_from(close_brace_idx + 1, None)
     }
+}
+
+fn is_sensitive_member_at_eof(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let key_start = skip_json_ws(text, pos);
+    if bytes.get(key_start) != Some(&b'"') {
+        return false;
+    }
+    let (key_end, key_closed, key_decoded) = scan_json_like_quoted_or_eof(text, key_start);
+    if !key_closed || !is_sensitive_json_key(key_decoded.trim()) {
+        return false;
+    }
+    let colon = skip_json_ws(text, key_end);
+    if bytes.get(colon) != Some(&b':') {
+        return false;
+    }
+    let val_start = skip_json_ws(text, colon + 1);
+    let Some(val_end) = scan_strict_json_string(bytes, val_start) else {
+        return false;
+    };
+    skip_rfc8259_ws(bytes, val_end) == bytes.len()
 }
 
 fn consume_json_like_value<'a>(
@@ -1067,7 +1088,7 @@ fn consume_json_like_value<'a>(
             }
             b',' if stack.is_empty() => {
                 let tv = validator.get_or_insert_with(|| JsonTailValidator::new(text));
-                if tv.is_valid_tail_from(i, Some(b'}')) {
+                if tv.is_valid_tail_from(i, Some(b'}')) || is_sensitive_member_at_eof(text, i + 1) {
                     break;
                 }
                 i += 1;
@@ -1543,7 +1564,9 @@ fn redact_remote_image_token(raw: &str, depth: usize) -> String {
         return raw.to_string();
     }
     let cleaned = strip_whatwg_ascii_ws(raw);
-    let (mut out, mut changed, _) = redact_path_and_collect_grants(&cleaned, depth);
+    let (a_out, a_changed, a_grants) = redact_path_and_collect_grants(&cleaned, depth);
+    let mut all_grants = a_grants;
+    let mut first_dec_out: Option<String> = None;
     let mut raw_probe = cleaned;
     for _ in 0..MAX_QUERY_REDACT_DEPTH {
         if !raw_probe.contains('%') {
@@ -1556,14 +1579,20 @@ fn redact_remote_image_token(raw: &str, depth: usize) -> String {
         }
         raw_probe = decoded;
         let (dec_out, dec_changed, dec_grants) = redact_path_and_collect_grants(&raw_probe, depth);
-        if !changed && dec_changed {
-            out = dec_out;
-            changed = true;
-        } else if changed && dec_changed {
-            out = mask_segments_matching_grants(&out, &dec_grants);
+        all_grants.extend(dec_grants);
+        if dec_changed && first_dec_out.is_none() {
+            first_dec_out = Some(dec_out);
         }
     }
-    if changed { out } else { raw.to_string() }
+    let mut out = if a_changed {
+        a_out
+    } else if let Some(dec_out) = first_dec_out {
+        dec_out
+    } else {
+        return raw.to_string();
+    };
+    out = mask_segments_matching_grants(&out, &all_grants);
+    out
 }
 
 fn is_remote_image_token_boundary(ch: char) -> bool {
@@ -2761,20 +2790,28 @@ mod tests {
         );
         assert!(bad_obj_elem.contains("[REDACTED sha256:"));
 
-        let mut large_arr = String::from(r#"[{"token":1}"#);
+        let mut large_arr = String::from(r#"[{"token":1,"nested":{"a":[1,2]}}"#);
         for _ in 0..5000 {
-            large_arr.push_str(r#",{"token":1}"#);
+            large_arr.push_str(r#",{"token":1,"nested":{"a":[1,2]}}"#);
         }
         large_arr.push(']');
         let arr_start = std::time::Instant::now();
         let arr_out = redact_text_secrets_untruncated(&large_arr, is_plain_query_boundary);
         assert!(
             arr_start.elapsed() < std::time::Duration::from_millis(500),
-            "non-linear slowdown on 5000-element JSON array"
+            "non-linear slowdown on 5001-element nested JSON array"
         );
-        assert!(arr_out.starts_with(r#"[{"token":"[REDACTED sha256:"#));
-        assert!(arr_out.ends_with(r#"{"token":"[REDACTED sha256:"#) || arr_out.ends_with(r#"}]"#));
+        assert_eq!(arr_out.matches("[REDACTED sha256:").count(), 5001);
+        assert_eq!(arr_out.matches(r#","nested":{"a":[1,2]}}"#).count(), 5001);
         assert!(!arr_out.contains(r#""token":1"#));
+
+        let mut deep_chain = String::from(r#"[{"token":1}]"#);
+        for _ in 0..399 {
+            deep_chain = format!(r#"[{{"token":1}},{{"k":{deep_chain}}}]"#);
+        }
+        let deep_chain_out = redact_text_secrets_untruncated(&deep_chain, is_plain_query_boundary);
+        assert_eq!(deep_chain_out.matches("[REDACTED sha256:").count(), 400);
+        assert!(!deep_chain_out.contains(r#""token":1"#));
 
         for valid_edge in [
             r#"{"token":"s","bad":"\uD800"}"#,
@@ -2799,6 +2836,15 @@ mod tests {
             (
                 "/api/remote-image/x/..%2Fremote-image%2Fsecret",
                 vec!["x", "secret"],
+            ),
+            ("/api/remote-image%2Fgrant-a/other/grant-a", vec!["grant-a"]),
+            (
+                "/api/remote-image%2Fgrant-a/other/grant-a%5Cx",
+                vec!["grant-a"],
+            ),
+            (
+                "/api/remote-image%2Fgrant-a/%252Fremote-image%252Fgrant-b",
+                vec!["grant-a", "grant-b"],
             ),
             (
                 "/api/remote-image/[tmp]/../grant-synthetic",
@@ -2827,10 +2873,23 @@ mod tests {
                 r#"{"token":"x","b":{SYNTHETIC_PRIVATE}}"#,
                 "SYNTHETIC_PRIVATE",
             ),
+            (
+                r#"{"a":{"token":"x"},"b":"SYNTHETIC_TAIL"#,
+                "SYNTHETIC_TAIL",
+            ),
+            (r#"{"token":"x","b":"SYNTHETIC_TAIL"#, "SYNTHETIC_TAIL"),
+            (
+                r#"{"a":{"token":"x"},"b":"SYNTHETIC_TAIL""#,
+                "SYNTHETIC_TAIL",
+            ),
         ] {
             let out = format_bytes_preview(raw.as_bytes());
             assert!(!out.contains(leak), "leaked {leak} in {out}");
             assert!(out.contains("[REDACTED sha256:"));
         }
+
+        let valid_pair = redact_sensitive_text(r#"{"a":{"token":"x"},"b":"ok"}"#);
+        assert!(valid_pair.ends_with(r#"},"b":"ok"}"#), "got {valid_pair}");
+        assert!(!valid_pair.contains("\"x\""));
     }
 }
