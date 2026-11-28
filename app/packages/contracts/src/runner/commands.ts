@@ -109,6 +109,7 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     sessionId: Id.optional(),
     oneShotRequestId: z.string().min(1).optional(),
     allowedMcpTools: z.array(z.string().min(1)).optional(),
+    toolMode: z.enum(["none"]).optional(),
   }),
   z.object({
     name: z.literal("provider.oneShot.abort"),

@@ -1,36 +1,9 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { P45ActionClass } from "@codeden/contracts/bots";
+
+export { canonicalJson, sha256Hex } from "@codeden/skill-bundle";
+
 import { runInSavepointTx } from "../runtime/run-fsm";
-
-export function sha256Hex(input: Buffer | Uint8Array | string): string {
-  return createHash("sha256").update(input).digest("hex");
-}
-
-function normalizeCanonicalValue(value: unknown): unknown {
-  if (typeof value === "string") {
-    return value.normalize("NFC");
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => normalizeCanonicalValue(item));
-  }
-  if (value !== null && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(obj).sort()) {
-      const entry = obj[key];
-      if (entry !== undefined) {
-        sorted[key.normalize("NFC")] = normalizeCanonicalValue(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(normalizeCanonicalValue(value));
-}
 
 export function truncateUtf8Safe(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
