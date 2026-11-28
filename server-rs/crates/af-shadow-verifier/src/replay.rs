@@ -81,7 +81,7 @@ fn parse_target_url(raw: &str) -> Result<ParsedTarget, ReplayError> {
         url: redact_location_preview(raw),
         message: "missing host in URL".to_string(),
     })?;
-    if authority.as_str().contains('@') {
+    if authority.as_str().contains('@') || authority.as_str().contains("%40") {
         return Err(ReplayError::InvalidUrl {
             url: redact_location_preview(raw),
             message: "target URL must not contain userinfo".to_string(),
@@ -248,6 +248,24 @@ async fn read_bounded_http_body(
     Ok(out)
 }
 
+fn parse_early_content_length(headers: &HeaderMap) -> Option<usize> {
+    let mut expected: Option<usize> = None;
+    for raw_val in headers.get_all(http::header::CONTENT_LENGTH) {
+        let s = raw_val.to_str().ok()?;
+        for part in s.split(',') {
+            let parsed = part.trim().parse::<usize>().ok()?;
+            if let Some(prev) = expected {
+                if prev != parsed {
+                    return None;
+                }
+            } else {
+                expected = Some(parsed);
+            }
+        }
+    }
+    expected
+}
+
 async fn send_http_request(
     target: &ParsedTarget,
     case: &RecordedHttpCase,
@@ -278,6 +296,7 @@ async fn send_http_request_with_body_limit(
                 message: err.to_string(),
             },
         )?;
+    let is_head = method == Method::HEAD;
     let request_path = join_request_path(&target.base_path, &case.path);
     let body_bytes = case
         .body
@@ -350,9 +369,10 @@ async fn send_http_request_with_body_limit(
                 message: err.to_string(),
             })?;
         let status = res.status().as_u16();
-        let headers = collect_response_headers(res.headers());
-        if let Some(cl_raw) = headers.get("content-length")
-            && let Ok(cl_len) = cl_raw.trim().parse::<usize>()
+        let bodyless_response =
+            is_head || (100..200).contains(&status) || status == 204 || status == 304;
+        if !bodyless_response
+            && let Some(cl_len) = parse_early_content_length(res.headers())
             && cl_len > max_body_bytes
         {
             return Err(ReplayError::Transport {
@@ -361,6 +381,7 @@ async fn send_http_request_with_body_limit(
                 message: format!("HTTP response body exceeded {max_body_bytes} byte limit"),
             });
         }
+        let headers = collect_response_headers(res.headers());
         let body =
             read_bounded_http_body(res.into_body(), max_body_bytes, target, &case.id).await?;
         Ok(HttpResponseSnapshot {
@@ -1302,6 +1323,10 @@ mod tests {
             "https://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
             "http:///?token=TOK_S",
             "http://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
+            "http://alice:s3cret_pw%40bad host/cb?token=TOK_S",
+            "http://alice:s3cret_pw%40127.0.0.1:4317/cb?token=TOK_S",
+            "http:/\t/alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
+            "http:alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S",
         ] {
             let err = parse_target_url(bad).unwrap_err();
             let rendered = err.to_string();
@@ -1357,6 +1382,95 @@ mod tests {
             .await
             .unwrap_err();
         match err {
+            ReplayError::Transport { message, .. } => {
+                assert!(
+                    message.contains("exceeded 1024 byte limit"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let cl_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cl_addr = cl_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cl_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req_line = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req_line.starts_with("HEAD ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                    } else if req_line.contains(" /not-modified ") {
+                        "HTTP/1.1 304 Not Modified\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                    } else if req_line.contains(" /dup-cl ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let cl_target = parse_target_url(&format!("http://{cl_addr}")).unwrap();
+        let head_case = RecordedHttpCase {
+            id: "head-big-cl".to_string(),
+            method: "HEAD".to_string(),
+            path: "/asset".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            body: None,
+            volatile: BTreeMap::new(),
+        };
+        let head_res = send_http_request_with_body_limit(&cl_target, &head_case, None, 1024)
+            .await
+            .expect("HEAD with large Content-Length must succeed");
+        assert!(head_res.body.is_empty());
+
+        let case_304 = RecordedHttpCase {
+            id: "304-big-cl".to_string(),
+            method: "GET".to_string(),
+            path: "/not-modified".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            body: None,
+            volatile: BTreeMap::new(),
+        };
+        let res_304 = send_http_request_with_body_limit(&cl_target, &case_304, None, 1024)
+            .await
+            .expect("304 with large Content-Length must succeed");
+        assert!(res_304.body.is_empty());
+
+        let case_204 = RecordedHttpCase {
+            id: "204-big-cl".to_string(),
+            method: "GET".to_string(),
+            path: "/no-content".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            body: None,
+            volatile: BTreeMap::new(),
+        };
+        let res_204 = send_http_request_with_body_limit(&cl_target, &case_204, None, 1024)
+            .await
+            .expect("204 with large Content-Length must succeed");
+        assert!(res_204.body.is_empty());
+
+        let dup_cl_case = RecordedHttpCase {
+            id: "dup-cl-big".to_string(),
+            method: "GET".to_string(),
+            path: "/dup-cl".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            body: None,
+            volatile: BTreeMap::new(),
+        };
+        let dup_cl_err = send_http_request_with_body_limit(&cl_target, &dup_cl_case, None, 1024)
+            .await
+            .unwrap_err();
+        match dup_cl_err {
             ReplayError::Transport { message, .. } => {
                 assert!(
                     message.contains("exceeded 1024 byte limit"),

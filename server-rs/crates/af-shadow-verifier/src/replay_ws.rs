@@ -11,7 +11,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::cassette::{REDACTED_VALUE, RecordedWsCase, is_sensitive_header};
 use crate::diff::{HttpResponseSnapshot, WsFrameSnapshot};
@@ -28,6 +28,9 @@ const WS_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_WS_REJECTION_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_WS_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_CONTROL_FRAMES: usize = 64;
 const MAX_WS_DATA_FRAMES: usize = 1024;
 const MAX_RESPONSE_HEADERS: usize = 256;
@@ -40,6 +43,10 @@ struct WsReplayLimits {
     session_timeout: Duration,
     max_control_frames: usize,
     max_data_frames: usize,
+    max_message_bytes: usize,
+    max_frame_bytes: usize,
+    max_transcript_bytes: usize,
+    max_rejection_body_bytes: usize,
 }
 
 impl Default for WsReplayLimits {
@@ -51,6 +58,10 @@ impl Default for WsReplayLimits {
             session_timeout: WS_SESSION_TIMEOUT,
             max_control_frames: MAX_WS_CONTROL_FRAMES,
             max_data_frames: MAX_WS_DATA_FRAMES,
+            max_message_bytes: MAX_WS_MESSAGE_BYTES,
+            max_frame_bytes: MAX_WS_FRAME_BYTES,
+            max_transcript_bytes: MAX_WS_TRANSCRIPT_BYTES,
+            max_rejection_body_bytes: MAX_WS_REJECTION_BODY_BYTES,
         }
     }
 }
@@ -60,6 +71,7 @@ enum WsFrameAction {
     Close,
     ControlLimit,
     DataLimit,
+    TranscriptLimit,
 }
 
 pub(crate) enum WsSessionOutcome {
@@ -78,10 +90,32 @@ fn format_binary_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn push_ws_frame_checked(
+    frames: &mut Vec<WsFrameSnapshot>,
+    transcript_bytes: &mut usize,
+    max_transcript_bytes: usize,
+    kind: &str,
+    text: String,
+) -> bool {
+    let Some(next_total) = transcript_bytes.checked_add(text.len()) else {
+        return false;
+    };
+    if next_total > max_transcript_bytes {
+        return false;
+    }
+    *transcript_bytes = next_total;
+    frames.push(WsFrameSnapshot {
+        kind: kind.to_string(),
+        text,
+    });
+    true
+}
+
 fn push_ws_message(
     frames: &mut Vec<WsFrameSnapshot>,
     data_frames: &mut usize,
     control_frames: &mut usize,
+    transcript_bytes: &mut usize,
     limits: &WsReplayLimits,
     message: Message,
 ) -> WsFrameAction {
@@ -91,10 +125,15 @@ fn push_ws_message(
             if *data_frames > limits.max_data_frames {
                 return WsFrameAction::DataLimit;
             }
-            frames.push(WsFrameSnapshot {
-                kind: "text".to_string(),
-                text: text.to_string(),
-            });
+            if !push_ws_frame_checked(
+                frames,
+                transcript_bytes,
+                limits.max_transcript_bytes,
+                "text",
+                text.to_string(),
+            ) {
+                return WsFrameAction::TranscriptLimit;
+            }
             WsFrameAction::Continue
         }
         Message::Binary(bin) => {
@@ -102,10 +141,16 @@ fn push_ws_message(
             if *data_frames > limits.max_data_frames {
                 return WsFrameAction::DataLimit;
             }
-            frames.push(WsFrameSnapshot {
-                kind: "binary".to_string(),
-                text: format_binary_hex(&bin),
-            });
+            let encoded = format_binary_hex(&bin);
+            if !push_ws_frame_checked(
+                frames,
+                transcript_bytes,
+                limits.max_transcript_bytes,
+                "binary",
+                encoded,
+            ) {
+                return WsFrameAction::TranscriptLimit;
+            }
             WsFrameAction::Continue
         }
         Message::Ping(data) => {
@@ -113,10 +158,16 @@ fn push_ws_message(
             if *control_frames > limits.max_control_frames {
                 return WsFrameAction::ControlLimit;
             }
-            frames.push(WsFrameSnapshot {
-                kind: "ping".to_string(),
-                text: format_binary_hex(&data),
-            });
+            let encoded = format_binary_hex(&data);
+            if !push_ws_frame_checked(
+                frames,
+                transcript_bytes,
+                limits.max_transcript_bytes,
+                "ping",
+                encoded,
+            ) {
+                return WsFrameAction::TranscriptLimit;
+            }
             WsFrameAction::Continue
         }
         Message::Pong(data) => {
@@ -124,10 +175,16 @@ fn push_ws_message(
             if *control_frames > limits.max_control_frames {
                 return WsFrameAction::ControlLimit;
             }
-            frames.push(WsFrameSnapshot {
-                kind: "pong".to_string(),
-                text: format_binary_hex(&data),
-            });
+            let encoded = format_binary_hex(&data);
+            if !push_ws_frame_checked(
+                frames,
+                transcript_bytes,
+                limits.max_transcript_bytes,
+                "pong",
+                encoded,
+            ) {
+                return WsFrameAction::TranscriptLimit;
+            }
             WsFrameAction::Continue
         }
         Message::Close(close_frame) => {
@@ -135,10 +192,15 @@ fn push_ws_message(
                 Some(cf) => format!("{}:{}", cf.code, cf.reason),
                 None => String::new(),
             };
-            frames.push(WsFrameSnapshot {
-                kind: "close".to_string(),
+            if !push_ws_frame_checked(
+                frames,
+                transcript_bytes,
+                limits.max_transcript_bytes,
+                "close",
                 text,
-            });
+            ) {
+                return WsFrameAction::TranscriptLimit;
+            }
             WsFrameAction::Close
         }
         Message::Frame(_) => WsFrameAction::Continue,
@@ -321,9 +383,11 @@ async fn read_final_ws_http_head(
     })
 }
 
-async fn read_more(
+async fn read_more_bounded(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
+    wire_bytes: &mut usize,
+    max_wire_bytes: usize,
     target: &ParsedTarget,
     case_id: &str,
 ) -> Result<usize, ReplayError> {
@@ -336,6 +400,21 @@ async fn read_more(
             case_id: case_id.to_string(),
             message: err.to_string(),
         })?;
+    let Some(next_wire) = wire_bytes.checked_add(n) else {
+        return Err(ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case_id.to_string(),
+            message: "WebSocket rejection body exceeded limit".to_string(),
+        });
+    };
+    if next_wire > max_wire_bytes {
+        return Err(ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case_id.to_string(),
+            message: "WebSocket rejection body exceeded limit".to_string(),
+        });
+    }
+    *wire_bytes = next_wire;
     buf.extend_from_slice(&chunk[..n]);
     Ok(n)
 }
@@ -343,12 +422,25 @@ async fn read_more(
 async fn decode_chunked_body(
     stream: &mut TcpStream,
     mut buf: Vec<u8>,
+    max_wire_bytes: usize,
     target: &ParsedTarget,
     case_id: &str,
 ) -> Result<Vec<u8>, ReplayError> {
+    let mut wire_bytes = buf.len();
+    if wire_bytes > max_wire_bytes {
+        return Err(ReplayError::Transport {
+            target: target.connect_addr.clone(),
+            case_id: case_id.to_string(),
+            message: "WebSocket rejection body exceeded limit".to_string(),
+        });
+    }
     let mut body = Vec::new();
     let mut pos = 0usize;
     loop {
+        if pos > 0 {
+            buf.drain(..pos);
+            pos = 0;
+        }
         let line_end = loop {
             if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
                 break pos + rel;
@@ -360,7 +452,17 @@ async fn decode_chunked_body(
                     message: "chunked size line too long".to_string(),
                 });
             }
-            if read_more(stream, &mut buf, target, case_id).await? == 0 {
+            if read_more_bounded(
+                stream,
+                &mut buf,
+                &mut wire_bytes,
+                max_wire_bytes,
+                target,
+                case_id,
+            )
+            .await?
+                == 0
+            {
                 return Err(ReplayError::Transport {
                     target: target.connect_addr.clone(),
                     case_id: case_id.to_string(),
@@ -375,15 +477,30 @@ async fn decode_chunked_body(
                 message: "non-UTF8 chunk size".to_string(),
             })?;
         let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        if !hex_size
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ReplayError::Transport {
+                target: target.connect_addr.clone(),
+                case_id: case_id.to_string(),
+                message: "invalid chunk size".to_string(),
+            });
+        }
         let chunk_len =
             usize::from_str_radix(hex_size, 16).map_err(|_| ReplayError::Transport {
                 target: target.connect_addr.clone(),
                 case_id: case_id.to_string(),
-                message: format!("invalid chunk size `{hex_size}`"),
+                message: "invalid chunk size".to_string(),
             })?;
         pos = line_end + 2;
         if chunk_len == 0 {
             loop {
+                if pos > 0 {
+                    buf.drain(..pos);
+                    pos = 0;
+                }
                 let trailer_end = loop {
                     if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
                         break pos + rel;
@@ -395,7 +512,17 @@ async fn decode_chunked_body(
                             message: "chunked trailer line too long".to_string(),
                         });
                     }
-                    if read_more(stream, &mut buf, target, case_id).await? == 0 {
+                    if read_more_bounded(
+                        stream,
+                        &mut buf,
+                        &mut wire_bytes,
+                        max_wire_bytes,
+                        target,
+                        case_id,
+                    )
+                    .await?
+                        == 0
+                    {
                         return Err(ReplayError::Transport {
                             target: target.connect_addr.clone(),
                             case_id: case_id.to_string(),
@@ -409,7 +536,7 @@ async fn decode_chunked_body(
                 pos = trailer_end + 2;
             }
         }
-        if body.len().saturating_add(chunk_len) > MAX_WS_REJECTION_BODY_BYTES {
+        if body.len().saturating_add(chunk_len) > max_wire_bytes {
             return Err(ReplayError::Transport {
                 target: target.connect_addr.clone(),
                 case_id: case_id.to_string(),
@@ -417,7 +544,17 @@ async fn decode_chunked_body(
             });
         }
         while buf.len() < pos + chunk_len + 2 {
-            if read_more(stream, &mut buf, target, case_id).await? == 0 {
+            if read_more_bounded(
+                stream,
+                &mut buf,
+                &mut wire_bytes,
+                max_wire_bytes,
+                target,
+                case_id,
+            )
+            .await?
+                == 0
+            {
                 return Err(ReplayError::Transport {
                     target: target.connect_addr.clone(),
                     case_id: case_id.to_string(),
@@ -437,54 +574,95 @@ async fn decode_chunked_body(
     }
 }
 
+struct RejectionBodyCtx<'a> {
+    deadline: tokio::time::Instant,
+    max_wire_bytes: usize,
+    target: &'a ParsedTarget,
+    case_id: &'a str,
+}
+
 async fn read_non_101_body(
     stream: &mut TcpStream,
     status: u16,
     headers: &BTreeMap<String, String>,
     mut leftover: Vec<u8>,
-    target: &ParsedTarget,
-    case_id: &str,
+    ctx: &RejectionBodyCtx<'_>,
 ) -> Result<Vec<u8>, ReplayError> {
     if (100..200).contains(&status) || status == 204 || status == 304 {
         return Ok(Vec::new());
     }
+    let remaining = ctx
+        .deadline
+        .saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ReplayError::Transport {
+            target: ctx.target.connect_addr.clone(),
+            case_id: ctx.case_id.to_string(),
+            message: "WebSocket replay exceeded overall deadline".to_string(),
+        });
+    }
+    let body_wait = WS_BODY_TIMEOUT.min(remaining);
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
     if is_chunked {
         return timeout(
-            WS_BODY_TIMEOUT,
-            decode_chunked_body(stream, leftover, target, case_id),
+            body_wait,
+            decode_chunked_body(
+                stream,
+                leftover,
+                ctx.max_wire_bytes,
+                ctx.target,
+                ctx.case_id,
+            ),
         )
         .await
         .map_err(|_| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
+            target: ctx.target.connect_addr.clone(),
+            case_id: ctx.case_id.to_string(),
             message: "timed out reading chunked rejection body".to_string(),
         })?;
+    }
+    let mut wire_bytes = leftover.len();
+    if wire_bytes > ctx.max_wire_bytes {
+        return Err(ReplayError::Transport {
+            target: ctx.target.connect_addr.clone(),
+            case_id: ctx.case_id.to_string(),
+            message: "WebSocket rejection body exceeded limit".to_string(),
+        });
     }
     if let Some(cl_raw) = headers.get("content-length") {
         let len = cl_raw
             .trim()
             .parse::<usize>()
             .map_err(|_| ReplayError::Transport {
-                target: target.connect_addr.clone(),
-                case_id: case_id.to_string(),
-                message: format!("invalid Content-Length `{cl_raw}`"),
+                target: ctx.target.connect_addr.clone(),
+                case_id: ctx.case_id.to_string(),
+                message: "invalid Content-Length".to_string(),
             })?;
-        if len > MAX_WS_REJECTION_BODY_BYTES {
+        if len > ctx.max_wire_bytes {
             return Err(ReplayError::Transport {
-                target: target.connect_addr.clone(),
-                case_id: case_id.to_string(),
+                target: ctx.target.connect_addr.clone(),
+                case_id: ctx.case_id.to_string(),
                 message: "WebSocket rejection body exceeded limit".to_string(),
             });
         }
-        timeout(WS_BODY_TIMEOUT, async {
+        timeout(body_wait, async {
             while leftover.len() < len {
-                if read_more(stream, &mut leftover, target, case_id).await? == 0 {
+                if read_more_bounded(
+                    stream,
+                    &mut leftover,
+                    &mut wire_bytes,
+                    ctx.max_wire_bytes,
+                    ctx.target,
+                    ctx.case_id,
+                )
+                .await?
+                    == 0
+                {
                     return Err(ReplayError::Transport {
-                        target: target.connect_addr.clone(),
-                        case_id: case_id.to_string(),
+                        target: ctx.target.connect_addr.clone(),
+                        case_id: ctx.case_id.to_string(),
                         message: "unexpected EOF reading Content-Length body".to_string(),
                     });
                 }
@@ -494,29 +672,32 @@ async fn read_non_101_body(
         })
         .await
         .map_err(|_| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
+            target: ctx.target.connect_addr.clone(),
+            case_id: ctx.case_id.to_string(),
             message: "timed out reading rejection body".to_string(),
         })?
     } else {
-        timeout(WS_BODY_TIMEOUT, async {
+        timeout(body_wait, async {
             loop {
-                if leftover.len() > MAX_WS_REJECTION_BODY_BYTES {
-                    return Err(ReplayError::Transport {
-                        target: target.connect_addr.clone(),
-                        case_id: case_id.to_string(),
-                        message: "WebSocket rejection body exceeded limit".to_string(),
-                    });
-                }
-                if read_more(stream, &mut leftover, target, case_id).await? == 0 {
+                if read_more_bounded(
+                    stream,
+                    &mut leftover,
+                    &mut wire_bytes,
+                    ctx.max_wire_bytes,
+                    ctx.target,
+                    ctx.case_id,
+                )
+                .await?
+                    == 0
+                {
                     return Ok(leftover);
                 }
             }
         })
         .await
         .map_err(|_| ReplayError::Transport {
-            target: target.connect_addr.clone(),
-            case_id: case_id.to_string(),
+            target: ctx.target.connect_addr.clone(),
+            case_id: ctx.case_id.to_string(),
             message: "timed out reading EOF-delimited rejection body".to_string(),
         })?
     }
@@ -565,8 +746,11 @@ async fn run_ws_session_with_limits(
     let sec_key = generate_key();
     let expected_accept = derive_accept_key(sec_key.as_bytes());
     let req_bytes = build_ws_upgrade_request(target, case, token, &sec_key)?;
+    let deadline = tokio::time::Instant::now() + limits.session_timeout;
+    let connect_wait =
+        WS_CONNECT_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
 
-    let (mut stream, status, headers, leftover) = timeout(WS_CONNECT_TIMEOUT, async {
+    let (mut stream, status, headers, leftover) = timeout(connect_wait, async {
         let mut stream = TcpStream::connect(&target.connect_addr)
             .await
             .map_err(|err| ReplayError::Transport {
@@ -594,8 +778,13 @@ async fn run_ws_session_with_limits(
     })??;
 
     if status != 101 {
-        let body =
-            read_non_101_body(&mut stream, status, &headers, leftover, target, &case.id).await?;
+        let rej_ctx = RejectionBodyCtx {
+            deadline,
+            max_wire_bytes: limits.max_rejection_body_bytes,
+            target,
+            case_id: &case.id,
+        };
+        let body = read_non_101_body(&mut stream, status, &headers, leftover, &rej_ctx).await?;
         return Ok(WsSessionOutcome::HttpRejected(HttpResponseSnapshot {
             status,
             headers,
@@ -604,10 +793,11 @@ async fn run_ws_session_with_limits(
     }
 
     validate_101_headers(&headers, &expected_accept, target, &case.id)?;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(limits.max_message_bytes))
+        .max_frame_size(Some(limits.max_frame_bytes));
     let mut ws_stream =
-        WebSocketStream::from_partially_read(stream, leftover, Role::Client, None).await;
-
-    let deadline = tokio::time::Instant::now() + limits.session_timeout;
+        WebSocketStream::from_partially_read(stream, leftover, Role::Client, Some(ws_config)).await;
 
     for payload in &case.send_frames {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -639,6 +829,7 @@ async fn run_ws_session_with_limits(
     let mut frames = Vec::new();
     let mut data_frames = 0usize;
     let mut control_frames = 0usize;
+    let mut transcript_bytes = 0usize;
     let mut saw_close = false;
     loop {
         if let Some(expected) = case.expected_frames
@@ -668,6 +859,7 @@ async fn run_ws_session_with_limits(
                     &mut frames,
                     &mut data_frames,
                     &mut control_frames,
+                    &mut transcript_bytes,
                     limits,
                     msg,
                 ) {
@@ -689,6 +881,16 @@ async fn run_ws_session_with_limits(
                             message: format!(
                                 "WebSocket data frame count exceeded limit ({})",
                                 limits.max_data_frames
+                            ),
+                        });
+                    }
+                    WsFrameAction::TranscriptLimit => {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket transcript exceeded {} byte limit",
+                                limits.max_transcript_bytes
                             ),
                         });
                     }
@@ -804,6 +1006,7 @@ async fn run_ws_session_with_limits(
                     &mut frames,
                     &mut data_frames,
                     &mut control_frames,
+                    &mut transcript_bytes,
                     limits,
                     msg,
                 ) {
@@ -826,6 +1029,16 @@ async fn run_ws_session_with_limits(
                             message: format!(
                                 "WebSocket data frame count exceeded limit ({})",
                                 limits.max_data_frames
+                            ),
+                        });
+                    }
+                    WsFrameAction::TranscriptLimit => {
+                        return Err(ReplayError::Transport {
+                            target: target.connect_addr.clone(),
+                            case_id: case.id.clone(),
+                            message: format!(
+                                "WebSocket transcript exceeded {} byte limit",
+                                limits.max_transcript_bytes
                             ),
                         });
                     }
@@ -945,6 +1158,7 @@ mod tests {
             session_timeout: Duration::from_secs(2),
             max_control_frames: 4,
             max_data_frames: 16,
+            ..Default::default()
         };
         let cap_err = run_ws_session_with_limits(&fast_target, &case, None, &control_cap_limits)
             .await
@@ -975,6 +1189,7 @@ mod tests {
             session_timeout: Duration::from_millis(120),
             max_control_frames: 100,
             max_data_frames: 16,
+            ..Default::default()
         };
         let deadline_err = run_ws_session_with_limits(&slow_target, &case, None, &deadline_limits)
             .await
@@ -989,5 +1204,172 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn ws_replay_shares_deadline_and_caps_wire_rejection_and_transcript_bytes() {
+        let slow_hs_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_hs_addr = slow_hs_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = slow_hs_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let slow_hs_target = ParsedTarget {
+            host_header: slow_hs_addr.to_string(),
+            port: slow_hs_addr.port(),
+            connect_addr: slow_hs_addr.to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        let case = RecordedWsCase {
+            id: "ws-shared-deadline".to_string(),
+            path: "/ws".to_string(),
+            headers: BTreeMap::new(),
+            auth: Some("none".to_string()),
+            send_frames: Vec::new(),
+            expected_frames: Some(1),
+            volatile: BTreeMap::new(),
+        };
+        let short_limits = WsReplayLimits {
+            first_frame_timeout: Duration::from_secs(5),
+            idle_frame_timeout: Duration::from_secs(5),
+            close_timeout: Duration::from_secs(5),
+            session_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        assert!(
+            run_ws_session_with_limits(&slow_hs_target, &case, None, &short_limits)
+                .await
+                .is_err()
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "handshake ignored overall session_timeout"
+        );
+
+        let rej_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let rej_addr = rej_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = rej_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp = if req.contains("/bad-chunk") {
+                        "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\nhttps://alice:s3cret_pw@example.com\r\n"
+                    } else if req.contains("/bad-cl") {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: https://alice:s3cret_pw@example.com\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Trailer-Pad: 0123456789abcdef\r\nX-Trailer-Pad2: 0123456789abcdef\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let rej_target = ParsedTarget {
+            host_header: rej_addr.to_string(),
+            port: rej_addr.port(),
+            connect_addr: rej_addr.to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        for path in ["/bad-chunk", "/bad-cl"] {
+            let err_case = RecordedWsCase {
+                id: "ws-secret-err".to_string(),
+                path: path.to_string(),
+                ..case.clone()
+            };
+            let err = run_ws_session_with_limits(
+                &rej_target,
+                &err_case,
+                None,
+                &WsReplayLimits::default(),
+            )
+            .await
+            .err()
+            .expect("invalid rejection framing must fail");
+            let disp = err.to_string();
+            let dbg = format!("{err:?}");
+            for text in [&disp, &dbg] {
+                assert!(!text.contains("alice"), "leaked user in {text}");
+                assert!(!text.contains("s3cret_pw"), "leaked password in {text}");
+            }
+        }
+        let wire_cap_case = RecordedWsCase {
+            id: "ws-wire-cap".to_string(),
+            path: "/wire-cap".to_string(),
+            ..case.clone()
+        };
+        let wire_cap_limits = WsReplayLimits {
+            max_rejection_body_bytes: 32,
+            ..Default::default()
+        };
+        let wire_err =
+            run_ws_session_with_limits(&rej_target, &wire_cap_case, None, &wire_cap_limits)
+                .await
+                .err()
+                .expect("raw wire bytes including trailers must hit cap");
+        assert!(wire_err.to_string().contains("exceeded limit"));
+
+        let big_msg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let big_msg_addr = big_msg_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = big_msg_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    let _ = ws.send(Message::Text("a".repeat(200).into())).await;
+                    let _ = ws.send(Message::Text("b".repeat(200).into())).await;
+                });
+            }
+        });
+        let big_msg_target = ParsedTarget {
+            host_header: big_msg_addr.to_string(),
+            port: big_msg_addr.port(),
+            connect_addr: big_msg_addr.to_string(),
+            base_path: String::new(),
+            is_ws: true,
+        };
+        let msg_limit_case = RecordedWsCase {
+            id: "ws-msg-cap".to_string(),
+            path: "/ws".to_string(),
+            expected_frames: Some(2),
+            ..case.clone()
+        };
+        let msg_cap_limits = WsReplayLimits {
+            max_message_bytes: 128,
+            max_frame_bytes: 128,
+            ..Default::default()
+        };
+        assert!(
+            run_ws_session_with_limits(&big_msg_target, &msg_limit_case, None, &msg_cap_limits)
+                .await
+                .is_err()
+        );
+        let transcript_cap_limits = WsReplayLimits {
+            max_message_bytes: 1024,
+            max_frame_bytes: 1024,
+            max_transcript_bytes: 250,
+            ..Default::default()
+        };
+        let transcript_err = run_ws_session_with_limits(
+            &big_msg_target,
+            &msg_limit_case,
+            None,
+            &transcript_cap_limits,
+        )
+        .await
+        .err()
+        .expect("transcript budget exceeded");
+        assert!(transcript_err.to_string().contains("250 byte limit"));
     }
 }

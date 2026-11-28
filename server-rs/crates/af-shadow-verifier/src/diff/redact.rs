@@ -1656,60 +1656,109 @@ pub(crate) fn redact_remote_image_paths(text: &str) -> String {
     redact_remote_image_paths_with_depth(text, 0)
 }
 
-fn has_valid_url_scheme_before(bytes: &[u8], colon_idx: usize) -> bool {
-    let mut start = colon_idx;
-    while start > 0
-        && (bytes[start - 1].is_ascii_alphanumeric()
-            || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
-    {
-        start -= 1;
-    }
-    start < colon_idx && bytes[start].is_ascii_alphabetic()
+fn is_url_scheme_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | '='
+                | '`'
+                | ':'
+        )
 }
 
-fn is_url_authority_start(text: &str, i: usize) -> bool {
+fn is_whatwg_special_scheme(scheme: &[u8]) -> bool {
+    scheme.eq_ignore_ascii_case(b"http")
+        || scheme.eq_ignore_ascii_case(b"https")
+        || scheme.eq_ignore_ascii_case(b"ws")
+        || scheme.eq_ignore_ascii_case(b"wss")
+        || scheme.eq_ignore_ascii_case(b"ftp")
+        || scheme.eq_ignore_ascii_case(b"file")
+}
+
+fn collect_scheme_before_colon(text: &str, colon_idx: usize) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    let Some(pair) = bytes.get(i..i + 2) else {
-        return false;
-    };
-    if i > 0
-        && bytes[i - 1] == b':'
-        && matches!(pair, b"//" | b"/\\" | b"\\/" | b"\\\\")
-        && has_valid_url_scheme_before(bytes, i - 1)
+    let mut rev = Vec::new();
+    let mut idx = colon_idx;
+    while idx > 0 {
+        let b = bytes[idx - 1];
+        if matches!(b, b'\t' | b'\r' | b'\n') {
+            idx -= 1;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            rev.push(b);
+            idx -= 1;
+            continue;
+        }
+        break;
+    }
+    if rev.is_empty() {
+        return None;
+    }
+    if let Some(prev) = text[..idx].chars().next_back()
+        && !is_url_scheme_delimiter(prev)
     {
-        return true;
+        return None;
     }
-    if pair != b"//" {
-        return false;
+    rev.reverse();
+    rev[0].is_ascii_alphabetic().then_some(rev)
+}
+
+fn skip_whatwg_ws_bytes(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b'\t' | b'\r' | b'\n') {
+        pos += 1;
     }
-    match text[..i].chars().next_back() {
-        None => true,
-        Some(ch) => {
-            ch.is_whitespace()
-                || ch.is_control()
-                || matches!(
-                    ch,
-                    '"' | '\''
-                        | '<'
-                        | '>'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | ','
-                        | ';'
-                        | '='
-                        | '`'
-                )
+    pos
+}
+
+fn find_url_authority_start(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes[i] == b':' {
+        let scheme = collect_scheme_before_colon(text, i)?;
+        let mut pos = skip_whatwg_ws_bytes(bytes, i + 1);
+        if is_whatwg_special_scheme(&scheme) {
+            while pos < bytes.len() && matches!(bytes[pos], b'/' | b'\\' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            }
+            return Some(pos);
+        }
+        if matches!(bytes.get(pos), Some(b'/' | b'\\')) {
+            pos = skip_whatwg_ws_bytes(bytes, pos + 1);
+            if matches!(bytes.get(pos), Some(b'/' | b'\\')) {
+                return Some(skip_whatwg_ws_bytes(bytes, pos + 1));
+            }
+        }
+        return None;
+    }
+    if bytes[i] == b'/' {
+        if let Some(prev) = text[..i].chars().next_back()
+            && (!is_url_scheme_delimiter(prev) || prev == ':')
+        {
+            return None;
+        }
+        let next = skip_whatwg_ws_bytes(bytes, i + 1);
+        if bytes.get(next) == Some(&b'/') {
+            return Some(skip_whatwg_ws_bytes(bytes, next + 1));
         }
     }
+    None
 }
 
 fn redact_url_userinfo(text: &str) -> String {
-    if !text.contains('@')
-        || (!text.contains("//") && !text.contains(":/") && !text.contains(":\\"))
+    if (!text.contains('@') && !text.contains("%40"))
+        || (!text.contains(':') && !text.contains('/'))
     {
         return text.to_string();
     }
@@ -1724,10 +1773,9 @@ fn redact_url_userinfo(text: &str) -> String {
             i += 30;
             continue;
         }
-        if is_url_authority_start(text, i) {
-            let auth_start = i + 2;
+        if let Some(auth_start) = find_url_authority_start(text, i) {
             let mut k = auth_start;
-            let mut last_at: Option<usize> = None;
+            let mut last_at: Option<(usize, usize)> = None;
             while k < bytes.len() {
                 if let Some(candidate) = text.get(k..k + 30)
                     && is_exact_redacted_marker(candidate)
@@ -1735,11 +1783,23 @@ fn redact_url_userinfo(text: &str) -> String {
                     k += 30;
                     continue;
                 }
+                if bytes[k] == b'@' {
+                    last_at = Some((k, 1));
+                    k += 1;
+                    continue;
+                }
+                if bytes
+                    .get(k..k + 3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"%40"))
+                {
+                    last_at = Some((k, 3));
+                    k += 3;
+                    continue;
+                }
                 let Some(ch) = text[k..].chars().next() else {
                     break;
                 };
-                if ch == '@' {
-                    last_at = Some(k);
+                if matches!(ch, '\t' | '\r' | '\n') {
                     k += 1;
                     continue;
                 }
@@ -1747,38 +1807,30 @@ fn redact_url_userinfo(text: &str) -> String {
                     || ch.is_control()
                     || matches!(
                         ch,
-                        '/' | '\\'
-                            | '?'
-                            | '#'
-                            | '"'
-                            | '\''
-                            | '<'
-                            | '>'
-                            | '`'
-                            | '{'
-                            | '}'
-                            | '['
-                            | ']'
+                        '/' | '\\' | '?' | '#' | '"' | '<' | '>' | '`' | '{' | '}' | '[' | ']'
                     )
                 {
                     break;
                 }
                 k += ch.len_utf8();
             }
-            if let Some(at_pos) = last_at
+            if let Some((at_pos, sep_len)) = last_at
                 && at_pos > auth_start
             {
                 let userinfo = &text[auth_start..at_pos];
-                out.push_str(&text[copied..auth_start]);
-                if is_exact_redacted_marker(userinfo) {
-                    out.push_str(userinfo);
-                } else {
-                    out.push_str(&redacted_marker(userinfo));
+                let cleaned_userinfo = strip_whatwg_ascii_ws(userinfo);
+                if !cleaned_userinfo.is_empty() {
+                    out.push_str(&text[copied..auth_start]);
+                    if is_exact_redacted_marker(&cleaned_userinfo) {
+                        out.push_str(userinfo);
+                    } else {
+                        out.push_str(&redacted_marker(&cleaned_userinfo));
+                    }
+                    out.push_str(&text[at_pos..at_pos + sep_len]);
+                    i = at_pos + sep_len;
+                    copied = i;
+                    continue;
                 }
-                out.push('@');
-                i = at_pos + 1;
-                copied = i;
-                continue;
             }
             i = auth_start;
             continue;
@@ -3137,6 +3189,60 @@ mod tests {
                 "https://alice:s3cret_pw@[::1]:4317/api",
                 vec!["alice", "s3cret_pw"],
             ),
+            (
+                "https://alice:p'ass@example.com/api",
+                vec!["alice", "p'ass"],
+            ),
+            (
+                "http:///alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:/alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "https:alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ws:alice:s3cret_pw@example.com/ws",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "wss:/alice:s3cret_pw@example.com/ws",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ftp:alice:s3cret_pw@example.com/pub",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "file://alice:s3cret_pw@example.com/tmp",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "http:/\t/alice:s3cret_pw@example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "ht\ttp:/\t/alice:s3\ncret_pw@example.com/api",
+                vec!["alice", "s3\ncret_pw"],
+            ),
+            ("//alice:p\tw@example.com/api", vec!["alice", "p\tw"]),
+            ("/\t/alice:p\nw@example.com/api", vec!["alice", "p\nw"]),
+            (
+                "http://alice:s3cret_pw%40example.com/api",
+                vec!["alice", "s3cret_pw"],
+            ),
+            (
+                "url='https://example.com',next='https://alice:s3cret_pw@example.com/api'",
+                vec!["alice", "s3cret_pw"],
+            ),
         ] {
             let plain_out = redact_sensitive_text(raw_url);
             let hdr_loc = redact_header_preview("location", raw_url);
@@ -3166,7 +3272,9 @@ mod tests {
             "https://example.com/path?email=alice@example.com",
             "contact alice@example.com",
             "// comment @bob",
-            "https://example.com\n@bob",
+            "https://example.com\nping @bob",
+            "mailto:alice@example.com",
+            "file:/Users/alice/@notes",
         ] {
             assert_eq!(redact_sensitive_text(safe_url), safe_url);
         }

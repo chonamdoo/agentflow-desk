@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::diff::redact::redact_json_path_for_display;
+use crate::diff::redact::{redact_json_path_for_display, redact_sensitive_text, redacted_marker};
 
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 
@@ -149,8 +149,8 @@ fn validate_auth(case_id: &str, auth: Option<&str>) -> Result<(), CassetteError>
     match auth {
         None | Some("none") | Some("bearer") => Ok(()),
         Some(other) => Err(CassetteError::InvalidAuth {
-            case_id: case_id.to_string(),
-            auth: other.to_string(),
+            case_id: redact_sensitive_text(case_id),
+            auth: redacted_marker(other),
         }),
     }
 }
@@ -162,7 +162,7 @@ fn validate_volatile_rules(
     for path in volatile.keys() {
         if is_forbidden_volatile_path(path) {
             return Err(CassetteError::ForbiddenVolatilePath {
-                case_id: case_id.to_string(),
+                case_id: redact_sensitive_text(case_id),
                 path: redact_json_path_for_display(path),
             });
         }
@@ -190,10 +190,10 @@ fn parse_raw_case(line_num: usize, raw: RawCassetteLine) -> Result<CassetteCase,
             }
             true
         }
-        Some(other) => {
+        Some(_) => {
             return Err(CassetteError::Parse {
                 line: line_num,
-                message: format!("unknown cassette kind `{other}`"),
+                message: "unknown cassette kind".to_string(),
             });
         }
         None => match (raw.method.is_some(), raw.send_frames.is_some()) {
@@ -262,7 +262,7 @@ pub fn parse_cassette_jsonl(input: &str) -> Result<Vec<CassetteCase>, CassetteEr
         let raw: RawCassetteLine =
             serde_json::from_str(trimmed).map_err(|err| CassetteError::Parse {
                 line: line_num,
-                message: err.to_string(),
+                message: redact_sensitive_text(&err.to_string()),
             })?;
         cases.push(parse_raw_case(line_num, raw)?);
     }
@@ -406,6 +406,29 @@ mod tests {
             if expect_trailing_ts {
                 assert!(rendered.contains("].ts"), "missing .ts in {rendered}");
             }
+        }
+    }
+
+    #[test]
+    fn errors_never_expose_raw_untrusted_kind_or_auth_values() {
+        let kind_jsonl = r#"{"kind":"https://alice:s3cret_pw@example.com/ws","id":"k1","method":"GET","path":"/api/health"}"#;
+        let kind_err = parse_cassette_jsonl(kind_jsonl).unwrap_err();
+        let kind_disp = kind_err.to_string();
+        let kind_dbg = format!("{kind_err:?}");
+        for text in [&kind_disp, &kind_dbg] {
+            assert!(!text.contains("alice"), "leaked user in {text}");
+            assert!(!text.contains("s3cret_pw"), "leaked password in {text}");
+        }
+
+        let auth_jsonl = r#"{"id":"https://bob:pw2@example.com/id","method":"GET","path":"/api/health","auth":"https://alice:s3cret_pw@example.com/auth"}"#;
+        let auth_err = parse_cassette_jsonl(auth_jsonl).unwrap_err();
+        let auth_disp = auth_err.to_string();
+        let auth_dbg = format!("{auth_err:?}");
+        for text in [&auth_disp, &auth_dbg] {
+            assert!(!text.contains("alice"), "leaked auth user in {text}");
+            assert!(!text.contains("s3cret_pw"), "leaked auth pw in {text}");
+            assert!(!text.contains("bob"), "leaked case id user in {text}");
+            assert!(!text.contains("pw2"), "leaked case id pw in {text}");
         }
     }
 }

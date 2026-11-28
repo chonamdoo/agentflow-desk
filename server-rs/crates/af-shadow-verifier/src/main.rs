@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use af_shadow_verifier::cassette::load_cassette;
 use af_shadow_verifier::diff::redact::redact_sensitive_text;
-use af_shadow_verifier::replay::{ReplayError, is_valid_bearer_header_token, replay_cases};
+use af_shadow_verifier::replay::{is_valid_bearer_header_token, replay_cases};
 
 const MIN_TOKEN_CHARS: usize = 32;
 
@@ -156,7 +156,7 @@ fn resolve_token(cli: &CliArgs) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn format_replay_error(err: &ReplayError) -> String {
+fn format_cli_error(err: &impl std::fmt::Display) -> String {
     redact_sensitive_text(&err.to_string())
 }
 
@@ -164,7 +164,7 @@ async fn run(cli: CliArgs) -> ExitCode {
     let token = match resolve_token(&cli) {
         Ok(token) => token,
         Err(msg) => {
-            eprintln!("af-shadow-verifier: {msg}");
+            eprintln!("af-shadow-verifier: {}", format_cli_error(&msg));
             return ExitCode::from(2);
         }
     };
@@ -172,7 +172,7 @@ async fn run(cli: CliArgs) -> ExitCode {
     let cases = match load_cassette(&cli.cassette) {
         Ok(cases) => cases,
         Err(err) => {
-            eprintln!("af-shadow-verifier: {err}");
+            eprintln!("af-shadow-verifier: {}", format_cli_error(&err));
             return ExitCode::from(2);
         }
     };
@@ -180,7 +180,7 @@ async fn run(cli: CliArgs) -> ExitCode {
     let report = match replay_cases(&cli.legacy, &cli.candidate, &cases, token.as_deref()).await {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("af-shadow-verifier: {}", format_replay_error(&err));
+            eprintln!("af-shadow-verifier: {}", format_cli_error(&err));
             return ExitCode::from(2);
         }
     };
@@ -349,18 +349,32 @@ mod tests {
     }
 
     #[test]
-    fn format_replay_error_redacts_rejected_url_secrets() {
-        let err = ReplayError::InvalidUrl {
-            url: "https://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S".to_string(),
-            message: "unsupported scheme https".to_string(),
-        };
-        let formatted = format_replay_error(&err);
-        assert!(!formatted.contains("alice"), "leaked user in {formatted}");
-        assert!(
-            !formatted.contains("s3cret_pw"),
-            "leaked password in {formatted}"
-        );
-        assert!(!formatted.contains("TOK_S"), "leaked token in {formatted}");
-        assert!(formatted.contains("[REDACTED sha256:"));
+    fn format_cli_error_redacts_rejected_url_and_cassette_secrets() {
+        use af_shadow_verifier::cassette::CassetteError;
+        use af_shadow_verifier::replay::ReplayError;
+
+        for err_str in [
+            format_cli_error(&ReplayError::InvalidUrl {
+                url: "https://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S".to_string(),
+                message: "unsupported scheme https".to_string(),
+            }),
+            format_cli_error(&ReplayError::InvalidUrl {
+                url: "http:/\t/alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S".to_string(),
+                message: "invalid uri character".to_string(),
+            }),
+            format_cli_error(&CassetteError::Parse {
+                line: 1,
+                message: "bad url https://alice:s3cret_pw@127.0.0.1:4317/cb?token=TOK_S"
+                    .to_string(),
+            }),
+        ] {
+            assert!(!err_str.contains("alice"), "leaked user in {err_str}");
+            assert!(
+                !err_str.contains("s3cret_pw"),
+                "leaked password in {err_str}"
+            );
+            assert!(!err_str.contains("TOK_S"), "leaked token in {err_str}");
+            assert!(err_str.contains("[REDACTED sha256:"));
+        }
     }
 }
