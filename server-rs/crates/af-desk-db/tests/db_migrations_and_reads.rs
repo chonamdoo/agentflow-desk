@@ -1,0 +1,170 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use rusqlite::params;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("af-desk-db-{label}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+#[test]
+fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
+    let mig_dir = migrations_dir();
+    assert!(
+        mig_dir.is_dir(),
+        "missing drizzle dir: {}",
+        mig_dir.display()
+    );
+
+    let dir = unique_temp_dir("migrations");
+    let db_path = dir.join("agentflow.db");
+
+    {
+        let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("initial migrate");
+        db.with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM __drizzle_migrations", [], |r| {
+                    r.get(0)
+                })?;
+            assert!(count >= 50, "expected >= 50 migrations, got {count}");
+            Ok(())
+        })
+        .expect("check migration count");
+        db.close().expect("close initial db");
+    }
+
+    let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("re-open idempotently");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'project.created', '{}', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s1', 'p1', 'agent', '{\"kind\":\"human\"}', 'Build', 'wk1', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'running', '/tmp/alpha', '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-11-28T00:01:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'completed', '2026-11-28T00:01:01Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+             VALUES ('s1', 'it1', 'th1', 'tu1', 0, 'tool_call', 'completed', '{\"id\":\"it1\",\"kind\":\"tool_call\",\"toolKind\":\"bash\",\"output\":{\"text\":\"hello needle\",\"truncated\":false}}', '2026-11-28T00:01:02Z', '2026-11-28T00:01:02Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, title, project_id, session_id, created_at, updated_at)
+             VALUES ('in1', 'question', 'open', 'Need confirm', 'p1', 's1', '2026-11-28T00:01:03Z', '2026-11-28T00:01:03Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, session_id, created_at)
+             VALUES ('art1', 'image', 'shot.png', 'image/png', 'artifacts/s1/art1.png', 4, 'p1', 's1', '2026-11-28T00:01:04Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, model, role, source, input_tokens, output_tokens, reported_cost_usd, ts, updated_at)
+             VALUES ('s1', 'tu1', 'th1', 'p1', 'claude', 'claude-sonnet-5-5', 'agent', 'turn', 100, 50, 0.25, '2026-11-28T00:01:05Z', '2026-11-28T00:01:05Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO runners (id, backend, is_home, state, created_at) VALUES ('r1', 'local', 1, 'connected', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, observed_at)
+             VALUES ('acc1', 'claude', '5h', 'ok', 12.5, '2026-11-28T00:01:06Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO automations (id, name, enabled, source, trigger, action, target, guards, created_at, updated_at)
+             VALUES ('au1', 'Nightly', 1, 'user', '{}', '{}', '{}', '{}', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed sample rows");
+
+    assert_eq!(db.head_seq().expect("head_seq"), 1);
+    assert_eq!(db.list_projects(false).expect("projects").len(), 1);
+    assert_eq!(db.get_project("p1").expect("project").slug, "alpha");
+    assert_eq!(db.snapshot_sessions().expect("snapshot_sessions").len(), 1);
+
+    let snap = db
+        .session_snapshot("s1", Some(1))
+        .expect("session_snapshot");
+    assert_eq!(snap.threads.len(), 1);
+    assert_eq!(snap.turns.len(), 1);
+    assert_eq!(snap.items.len(), 1);
+
+    let activity = db.activity_summary().expect("activity");
+    assert_eq!(activity.running, 1);
+    assert_eq!(activity.inbox, 1);
+
+    assert_eq!(db.inbox_counts().expect("inbox_counts").open, 1);
+    assert_eq!(
+        db.list_inbox(Some("open"), Some("p1"), 50)
+            .expect("inbox")
+            .len(),
+        1
+    );
+    assert_eq!(db.list_automations().expect("automations").len(), 1);
+    assert_eq!(
+        db.list_artifacts(Some("s1"), None)
+            .expect("artifacts")
+            .len(),
+        1
+    );
+    assert_eq!(db.list_runners().expect("runners").len(), 1);
+
+    let search = db
+        .search_transcripts("needle", Some("p1"), None, 20, None)
+        .expect("search");
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].item_id, "it1");
+
+    let usage = db
+        .usage_report("2026-11-28", "2026-11-28", Some("p1"))
+        .expect("usage_report");
+    assert_eq!(usage.totals.input_tokens, 100);
+    assert_eq!(usage.totals.output_tokens, 50);
+    assert_eq!(usage.totals.turns, 1);
+    assert!(
+        db.usage_csv("2026-11-28", "2026-11-28", None)
+            .expect("csv")
+            .contains("claude-sonnet-5-5")
+    );
+    assert_eq!(db.usage_limits().expect("limits").windows.len(), 1);
+
+    let mem = DeskDb::open_in_memory(Some(&mig_dir)).expect("in-memory migrate");
+    assert_eq!(mem.head_seq().expect("empty seq"), 0);
+    let _ = params![1];
+
+    db.close().expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}

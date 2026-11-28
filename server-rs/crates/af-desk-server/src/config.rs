@@ -20,6 +20,9 @@ pub const LOCK_HOME_ENV_VAR: &str = "AFDESK_LOCK_HOME";
 pub const AFDESK_HOME_ENV_VAR: &str = "AFDESK_HOME";
 pub const CODEDEN_HOME_ENV_VAR: &str = "CODEDEN_HOME";
 pub const LEGACY_HOME_ENV_VAR: &str = "AFDESK_LEGACY_HOME";
+pub const DATA_DIR_ENV_VAR: &str = "AFDESK_DATA_DIR";
+pub const WEB_DIR_ENV_VAR: &str = "AFDESK_WEB_DIR";
+pub const MIGRATIONS_DIR_ENV_VAR: &str = "AFDESK_MIGRATIONS_DIR";
 pub const MIN_TOKEN_CHARS: usize = 32;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +75,9 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     pub resume_cmd: Option<String>,
     pub lock_home: PathBuf,
+    pub data_dir: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
+    pub migrations_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -144,6 +150,9 @@ impl Config {
         let mut resume_cmd: Option<String> = None;
         let mut lock_home: Option<PathBuf> = None;
         let mut legacy_home: Option<PathBuf> = None;
+        let mut data_dir: Option<PathBuf> = None;
+        let mut web_dir: Option<PathBuf> = None;
+        let mut migrations_dir: Option<PathBuf> = None;
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -172,6 +181,11 @@ impl Config {
                 "--resume-cmd" => resume_cmd = Some(next_value(&mut iter, &arg)?),
                 "--lock-home" => lock_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
                 "--legacy-home" => legacy_home = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+                "--data-dir" => data_dir = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+                "--web-dir" => web_dir = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+                "--migrations-dir" => {
+                    migrations_dir = Some(PathBuf::from(next_value(&mut iter, &arg)?));
+                }
                 other => return Err(ConfigError::UnknownArgument(other.to_string())),
             }
         }
@@ -217,6 +231,10 @@ impl Config {
             return Err(ConfigError::ResumeCmdWithLegacyUpstream);
         }
 
+        let resolved_data_dir = resolve_optional_path(data_dir, DATA_DIR_ENV_VAR);
+        let resolved_web_dir = resolve_optional_path(web_dir, WEB_DIR_ENV_VAR);
+        let resolved_migrations_dir = resolve_optional_path(migrations_dir, MIGRATIONS_DIR_ENV_VAR);
+
         Ok(Self {
             host,
             port,
@@ -230,8 +248,24 @@ impl Config {
             allowed_origins,
             resume_cmd,
             lock_home,
+            data_dir: resolved_data_dir,
+            web_dir: resolved_web_dir,
+            migrations_dir: resolved_migrations_dir,
         })
     }
+}
+
+fn resolve_optional_path(cli: Option<PathBuf>, env_var: &str) -> Option<PathBuf> {
+    if let Some(p) = cli
+        && !p.as_os_str().is_empty()
+    {
+        return Some(p);
+    }
+    std::env::var(env_var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn resolve_lock_home(

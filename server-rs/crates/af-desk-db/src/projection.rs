@@ -1,0 +1,370 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub struct ProjectionReader {
+    db_path: std::path::PathBuf,
+}
+
+impl ProjectionReader {
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            db_path: data_dir.join("projection.db"),
+        }
+    }
+
+    pub fn open_readonly(&self) -> Option<Connection> {
+        if !self.db_path.is_file() {
+            return None;
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(&self.db_path, flags).ok()
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        let Some(conn) = self.open_readonly() else {
+            return false;
+        };
+        let mut stmt = match conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'projects'")
+        {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        stmt.exists([]).unwrap_or(false)
+    }
+
+    pub fn build_af_state_json(&self, machine_state_root: Option<&str>) -> Value {
+        let Some(conn) = self.open_readonly() else {
+            return empty_af_state(machine_state_root);
+        };
+        if !has_projection_tables(&conn) {
+            return empty_af_state(machine_state_root);
+        }
+
+        let state_root = read_meta(&conn, "state_root");
+        let global_raw = read_meta(&conn, "global_json");
+        let global_val: Option<Value> = global_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let hold = global_val
+            .as_ref()
+            .and_then(|v| v.get("hold").cloned())
+            .unwrap_or(Value::Null);
+        let unregistered = global_val
+            .as_ref()
+            .and_then(|v| {
+                v.get("unregistered_scopes")
+                    .or_else(|| v.get("unregistered"))
+                    .or_else(|| v.get("unregistered_live_scopes"))
+                    .cloned()
+            })
+            .filter(|v| v.is_array());
+
+        let order_map = read_project_order(&conn);
+        let mut projects_raw = read_projection_projects(&conn);
+        if !order_map.is_empty() {
+            projects_raw.sort_by_key(|(id, _, _)| order_map.get(id).copied().unwrap_or(usize::MAX));
+        }
+
+        let cards_raw = read_projection_cards(&conn);
+        let runs_raw = read_projection_runs(&conn);
+
+        let mut projects_json = Vec::with_capacity(projects_raw.len());
+        let mut all_cards = Vec::with_capacity(cards_raw.len());
+        let mut all_runs = Vec::with_capacity(runs_raw.len());
+
+        for (_, project, run, _, _, row_json) in &runs_raw {
+            let mut row_val: Value = serde_json::from_str(row_json).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = row_val.as_object_mut() {
+                obj.entry("project".to_string())
+                    .or_insert_with(|| Value::String(project.clone()));
+                obj.entry("run".to_string())
+                    .or_insert_with(|| Value::String(run.clone()));
+            }
+            all_runs.push(row_val);
+        }
+
+        let mut board_meta_cache: HashMap<String, Option<Value>> = HashMap::new();
+        for (id, path, kit_json) in projects_raw {
+            let board_meta = read_meta(&conn, &format!("project_board:{id}"))
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let proj_hold = board_meta
+                .as_ref()
+                .and_then(|m| m.get("control"))
+                .and_then(|c| c.get("hold"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let scope = board_meta
+                .as_ref()
+                .and_then(|m| m.get("scope"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let prs = board_meta
+                .as_ref()
+                .and_then(|m| m.get("prs"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let capacity = board_meta.as_ref().and_then(|m| m.get("capacity")).cloned();
+
+            let proj_cards: Vec<Value> = cards_raw
+                .iter()
+                .filter(|c| c.project == id)
+                .map(|c| c.to_json(board_meta.as_ref()))
+                .collect();
+            let proj_runs: Vec<Value> = runs_raw
+                .iter()
+                .filter(|(_, p, _, _, _, _)| p == &id)
+                .filter_map(|(_, _, _, _, _, rj)| serde_json::from_str(rj).ok())
+                .collect();
+
+            board_meta_cache.insert(id.clone(), board_meta);
+
+            let kit_val: Value = kit_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_string(), Value::String(id));
+            obj.insert("path".to_string(), Value::String(path));
+            obj.insert("kit".to_string(), kit_val);
+            obj.insert("cards".to_string(), Value::Array(proj_cards));
+            obj.insert("runs".to_string(), Value::Array(proj_runs));
+            if !prs.is_empty() {
+                obj.insert("prs".to_string(), Value::Array(prs));
+            }
+            if let Some(cap) = capacity
+                && !cap.is_null()
+            {
+                obj.insert("capacity".to_string(), cap);
+            }
+            obj.insert("hold".to_string(), proj_hold);
+            obj.insert("scope".to_string(), scope);
+            obj.insert("state_root_mismatch".to_string(), Value::Bool(false));
+            projects_json.push(Value::Object(obj));
+        }
+
+        for c in &cards_raw {
+            let meta = board_meta_cache.get(&c.project).and_then(|m| m.as_ref());
+            all_cards.push(c.to_json(meta));
+        }
+
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "state_root".to_string(),
+            state_root.map(Value::String).unwrap_or(Value::Null),
+        );
+        root.insert(
+            "host_state_root".to_string(),
+            machine_state_root
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        root.insert("state_root_mismatch".to_string(), Value::Bool(false));
+        root.insert("state_root_warning".to_string(), Value::Null);
+        root.insert("hold".to_string(), hold);
+        if let Some(unreg) = unregistered {
+            root.insert("unregistered_scopes".to_string(), unreg);
+        }
+        root.insert("projects".to_string(), Value::Array(projects_json));
+        root.insert("cards".to_string(), Value::Array(all_cards));
+        root.insert("runs".to_string(), Value::Array(all_runs));
+        Value::Object(root)
+    }
+}
+
+fn empty_af_state(machine_state_root: Option<&str>) -> Value {
+    json!({
+        "state_root": Value::Null,
+        "host_state_root": machine_state_root,
+        "state_root_mismatch": false,
+        "state_root_warning": Value::Null,
+        "hold": Value::Null,
+        "projects": [],
+        "cards": [],
+        "runs": []
+    })
+}
+
+fn has_projection_tables(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'runs', 'cards', 'meta')",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return false;
+    };
+    let mut found = HashSet::new();
+    for n in rows.flatten() {
+        found.insert(n);
+    }
+    found.len() == 4
+}
+
+fn read_meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT v FROM meta WHERE k = ?1", [key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn read_project_order(conn: &Connection) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    if let Some(raw) = read_meta(conn, "project_order_json")
+        && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+    {
+        for (idx, id) in list.into_iter().enumerate() {
+            map.insert(id, idx);
+        }
+    }
+    map
+}
+
+fn read_projection_projects(conn: &Connection) -> Vec<(String, String, Option<String>)> {
+    let Ok(mut stmt) = conn.prepare("SELECT id, path, kit_json FROM projects ORDER BY rowid ASC")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn read_projection_runs(
+    conn: &Connection,
+) -> Vec<(String, String, String, String, String, String)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT origin, project, run, card_state, desired, row_json FROM runs ORDER BY project ASC, run ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+struct ProjectionCard {
+    project: String,
+    key: String,
+    origin: Option<String>,
+    title: Option<String>,
+    provider: Option<String>,
+    host: Option<String>,
+    request_id: Option<String>,
+    run: Option<String>,
+    card_state: Option<String>,
+    exec_args_json: Option<String>,
+}
+
+impl ProjectionCard {
+    fn to_json(&self, board_meta: Option<&Value>) -> Value {
+        let exec_args: Value = self
+            .exec_args_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let req = self.request_id.as_deref().and_then(|rid| {
+            board_meta?.get("requests")?.as_array()?.iter().find(|r| {
+                r.get("request_id")
+                    .or_else(|| r.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(rid)
+            })
+        });
+        let mut map = serde_json::Map::new();
+        map.insert("project".to_string(), Value::String(self.project.clone()));
+        map.insert("key".to_string(), Value::String(self.key.clone()));
+        map.insert(
+            "origin".to_string(),
+            self.origin
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "title".to_string(),
+            self.title.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "provider".to_string(),
+            self.provider
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "host".to_string(),
+            self.host.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "request_id".to_string(),
+            self.request_id
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "run".to_string(),
+            self.run.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "card_state".to_string(),
+            self.card_state
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        map.insert("exec_args".to_string(), exec_args);
+        if let Some(req_val) = req {
+            if let Some(cleanup) = req_val.get("cleanup") {
+                map.insert("cleanup".to_string(), cleanup.clone());
+            }
+            if let Some(refused) = req_val.get("refused") {
+                map.insert("refused".to_string(), refused.clone());
+            }
+        }
+        Value::Object(map)
+    }
+}
+
+fn read_projection_cards(conn: &Connection) -> Vec<ProjectionCard> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards ORDER BY project ASC, key ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(ProjectionCard {
+            project: r.get(0)?,
+            key: r.get(1)?,
+            origin: r.get(2)?,
+            title: r.get(3)?,
+            provider: r.get(4)?,
+            host: r.get(5)?,
+            request_id: r.get(6)?,
+            run: r.get(7)?,
+            card_state: r.get(8)?,
+            exec_args_json: r.get(9)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}

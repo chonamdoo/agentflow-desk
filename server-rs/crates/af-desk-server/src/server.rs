@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
+use af_desk_db::DeskDb;
 use bytes::{Buf, Bytes};
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, SET_COOKIE, TRANSFER_ENCODING};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
@@ -36,11 +38,13 @@ use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
+use crate::routes_batch1::{Batch1Context, try_handle_batch1};
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
     try_handle_wave0,
 };
 use crate::shadow_log::ShadowLogger;
+use crate::static_web::{try_handle_static_web, try_handle_well_known};
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -56,6 +60,9 @@ pub struct ServerState {
     pub shadow_logger: Option<ShadowLogger>,
     pub resume_handler: Option<ResumeHandler>,
     pub lock: std::sync::Mutex<Option<DeskServerLock>>,
+    pub db: Option<Arc<DeskDb>>,
+    pub data_dir: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -73,6 +80,16 @@ impl ServerState {
                 crate::config::ConfigError::ResumeCmdWithLegacyUpstream,
             ));
         }
+        let (db, data_dir) = match config.data_dir.as_ref() {
+            Some(dir) => {
+                let db_path = dir.join("agentflow.db");
+                let migrations_dir = config.migrations_dir.clone();
+                let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                (Some(Arc::new(opened)), Some(dir.clone()))
+            }
+            None => (None, None),
+        };
+        let web_dir = config.web_dir.clone();
         let lock = Some(if config.legacy_upstream.is_some() {
             DeskServerLock::acquire_dedicated(&config.lock_home)?
         } else {
@@ -102,12 +119,18 @@ impl ServerState {
             shadow_logger,
             resume_handler: effective_resume_handler,
             lock: std::sync::Mutex::new(lock),
+            db,
+            data_dir,
+            web_dir,
             shutdown_tx,
             resume_deadline_tx,
         })
     }
 
     pub fn release_lock(&self) {
+        if let Some(db) = &self.db {
+            let _ = db.close();
+        }
         if let Ok(mut guard) = self.lock.lock()
             && let Some(mut lock) = guard.take()
         {
@@ -1620,6 +1643,61 @@ async fn dispatch_authenticated(
         has_upstream: state.upstream.is_some(),
     };
     if let Some(resp) = try_handle_wave0(&parts.method, &decoded_path, &wave0_ctx).await {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
+    if !proxy_only
+        && (state.upstream.is_none() || state.db.is_some())
+        && let Some(resp) = try_handle_well_known(
+            &parts.method,
+            &decoded_path,
+            state.host_state.current_mode(),
+            &state.config.version,
+            &state.config.instance_id,
+            csp_host_ref,
+            skip_csp,
+        )
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
+    if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())
+    {
+        let batch1_ctx = Batch1Context {
+            db,
+            data_dir,
+            version: &state.config.version,
+            started_at: state.started_at,
+            host_state: &state.host_state,
+            csp_host: csp_host_ref,
+            skip_csp,
+            host_mode: state.host_state.current_mode(),
+            raw_query: parts.uri.query(),
+        };
+        if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
+            return Ok(finalize_local_response(
+                attach_cookie(resp, set_cookie),
+                parts.method == Method::HEAD,
+            ));
+        }
+    }
+
+    if !proxy_only
+        && (state.web_dir.is_some() || state.db.is_some())
+        && let Some(resp) = try_handle_static_web(
+            &parts.method,
+            &decoded_path,
+            state.web_dir.as_deref(),
+            csp_host_ref,
+            skip_csp,
+        )
+    {
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,

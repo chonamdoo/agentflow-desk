@@ -8,14 +8,17 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+af-desk-db = { path = "../af-desk-db" }
 af-redact = { path = "../af-redact" }
 bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 idna = "1"
 libc = "0.2"
+mime_guess = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -1,0 +1,1595 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use chrono::{Duration, Utc};
+use rusqlite::{
+    Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
+};
+use serde_json::{Value, json};
+
+use crate::migrate::{DbError, DeskDb};
+use crate::models::{
+    ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
+    InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord, QueuedMessageRecord,
+    RateLimitWindowRecord, RateLimitsResponse, RunnerRecord, SessionRecord,
+    SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
+    TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket, UsageBudgetsResponse,
+    UsageProjectSummary, UsageReportResponse, UsageSessionSummary, UsageSettingsResponse,
+};
+use crate::settings::read_usage_settings_json;
+
+pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
+const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
+const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
+
+const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at FROM projects";
+
+const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+
+fn parse_json_opt(raw: Option<String>) -> Option<Value> {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn parse_json_req(raw: String, fallback: Value) -> Value {
+    serde_json::from_str(&raw).unwrap_or(fallback)
+}
+
+fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
+    let kind: String = row.get(1)?;
+    let github = if kind == "github" {
+        parse_json_opt(row.get(20)?)
+    } else {
+        None
+    };
+    let remote_warning = parse_json_opt(row.get(21)?);
+    Ok(ProjectRecord {
+        id: row.get(0)?,
+        kind,
+        name: row.get(2)?,
+        slug: row.get(3)?,
+        path: row.get(4)?,
+        is_git_repo: row.get::<_, i64>(5)? != 0,
+        default_branch: row.get(6)?,
+        default_provider: row.get(7)?,
+        default_model: row.get(8)?,
+        default_effort: row.get(9)?,
+        autonomy: row.get(10)?,
+        autonomy_mode: row.get(11)?,
+        vision_path: row.get(12)?,
+        factory_limits: parse_json_opt(row.get(13)?),
+        kill_switch: row.get::<_, i64>(14)? != 0,
+        timezone: row.get(15)?,
+        agent_ci_env: row.get::<_, i64>(16)? != 0,
+        execution: ProjectExecution {
+            backend: row.get(17)?,
+        },
+        pinned: row.get::<_, i64>(18)? != 0,
+        sort_order: row.get(19)?,
+        github,
+        remote_warning,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
+        archived_at: row.get(24)?,
+    })
+}
+
+fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let start_meta = parse_json_opt(row.get(34)?);
+    let col_af_run: Option<String> = row.get(35)?;
+    let col_af_task: Option<String> = row.get(36)?;
+    let col_af_attempt: Option<i64> = row.get(37)?;
+
+    let meta_inner = start_meta.as_ref().and_then(|m| m.get("meta"));
+    let af_run_compat = col_af_run
+        .clone()
+        .or_else(|| {
+            start_meta
+                .as_ref()
+                .and_then(|m| m.get("af_run"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            meta_inner
+                .and_then(|m| m.get("af_run"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        });
+    let mut af_scope = start_meta
+        .as_ref()
+        .and_then(|m| m.get("afScope"))
+        .or_else(|| meta_inner.and_then(|m| m.get("afScope")))
+        .cloned();
+    if let Some(Value::Object(ref mut obj)) = af_scope {
+        if let Some(ref task) = col_af_task {
+            obj.insert("task".to_string(), Value::String(task.clone()));
+        }
+        if let Some(attempt) = col_af_attempt {
+            obj.insert("attempt".to_string(), json!(attempt));
+        }
+    }
+    let session_mode = start_meta
+        .as_ref()
+        .and_then(|m| m.get("sessionMode"))
+        .or_else(|| meta_inner.and_then(|m| m.get("sessionMode")))
+        .cloned();
+    let lens = start_meta
+        .as_ref()
+        .and_then(|m| m.get("lens"))
+        .or_else(|| meta_inner.and_then(|m| m.get("lens")))
+        .cloned();
+
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        role: row.get(2)?,
+        parent_session_id: row.get(3)?,
+        started_by: parse_json_req(row.get(4)?, json!({})),
+        purpose: row.get(5)?,
+        work_key: row.get(6)?,
+        scope: parse_json_req(row.get(7)?, json!({})),
+        progress: parse_json_opt(row.get(8)?),
+        title: row.get(9)?,
+        provider: row.get(10)?,
+        account_id: row.get(11)?,
+        model: row.get(12)?,
+        effort: row.get(13)?,
+        autonomy: row.get(14)?,
+        plan_mode: row.get::<_, i64>(15)? != 0,
+        checks: parse_json_opt(row.get(16)?),
+        status: row.get(17)?,
+        cwd: row.get(18)?,
+        worktree_path: row.get(19)?,
+        branch: row.get(20)?,
+        base_branch: row.get(21)?,
+        issue: parse_json_opt(row.get(22)?),
+        pr: parse_json_opt(row.get(23)?),
+        resume_token: row.get(24)?,
+        runner_id: row.get(25)?,
+        automation_run_id: row.get(26)?,
+        root_thread_id: row.get(27)?,
+        created_at: row.get(28)?,
+        updated_at: row.get(29)?,
+        ended_at: row.get(30)?,
+        archived_at: row.get(31)?,
+        worktree_removed_at: row.get(32)?,
+        forked_from: parse_json_opt(row.get(33)?),
+        af_run: col_af_run,
+        af_task: col_af_task,
+        af_attempt: col_af_attempt,
+        result: parse_json_opt(row.get(38)?),
+        start_error: parse_json_opt(row.get(39)?),
+        mcp_servers: parse_json_opt(row.get(40)?),
+        af_run_compat,
+        af_scope,
+        session_mode,
+        lens,
+    })
+}
+
+fn row_to_thread(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
+    Ok(ThreadRecord {
+        session_id: row.get(0)?,
+        id: row.get(1)?,
+        parent_thread_id: row.get(2)?,
+        parent_item_id: row.get(3)?,
+        title: row.get(4)?,
+        agent_type: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
+    Ok(TurnRecord {
+        session_id: row.get(0)?,
+        id: row.get(1)?,
+        thread_id: row.get(2)?,
+        status: row.get(3)?,
+        started_at: row.get(4)?,
+        completed_at: row.get(5)?,
+        error: parse_json_opt(row.get(6)?),
+        fork_point: row.get(7)?,
+        kind: row.get(8)?,
+    })
+}
+
+fn row_to_item(row: &Row<'_>) -> rusqlite::Result<ItemRecord> {
+    Ok(ItemRecord {
+        session_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        turn_id: row.get(2)?,
+        position: row.get(3)?,
+        item: parse_json_req(row.get(4)?, json!({})),
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
+    Ok(InboxItemRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        status: row.get(2)?,
+        priority: row.get(3)?,
+        notify: row.get(4)?,
+        title: row.get(5)?,
+        body: row.get(6)?,
+        project_id: row.get(7)?,
+        session_id: row.get(8)?,
+        thread_id: row.get(9)?,
+        item_id: row.get(10)?,
+        request_id: row.get(11)?,
+        issue: parse_json_opt(row.get(12)?),
+        pr: parse_json_opt(row.get(13)?),
+        automation_run_id: row.get(14)?,
+        attempts: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+        resolved_at: row.get(18)?,
+        resolution: parse_json_opt(row.get(19)?),
+    })
+}
+
+fn row_to_artifact(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
+    Ok(ArtifactRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        name: row.get(2)?,
+        media_type: row.get(3)?,
+        path: row.get(4)?,
+        size_bytes: row.get(5)?,
+        sha256: row.get(6)?,
+        project_id: row.get(7)?,
+        session_id: row.get(8)?,
+        thread_id: row.get(9)?,
+        item_id: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+impl DeskDb {
+    pub fn head_seq(&self) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            let seq: i64 =
+                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            Ok(seq)
+        })
+    }
+
+    pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectRecord>, DbError> {
+        self.with_conn(|conn| {
+            let sql = if include_archived {
+                format!("{PROJECT_SELECT} ORDER BY sort_order ASC, created_at ASC")
+            } else {
+                format!("{PROJECT_SELECT} WHERE archived_at IS NULL ORDER BY sort_order ASC, created_at ASC")
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_project)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<ProjectRecord, DbError> {
+        self.with_conn(|conn| {
+            let sql = format!("{PROJECT_SELECT} WHERE id = ?1 LIMIT 1");
+            conn.query_row(&sql, [id], row_to_project)
+                .optional()?
+                .ok_or_else(|| DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {id}"),
+                })
+        })
+    }
+
+    pub fn list_sessions(
+        &self,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if !include_archived {
+                clauses.push("archived_at IS NULL".to_string());
+            }
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            if let Some(r) = role {
+                args.push(SqlValue::Text(r.to_string()));
+                clauses.push(format!("role = ?{}", args.len()));
+            }
+            if let Some(st) = status {
+                args.push(SqlValue::Text(st.to_string()));
+                clauses.push(format!("status = ?{}", args.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!("{SESSION_SELECT}{where_sql} ORDER BY created_at DESC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
+        self.with_conn(|conn| get_session_on_conn(conn, id))
+    }
+
+    pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
+        self.with_conn(|conn| {
+            let since = (Utc::now() - Duration::days(SNAPSHOT_ARCHIVED_DAYS)).to_rfc3339();
+            let sql = format!(
+                "{SESSION_SELECT}
+                 WHERE archived_at IS NULL
+                    OR id IN (
+                      SELECT id FROM sessions
+                      WHERE archived_at IS NOT NULL AND archived_at >= ?1
+                      ORDER BY archived_at DESC LIMIT ?2
+                    )
+                 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn archived_session_counts(&self) -> Result<BTreeMap<String, i64>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, COUNT(*) FROM sessions
+                 WHERE role IN ('agent', 'pm') AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 GROUP BY project_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (pid, count) = row?;
+                out.insert(pid, count);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn archived_sessions_page(
+        &self,
+        project_id: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<ArchivedSessionsPage, DbError> {
+        let clamped = limit.clamp(1, 200);
+        let after = match cursor {
+            Some(c) if !c.is_empty() => {
+                let Some((at, id)) = c.split_once('|') else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_cursor",
+                        message: "Invalid cursor".to_string(),
+                    });
+                };
+                if at.is_empty()
+                    || id.is_empty()
+                    || chrono::DateTime::parse_from_rfc3339(at).is_err()
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_cursor",
+                        message: "Invalid cursor".to_string(),
+                    });
+                }
+                Some((at.to_string(), id.to_string()))
+            }
+            _ => None,
+        };
+        self.with_conn(|conn| {
+            let mut args: Vec<SqlValue> = vec![SqlValue::Text(project_id.to_string())];
+            let cursor_clause = if let Some((ref at, ref id)) = after {
+                args.push(SqlValue::Text(at.clone()));
+                args.push(SqlValue::Text(at.clone()));
+                args.push(SqlValue::Text(id.clone()));
+                " AND (archived_at < ?2 OR (archived_at = ?3 AND id < ?4))"
+            } else {
+                ""
+            };
+            args.push(SqlValue::Integer((clamped + 1) as i64));
+            let limit_param = args.len();
+            let sql = format!(
+                "{SESSION_SELECT}
+                 WHERE project_id = ?1 AND role IN ('agent', 'pm') AND archived_at IS NOT NULL{cursor_clause}
+                 ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
+            let mut all = Vec::new();
+            for row in rows {
+                all.push(row?);
+            }
+            let has_more = all.len() > clamped;
+            if has_more {
+                all.truncate(clamped);
+            }
+            let next_cursor = if has_more {
+                all.last()
+                    .and_then(|s| s.archived_at.as_ref().map(|at| format!("{at}|{}", s.id)))
+            } else {
+                None
+            };
+            Ok(ArchivedSessionsPage {
+                sessions: all,
+                next_cursor,
+            })
+        })
+    }
+
+    pub fn role_session_refs(&self) -> Result<(Option<String>, BTreeMap<String, String>), DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, role, project_id FROM sessions
+                 WHERE role IN ('orchestrator', 'pm') AND archived_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut orchestrator = None;
+            let mut pms = BTreeMap::new();
+            for row in rows {
+                let (id, role, project_id) = row?;
+                if role == "orchestrator" {
+                    orchestrator = Some(id);
+                } else if let Some(pid) = project_id {
+                    pms.insert(pid, id);
+                }
+            }
+            Ok((orchestrator, pms))
+        })
+    }
+
+    pub fn list_queued_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, input, sender, created_at FROM queued_messages
+                 WHERE session_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |r| {
+                Ok(QueuedMessageRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    input: parse_json_req(r.get(2)?, json!({})),
+                    sender: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
+        self.with_conn(|conn| list_threads_on_conn(conn, session_id))
+    }
+
+    pub fn list_turns(&self, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
+        self.with_conn(|conn| list_turns_on_conn(conn, session_id))
+    }
+
+    pub fn list_items(&self, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
+        self.with_conn(|conn| list_items_on_conn(conn, session_id))
+    }
+
+    pub fn session_snapshot(
+        &self,
+        session_id: &str,
+        turns_limit: Option<usize>,
+    ) -> Result<SessionSnapshotResponse, DbError> {
+        self.with_conn(|conn| {
+            let seq: i64 =
+                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            let session = get_session_on_conn(conn, session_id)?;
+            let threads = list_threads_on_conn(conn, session_id)?;
+            let all_turns = list_turns_on_conn(conn, session_id)?;
+            let all_items = list_items_on_conn(conn, session_id)?;
+
+            let Some(limit) = turns_limit else {
+                return Ok(SessionSnapshotResponse {
+                    seq,
+                    session,
+                    threads,
+                    turns: all_turns,
+                    items: all_items,
+                    earlier_turns: 0,
+                    has_more_turns: None,
+                });
+            };
+
+            let root_id = session.root_thread_id.clone().or_else(|| {
+                threads
+                    .iter()
+                    .find(|t| t.parent_thread_id.is_none())
+                    .map(|t| t.id.clone())
+            });
+            let Some(root_id) = root_id else {
+                return Ok(SessionSnapshotResponse {
+                    seq,
+                    session,
+                    threads: Vec::new(),
+                    turns: Vec::new(),
+                    items: Vec::new(),
+                    earlier_turns: 0,
+                    has_more_turns: Some(false),
+                });
+            };
+
+            let root_turns: Vec<&TurnRecord> = all_turns
+                .iter()
+                .filter(|t| t.thread_id == root_id)
+                .collect();
+            let total_root = root_turns.len();
+            let keep_count = limit.max(1).min(total_root);
+            let earlier_turns = (total_root - keep_count) as i64;
+            let has_more = total_root > keep_count;
+            let kept_root_turn_ids: HashSet<String> = root_turns[total_root - keep_count..]
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+
+            let mut included_threads: HashSet<String> = HashSet::from([root_id.clone()]);
+            let mut included_items: Vec<ItemRecord> = all_items
+                .iter()
+                .filter(|it| it.thread_id == root_id && kept_root_turn_ids.contains(&it.turn_id))
+                .cloned()
+                .collect();
+            let mut frontier_item_ids: HashSet<String> = included_items
+                .iter()
+                .filter_map(|it| {
+                    it.item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+
+            while !frontier_item_ids.is_empty() {
+                let mut next_threads = Vec::new();
+                for th in &threads {
+                    if !included_threads.contains(&th.id)
+                        && th
+                            .parent_item_id
+                            .as_ref()
+                            .is_some_and(|pid| frontier_item_ids.contains(pid))
+                    {
+                        next_threads.push(th.id.clone());
+                    }
+                }
+                for it in &included_items {
+                    if it.item.get("kind").and_then(Value::as_str) == Some("subagent")
+                        && let Some(cid) = it.item.get("childThreadId").and_then(Value::as_str)
+                        && !included_threads.contains(cid)
+                    {
+                        next_threads.push(cid.to_string());
+                    }
+                }
+                if next_threads.is_empty() {
+                    break;
+                }
+                for tid in &next_threads {
+                    included_threads.insert(tid.clone());
+                }
+                frontier_item_ids.clear();
+                for it in &all_items {
+                    if next_threads.contains(&it.thread_id) {
+                        if let Some(id) = it.item.get("id").and_then(Value::as_str) {
+                            frontier_item_ids.insert(id.to_string());
+                        }
+                        included_items.push(it.clone());
+                    }
+                }
+            }
+
+            let out_threads: Vec<ThreadRecord> = threads
+                .into_iter()
+                .filter(|t| included_threads.contains(&t.id))
+                .collect();
+            let out_turns: Vec<TurnRecord> = all_turns
+                .into_iter()
+                .filter(|t| {
+                    if t.thread_id == root_id {
+                        kept_root_turn_ids.contains(&t.id)
+                    } else {
+                        included_threads.contains(&t.thread_id)
+                    }
+                })
+                .collect();
+
+            Ok(SessionSnapshotResponse {
+                seq,
+                session,
+                threads: out_threads,
+                turns: out_turns,
+                items: included_items,
+                earlier_turns,
+                has_more_turns: Some(has_more),
+            })
+        })
+    }
+
+    pub fn list_thread_items(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThreadItemsPage, DbError> {
+        let clamped_limit = limit.clamp(1, 500);
+        self.with_conn(|conn| {
+            let _ = get_session_on_conn(conn, session_id)?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM items WHERE session_id = ?1 AND thread_id = ?2",
+                params![session_id, thread_id],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at
+                 FROM items WHERE session_id = ?1 AND thread_id = ?2
+                 ORDER BY position ASC LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![session_id, thread_id, clamped_limit as i64, offset as i64],
+                row_to_item,
+            )?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            let has_more = (offset as i64 + items.len() as i64) < total;
+            Ok(ThreadItemsPage {
+                items,
+                total,
+                has_more,
+            })
+        })
+    }
+
+    pub fn get_item(&self, session_id: &str, item_id: &str) -> Result<ItemRecord, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at
+                 FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![session_id, item_id],
+                row_to_item,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "item_not_found",
+                message: "No such item".to_string(),
+            })
+        })
+    }
+
+    pub fn list_inbox(
+        &self,
+        status: Option<&str>,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<InboxItemRecord>, DbError> {
+        let clamped = limit.clamp(1, 500);
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(st) = status {
+                args.push(SqlValue::Text(st.to_string()));
+                clauses.push(format!("status = ?{}", args.len()));
+            }
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            args.push(SqlValue::Integer(clamped as i64));
+            let limit_idx = args.len();
+            let sql = format!(
+                "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
+                 FROM inbox_items{where_sql} ORDER BY updated_at DESC LIMIT ?{limit_idx}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_inbox)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn inbox_counts(&self) -> Result<InboxCounts, DbError> {
+        self.with_conn(|conn| {
+            let (open, needs_you, total): (i64, i64, i64) = conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'open' AND notify = 'needs_you' THEN 1 ELSE 0 END), 0),
+                    COUNT(*)
+                 FROM inbox_items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok(InboxCounts {
+                open,
+                needs_you,
+                total,
+            })
+        })
+    }
+
+    pub fn get_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
+                 FROM inbox_items WHERE id = ?1 LIMIT 1",
+                [id],
+                row_to_inbox,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "inbox_not_found",
+                message: format!("No inbox item {id}"),
+            })
+        })
+    }
+
+    pub fn list_automations(&self) -> Result<Vec<AutomationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, description, enabled, source, template_id, trigger, action, target, guards, work_key, created_by, approved_autonomy, created_at, updated_at
+                 FROM automations ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AutomationRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    source: r.get(4)?,
+                    template_id: r.get(5)?,
+                    trigger: parse_json_req(r.get(6)?, json!({})),
+                    action: parse_json_req(r.get(7)?, json!({})),
+                    target: parse_json_req(r.get(8)?, json!({})),
+                    guards: parse_json_req(r.get(9)?, json!({})),
+                    work_key: r.get(10)?,
+                    created_by: r.get(11)?,
+                    approved_autonomy: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_scheduled_runs(&self, limit: usize) -> Result<Vec<AutomationRunRecord>, DbError> {
+        let clamped = limit.clamp(1, 200) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+                 FROM automation_runs ORDER BY started_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([clamped], |r| {
+                Ok(AutomationRunRecord {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    status: r.get(3)?,
+                    triggered_by: r.get(4)?,
+                    started_by: parse_json_req(r.get(5)?, json!({})),
+                    purpose: r.get(6)?,
+                    work_key: r.get(7)?,
+                    scope: parse_json_req(r.get(8)?, json!({})),
+                    progress: parse_json_opt(r.get(9)?),
+                    skip_reason: r.get(10)?,
+                    session_id: r.get(11)?,
+                    issue_number: r.get(12)?,
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                    error: parse_json_opt(r.get(15)?),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_artifacts(
+        &self,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Vec<ArtifactRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(sid) = session_id {
+                args.push(SqlValue::Text(sid.to_string()));
+                clauses.push(format!("session_id = ?{}", args.len()));
+            }
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at
+                 FROM artifacts{where_sql} ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_artifact)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_artifact(&self, id: &str) -> Result<ArtifactRecord, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at
+                 FROM artifacts WHERE id = ?1 LIMIT 1",
+                [id],
+                row_to_artifact,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {id}"),
+            })
+        })
+    }
+
+    pub fn list_runners(&self) -> Result<Vec<RunnerRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, backend, is_home, runner_id, sandbox_ref, project_id, session_id, state, version, image_version, created_at, last_seen_at, last_error
+                 FROM runners ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(RunnerRecord {
+                    id: r.get(0)?,
+                    backend: r.get(1)?,
+                    is_home: r.get::<_, i64>(2)? != 0,
+                    runner_id: r.get(3)?,
+                    sandbox_ref: r.get(4)?,
+                    project_id: r.get(5)?,
+                    session_id: r.get(6)?,
+                    state: r.get(7)?,
+                    version: r.get(8)?,
+                    image_version: r.get(9)?,
+                    created_at: r.get(10)?,
+                    last_seen_at: r.get(11)?,
+                    last_error: r.get(12)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn activity_summary(&self) -> Result<ActivitySummary, DbError> {
+        self.with_conn(|conn| {
+            let (starting, running, waiting): (i64, i64, i64) = conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'starting' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
+                 FROM sessions WHERE archived_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let inbox: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE status = 'open'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(ActivitySummary {
+                active: starting + running + waiting,
+                running: starting + running,
+                waiting,
+                inbox,
+            })
+        })
+    }
+
+    pub fn search_transcripts(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+        cursor: Option<i64>,
+    ) -> Result<TranscriptSearchResponse, DbError> {
+        let q = query.trim().to_string();
+        let clamped = limit.clamp(1, 200);
+        if q.is_empty() {
+            return Ok(TranscriptSearchResponse {
+                query: q,
+                hits: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let lower_q = q.to_lowercase();
+        let needle_escaped = format!(
+            "%{}%",
+            lower_q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+
+        self.with_conn(|conn| {
+            let mut clauses = vec!["LOWER(item_search.text) LIKE ?1 ESCAPE '\\'".to_string()];
+            let mut args: Vec<SqlValue> = vec![SqlValue::Text(needle_escaped.clone())];
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("s.project_id = ?{}", args.len()));
+            }
+            if let Some(sid) = session_id {
+                args.push(SqlValue::Text(sid.to_string()));
+                clauses.push(format!("item_search.session_id = ?{}", args.len()));
+            }
+            if let Some(c) = cursor {
+                args.push(SqlValue::Integer(c));
+                clauses.push(format!("item_search.id < ?{}", args.len()));
+            }
+            args.push(SqlValue::Integer((clamped + 1) as i64));
+            let limit_idx = args.len();
+
+            let sql = format!(
+                "SELECT item_search.id, item_search.session_id, item_search.item_id, item_search.text,
+                        i.thread_id, i.kind, json_extract(i.data, '$.toolKind'), i.created_at
+                 FROM item_search
+                 JOIN sessions s ON s.id = item_search.session_id
+                 JOIN items i ON i.session_id = item_search.session_id AND i.id = item_search.item_id
+                 WHERE {}
+                 ORDER BY item_search.id DESC LIMIT ?{limit_idx}",
+                clauses.join(" AND ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut hits = Vec::new();
+            let mut last_seen_id: Option<i64> = None;
+            let mut has_more = false;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, sid, iid, text, tid, kind, tool_kind, created_at) = row?;
+                if hits.len() >= clamped {
+                    has_more = true;
+                    break;
+                }
+                last_seen_id = Some(id);
+                let snippet = build_search_snippet(&text, &q, 160);
+                let anchor_item_id = resolve_anchor_item_id(conn, &sid, &tid, &iid);
+                hits.push(TranscriptSearchHit {
+                    session_id: sid,
+                    thread_id: tid,
+                    item_id: iid,
+                    anchor_item_id,
+                    kind,
+                    tool_kind,
+                    snippet,
+                    created_at,
+                });
+            }
+
+            if hits.is_empty() && cursor.is_none() {
+                let mut fallback_clauses = vec!["LOWER(i.data) LIKE ?1 ESCAPE '\\'".to_string()];
+                let mut fb_args: Vec<SqlValue> = vec![SqlValue::Text(needle_escaped)];
+                if let Some(pid) = project_id {
+                    fb_args.push(SqlValue::Text(pid.to_string()));
+                    fallback_clauses.push(format!("s.project_id = ?{}", fb_args.len()));
+                }
+                if let Some(sid) = session_id {
+                    fb_args.push(SqlValue::Text(sid.to_string()));
+                    fallback_clauses.push(format!("i.session_id = ?{}", fb_args.len()));
+                }
+                fb_args.push(SqlValue::Integer((clamped + 1) as i64));
+                let fb_limit_idx = fb_args.len();
+                let fb_sql = format!(
+                    "SELECT i.rowid, i.session_id, i.id, i.data, i.thread_id, i.kind, json_extract(i.data, '$.toolKind'), i.created_at
+                     FROM items i
+                     JOIN sessions s ON s.id = i.session_id
+                     WHERE {}
+                     ORDER BY i.rowid DESC LIMIT ?{fb_limit_idx}",
+                    fallback_clauses.join(" AND ")
+                );
+                let mut fb_stmt = conn.prepare(&fb_sql)?;
+                let fb_rows = fb_stmt.query_map(params_from_iter(fb_args), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                })?;
+                for row in fb_rows {
+                    let (rowid, sid, iid, raw_data, tid, kind, tool_kind, created_at) = row?;
+                    if hits.len() >= clamped {
+                        has_more = true;
+                        break;
+                    }
+                    last_seen_id = Some(rowid);
+                    let snippet = build_search_snippet(&raw_data, &q, 160);
+                    let anchor_item_id = resolve_anchor_item_id(conn, &sid, &tid, &iid);
+                    hits.push(TranscriptSearchHit {
+                        session_id: sid,
+                        thread_id: tid,
+                        item_id: iid,
+                        anchor_item_id,
+                        kind,
+                        tool_kind,
+                        snippet,
+                        created_at,
+                    });
+                }
+            }
+
+            let next_cursor = if has_more {
+                last_seen_id.map(|id| id.to_string())
+            } else {
+                None
+            };
+            Ok(TranscriptSearchResponse {
+                query: q,
+                hits,
+                next_cursor,
+            })
+        })
+    }
+
+    pub fn usage_report(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+    ) -> Result<UsageReportResponse, DbError> {
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if !from.is_empty() {
+                args.push(SqlValue::Text(from.to_string()));
+                clauses.push(format!("ts >= ?{}", args.len()));
+            }
+            if !to.is_empty() {
+                args.push(SqlValue::Text(format!("{to}\u{10ffff}")));
+                clauses.push(format!("ts <= ?{}", args.len()));
+            }
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT provider, model, project_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts
+                 FROM usage_ledger{where_sql} ORDER BY ts ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })?;
+
+            let mut project_names = HashMap::new();
+            {
+                let mut pstmt = conn.prepare("SELECT id, name FROM projects")?;
+                let prows = pstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for pr in prows {
+                    let (id, name) = pr?;
+                    project_names.insert(id, name);
+                }
+            }
+
+            let mut totals = empty_totals();
+            let mut day_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
+            let mut provider_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
+            let mut model_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
+            let mut project_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
+
+            for row in rows {
+                let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts) = row?;
+                let day = ts.get(..10).unwrap_or(&ts).to_string();
+                let cost_val = cost.unwrap_or(0.0);
+                add_usage(&mut totals, inp, outp, cr, cw, reas, cost_val);
+                add_usage(
+                    day_map.entry(day).or_insert_with(empty_totals),
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost_val,
+                );
+                add_usage(
+                    provider_map.entry(provider).or_insert_with(empty_totals),
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost_val,
+                );
+                add_usage(
+                    model_map.entry(model).or_insert_with(empty_totals),
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost_val,
+                );
+                if let Some(proj) = pid {
+                    add_usage(
+                        project_map.entry(proj).or_insert_with(empty_totals),
+                        inp,
+                        outp,
+                        cr,
+                        cw,
+                        reas,
+                        cost_val,
+                    );
+                }
+            }
+
+            Ok(UsageReportResponse {
+                from: from.to_string(),
+                to: to.to_string(),
+                totals,
+                by_day: map_to_buckets(day_map, None),
+                by_provider: map_to_buckets(provider_map, None),
+                by_model: map_to_buckets(model_map, None),
+                by_project: map_to_buckets(project_map, Some(&project_names)),
+            })
+        })
+    }
+
+    pub fn usage_csv(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+    ) -> Result<String, DbError> {
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if !from.is_empty() {
+                args.push(SqlValue::Text(from.to_string()));
+                clauses.push(format!("ts >= ?{}", args.len()));
+            }
+            if !to.is_empty() {
+                args.push(SqlValue::Text(format!("{to}\u{10ffff}")));
+                clauses.push(format!("ts <= ?{}", args.len()));
+            }
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                 FROM usage_ledger{where_sql} ORDER BY ts ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, Option<f64>>(12)?,
+                ))
+            })?;
+            let mut out = String::from(
+                "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd\n",
+            );
+            for row in rows {
+                let (ts, sid, tid, pid, prov, model, role, inp, outp, cr, cw, reas, cost) = row?;
+                let line = format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    csv_cell(&ts),
+                    csv_cell(&sid),
+                    csv_cell(&tid),
+                    csv_cell(pid.as_deref().unwrap_or("")),
+                    csv_cell(&prov),
+                    csv_cell(&model),
+                    csv_cell(&role),
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost.map(|c| format!("{c:.6}")).unwrap_or_default(),
+                );
+                out.push_str(&line);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn usage_session(&self, session_id: &str) -> Result<UsageSessionSummary, DbError> {
+        self.with_conn(|conn| {
+            let mut totals = empty_totals();
+            let mut stmt = conn.prepare(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                 FROM usage_ledger WHERE session_id = ?1",
+            )?;
+            let rows = stmt.query_map([session_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (inp, outp, cr, cw, reas, cost) = row?;
+                add_usage(&mut totals, inp, outp, cr, cw, reas, cost.unwrap_or(0.0));
+            }
+            let turns = totals.turns;
+            Ok(UsageSessionSummary {
+                session_id: session_id.to_string(),
+                totals,
+                turns,
+            })
+        })
+    }
+
+    pub fn usage_project(&self, project_id: &str) -> Result<UsageProjectSummary, DbError> {
+        self.with_conn(|conn| {
+            let mut totals = empty_totals();
+            let mut stmt = conn.prepare(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd
+                 FROM usage_ledger WHERE project_id = ?1",
+            )?;
+            let rows = stmt.query_map([project_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (inp, outp, cr, cw, reas, cost) = row?;
+                add_usage(&mut totals, inp, outp, cr, cw, reas, cost.unwrap_or(0.0));
+            }
+            let turns = totals.turns;
+            Ok(UsageProjectSummary {
+                project_id: project_id.to_string(),
+                totals,
+                turns,
+            })
+        })
+    }
+
+    pub fn usage_limits(&self) -> Result<RateLimitsResponse, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id
+                 FROM rate_limit_windows ORDER BY observed_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(RateLimitWindowRecord {
+                    account_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    window_id: r.get(2)?,
+                    status: r.get(3)?,
+                    used_percent: r.get(4)?,
+                    used_percent_at: r.get(5)?,
+                    resets_at: r.get(6)?,
+                    observed_at: r.get(7)?,
+                    session_id: r.get(8)?,
+                })
+            })?;
+            let mut windows = Vec::new();
+            for row in rows {
+                windows.push(row?);
+            }
+            Ok(RateLimitsResponse { windows })
+        })
+    }
+
+    pub fn usage_budgets(&self, data_dir: Option<&Path>) -> UsageBudgetsResponse {
+        let settings = data_dir
+            .map(read_usage_settings_json)
+            .unwrap_or_else(|| json!({ "budgets": [] }));
+        let budgets = settings
+            .get("budgets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        UsageBudgetsResponse { budgets }
+    }
+
+    pub fn usage_settings(&self, data_dir: Option<&Path>) -> UsageSettingsResponse {
+        let settings = data_dir
+            .map(read_usage_settings_json)
+            .unwrap_or_else(|| json!({ "timezone": null, "budgets": [], "prices": [] }));
+        UsageSettingsResponse {
+            settings,
+            bundled_prices: bundled_prices_json(),
+        }
+    }
+}
+
+fn get_session_on_conn(conn: &Connection, id: &str) -> Result<SessionRecord, DbError> {
+    let sql = format!("{SESSION_SELECT} WHERE id = ?1 LIMIT 1");
+    conn.query_row(&sql, [id], row_to_session)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "session_not_found",
+            message: format!("No such session {id}"),
+        })
+}
+
+fn list_threads_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, id, parent_thread_id, parent_item_id, title, agent_type, created_at
+         FROM threads WHERE session_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map([session_id], row_to_thread)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+         FROM turns WHERE session_id = ?1 ORDER BY started_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map([session_id], row_to_turn)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn list_items_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ItemRecord>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at
+         FROM items WHERE session_id = ?1 ORDER BY thread_id ASC, position ASC",
+    )?;
+    let rows = stmt.query_map([session_id], row_to_item)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn resolve_anchor_item_id(
+    conn: &Connection,
+    session_id: &str,
+    thread_id: &str,
+    item_id: &str,
+) -> String {
+    let mut cur_tid = thread_id.to_string();
+    let mut cur_item = item_id.to_string();
+    for _ in 0..16 {
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT parent_thread_id, parent_item_id FROM threads WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                params![session_id, cur_tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((Some(pt), Some(pi))) = row else {
+            break;
+        };
+        cur_tid = pt;
+        cur_item = pi;
+    }
+    cur_item
+}
+
+fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let lower_text = text.to_lowercase();
+    let lower_q = query.to_lowercase();
+    let pos = lower_text.find(&lower_q).unwrap_or(0);
+    let char_start = text[..pos].chars().count().saturating_sub(max_chars / 3);
+    let snippet: String = text.chars().skip(char_start).take(max_chars).collect();
+    if char_start > 0 {
+        format!("...{snippet}")
+    } else {
+        snippet
+    }
+}
+
+fn empty_totals() -> TokenCountsSummary {
+    TokenCountsSummary {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0.0,
+        turns: 0,
+    }
+}
+
+fn add_usage(
+    target: &mut TokenCountsSummary,
+    inp: i64,
+    outp: i64,
+    cr: i64,
+    cw: i64,
+    reas: i64,
+    cost: f64,
+) {
+    target.input_tokens += inp;
+    target.output_tokens += outp;
+    target.cache_read_tokens += cr;
+    target.cache_write_tokens += cw;
+    target.reasoning_tokens += reas;
+    target.total_tokens += inp + outp + cr + cw + reas;
+    target.cost_usd += cost;
+    target.turns += 1;
+}
+
+fn map_to_buckets(
+    map: BTreeMap<String, TokenCountsSummary>,
+    labels: Option<&HashMap<String, String>>,
+) -> Vec<UsageBucket> {
+    map.into_iter()
+        .map(|(k, totals)| {
+            let label = labels
+                .and_then(|m| m.get(&k).cloned())
+                .unwrap_or_else(|| k.clone());
+            UsageBucket {
+                key: k,
+                label,
+                totals,
+            }
+        })
+        .collect()
+}
+
+fn csv_cell(raw: &str) -> String {
+    if raw.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn bundled_prices_json() -> Vec<Value> {
+    let entries: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
+        ("claude", "claude-opus-5-5", "Opus 5.5", 4.0, 20.0, 0.2, 5.0),
+        (
+            "claude",
+            "claude-sonnet-5-5",
+            "Sonnet 5.5",
+            2.0,
+            10.0,
+            0.1,
+            2.5,
+        ),
+        (
+            "claude",
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+            0.1,
+            0.5,
+            0.01,
+            0.125,
+        ),
+        ("codex", "gpt-6.2-sol", "GPT-6.2 Sol", 2.0, 10.0, 0.1, 0.0),
+        ("codex", "gpt-5.4", "GPT-5.4", 2.5, 15.0, 0.25, 0.0),
+    ];
+    entries
+        .iter()
+        .map(|(provider, model, label, inp, outp, read, write)| {
+            json!({
+                "provider": provider,
+                "model": model,
+                "label": label,
+                "inputPerMTok": inp,
+                "outputPerMTok": outp,
+                "cacheReadPerMTok": read,
+                "cacheWritePerMTok": write,
+                "asOf": DEFAULT_USAGE_PRICES_AS_OF
+            })
+        })
+        .collect()
+}

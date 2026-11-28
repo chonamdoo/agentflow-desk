@@ -66,6 +66,9 @@ fn test_config(port: u16, host_mode: HostMode) -> Config {
         allowed_origins: Vec::new(),
         resume_cmd: None,
         lock_home: temp_path("srv-lock", "dir"),
+        data_dir: None,
+        web_dir: None,
+        migrations_dir: None,
     }
 }
 

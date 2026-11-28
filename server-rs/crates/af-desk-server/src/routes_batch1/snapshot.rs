@@ -1,0 +1,125 @@
+use af_desk_db::{ProjectionReader, read_settings_json};
+use bytes::Bytes;
+use chrono::Utc;
+use http::StatusCode;
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+
+use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
+use crate::routes_wave0::json_response_opts;
+
+pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    match path {
+        "/snapshot" => {
+            let data_dir = ctx.data_dir.to_path_buf();
+            let version = ctx.version.to_string();
+            let host_mode = ctx.host_mode;
+            let res = run_db(ctx.db, move |db| {
+                let seq = db.head_seq()?;
+                let settings = read_settings_json(&data_dir);
+                let projects = db.list_projects(false)?;
+                let sessions = db.snapshot_sessions()?;
+                let archived_counts = db.archived_session_counts()?;
+                let inbox = db.list_inbox(Some("open"), None, 500)?;
+                let automations_enabled = settings
+                    .get("factory")
+                    .and_then(|f| f.get("automations"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let automations = if automations_enabled {
+                    db.list_automations()?
+                } else {
+                    Vec::new()
+                };
+                let scheduled = if automations_enabled {
+                    db.list_scheduled_runs(20)?
+                } else {
+                    Vec::new()
+                };
+                let (orchestrator, pms) = db.role_session_refs()?;
+                let runners = db.list_runners()?;
+                let home_runner = runners.iter().find(|r| r.is_home).cloned();
+                let projection = ProjectionReader::for_data_dir(&data_dir);
+                let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let af_state = if projection.is_initialized() {
+                    Some(projection.build_af_state_json(machine_state_root.as_deref()))
+                } else {
+                    None
+                };
+
+                let mut body = json!({
+                    "seq": seq,
+                    "serverVersion": version,
+                    "generatedAt": Utc::now().to_rfc3339(),
+                    "settings": settings,
+                    "projects": projects,
+                    "sessions": sessions,
+                    "archivedSessionCounts": archived_counts,
+                    "inbox": inbox,
+                    "automations": automations,
+                    "scheduled": scheduled,
+                    "roleSessions": {
+                        "orchestrator": orchestrator,
+                        "pms": pms,
+                    },
+                    "hostMode": host_mode,
+                    "features": {
+                        "automations": automations_enabled,
+                    },
+                    "runner": home_runner,
+                    "runners": runners,
+                });
+                if let Some(af) = af_state
+                    && let Some(obj) = body.as_object_mut()
+                {
+                    obj.insert("af".to_string(), af);
+                }
+                Ok(body)
+            })
+            .await;
+            Some(match res {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        "/activity" => {
+            let res = run_db(ctx.db, |db| db.activity_summary()).await;
+            Some(match res {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        "/af/state" => {
+            let projection = ProjectionReader::for_data_dir(ctx.data_dir);
+            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let payload = projection.build_af_state_json(machine_state_root.as_deref());
+            Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        "/settings" => {
+            let settings = read_settings_json(ctx.data_dir);
+            Some(json_response_opts(
+                StatusCode::OK,
+                &settings,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        _ => None,
+    }
+}

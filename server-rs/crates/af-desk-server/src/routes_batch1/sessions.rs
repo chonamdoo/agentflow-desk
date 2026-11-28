@@ -1,0 +1,331 @@
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+use af_desk_db::DbError;
+use bytes::Bytes;
+use http::StatusCode;
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+
+use crate::routes_batch1::projects::list_folder_tree;
+use crate::routes_batch1::{
+    Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
+};
+use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
+
+pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+    if path == "/sessions" {
+        let q = parse_query_map(ctx.raw_query);
+        let project_id = q.get("projectId").cloned();
+        let role = q.get("role").cloned();
+        let status = q.get("status").cloned();
+        let include_archived = q.get("archived").is_some_and(|v| v == "true");
+        let res = run_db(ctx.db, move |db| {
+            db.list_sessions(
+                project_id.as_deref(),
+                role.as_deref(),
+                status.as_deref(),
+                include_archived,
+            )
+        })
+        .await;
+        return Some(match res {
+            Ok(list) => json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, ctx),
+        });
+    }
+
+    let rest = path.strip_prefix("/sessions/")?;
+    let mut parts = rest.splitn(2, '/');
+    let id = parts.next()?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let sub = parts.next();
+
+    match sub {
+        None => {
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                let threads = db.list_threads(&id)?;
+                let turns = db.list_turns(&id)?;
+                let items = db.list_items(&id)?;
+                let queued = db.list_queued_messages(&id)?;
+                Ok(json!({
+                    "session": session,
+                    "threads": threads,
+                    "turns": turns,
+                    "items": items,
+                    "queuedMessages": queued,
+                }))
+            })
+            .await;
+            Some(match res {
+                Ok(detail) => {
+                    json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        Some("snapshot") => {
+            let q = parse_query_map(ctx.raw_query);
+            let turns_limit = q.get("turns").and_then(|v| v.parse::<usize>().ok());
+            let res = run_db(ctx.db, move |db| db.session_snapshot(&id, turns_limit)).await;
+            Some(match res {
+                Ok(snap) => json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp),
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        Some("queue") => {
+            let res = run_db(ctx.db, move |db| {
+                let _ = db.get_session(&id)?;
+                db.list_queued_messages(&id)
+            })
+            .await;
+            Some(match res {
+                Ok(messages) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "messages": messages }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        Some("export") => {
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                let turns = db.list_turns(&id)?;
+                let items = db.list_items(&id)?;
+                let mut md = format!(
+                    "# {}\n\n",
+                    session.title.as_deref().unwrap_or(&session.purpose)
+                );
+                md.push_str(&format!(
+                    "- Session: `{}`\n- Provider: `{}`\n- Turns: {}\n\n",
+                    session.id,
+                    session.provider,
+                    turns.len()
+                ));
+                for item in &items {
+                    if let Some(text) = item.item.get("text").and_then(Value::as_str) {
+                        let role = item
+                            .item
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("item");
+                        md.push_str(&format!("## {role}\n\n{text}\n\n"));
+                    }
+                }
+                let redacted = af_redact::redact_sensitive_text(&md);
+                Ok(json!({
+                    "fileName": format!("session-{}.md", session.id),
+                    "markdown": redacted,
+                }))
+            })
+            .await;
+            Some(match res {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
+        }
+        Some("files") => {
+            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let session = match res {
+                Ok(s) => s,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let folder = session.worktree_path.as_deref().unwrap_or(&session.cwd);
+            Some(match list_folder_tree(Path::new(folder)) {
+                Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
+                Err((code, msg)) => json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    code,
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            })
+        }
+        Some("files/content") => {
+            let q = parse_query_map(ctx.raw_query);
+            let Some(req_path) = q.get("path").filter(|s| !s.is_empty()).cloned() else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Missing path query parameter",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let session = match res {
+                Ok(s) => s,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let folder = session.worktree_path.as_deref().unwrap_or(&session.cwd);
+            Some(read_session_file_content(
+                Path::new(folder),
+                &req_path,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        Some(tail) => handle_nested_thread_or_item(&id, tail, ctx).await,
+    }
+}
+
+async fn handle_nested_thread_or_item(
+    session_id: &str,
+    tail: &str,
+    ctx: &Batch1Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if let Some(after_threads) = tail.strip_prefix("threads/")
+        && let Some((thread_id, suffix)) = after_threads.split_once('/')
+        && suffix == "items"
+        && !thread_id.is_empty()
+    {
+        let q = parse_query_map(ctx.raw_query);
+        let limit = q
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100);
+        let offset = q
+            .get("offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let sid = session_id.to_string();
+        let tid = thread_id.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.list_thread_items(&sid, &tid, limit, offset)
+        })
+        .await;
+        return Some(match res {
+            Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, ctx),
+        });
+    }
+
+    if let Some(after_items) = tail.strip_prefix("items/")
+        && let Some((item_id, suffix)) = after_items.split_once('/')
+        && suffix == "output"
+        && !item_id.is_empty()
+    {
+        let sid = session_id.to_string();
+        let iid = item_id.to_string();
+        let res = run_db(ctx.db, move |db| {
+            let record = db.get_item(&sid, &iid)?;
+            let kind = record
+                .item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if kind != "tool_call" {
+                return Err(DbError::InvalidInput {
+                    code: "no_output",
+                    message: "Only tool calls have output".to_string(),
+                });
+            }
+            let output = record.item.get("output");
+            let text = output
+                .and_then(|o| o.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let total_bytes = text.len() as u64;
+            let truncated = output
+                .and_then(|o| o.get("truncated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output_bytes = output
+                .and_then(|o| o.get("totalBytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(total_bytes)
+                .max(total_bytes);
+            Ok(json!({
+                "itemId": iid,
+                "text": text,
+                "totalBytes": total_bytes,
+                "truncated": truncated,
+                "outputBytes": output_bytes,
+            }))
+        })
+        .await;
+        return Some(match res {
+            Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+            Err(err) => db_error_response(err, ctx),
+        });
+    }
+
+    None
+}
+
+fn read_session_file_content(
+    root: &Path,
+    req_path: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    let target = match resolve_contained_path(root, req_path) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let status = if code == "invalid_path" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            return json_error_opts(status, code, &msg, csp_host, skip_csp);
+        }
+    };
+    let Ok(meta) = fs::metadata(&target) else {
+        return json_error_opts(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            "No such file",
+            csp_host,
+            skip_csp,
+        );
+    };
+    if !meta.is_file() {
+        return json_error_opts(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            "No such file",
+            csp_host,
+            skip_csp,
+        );
+    }
+    let size_bytes = meta.len();
+    let Ok(mut file) = fs::File::open(&target) else {
+        return json_error_opts(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            "No such file",
+            csp_host,
+            skip_csp,
+        );
+    };
+    let mut buf = vec![0u8; MAX_READ_FILE_BYTES.min(size_bytes as usize)];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let binary = buf.iter().take(8_000).any(|&b| b == 0);
+    let content = if binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let normalized_path = req_path.replace('\\', "/");
+    let payload = json!({
+        "path": normalized_path,
+        "content": content,
+        "sizeBytes": size_bytes,
+        "binary": binary,
+        "truncated": size_bytes > MAX_READ_FILE_BYTES as u64,
+    });
+    json_response_opts(StatusCode::OK, &payload, csp_host, skip_csp)
+}
