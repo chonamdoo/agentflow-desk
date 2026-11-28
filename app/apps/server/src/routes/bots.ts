@@ -24,6 +24,7 @@ import {
   P45DeliverableTypeSchema,
   PatchBotRoutineRequestSchema,
   ProviderBindingSchema,
+  type RegisteredTool,
   Sha256HexSchema,
   VaultRefSchema,
   validateProviderEndpoint,
@@ -213,6 +214,7 @@ export interface BotsRoutesDeps {
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
+  readonly registeredTools?: readonly RegisteredTool[];
   readonly homeDir?: string;
   readonly hostMode?: () => HostMode;
   readonly headlessHost?: boolean;
@@ -3598,6 +3600,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         modelExecutor,
         projectCatalog: deps.projectCatalog,
         actionExecutor: deps.actionExecutor,
+        ...(deps.registeredTools ? { extraRegisteredTools: deps.registeredTools } : {}),
         proposedAction: parsed.data.proposedAction,
         broadcaster: deps.broadcaster,
         vault: deps.botPlatform?.ports.vault,
@@ -3655,20 +3658,28 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const res = await consumeAndExecutePendingAction({
-        db: deps.db,
-        approvalId,
-        actorId: actor.id,
-        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
-        paired: true,
-        biometricVerified: false,
-        expectedPayloadSha256: parsed.data.expectedPayloadSha256,
-        expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
-        projectCatalog: deps.projectCatalog,
-        actionExecutor: deps.actionExecutor,
-        broadcaster: deps.broadcaster,
-        vault: deps.botPlatform?.ports.vault,
-      });
+      let res: Awaited<ReturnType<typeof consumeAndExecutePendingAction>>;
+      try {
+        res = await consumeAndExecutePendingAction({
+          db: deps.db,
+          approvalId,
+          actorId: actor.id,
+          channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+          paired: true,
+          biometricVerified: false,
+          expectedPayloadSha256: parsed.data.expectedPayloadSha256,
+          expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+          projectCatalog: deps.projectCatalog,
+          actionExecutor: deps.actionExecutor,
+          broadcaster: deps.broadcaster,
+          vault: deps.botPlatform?.ports.vault,
+        });
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          return c.json({ error: { code: err.code, message: err.message } }, 403);
+        }
+        throw err;
+      }
       if (!res.ok) {
         return c.json({ error: { code: res.code, message: res.message } }, res.status);
       }
@@ -5443,7 +5454,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             patch.model !== undefined ? patch.model?.trim() || null : (prevPref?.model ?? null);
           const prefChanged =
             (patch.agentHarness !== undefined || patch.model !== undefined) &&
-            (nextHarness !== (prevPref?.harness ?? null) || nextModel !== (prevPref?.model ?? null));
+            (nextHarness !== (prevPref?.harness ?? null) ||
+              nextModel !== (prevPref?.model ?? null));
 
           if (metadataSets.length > 0 || prefChanged) {
             if ((securityRelevantMetaChanged || prefChanged) && !epochBumped) {

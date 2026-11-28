@@ -7,6 +7,7 @@ import {
   MemoryRevisionConflictError,
   saveMemoryStoreState,
 } from "../src/bots/memory/memory-sqlite-store";
+import { MemoryNoteError } from "../src/bots/memory/memory-types";
 import { evaluateAndGateBotToolCall } from "../src/bots/runtime/action-policy-gate";
 import {
   executeBotChatTurn,
@@ -17,26 +18,49 @@ import {
   SkillPinConflictError,
 } from "../src/bots/scenarios/skill-catalog-store";
 import { openDatabase } from "../src/db/client";
+import { createBotsRoutes } from "../src/routes/bots";
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 describe("Bot 4-axis TS runtime fixes", () => {
-  it("performs targeted memory upserts/deletes without clobbering sibling bots/notes and rejects stale revisions", () => {
+  it("performs targeted memory upserts/deletes with p4_bot_memory_notes.rev CAS, enforces bot_memory_tombstones, blocks secrets, and caps tokens", () => {
     const opened = openDatabase(":memory:");
     try {
       let clock = 1_700_000_000_000;
+      const botStore = new BotStore(opened.client, { skipSchemaInit: true, now: () => ++clock });
+      botStore.createBot({
+        botId: "bot-a",
+        slug: "bot-a",
+        displayName: "Bot A",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("bot-a"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      botStore.createBot({
+        botId: "bot-b",
+        slug: "bot-b",
+        displayName: "Bot B",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("bot-b"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
       const storeA = new BotMemoryStore({ db: opened.client, now: () => ++clock });
       const storeB = new BotMemoryStore({ db: opened.client, now: () => ++clock });
 
-      storeA.upsertOwnerNote({
+      const firstNote = storeA.upsertOwnerNote({
         botId: "bot-a",
         noteId: "note-1",
         title: "Bot A Note 1",
         body: "Alpha initial",
         pinned: true,
-      });
+      }).note;
       storeB.upsertOwnerNote({
         botId: "bot-b",
         noteId: "note-1",
@@ -50,6 +74,11 @@ describe("Bot 4-axis TS runtime fixes", () => {
         title: "Bot A Note 2",
         body: "Sibling on same bot",
       });
+
+      const revRowInitial = opened.client
+        .prepare("SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
+        .get("bot-a", "note-1") as { rev: number };
+      expect(revRowInitial.rev).toBe(1);
 
       const reloaded1 = new BotMemoryStore({ db: opened.client, now: () => ++clock });
       expect(reloaded1.getNote("bot-a", "note-1")?.body).toBe("Alpha initial");
@@ -65,6 +94,11 @@ describe("Bot 4-axis TS runtime fixes", () => {
         title: "Bot A Note 1",
         body: "Winner from writer1",
       });
+
+      const revRowUpdated = opened.client
+        .prepare("SELECT rev FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
+        .get("bot-a", "note-1") as { rev: number };
+      expect(revRowUpdated.rev).toBe(2);
 
       expect(() =>
         writer2.upsertOwnerNote({
@@ -86,14 +120,64 @@ describe("Bot 4-axis TS runtime fixes", () => {
 
       writer1.deleteOwnerNote({ botId: "bot-a", noteId: "note-2" });
 
+      const tombstoneRow = opened.client
+        .prepare("SELECT rev FROM bot_memory_tombstones WHERE bot_id = ? AND note_id = ?")
+        .get("bot-a", "note-2") as { rev: number } | undefined;
+      expect(tombstoneRow?.rev).toBe(2);
+
       expect(() =>
         writer2.upsertOwnerNote({
           botId: "bot-a",
           noteId: "note-2",
           title: "Stale resurrection",
-          body: "Should fail because note-2 was deleted",
+          body: "Should fail because note-2 was forgotten",
         }),
       ).toThrow(MemoryRevisionConflictError);
+
+      expect(() =>
+        writer1.upsertOwnerNote({
+          botId: "bot-a",
+          noteId: "note-2",
+          title: "Append after forget",
+          body: "Should fail against tombstone",
+        }),
+      ).toThrow(MemoryRevisionConflictError);
+
+      expect(() =>
+        writer1.restoreNoteSnapshot({
+          ...firstNote,
+          noteId: "note-2",
+        }),
+      ).toThrow(MemoryRevisionConflictError);
+
+      expect(() =>
+        storeA.upsertOwnerNote({
+          botId: "bot-a",
+          noteId: "secret-note",
+          title: "Leaked token",
+          body: "Authorization: Bearer sk-live-1234567890abcdefghij",
+        }),
+      ).toThrow(MemoryNoteError);
+      expect(
+        opened.client
+          .prepare("SELECT 1 FROM p4_bot_memory_notes WHERE bot_id = ? AND note_id = ?")
+          .get("bot-a", "secret-note"),
+      ).toBeUndefined();
+
+      storeA.upsertOwnerNote({
+        botId: "bot-a",
+        noteId: "note-cap-big",
+        title: "Large Memory Note",
+        body: "X".repeat(240),
+        priority: 1,
+      });
+      opened.client
+        .prepare("UPDATE bots SET memory_token_cap = ? WHERE bot_id = ?")
+        .run(40, "bot-a");
+      const cappedReader = new BotMemoryStore({ db: opened.client, now: () => ++clock });
+      const cappedPack = cappedReader.buildMemoryPack("bot-a", ++clock);
+      expect(cappedPack.estimatedTokens).toBeLessThanOrEqual(40);
+      expect(cappedPack.skippedNoteIds).toContain("note-cap-big");
 
       const p1 = storeA.proposeNote({
         botId: "bot-a",
@@ -222,6 +306,47 @@ describe("Bot 4-axis TS runtime fixes", () => {
         };
         expect(approvalRow).toEqual({ action_class: "destructive", reversible: 0 });
       }
+
+      const routes = createBotsRoutes({
+        db: opened.client,
+        actionExecutor: async () => {
+          executions += 1;
+          return { ok: true, summary: "should not execute" };
+        },
+        resolveActor: () => ({ kind: "mobile_owner", id: "mob-1" }),
+      });
+      const unregisteredPost = await routes.request(`/${l3Bot.botId}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Run unregistered over mobile",
+          proposedAction: {
+            tool: "unregistered.external_call",
+            actionClass: "write_external",
+            reversible: false,
+            target: { kind: "connector", value: "slack:general" },
+            args: {},
+          },
+        }),
+      });
+      expect(unregisteredPost.status).toBe(201);
+      const unregisteredJson = (await unregisteredPost.json()) as {
+        pendingApproval?: { approvalId: string; payloadSha256: string; policyEpoch: number };
+      };
+      const mobileNoBioApprove = await routes.request(
+        `/${l3Bot.botId}/approvals/${unregisteredJson.pendingApproval?.approvalId}/execute`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            expectedPayloadSha256: unregisteredJson.pendingApproval?.payloadSha256,
+            expectedPolicyEpoch: unregisteredJson.pendingApproval?.policyEpoch,
+          }),
+        },
+      );
+      expect(mobileNoBioApprove.status).toBe(403);
+      const mobileErr = (await mobileNoBioApprove.json()) as { error: { code: string } };
+      expect(mobileErr.error.code).toBe("channel_requires_biometric");
 
       const driftedGate = await evaluateAndGateBotToolCall({
         db: opened.client,
