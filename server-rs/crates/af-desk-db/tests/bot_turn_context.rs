@@ -563,3 +563,163 @@ fn skill_pin_vs_catalog_conflict_fails_closed() {
         .expect("list turn contexts");
     assert!(empty_contexts.is_empty());
 }
+
+#[test]
+fn scoped_memory_not_crowded_out_by_out_of_scope_high_priority_notes() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-scope");
+
+    for idx in 0..25 {
+        db.append_bot_memory_note(AppendMemoryNoteInput {
+            bot_id: "bot-scope",
+            note_id: &format!("other-{idx:02}"),
+            title: "Other High Priority",
+            body: "Out of scope note that must not crowd out target scope",
+            pinned: true,
+            priority: 1000,
+            expires_at: None,
+            scope_ref: Some("proj-other"),
+        })
+        .expect("append out-of-scope note");
+    }
+
+    db.append_bot_memory_note(AppendMemoryNoteInput {
+        bot_id: "bot-scope",
+        note_id: "target-note",
+        title: "Target Scope",
+        body: "Eligible in-scope note",
+        pinned: false,
+        priority: 1,
+        expires_at: None,
+        scope_ref: Some("proj-target"),
+    })
+    .expect("append in-scope note");
+
+    let prep = db
+        .prepare_bot_turn_context(
+            "bot-scope",
+            &json!({
+                "turnKey": "turn-scope-1",
+                "allowedScopes": ["proj-target"]
+            }),
+        )
+        .expect("prepare scoped turn context");
+
+    let note_ids: Vec<String> = serde_json::from_value(prep["memoryNoteIds"].clone()).unwrap();
+    assert_eq!(note_ids, vec!["target-note".to_string()]);
+}
+
+#[test]
+fn toolset_hash_tracks_db_capabilities_fails_closed_on_malformed_scope_and_adapter_change_misses_cache()
+ {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_bot_with_binding(&db, "bot-toolset");
+
+    let baseline = db
+        .prepare_bot_turn_context("bot-toolset", &json!({ "turnKey": "t-base" }))
+        .expect("baseline context");
+    let baseline_sha = baseline["toolsetSha256"].as_str().unwrap().to_string();
+    let baseline_key: NativeSessionCacheKey =
+        serde_json::from_value(baseline["cacheKey"].clone()).expect("cache key");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+             VALUES ('bot-toolset', 'fs.write', '{\"prefix\":\"reports\"}')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("insert capability");
+
+    let stale_toolset_err = db
+        .prepare_bot_turn_context(
+            "bot-toolset",
+            &json!({
+                "turnKey": "t-stale-sha",
+                "toolsetSha256": baseline_sha
+            }),
+        )
+        .expect_err("stale caller toolsetSha256 must conflict with changed DB capabilities");
+    assert!(matches!(
+        stale_toolset_err,
+        DbError::Conflict {
+            code: "toolset_sha256_mismatch",
+            ..
+        }
+    ));
+
+    let after_cap = db
+        .prepare_bot_turn_context(
+            "bot-toolset",
+            &json!({
+                "turnKey": "t-cap-change",
+                "cachedKey": baseline_key
+            }),
+        )
+        .expect("prepare after capability insert");
+    assert_ne!(after_cap["toolsetSha256"], baseline["toolsetSha256"]);
+    assert_eq!(after_cap["cacheHit"], false);
+    assert_eq!(after_cap["cacheMissReason"], "toolset_changed");
+
+    db.upsert_provider_binding(
+        "bind-media",
+        &json!({
+            "harness": "http-media",
+            "model": "media-v1",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:media.key",
+            "endpoint": "https://media.example.com",
+            "adapter": "fal-image"
+        }),
+    )
+    .expect("create http-media binding");
+    let gen_now = db.get_bot("bot-toolset").expect("get bot")["bindingGeneration"]
+        .as_i64()
+        .unwrap();
+    db.switch_bot_binding("bot-toolset", "bind-media", gen_now)
+        .expect("switch to http-media binding");
+
+    let media_ctx = db
+        .prepare_bot_turn_context("bot-toolset", &json!({ "turnKey": "t-media-1" }))
+        .expect("prepare media ctx");
+    let mut old_adapter_key: NativeSessionCacheKey =
+        serde_json::from_value(media_ctx["cacheKey"].clone()).expect("media key");
+    assert_eq!(old_adapter_key.adapter.as_deref(), Some("fal-image"));
+    old_adapter_key.adapter = Some("runway-gen3".to_string());
+
+    let adapter_miss = db
+        .prepare_bot_turn_context(
+            "bot-toolset",
+            &json!({
+                "turnKey": "t-media-2",
+                "cachedKey": old_adapter_key
+            }),
+        )
+        .expect("adapter change must miss cache");
+    assert_eq!(adapter_miss["cacheHit"], false);
+    assert_eq!(adapter_miss["cacheMissReason"], "adapter_changed");
+
+    db.with_conn(|conn| {
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+        conn.execute(
+            "INSERT INTO bot_capabilities (bot_id, capability, scope_json) \
+             VALUES ('bot-toolset', 'fs.read', '{malformed-json')",
+            [],
+        )?;
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+        Ok(())
+    })
+    .expect("seed malformed scope_json");
+
+    let malformed_err = db
+        .prepare_bot_turn_context("bot-toolset", &json!({ "turnKey": "t-bad-scope" }))
+        .expect_err("malformed scope_json must fail closed");
+    assert!(matches!(
+        malformed_err,
+        DbError::InvalidInput {
+            code: "invalid_capability_scope_json",
+            ..
+        }
+    ));
+}
