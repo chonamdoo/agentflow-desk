@@ -1276,7 +1276,7 @@ gates:
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
 
-- **원격 HTTP 및 비코딩 봇 하네스 바인딩(`opencode` 포함)과 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema` 및 `provider_bindings_harness_chk`)에 `opencode`와 원격 HTTP 프로바이더 `openai-compat`·`http-media`를 포함한다(`omp`·`pi`는 Phase 1에서 명시적으로 제외한다). 해당 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 위임 `--provider`는 계속 `claude | codex`로 제한하고(`C-2`) `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
+- **원격 HTTP 프로바이더 바인딩 및 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema` 및 `provider_bindings_harness_chk`)은 기존 10종 하네스(`claude-code`, `codex`, `agy`, `gemini`, `grok`, `ollama`, `lmstudio`, `acp`, `openai-compat`, `http-media`)로 고정하며, `opencode`·`omp`·`pi`는 Phase 1 봇 바인딩에서 명시적으로 제외한다(OpenCode·Orca는 아키텍처 설계 참조 전용). `openai-compat`·`http-media`를 포함한 봇 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 위임 `--provider`는 계속 `claude | codex`로 제한하고(`C-2`) `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
   - `openai-compat`·`http-media`는 비어 있지 않은 `endpoint`가 필수이며 `authMode: "host_cli_login"`을 금지한다.
   - `adapter`(`^[a-z0-9][a-z0-9-]{0,62}$`)는 `harness === "http-media"`일 때만 필수이며 그 외 모든 하네스에서는 금지한다.
 - **소유자 허용 호스트 및 OS 키체인 시크릿 결속.** 원격 `endpoint`는 **loopback(`127.0.0.1`, `::1`, `localhost`) 또는 소유자가 `settings.providers.httpEndpointHosts`에 등록한 정확한 소문자 DNS 호스트명(스킴·포트·경로·와일드카드 금지)의 공인 `https://`**만 허용한다. LAN·사설 IP·mDNS(`.local`)·Tailscale(`*.ts.net`)은 허용 목록에 넣어도 제외한다. 비-loopback `openai-compat`·`http-media` 바인딩은 `authMode: "vault_ref"`와 OS 키체인 프로바이더 시크릿을 가리키는 `vault:provider.<slug>.apiKey`(`^vault:provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$`)를 필수로 요구한다. 기존 `SecretKey` enum은 유지하고 `ProviderSecretKey`(`provider.<slug>.apiKey`)·`AnySecretKey` 및 선택 필드 `SecretsStatus.providerKeys`로 확장한다.
@@ -1352,13 +1352,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 변경 기록
 
-### 2026-11-28, 설계 결정 (4축 봇 런타임 Phase 1 계약 정합 — Spawner·이벤트 해시·`opencode` 바인딩·DDL)
+### 2026-11-28, 설계 결정 (4축 봇 런타임 Phase 1 계약 정합 — Spawner·이벤트 해시·하네스 바인딩 범위·DDL)
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | `§7.1`·`§26.1`에 `server-rs`(`af-desk-server`)를 `§7.1` 요건(`tools.lock.json` `af.path`, `AGENT_FLOW_STATE_ROOT`, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl`, 기한) 배선 후 단일 `af` spawner로 지정하고 TS `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 기간 레거시 전용으로 한정했다 | `ADR-0006`의 단일 기록자·Wave 4 단독 이관과 단일 코어 `af` 호출기 불변식을 정합하고 이중 spawner 공존을 방지하기 위함 | `server-rs`, Desk `apps/server/src/af/invoke.ts` |
 | 2 | `§26.1`과 `P4-BOT-PLATFORM.md` §2.1에 신규 `bot_run_events` 해시 정본을 5-튜플 `JSON.stringify([prevSha256, seq, type, payloadJson, at])` + `bot.*`/`deliverable.*` 이름 공간으로 고정하고, 컷오버 이전 `run.state_changed`(TS 5-튜플)·`run.started`(Rust payload-only) 행의 비재작성 읽기 전용 하위 호환을 명시했다 | 명세(4-튜플)와 TS/Rust 실구현 간 바이트 해시 불일치를 해소하면서 기존 DB 체인 검증을 깨지 않기 위함 | `packages/contracts`, `apps/server/src/bots/runtime/`, `server-rs/crates/af-desk-db/` |
-| 3 | `§26.6`과 `P4-BOT-PLATFORM.md` §1.1, `HarnessIdSchema`, `provider_bindings_harness_chk`에 `opencode`를 추가하고, `omp`·`pi` Phase 1 제외 및 코딩 위임 `--provider claude\|codex` 제한을 명시했다 | 어댑터·Rust 하네스 테이블에 존재하는 `opencode` 바인딩 공백을 닫되 Phase 1 미검증 하네스(`omp`·`pi`)와 코딩 워커 경계를 분리 유지하기 위함 | `packages/contracts/src/bots/schemas.ts`, `apps/server/src/db/schema-p4.ts`, Drizzle migration |
+| 3 | `§26.6`과 `P4-BOT-PLATFORM.md` §1.1에서 `HarnessIdSchema`와 `provider_bindings_harness_chk`를 기존 10종 하네스로 유지하고, `opencode`·`omp`·`pi` Phase 1 봇 바인딩 제외(OpenCode·Orca는 설계 참조 전용) 및 코딩 위임 `--provider claude\|codex` 제한을 명시했다 | Phase 1 비코딩 봇 바인딩 표면을 기존 검증 하네스 10종으로 고정하고 설계 참조(OpenCode·Orca)와 코딩 워커 경계를 분리 유지하기 위함 | `packages/contracts/src/bots/schemas.ts`, `apps/server/src/db/schema-p4.ts`, Drizzle migration |
 
 ### 2026-11-27, 설계 변경 #166 (ADR-0007: v2 커스텀 워크플로우 phase 조합 선행 계약 — `afdesk/5`)
 

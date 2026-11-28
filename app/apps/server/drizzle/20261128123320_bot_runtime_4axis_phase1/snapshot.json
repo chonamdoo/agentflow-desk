@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "222db5c8-a4b9-4263-9c98-1a541b19823d",
+  "id": "de887e85-7570-40f2-a267-b362a61261d8",
   "prevIds": [
     "08c17661-38d8-4bb1-a792-446551d8628f",
     "7277f73d-e302-4250-882e-c167524b2f26",
@@ -17079,7 +17079,7 @@
     {
       "table": "provider_bindings",
       "name": "provider_bindings_harness_chk",
-      "value": "\"harness\" IN ('claude-code','codex','agy','opencode','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')",
+      "value": "\"harness\" IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')",
       "entityType": "checks"
     },
     {

@@ -30,7 +30,7 @@ export const providerBindings = sqliteTable(
   (t) => [
     check(
       "provider_bindings_harness_chk",
-      sql`${t.harness} IN ('claude-code','codex','agy','opencode','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')`,
+      sql`${t.harness} IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')`,
     ),
     check(
       "provider_bindings_auth_mode_chk",
