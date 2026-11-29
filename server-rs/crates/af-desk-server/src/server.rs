@@ -23,9 +23,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthConfig, AuthDecision, authorize_request, authorize_request_with_ticket, decode_hono_path,
-    first_host_header, forbidden_network_response, has_upgrade_header, is_loopback_ip,
-    joined_host_header,
+    AuthConfig, AuthDecision, AuthVerifiers, authorize_request, authorize_request_with_verifiers,
+    decode_hono_path, first_host_header, forbidden_network_response, has_upgrade_header,
+    is_loopback_ip, joined_host_header,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
@@ -53,7 +53,7 @@ use crate::routes_wave0::{
     try_handle_wave0,
 };
 use crate::shadow_log::ShadowLogger;
-use crate::static_web::{try_handle_static_web, try_handle_well_known};
+use crate::static_web::{WellKnownContext, try_handle_static_web, try_handle_well_known};
 
 const RESUME_SHUTDOWN_DELAY: Duration = Duration::from_millis(50);
 const DRAIN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -121,10 +121,12 @@ impl ServerState {
         let host_state = HostRuntimeState::new(config.host_mode);
         let effective_resume_handler =
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
+        let batch2_state = Arc::new(Batch2State::default());
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
             write_server_json_atomic(dir, bound_port, &config.version)?;
+            batch2_state.load_mobile_sessions(dir);
         }
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
@@ -140,7 +142,7 @@ impl ServerState {
             db,
             data_dir,
             web_dir,
-            batch2_state: Arc::new(Batch2State::default()),
+            batch2_state,
             batch3_state: Arc::new(Batch3State::default()),
             batch4_state: Arc::new(Batch4State::default()),
             shutdown_tx,
@@ -1360,18 +1362,22 @@ async fn handle_http_request(
     }
 
     let ticket_check = |ticket: &str| state.batch2_state.take_ws_ticket(ticket);
-    let ticket_verifier: Option<&dyn Fn(&str) -> bool> =
-        if state.upstream.is_none() && state.db.is_some() {
-            Some(&ticket_check)
-        } else {
-            None
-        };
-    let auth_parts = match authorize_request_with_ticket(
+    let cds_check =
+        |token: &str, host: &str| state.batch2_state.verify_cds_token_for_host(token, host);
+    let verifiers = if state.upstream.is_none() && state.db.is_some() {
+        AuthVerifiers {
+            ws_ticket: Some(&ticket_check),
+            cds_bearer: Some(&cds_check),
+        }
+    } else {
+        AuthVerifiers::default()
+    };
+    let auth_parts = match authorize_request_with_verifiers(
         &parts,
         peer_ip,
         &state.auth,
         state.upstream.is_some(),
-        ticket_verifier,
+        verifiers,
     ) {
         AuthDecision::Allow {
             set_cookie,
@@ -1784,11 +1790,14 @@ async fn dispatch_authenticated(
         && let Some(resp) = try_handle_well_known(
             &parts.method,
             &decoded_path,
-            state.host_state.current_mode(),
-            &state.config.version,
-            &state.config.instance_id,
-            csp_host_ref,
-            skip_csp,
+            &WellKnownContext {
+                host_mode: state.host_state.current_mode(),
+                version: &state.config.version,
+                instance_id: &state.config.instance_id,
+                data_dir: state.data_dir.as_deref(),
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
         )
     {
         return Ok(finalize_local_response(

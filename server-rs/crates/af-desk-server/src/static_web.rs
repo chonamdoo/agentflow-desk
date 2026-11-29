@@ -9,6 +9,7 @@ use http::{HeaderName, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::auth::with_csp_header;
 use crate::config::HostMode;
@@ -26,24 +27,105 @@ struct CachedIndex {
 
 static INDEX_CACHE: OnceLock<Mutex<Option<CachedIndex>>> = OnceLock::new();
 
+pub struct WellKnownContext<'a> {
+    pub host_mode: HostMode,
+    pub version: &'a str,
+    pub instance_id: &'a str,
+    pub data_dir: Option<&'a Path>,
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EnvironmentInfo<'a> {
     ok: bool,
+    schema: u8,
     mode: &'static str,
     host_mode: HostMode,
     version: &'a str,
+    server_version: &'static str,
     instance_id: &'a str,
+    environment_id: String,
+    af_version: Option<String>,
+    tailscale_ingress: bool,
+}
+
+pub fn resolve_environment_id(data_dir: Option<&Path>, instance_id: &str) -> String {
+    if let Some(dir) = data_dir {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        return format!("env-{hex}");
+    }
+    let trimmed = instance_id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    "env-standalone".to_string()
+}
+
+pub fn read_af_version(data_dir: Option<&Path>) -> Option<String> {
+    if let Some(dir) = data_dir
+        && let Some(ver) = read_tools_lock_version(&dir.join("tools.lock.json"))
+    {
+        return Some(ver);
+    }
+    if let Ok(state_root) = std::env::var("AGENT_FLOW_STATE_ROOT") {
+        let trimmed = state_root.trim();
+        if !trimmed.is_empty()
+            && let Some(ver) = read_tools_lock_version(&Path::new(trimmed).join("tools.lock.json"))
+        {
+            return Some(ver);
+        }
+    }
+    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg_state.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed)
+                .join("agent-flow")
+                .join("tools.lock.json");
+            if let Some(ver) = read_tools_lock_version(&candidate) {
+                return Some(ver);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed)
+                .join(".local")
+                .join("state")
+                .join("agent-flow")
+                .join("tools.lock.json");
+            if let Some(ver) = read_tools_lock_version(&candidate) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+fn read_tools_lock_version(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ver = val
+        .get("af")
+        .and_then(|af| af.get("version"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if ver.is_empty() || ver.len() > 64 {
+        return None;
+    }
+    Some(ver.to_string())
 }
 
 pub fn try_handle_well_known(
     method: &Method,
     decoded_path: &str,
-    host_mode: HostMode,
-    version: &str,
-    instance_id: &str,
-    csp_host: Option<&str>,
-    skip_csp: bool,
+    ctx: &WellKnownContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if !matches!(*method, Method::GET | Method::HEAD)
         || decoded_path != "/.well-known/afdesk/environment"
@@ -52,16 +134,21 @@ pub fn try_handle_well_known(
     }
     let body = EnvironmentInfo {
         ok: true,
+        schema: 1,
         mode: "loopback",
-        host_mode,
-        version,
-        instance_id,
+        host_mode: ctx.host_mode,
+        version: ctx.version,
+        server_version: env!("CARGO_PKG_VERSION"),
+        instance_id: ctx.instance_id,
+        environment_id: resolve_environment_id(ctx.data_dir, ctx.instance_id),
+        af_version: read_af_version(ctx.data_dir),
+        tailscale_ingress: false,
     };
     Some(json_response_opts(
         StatusCode::OK,
         &body,
-        csp_host,
-        skip_csp,
+        ctx.csp_host,
+        ctx.skip_csp,
     ))
 }
 

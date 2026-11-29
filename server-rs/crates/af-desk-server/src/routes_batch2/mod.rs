@@ -5,22 +5,33 @@ pub mod projects_settings;
 pub mod providers_secrets;
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
-use af_desk_db::write::new_uuid;
+use af_desk_db::write::{new_uuid, now_iso};
 use bytes::Bytes;
+use chrono::{DateTime, SecondsFormat, Utc};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::routes_batch1::Batch1Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
 const GRANT_TTL: Duration = Duration::from_secs(60);
+const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
+const MOBILE_SESSION_DAYS: i64 = 30;
+const MAX_ACTIVE_PAIR_CODES: usize = 64;
+
+pub const SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
+pub const SCOPE_MOBILE_READONLY: &str = "mobile:readonly";
 
 #[derive(Default)]
 pub struct DiagnosticsState {
@@ -28,11 +39,70 @@ pub struct DiagnosticsState {
     pub traces: Vec<Value>,
 }
 
+struct PairCodeGrant {
+    code_digest: [u8; 32],
+    bound_host: String,
+    environment_id: String,
+    scope: String,
+    expires_at: Instant,
+}
+
+struct MobileSessionRecord {
+    token_digest: [u8; 32],
+    scope: String,
+    bound_host: String,
+    expires_at: Instant,
+}
+
+pub struct IssuedPairCode {
+    pub code: String,
+    pub expires_at: String,
+    pub scope: String,
+    pub bound_host: String,
+    pub environment_id: String,
+}
+
+pub struct PairExchangeInput {
+    pub code: String,
+    pub device_name: String,
+    pub platform: Option<String>,
+    pub requested_scope: Option<String>,
+    pub env: Option<String>,
+    pub host: Option<String>,
+    pub biometric_public_key: Option<String>,
+}
+
+pub struct PairExchangeOutput {
+    pub session_id: String,
+    pub session_token: String,
+    pub scope: String,
+    pub bound_host: String,
+    pub expires_at: String,
+    pub host_id: String,
+    pub server_version: &'static str,
+    pub device_record: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairExchangeError {
+    InvalidCode,
+    ScopeDenied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMobileSession {
+    pub session_id: String,
+    pub scope: String,
+    pub bound_host: String,
+}
+
 #[derive(Default)]
 pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
+    pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
+    mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
 }
 
 impl Batch2State {
@@ -71,6 +141,334 @@ impl Batch2State {
         map.retain(|_, exp| *exp > now);
         map.remove(ticket).is_some()
     }
+
+    pub fn issue_pair_code(
+        &self,
+        bound_host: String,
+        environment_id: String,
+        scope: String,
+    ) -> IssuedPairCode {
+        let code = format!("afp_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let code_digest = sha256_digest(code.as_bytes());
+        let code_key = encode_hex(&code_digest);
+        let now = Instant::now();
+        let expires_instant = now + PAIR_CODE_TTL;
+        let expires_at = (Utc::now() + chrono::Duration::seconds(PAIR_CODE_TTL.as_secs() as i64))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        if let Ok(mut map) = self.pair_codes.lock() {
+            map.retain(|_, grant| grant.expires_at > now);
+            while map.len() >= MAX_ACTIVE_PAIR_CODES {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, grant)| grant.expires_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest_key);
+            }
+            map.insert(
+                code_key,
+                PairCodeGrant {
+                    code_digest,
+                    bound_host: bound_host.clone(),
+                    environment_id: environment_id.clone(),
+                    scope: scope.clone(),
+                    expires_at: expires_instant,
+                },
+            );
+        }
+
+        IssuedPairCode {
+            code,
+            expires_at,
+            scope,
+            bound_host,
+            environment_id,
+        }
+    }
+
+    pub fn exchange_pair_code(
+        &self,
+        input: PairExchangeInput,
+    ) -> Result<PairExchangeOutput, PairExchangeError> {
+        let trimmed_code = input.code.trim();
+        if !trimmed_code.starts_with("afp_") || trimmed_code.len() <= 4 {
+            return Err(PairExchangeError::InvalidCode);
+        }
+        let candidate_digest = sha256_digest(trimmed_code.as_bytes());
+        let now = Instant::now();
+        let grant = {
+            let Ok(mut map) = self.pair_codes.lock() else {
+                return Err(PairExchangeError::InvalidCode);
+            };
+            map.retain(|_, g| g.expires_at > now);
+            let matched_key = map
+                .iter()
+                .find(|(_, g)| bool::from(g.code_digest.ct_eq(&candidate_digest)))
+                .map(|(k, _)| k.clone());
+            let Some(key) = matched_key else {
+                return Err(PairExchangeError::InvalidCode);
+            };
+            map.remove(&key).ok_or(PairExchangeError::InvalidCode)?
+        };
+
+        if let Some(ref env) = input.env
+            && env != &grant.environment_id
+        {
+            return Err(PairExchangeError::InvalidCode);
+        }
+        if let Some(ref host) = input.host
+            && !hosts_match(&grant.bound_host, host)
+        {
+            return Err(PairExchangeError::InvalidCode);
+        }
+        let effective_scope = match input.requested_scope {
+            Some(ref req_scope) => {
+                if grant.scope == SCOPE_MOBILE_READONLY && req_scope != SCOPE_MOBILE_READONLY {
+                    return Err(PairExchangeError::ScopeDenied);
+                }
+                req_scope.clone()
+            }
+            None => grant.scope.clone(),
+        };
+
+        let session_id = new_uuid();
+        let session_token = format!("cds_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_digest = sha256_digest(session_token.as_bytes());
+        let token_hash_hex = encode_hex(&token_digest);
+        let now_utc = Utc::now();
+        let exp_utc = now_utc + chrono::Duration::days(MOBILE_SESSION_DAYS);
+        let created_at = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_at = exp_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expires_instant =
+            now + Duration::from_secs((MOBILE_SESSION_DAYS as u64) * 24 * 60 * 60);
+
+        let device_record = json!({
+            "id": session_id,
+            "tokenHash": token_hash_hex,
+            "label": input.device_name,
+            "platform": input.platform,
+            "scope": effective_scope,
+            "boundHost": grant.bound_host,
+            "createdAt": created_at,
+            "last_seen_at": now_iso(),
+            "expiresAt": expires_at,
+            "biometricKeyRegistered": input.biometric_public_key.is_some(),
+        });
+
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            sessions.retain(|_, s| s.expires_at > now);
+            sessions.insert(
+                session_id.clone(),
+                MobileSessionRecord {
+                    token_digest,
+                    scope: effective_scope.clone(),
+                    bound_host: grant.bound_host.clone(),
+                    expires_at: expires_instant,
+                },
+            );
+        }
+
+        Ok(PairExchangeOutput {
+            session_id,
+            session_token,
+            scope: effective_scope,
+            bound_host: grant.bound_host,
+            expires_at,
+            host_id: grant.environment_id,
+            server_version: env!("CARGO_PKG_VERSION"),
+            device_record,
+        })
+    }
+
+    pub fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession> {
+        let trimmed = token.trim();
+        if !trimmed.starts_with("cds_") || trimmed.len() <= 4 {
+            return None;
+        }
+        let candidate_digest = sha256_digest(trimmed.as_bytes());
+        let now = Instant::now();
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.iter().find_map(|(id, record)| {
+            if bool::from(record.token_digest.ct_eq(&candidate_digest)) {
+                Some(VerifiedMobileSession {
+                    session_id: id.clone(),
+                    scope: record.scope.clone(),
+                    bound_host: record.bound_host.clone(),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> bool {
+        let Some(session) = self.verify_cds_token(token) else {
+            return false;
+        };
+        hosts_match(&session.bound_host, request_host)
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> bool {
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return false;
+        };
+        sessions.remove(device_id).is_some()
+    }
+
+    pub fn revoke_all_devices(&self) {
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            sessions.clear();
+        }
+    }
+
+    pub fn load_mobile_sessions(&self, data_dir: &Path) {
+        let path = data_dir.join("remote-access.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let Some(devices) = parsed.get("devices").and_then(Value::as_array) else {
+            return;
+        };
+        let now_utc = Utc::now();
+        let now_inst = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return;
+        };
+        for item in devices {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(hash_hex) = item.get("tokenHash").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(token_digest) = decode_hex_32(hash_hex) else {
+                continue;
+            };
+            let Some(exp_str) = item.get("expiresAt").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str) else {
+                continue;
+            };
+            let exp_utc = exp_dt.with_timezone(&Utc);
+            if exp_utc <= now_utc {
+                continue;
+            }
+            let Ok(rem) = (exp_utc - now_utc).to_std() else {
+                continue;
+            };
+            let scope = item
+                .get("scope")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_mobile_scope(s))
+                .unwrap_or(SCOPE_MOBILE_STANDARD)
+                .to_string();
+            let bound_host = item
+                .get("boundHost")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if bound_host.is_empty() {
+                continue;
+            }
+            sessions.insert(
+                id.to_string(),
+                MobileSessionRecord {
+                    token_digest,
+                    scope,
+                    bound_host,
+                    expires_at: now_inst + rem,
+                },
+            );
+        }
+    }
+}
+
+pub fn is_valid_mobile_scope(scope: &str) -> bool {
+    matches!(scope, SCOPE_MOBILE_STANDARD | SCOPE_MOBILE_READONLY)
+}
+
+pub fn hosts_match(bound_host: &str, request_host: &str) -> bool {
+    let (bh, bp) = split_authority(bound_host);
+    let (ch, cp) = split_authority(request_host);
+    if bh.is_empty() || ch.is_empty() || bp != cp {
+        return false;
+    }
+    bh == ch || (is_loopback_authority_host(&bh) && is_loopback_authority_host(&ch))
+}
+
+fn is_loopback_authority_host(host: &str) -> bool {
+    matches!(
+        host,
+        "127.0.0.1" | "localhost" | "[::1]" | "::1" | "10.0.2.2"
+    )
+}
+
+fn split_authority(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    if trimmed.contains("://")
+        && let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        return (host.to_ascii_lowercase(), parsed.port());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('[') {
+        let Some(close) = lower.find(']') else {
+            return (lower, None);
+        };
+        let host = lower[..=close].to_string();
+        let rest = &lower[close + 1..];
+        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        return (host, port);
+    }
+    let colon_count = lower.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1
+        && let Some((host, port_str)) = lower.split_once(':')
+    {
+        return (host.to_string(), port_str.parse::<u16>().ok());
+    }
+    if colon_count > 1 {
+        return (format!("[{lower}]"), None);
+    }
+    (lower, None)
+}
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
 }
 
 pub struct Batch2Context<'a> {
