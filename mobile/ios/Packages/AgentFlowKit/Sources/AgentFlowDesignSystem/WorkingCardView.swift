@@ -238,6 +238,7 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
     public let doneSummary: String?
     public let steps: [WorkingStep]
     public let streamingText: String?
+    public let liveHeartbeatLabel: String?
     public let note: WorkingNote?
     public let details: WorkingDetailPayload?
 
@@ -252,6 +253,7 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
         doneSummary: String? = nil,
         steps: [WorkingStep] = [],
         streamingText: String? = nil,
+        liveHeartbeatLabel: String? = nil,
         note: WorkingNote? = nil,
         details: WorkingDetailPayload? = nil
     ) {
@@ -265,6 +267,8 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
         self.doneSummary = doneSummary
         self.steps = steps
         self.streamingText = streamingText
+        let trimmedHeartbeat = liveHeartbeatLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.liveHeartbeatLabel = (trimmedHeartbeat?.isEmpty == false) ? trimmedHeartbeat : nil
         self.note = note
         self.details = details
     }
@@ -280,8 +284,12 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
         return state.headerStatusLabelKo
     }
 
+    public var effectiveLiveHeartbeatLabel: String {
+        liveHeartbeatLabel ?? stage.liveHeartbeatLabelKo
+    }
+
     public var showsLiveHeartbeat: Bool {
-        state == .running && stage != .done && !stage.liveHeartbeatLabelKo.isEmpty
+        state == .running && stage != .done && !effectiveLiveHeartbeatLabel.isEmpty
     }
 
     public var showsStepsByDefault: Bool {
@@ -688,9 +696,11 @@ public struct WorkingCardView: View {
     private func liveHeartbeatSection(palette: AgentFlowPalette) -> some View {
         HStack(spacing: 10) {
             WorkingSpinnerRing(color: palette.running, size: 14)
-            Text(model.stage.liveHeartbeatLabelKo)
+            Text(model.effectiveLiveHeartbeatLabel)
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 15)

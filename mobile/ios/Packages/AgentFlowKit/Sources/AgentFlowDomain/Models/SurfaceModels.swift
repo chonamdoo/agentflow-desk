@@ -456,27 +456,537 @@ public struct IncidentsReducer: MviReducer {
     }
 }
 
-// MARK: - Threads (스레드): rooms
+/// Known server room orchestration modes, preserving any unknown mode string verbatim.
+public enum RoomMode: Codable, Sendable, Equatable, Hashable {
+    case coordinator
+    case pipeline
+    case standup
+    case unknown(String)
+
+    public init(rawValue: String) {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "coordinator":
+            self = .coordinator
+        case "pipeline":
+            self = .pipeline
+        case "standup":
+            self = .standup
+        default:
+            self = .unknown(trimmed.isEmpty ? "coordinator" : trimmed)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .coordinator: return "coordinator"
+        case .pipeline: return "pipeline"
+        case .standup: return "standup"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .coordinator: return "조율형"
+        case .pipeline: return "순차 릴레이"
+        case .standup: return "돌아가며 답변"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = RoomMode(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum RoomSenderRole: Codable, Sendable, Equatable, Hashable {
+    case user
+    case assistant
+    case system
+    case unknown(String)
+
+    public init(rawValue: String) {
+        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "user", "owner", "human":
+            self = .user
+        case "assistant", "bot":
+            self = .assistant
+        case "system":
+            self = .system
+        default:
+            self = .unknown(normalized)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .user: return "user"
+        case .assistant: return "assistant"
+        case .system: return "system"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = RoomSenderRole(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let botId: String
+    public let ordinal: Int
+    public let displayName: String?
+    public let slug: String?
+    public let role: String?
+    public let provider: String?
+    public let model: String?
+    public let state: String?
+
+    public var id: String { botId }
+
+    public init(
+        botId: String,
+        ordinal: Int = 0,
+        displayName: String? = nil,
+        slug: String? = nil,
+        role: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        state: String? = nil
+    ) {
+        self.botId = botId
+        self.ordinal = ordinal
+        self.displayName = displayName
+        self.slug = slug
+        self.role = role
+        self.provider = provider
+        self.model = model
+        self.state = state
+    }
+
+    public var providerModelBadge: String? {
+        let parts = [provider, model]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let messageId: String
+    public let roomId: String
+    public let senderRole: RoomSenderRole
+    public let senderBotId: String?
+    public let content: String
+    public let hop: Int
+    public let turnSeq: Int
+    public let handoffTo: String?
+    public let handoffSummary: String?
+    public let inRoomHandoff: Bool
+    public let qaRequestId: String?
+    public let provider: String?
+    public let model: String?
+    public let status: String
+    public let createdAt: Date?
+
+    public var id: String { messageId }
+
+    public init(
+        messageId: String,
+        roomId: String,
+        senderRole: RoomSenderRole,
+        senderBotId: String? = nil,
+        content: String,
+        hop: Int = 0,
+        turnSeq: Int = 0,
+        handoffTo: String? = nil,
+        handoffSummary: String? = nil,
+        inRoomHandoff: Bool = false,
+        qaRequestId: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        status: String = "done",
+        createdAt: Date? = nil
+    ) {
+        self.messageId = messageId
+        self.roomId = roomId
+        self.senderRole = senderRole
+        self.senderBotId = senderBotId
+        self.content = content
+        self.hop = hop
+        self.turnSeq = turnSeq
+        self.handoffTo = handoffTo
+        self.handoffSummary = handoffSummary
+        self.inRoomHandoff = inRoomHandoff
+        self.qaRequestId = qaRequestId
+        self.provider = provider
+        self.model = model
+        self.status = status
+        self.createdAt = createdAt
+    }
+
+    public var isFailed: Bool {
+        status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
+    }
+
+    public var providerModelBadge: String? {
+        let parts = [provider, model]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+public struct RoomSummaryPatch: Sendable, Equatable, Hashable {
+    public let roomId: String
+    public let name: String?
+    public let mode: String?
+    public let state: String?
+    public let turnOwner: String?
+    public let turnSeq: Int?
+    public let hopCount: Int?
+    public let maxHops: Int?
+    public let activeChainId: String?
+    public let haltReason: String?
+    public let members: [String]?
+
+    public init(
+        roomId: String,
+        name: String? = nil,
+        mode: String? = nil,
+        state: String? = nil,
+        turnOwner: String? = nil,
+        turnSeq: Int? = nil,
+        hopCount: Int? = nil,
+        maxHops: Int? = nil,
+        activeChainId: String? = nil,
+        haltReason: String? = nil,
+        members: [String]? = nil
+    ) {
+        self.roomId = roomId
+        self.name = name
+        self.mode = mode
+        self.state = state
+        self.turnOwner = turnOwner
+        self.turnSeq = turnSeq
+        self.hopCount = hopCount
+        self.maxHops = maxHops
+        self.activeChainId = activeChainId
+        self.haltReason = haltReason
+        self.members = members
+    }
+}
+
+public enum DeskRoomEvent: Sendable, Equatable {
+    case roomMessage(roomId: String, chainId: String?, state: String?, turnSeq: Int?, message: RoomMessage)
+    case roomUpdated(RoomSummaryPatch)
+    case roomCompleted(roomId: String, chainId: String?, state: String, turnSeq: Int?, hopCount: Int?)
+    case roomHalted(roomId: String, state: String?, chainId: String?, reason: String?)
+    case roomProgress(RoomProgressEvent)
+
+    public var roomId: String {
+        switch self {
+        case .roomMessage(let roomId, _, _, _, _): return roomId
+        case .roomUpdated(let patch): return patch.roomId
+        case .roomCompleted(let roomId, _, _, _, _): return roomId
+        case .roomHalted(let roomId, _, _, _): return roomId
+        case .roomProgress(let progress): return progress.roomId
+        }
+    }
+}
 
 public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let name: String
     public let mode: String
+    public let coordinatorBotId: String?
     public let state: String
-    public let memberCount: Int
+    public let turnOwner: String?
+    public let turnSeq: Int
+    public let hopCount: Int
     public let maxHops: Int
+    public let standupNextIndex: Int
+    public let policyEpoch: Int
+    public let taint: Int
+    public let starterPrompt: String?
+    public let haltReason: String?
+    public let activeChainId: String?
+    public let interruptRequested: Bool
+    public let inRoomHandoff: Bool
+    public let memberCount: Int
+    public let members: [String]
+    public let memberDetails: [RoomMemberDetail]
+    public let messages: [RoomMessage]
 
-    public init(id: String, name: String, mode: String, state: String, memberCount: Int, maxHops: Int) {
+    public init(
+        id: String,
+        name: String,
+        mode: String,
+        state: String,
+        memberCount: Int,
+        maxHops: Int,
+        coordinatorBotId: String? = nil,
+        turnOwner: String? = nil,
+        turnSeq: Int = 0,
+        hopCount: Int = 0,
+        standupNextIndex: Int = 0,
+        policyEpoch: Int = 1,
+        taint: Int = 0,
+        starterPrompt: String? = nil,
+        haltReason: String? = nil,
+        activeChainId: String? = nil,
+        interruptRequested: Bool = false,
+        inRoomHandoff: Bool = false,
+        members: [String] = [],
+        memberDetails: [RoomMemberDetail] = [],
+        messages: [RoomMessage] = []
+    ) {
         self.id = id
         self.name = name
         self.mode = mode
+        self.coordinatorBotId = coordinatorBotId
         self.state = state
-        self.memberCount = memberCount
+        self.turnOwner = turnOwner
+        self.turnSeq = turnSeq
+        self.hopCount = hopCount
         self.maxHops = maxHops
+        self.standupNextIndex = standupNextIndex
+        self.policyEpoch = policyEpoch
+        self.taint = taint
+        self.starterPrompt = starterPrompt
+        self.haltReason = haltReason
+        self.activeChainId = activeChainId
+        self.interruptRequested = interruptRequested
+        self.inRoomHandoff = inRoomHandoff
+        self.memberCount = max(memberCount, max(members.count, memberDetails.count))
+        self.members = members
+        self.memberDetails = memberDetails
+        self.messages = messages
+    }
+
+    public var roomMode: RoomMode {
+        RoomMode(rawValue: mode)
+    }
+
+    public var normalizedState: String {
+        state.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    public var isActive: Bool {
+        switch normalizedState {
+        case "ACTIVE", "RUNNING", "TURN_ACTIVE", "ROUTING", "AWAITING_OWNER":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isCompleted: Bool {
+        normalizedState == "COMPLETED"
+    }
+
+    public var isHalted: Bool {
+        normalizedState.hasPrefix("HALTED") || normalizedState == "STOPPED" || normalizedState == "ESTOPPED"
+    }
+
+    public var canSendMessage: Bool {
+        normalizedState != "ARCHIVED" && normalizedState != "CLOSED" && normalizedState != "ESTOPPED"
     }
 
     public var metaLine: String {
-        "구성원 \(memberCount)명 · \(UserFacingCopy.roomStateLabelKo(state))"
+        "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state))"
+    }
+
+    public func applying(_ patch: RoomSummaryPatch) -> RoomSummary {
+        let nextMembers = patch.members ?? members
+        let nextCount = patch.members?.count ?? memberCount
+        let nextDetails: [RoomMemberDetail]
+        if let patchedMembers = patch.members {
+            let existingById = Dictionary(uniqueKeysWithValues: memberDetails.map { ($0.botId, $0) })
+            nextDetails = patchedMembers.enumerated().map { idx, botId in
+                if let existing = existingById[botId] {
+                    return RoomMemberDetail(
+                        botId: existing.botId,
+                        ordinal: idx,
+                        displayName: existing.displayName,
+                        slug: existing.slug,
+                        role: existing.role,
+                        provider: existing.provider,
+                        model: existing.model,
+                        state: existing.state
+                    )
+                }
+                return RoomMemberDetail(botId: botId, ordinal: idx)
+            }
+        } else {
+            nextDetails = memberDetails
+        }
+        return RoomSummary(
+            id: id,
+            name: patch.name ?? name,
+            mode: patch.mode ?? mode,
+            state: patch.state ?? state,
+            memberCount: nextCount,
+            maxHops: patch.maxHops ?? maxHops,
+            coordinatorBotId: coordinatorBotId,
+            turnOwner: patch.turnOwner ?? turnOwner,
+            turnSeq: patch.turnSeq ?? turnSeq,
+            hopCount: patch.hopCount ?? hopCount,
+            standupNextIndex: standupNextIndex,
+            policyEpoch: policyEpoch,
+            taint: taint,
+            starterPrompt: starterPrompt,
+            haltReason: patch.haltReason ?? haltReason,
+            activeChainId: patch.activeChainId ?? activeChainId,
+            interruptRequested: interruptRequested,
+            inRoomHandoff: inRoomHandoff,
+            members: nextMembers,
+            memberDetails: nextDetails,
+            messages: messages
+        )
+    }
+
+    public func appendingMessage(
+        _ message: RoomMessage,
+        state nextState: String? = nil,
+        turnSeq nextTurnSeq: Int? = nil,
+        chainId nextChainId: String? = nil
+    ) -> RoomSummary {
+        var nextMessages = messages
+        if let idx = nextMessages.firstIndex(where: { $0.messageId == message.messageId }) {
+            nextMessages[idx] = message
+        } else {
+            nextMessages.append(message)
+        }
+        return RoomSummary(
+            id: id,
+            name: name,
+            mode: mode,
+            state: nextState ?? state,
+            memberCount: memberCount,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId,
+            turnOwner: turnOwner,
+            turnSeq: nextTurnSeq ?? max(turnSeq, message.turnSeq),
+            hopCount: max(hopCount, message.hop),
+            standupNextIndex: standupNextIndex,
+            policyEpoch: policyEpoch,
+            taint: taint,
+            starterPrompt: starterPrompt,
+            haltReason: haltReason,
+            activeChainId: nextChainId ?? activeChainId,
+            interruptRequested: interruptRequested,
+            inRoomHandoff: inRoomHandoff || message.inRoomHandoff,
+            members: members,
+            memberDetails: memberDetails,
+            messages: nextMessages
+        )
+    }
+}
+
+/// Resolves `@bot` mention queries and target bot IDs against a room's member roster.
+public enum RoomMentionParser {
+    public struct MentionCandidate: Identifiable, Sendable, Equatable, Hashable {
+        public let botId: String
+        public let slug: String
+        public let displayName: String
+
+        public var id: String { botId }
+
+        public init(botId: String, slug: String, displayName: String) {
+            self.botId = botId
+            self.slug = slug
+            self.displayName = displayName
+        }
+
+        public var insertToken: String {
+            let preferred = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+            return preferred.isEmpty ? displayName : preferred
+        }
+    }
+
+    /// Extracts an active trailing `@query` token at the end of the composer string.
+    public static func activeQuery(in text: String) -> String? {
+        guard let atIndex = text.lastIndex(of: "@") else { return nil }
+        if atIndex > text.startIndex {
+            let before = text[text.index(before: atIndex)]
+            if !before.isWhitespace && !before.isNewline {
+                return nil
+            }
+        }
+        let after = text[text.index(after: atIndex)...]
+        if after.contains(where: { $0.isWhitespace || $0.isNewline }) {
+            return nil
+        }
+        return String(after)
+    }
+
+    /// Filters mention candidates matching the active `@query`.
+    public static func matchingCandidates(
+        for query: String,
+        candidates: [MentionCandidate]
+    ) -> [MentionCandidate] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return candidates }
+        return candidates.filter { candidate in
+            candidate.slug.lowercased().contains(needle)
+                || candidate.displayName.lowercased().contains(needle)
+                || candidate.botId.lowercased().contains(needle)
+        }
+    }
+
+    /// Replaces a trailing `@query` (or appends `@token `) with the chosen bot mention.
+    public static func applyMention(token: String, to text: String) -> String {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return text }
+        if activeQuery(in: text) != nil, let atIndex = text.lastIndex(of: "@") {
+            let prefix = String(text[..<atIndex])
+            return "\(prefix)@\(cleanToken) "
+        }
+        if text.isEmpty {
+            return "@\(cleanToken) "
+        }
+        let needsSpace = !(text.last?.isWhitespace ?? false)
+        return needsSpace ? "\(text) @\(cleanToken) " : "\(text)@\(cleanToken) "
+    }
+
+    /// Finds the first explicitly `@mentioned` member bot ID inside a message.
+    public static func firstMentionedBotId(
+        in text: String,
+        candidates: [MentionCandidate]
+    ) -> String? {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+        for rawToken in tokens where rawToken.hasPrefix("@") {
+            let stripped = rawToken
+                .dropFirst()
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?:;()[]{}\"'"))
+                .lowercased()
+            guard !stripped.isEmpty else { continue }
+            if let match = candidates.first(where: {
+                $0.slug.lowercased() == stripped
+                    || $0.displayName.lowercased() == stripped
+                    || $0.botId.lowercased() == stripped
+            }) {
+                return match.botId
+            }
+        }
+        return nil
     }
 }
 

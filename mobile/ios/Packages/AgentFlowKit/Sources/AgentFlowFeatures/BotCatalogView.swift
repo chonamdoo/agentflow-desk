@@ -7,11 +7,23 @@ import SwiftUI
 public struct BotCatalogView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let bots: BotsStore
+    private let sessionScope: MobileScope?
+    private let estopActive: Bool
+    private let onDeleteBot: ((String) -> Void)?
     @State private var selectedCategory: String = "all"
     @State private var selectedTemplate: BotTemplateSummary?
+    @State private var pendingDeleteBot: BotSummary?
 
-    public init(bots: BotsStore) {
+    public init(
+        bots: BotsStore,
+        sessionScope: MobileScope? = .standard,
+        estopActive: Bool = false,
+        onDeleteBot: ((String) -> Void)? = nil
+    ) {
         self.bots = bots
+        self.sessionScope = sessionScope
+        self.estopActive = estopActive
+        self.onDeleteBot = onDeleteBot
     }
 
     private static let fallbackCategories: [BotTemplateCategoryInfo] = [
@@ -45,6 +57,60 @@ public struct BotCatalogView: View {
 
                 if let error = bots.state.templatesError {
                     RefusalNoticeBanner(title: "카탈로그를 불러오지 못했습니다", detail: error)
+                }
+
+                if let deleteError = bots.state.botDeleteError {
+                    RefusalNoticeBanner(title: "봇을 삭제하지 못했습니다", detail: deleteError)
+                }
+
+                if !bots.state.bots.isEmpty {
+                    let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
+                    SectionHeading(text: "설치된 봇")
+                    VStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(bots.state.bots) { bot in
+                            let isDeleting = bots.state.deletingBotIds.contains(bot.id)
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                RemoteAvatarView(
+                                    url: bot.avatarURL,
+                                    seed: bot.slug,
+                                    state: bot.state,
+                                    size: 32,
+                                    groundColor: palette.s1
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(bot.displayName)
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    AgentFlowWrapLayout(spacing: 6) {
+                                        KindTag(UserFacingCopy.botRoleLabelKo(bot.role))
+                                        if let modeBadge = bot.executionMode.badgeLabelKo {
+                                            KindTag(modeBadge)
+                                                .accessibilityIdentifier("catalog-bot-exec-mode-\(bot.id)")
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                if canDelete {
+                                    Button {
+                                        pendingDeleteBot = bot
+                                    } label: {
+                                        Text(isDeleting ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.failed)
+                                            .padding(.horizontal, 10)
+                                            .frame(minHeight: 36)
+                                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.14)))
+                                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isDeleting)
+                                    .accessibilityIdentifier("catalog-delete-bot-\(bot.id)")
+                                }
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .agentFlowCard()
+                        }
+                    }
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -99,6 +165,24 @@ public struct BotCatalogView: View {
         .sheet(item: $selectedTemplate) { template in
             templateDetailSheet(template, palette: palette)
         }
+        .alert(
+            UserFacingCopy.deleteBotConfirmTitle,
+            isPresented: Binding(
+                get: { pendingDeleteBot != nil },
+                set: { if !$0 { pendingDeleteBot = nil } }
+            ),
+            presenting: pendingDeleteBot
+        ) { bot in
+            Button("삭제", role: .destructive) {
+                onDeleteBot?(bot.id)
+                pendingDeleteBot = nil
+            }
+            Button("취소", role: .cancel) {
+                pendingDeleteBot = nil
+            }
+        } message: { bot in
+            Text("\(bot.displayName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+        }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botCatalogTitle)
         #if os(iOS)
@@ -125,6 +209,9 @@ public struct BotCatalogView: View {
             }
 
             AgentFlowWrapLayout(spacing: 7) {
+                if let modeBadge = template.executionMode.badgeLabelKo {
+                    KindTag(modeBadge)
+                }
                 if let trigger = template.defaultTriggerWhenKo, !trigger.isEmpty {
                     KindTag(trigger)
                 }
@@ -147,6 +234,9 @@ public struct BotCatalogView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack {
                         KindTag(template.categoryLabelKo)
+                        if let modeBadge = template.executionMode.badgeLabelKo {
+                            KindTag(modeBadge)
+                        }
                         Spacer(minLength: 0)
                         KindTag("v\(template.packVersion)")
                     }

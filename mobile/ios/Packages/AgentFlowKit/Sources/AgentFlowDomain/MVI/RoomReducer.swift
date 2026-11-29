@@ -1,0 +1,323 @@
+import Foundation
+
+public struct RoomDetailState: Sendable, Equatable {
+    public var roomId: String?
+    public var room: RoomSummary?
+    public var composerText: String
+    public var isLoading: Bool
+    public var isSending: Bool
+    public var isStopping: Bool
+    public var isUpdatingMembers: Bool
+    public var liveProgress: RoomProgressEvent?
+    public var progressStartedAt: Date?
+    public var lastProgressAt: Date?
+    public var heartbeatSequence: Int
+    public var progressGuard: ProgressLivenessGuard
+    public var errorMessage: String?
+
+    public init(
+        roomId: String? = nil,
+        room: RoomSummary? = nil,
+        composerText: String = "",
+        isLoading: Bool = false,
+        isSending: Bool = false,
+        isStopping: Bool = false,
+        isUpdatingMembers: Bool = false,
+        liveProgress: RoomProgressEvent? = nil,
+        progressStartedAt: Date? = nil,
+        lastProgressAt: Date? = nil,
+        heartbeatSequence: Int = 0,
+        progressGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
+        errorMessage: String? = nil
+    ) {
+        self.roomId = roomId
+        self.room = room
+        self.composerText = composerText
+        self.isLoading = isLoading
+        self.isSending = isSending
+        self.isStopping = isStopping
+        self.isUpdatingMembers = isUpdatingMembers
+        self.liveProgress = liveProgress
+        self.progressStartedAt = progressStartedAt
+        self.lastProgressAt = lastProgressAt
+        self.heartbeatSequence = heartbeatSequence
+        self.progressGuard = progressGuard
+        self.errorMessage = errorMessage
+    }
+
+    public var isRunning: Bool {
+        (room?.isActive ?? false) || liveProgress != nil
+    }
+}
+
+public enum RoomDetailIntent: Sendable, Equatable {
+    case open(roomId: String)
+    case refresh
+    case loaded(RoomSummary)
+    case loadFailed(String)
+    case updateComposer(String)
+    case insertMention(token: String)
+    case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
+    case messageSent(RoomSummary)
+    case sendFailed(String)
+    case stopRoom
+    case roomStopped(RoomSummary)
+    case stopFailed(String)
+    case updateMembers(name: String?, botIds: [String], mode: String?)
+    case roomUpdated(RoomSummary)
+    case updateFailed(String)
+    case realtimeEvent(DeskRoomEvent, receivedAt: Date)
+    case dismissError
+}
+
+public enum RoomDetailEffect: Sendable, Equatable {
+    case fetchRoom(roomId: String)
+    case postMessage(roomId: String, content: String, turnSeq: Int?, targetBotId: String?)
+    case postStop(roomId: String)
+    case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
+}
+
+public struct RoomDetailReducer: MviReducer {
+    public init() {}
+
+    public func reduce(
+        state: RoomDetailState,
+        intent: RoomDetailIntent
+    ) -> ReduceResult<RoomDetailState, RoomDetailEffect> {
+        var next = state
+        switch intent {
+        case .open(let roomId):
+            let switchingRoom = next.roomId != roomId
+            next.roomId = roomId
+            if switchingRoom {
+                next.room = nil
+                next.composerText = ""
+                next.liveProgress = nil
+                next.progressStartedAt = nil
+                next.lastProgressAt = nil
+            }
+            next.isLoading = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
+
+        case .refresh:
+            guard let roomId = next.roomId else { return ReduceResult(state: next) }
+            next.isLoading = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
+
+        case .loaded(let room):
+            next.isLoading = false
+            next.roomId = room.id
+            next.room = room
+            if !room.isActive {
+                next.liveProgress = nil
+                next.progressStartedAt = nil
+                if room.isCompleted || room.isHalted {
+                    next.progressGuard.markRoomChainTerminal(roomId: room.id, chainId: room.activeChainId)
+                }
+            }
+            return ReduceResult(state: next)
+
+        case .loadFailed(let message):
+            next.isLoading = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .updateComposer(let text):
+            next.composerText = text
+            return ReduceResult(state: next)
+
+        case .insertMention(let token):
+            next.composerText = RoomMentionParser.applyMention(token: token, to: next.composerText)
+            return ReduceResult(state: next)
+
+        case .sendMessage(let candidates, let now):
+            guard let roomId = next.roomId, !next.isSending else {
+                return ReduceResult(state: next)
+            }
+            if let room = next.room, !room.canSendMessage {
+                next.errorMessage = "보관되었거나 정지된 그룹 대화에는 메시지를 보낼 수 없습니다."
+                return ReduceResult(state: next)
+            }
+            let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return ReduceResult(state: next) }
+            let targetBotId = RoomMentionParser.firstMentionedBotId(in: trimmed, candidates: candidates)
+            let turnSeq = next.room?.turnSeq
+            next.composerText = ""
+            next.isSending = true
+            next.errorMessage = nil
+            next.progressStartedAt = now
+            next.lastProgressAt = now
+            return ReduceResult(
+                state: next,
+                effects: [.postMessage(roomId: roomId, content: trimmed, turnSeq: turnSeq, targetBotId: targetBotId)]
+            )
+
+        case .messageSent(let updatedRoom):
+            next.isSending = false
+            next.room = updatedRoom
+            if updatedRoom.isActive {
+                next.progressGuard.clearRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
+            } else if updatedRoom.isCompleted || updatedRoom.isHalted {
+                next.liveProgress = nil
+                next.progressGuard.markRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
+            }
+            return ReduceResult(state: next)
+
+        case .sendFailed(let message):
+            next.isSending = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .stopRoom:
+            guard let roomId = next.roomId, !next.isStopping else {
+                return ReduceResult(state: next)
+            }
+            next.isStopping = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.postStop(roomId: roomId)])
+
+        case .roomStopped(let updatedRoom):
+            next.isStopping = false
+            next.room = updatedRoom
+            next.liveProgress = nil
+            next.progressStartedAt = nil
+            next.progressGuard.markRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
+            return ReduceResult(state: next)
+
+        case .stopFailed(let message):
+            next.isStopping = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .updateMembers(let name, let botIds, let mode):
+            guard let roomId = next.roomId, !next.isUpdatingMembers else {
+                return ReduceResult(state: next)
+            }
+            var seen = Set<String>()
+            let uniqueBots = botIds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            guard uniqueBots.count >= 2 else {
+                next.errorMessage = "그룹 대화에는 봇을 2명 이상 선택해야 합니다."
+                return ReduceResult(state: next)
+            }
+            next.isUpdatingMembers = true
+            next.errorMessage = nil
+            return ReduceResult(
+                state: next,
+                effects: [.patchRoom(roomId: roomId, name: name, botIds: uniqueBots, mode: mode)]
+            )
+
+        case .roomUpdated(let updatedRoom):
+            next.isUpdatingMembers = false
+            next.room = updatedRoom
+            return ReduceResult(state: next)
+
+        case .updateFailed(let message):
+            next.isUpdatingMembers = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .realtimeEvent(let event, let receivedAt):
+            guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
+                return ReduceResult(state: next)
+            }
+            applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
+            return ReduceResult(state: next)
+
+        case .dismissError:
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+        }
+    }
+
+    private func applyRealtimeEvent(
+        _ event: DeskRoomEvent,
+        receivedAt: Date,
+        to state: inout RoomDetailState
+    ) {
+        switch event {
+        case .roomMessage(_, let chainId, let nextState, let turnSeq, let message):
+            if let existing = state.room {
+                state.room = existing.appendingMessage(
+                    message,
+                    state: nextState,
+                    turnSeq: turnSeq,
+                    chainId: chainId
+                )
+            }
+            if message.senderRole == .assistant {
+                if state.liveProgress?.botId == message.senderBotId {
+                    state.liveProgress = nil
+                }
+                state.progressGuard.markMessageTerminal(message.messageId)
+            }
+            state.lastProgressAt = receivedAt
+            state.heartbeatSequence += 1
+
+        case .roomUpdated(let patch):
+            if let existing = state.room {
+                let updated = existing.applying(patch)
+                state.room = updated
+                if updated.isActive {
+                    state.progressGuard.clearRoomChainTerminal(roomId: updated.id, chainId: updated.activeChainId)
+                } else {
+                    state.liveProgress = nil
+                    state.progressStartedAt = nil
+                    if updated.isCompleted || updated.isHalted {
+                        state.progressGuard.markRoomChainTerminal(roomId: updated.id, chainId: updated.activeChainId)
+                    }
+                }
+            }
+
+        case .roomCompleted(let roomId, let chainId, let completedState, let turnSeq, let hopCount):
+            if let existing = state.room {
+                let patch = RoomSummaryPatch(
+                    roomId: roomId,
+                    state: completedState,
+                    turnSeq: turnSeq,
+                    hopCount: hopCount,
+                    activeChainId: chainId
+                )
+                state.room = existing.applying(patch)
+            }
+            state.progressGuard.markRoomChainTerminal(
+                roomId: roomId,
+                chainId: chainId ?? state.room?.activeChainId
+            )
+            state.liveProgress = nil
+            state.progressStartedAt = nil
+
+        case .roomHalted(let roomId, let haltedState, let chainId, let reason):
+            if let existing = state.room {
+                let patch = RoomSummaryPatch(
+                    roomId: roomId,
+                    state: haltedState ?? "HALTED",
+                    activeChainId: chainId,
+                    haltReason: reason
+                )
+                state.room = existing.applying(patch)
+            }
+            state.progressGuard.markRoomChainTerminal(
+                roomId: roomId,
+                chainId: chainId ?? state.room?.activeChainId
+            )
+            state.liveProgress = nil
+            state.progressStartedAt = nil
+
+        case .roomProgress(let progress):
+            let currentState = state.room?.state ?? "ACTIVE"
+            guard state.progressGuard.canAccept(roomProgress: progress, roomState: currentState) else {
+                return
+            }
+            if state.progressStartedAt == nil {
+                state.progressStartedAt = receivedAt
+            }
+            state.liveProgress = progress
+            state.lastProgressAt = receivedAt
+            state.heartbeatSequence += 1
+        }
+    }
+}

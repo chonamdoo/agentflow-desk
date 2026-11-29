@@ -55,6 +55,7 @@ public struct BotsListResponseDTO: Decodable, Sendable {
         public let policyEpoch: Int?
         public let pendingApprovals: Int?
         public let activeRunId: String?
+        public let executionMode: String?
     }
     public let bots: [BotItemDTO]
 }
@@ -107,6 +108,7 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
     }
 
     public let bot: BotsListResponseDTO.BotItemDTO?
+    public let executionMode: String?
     public let capabilities: [CapabilityDTO]?
     public let routines: [RoutineDTO]?
     public let deliverables: [DeliverableDTO]?
@@ -411,7 +413,7 @@ public struct BotRunPromptResponseDTO: Decodable, Sendable {
 }
 
 enum DtoMapper {
-    static func mapBot(_ dto: BotsListResponseDTO.BotItemDTO) -> BotSummary {
+    static func mapBot(_ dto: BotsListResponseDTO.BotItemDTO, fallbackExecutionMode: String? = nil) -> BotSummary {
         let rawState = (dto.state ?? "IDLE").uppercased()
         let characterState = BotCharacterState(rawValue: rawState) ?? (rawState == "RUNNING" ? .working : .idle)
         let cardState = CardState(rawValue: rawState) ?? (rawState == "RUNNING" ? .working : .idle)
@@ -425,7 +427,8 @@ enum DtoMapper {
             autonomyLevel: dto.autonomyLevel ?? 1,
             policyEpoch: dto.policyEpoch ?? 1,
             pendingApprovals: dto.pendingApprovals ?? 0,
-            activeRunId: dto.activeRunId
+            activeRunId: dto.activeRunId,
+            executionMode: BotExecutionMode(rawOptional: dto.executionMode ?? fallbackExecutionMode)
         )
     }
 
@@ -717,7 +720,7 @@ extension DtoMapper {
         )
         let routines = (dto.routines ?? []).map(mapRoutine)
         return BotDetailSnapshot(
-            bot: dto.bot.map(mapBot),
+            bot: dto.bot.map { mapBot($0, fallbackExecutionMode: dto.executionMode) },
             deliverables: mapDeliverables(dto),
             routines: routines,
             browserCapabilities: browserCaps
@@ -805,7 +808,8 @@ extension DtoMapper {
                         state: $0.state
                     )
                 },
-                needsSetup: item.needsSetup ?? false
+                needsSetup: item.needsSetup ?? false,
+                executionMode: BotExecutionMode(rawOptional: item.executionMode)
             )
         }
         return BotTemplatesCatalog(categories: categories, templates: templates)
@@ -939,6 +943,7 @@ public struct BotTemplatesResponseDTO: Decodable, Sendable {
         public let defaultTriggers: [DefaultTriggerDTO]?
         public let integrations: [IntegrationDTO]?
         public let needsSetup: Bool?
+        public let executionMode: String?
     }
 
     public let asOf: Int64?

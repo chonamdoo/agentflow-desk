@@ -1,0 +1,792 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+/// Modal sheet for creating a multi-bot group room with at least two selected bots.
+public struct CreateRoomSheetView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    private let bots: [BotSummary]
+    private let isCreating: Bool
+    private let errorMessage: String?
+    private let onCreate: (String, String, [String], String?) -> Void
+
+    @State private var name = ""
+    @State private var selectedMode: RoomMode = .coordinator
+    @State private var selectedBotIds: [String] = []
+    @State private var starterPrompt = ""
+
+    public init(
+        bots: [BotSummary],
+        isCreating: Bool,
+        errorMessage: String?,
+        onCreate: @escaping (String, String, [String], String?) -> Void
+    ) {
+        self.bots = bots
+        self.isCreating = isCreating
+        self.errorMessage = errorMessage
+        self.onCreate = onCreate
+    }
+
+    private var canSubmit: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && selectedBotIds.count >= 2
+            && !isCreating
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let errorMessage {
+                        RefusalNoticeBanner(title: "그룹 대화를 만들지 못했습니다", detail: errorMessage)
+                    }
+
+                    SectionHeading(text: "그룹 이름")
+                    TextField("예: 릴리스 점검 그룹", text: $name)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .accessibilityIdentifier("create-room-name-field")
+
+                    SectionHeading(text: "진행 방식")
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ForEach([RoomMode.coordinator, .pipeline, .standup], id: \.rawValue) { mode in
+                            FilterChip(
+                                title: mode.labelKo,
+                                isSelected: selectedMode == mode
+                            ) {
+                                selectedMode = mode
+                            }
+                        }
+                    }
+
+                    SectionHeading(text: "참여 봇 (2명 이상 선택 · 현재 \(selectedBotIds.count)명)")
+                    if bots.count < 2 {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "person.2",
+                            title: "봇이 2명 이상 필요합니다",
+                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Desk에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
+                        )
+                    } else {
+                        VStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(bots) { bot in
+                                let isSelected = selectedBotIds.contains(bot.id)
+                                Button {
+                                    toggleSelection(bot.id)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        RemoteAvatarView(
+                                            url: bot.avatarURL,
+                                            seed: bot.slug,
+                                            state: bot.state,
+                                            size: 32,
+                                            groundColor: palette.s1
+                                        )
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(bot.displayName)
+                                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                                    .foregroundStyle(palette.fg)
+                                                if let badge = bot.executionMode.badgeLabelKo {
+                                                    KindTag(badge)
+                                                }
+                                            }
+                                            Text(UserFacingCopy.botRoleLabelKo(bot.role))
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .foregroundStyle(isSelected ? palette.action : palette.fg4)
+                                    }
+                                    .padding(AgentFlowSpace.u3)
+                                    .agentFlowCard(borderColor: isSelected ? palette.action : nil)
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                                .accessibilityIdentifier("create-room-bot-\(bot.id)")
+                            }
+                        }
+                    }
+
+                    SectionHeading(text: "시작 안내 (선택)")
+                    TextField("그룹에서 다룰 주제나 목표", text: $starterPrompt)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+
+                    Button {
+                        let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onCreate(
+                            name.trimmingCharacters(in: .whitespacesAndNewlines),
+                            selectedMode.rawValue,
+                            selectedBotIds,
+                            prompt.isEmpty ? nil : prompt
+                        )
+                    } label: {
+                        Text(isCreating ? "만드는 중…" : "그룹 대화 만들기")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(!canSubmit)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityIdentifier("create-room-submit")
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
+            }
+            .screenBackground(palette)
+            .navigationTitle(UserFacingCopy.createRoomTitle)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { dismiss() }
+                }
+            }
+        }
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+    }
+
+    private func toggleSelection(_ botId: String) {
+        if let idx = selectedBotIds.firstIndex(of: botId) {
+            selectedBotIds.remove(at: idx)
+        } else {
+            selectedBotIds.append(botId)
+        }
+    }
+}
+
+/// Modal sheet for editing room name, orchestration mode, and member bots (`PATCH /api/bots/rooms/:id`).
+public struct EditRoomMembersSheetView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    private let room: RoomSummary
+    private let allBots: [BotSummary]
+    private let isUpdating: Bool
+    private let onSave: (String?, [String], String?) -> Void
+
+    @State private var name: String
+    @State private var selectedBotIds: [String]
+    @State private var selectedMode: RoomMode
+
+    public init(
+        room: RoomSummary,
+        allBots: [BotSummary],
+        isUpdating: Bool,
+        onSave: @escaping (String?, [String], String?) -> Void
+    ) {
+        self.room = room
+        self.allBots = allBots
+        self.isUpdating = isUpdating
+        self.onSave = onSave
+        self._name = State(initialValue: room.name)
+        let initialMembers = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
+        self._selectedBotIds = State(initialValue: initialMembers)
+        self._selectedMode = State(initialValue: room.roomMode)
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && selectedBotIds.count >= 2
+            && !isUpdating
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    SectionHeading(text: "그룹 이름")
+                    TextField("그룹 이름", text: $name)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+
+                    SectionHeading(text: "진행 방식")
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ForEach([RoomMode.coordinator, .pipeline, .standup], id: \.rawValue) { mode in
+                            FilterChip(
+                                title: mode.labelKo,
+                                isSelected: selectedMode == mode
+                            ) {
+                                selectedMode = mode
+                            }
+                        }
+                    }
+
+                    SectionHeading(text: "구성원 선택 (2명 이상 · 현재 \(selectedBotIds.count)명)")
+                    VStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(allBots) { bot in
+                            let isSelected = selectedBotIds.contains(bot.id)
+                            Button {
+                                toggleSelection(bot.id)
+                            } label: {
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    RemoteAvatarView(
+                                        url: bot.avatarURL,
+                                        seed: bot.slug,
+                                        state: bot.state,
+                                        size: 32,
+                                        groundColor: palette.s1
+                                    )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(bot.displayName)
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                        Text(UserFacingCopy.botRoleLabelKo(bot.role))
+                                            .font(AgentFlowFont.xxs)
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(isSelected ? palette.action : palette.fg4)
+                                }
+                                .padding(AgentFlowSpace.u3)
+                                .agentFlowCard(borderColor: isSelected ? palette.action : nil)
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                        }
+                    }
+
+                    Button {
+                        onSave(
+                            name.trimmingCharacters(in: .whitespacesAndNewlines),
+                            selectedBotIds,
+                            selectedMode.rawValue
+                        )
+                        dismiss()
+                    } label: {
+                        Text(isUpdating ? "저장 중…" : "구성원 저장")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(!canSave)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityIdentifier("edit-room-members-save")
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
+            }
+            .screenBackground(palette)
+            .navigationTitle(UserFacingCopy.editRoomMembersTitle)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { dismiss() }
+                }
+            }
+        }
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+    }
+
+    private func toggleSelection(_ botId: String) {
+        if let idx = selectedBotIds.firstIndex(of: botId) {
+            selectedBotIds.remove(at: idx)
+        } else {
+            selectedBotIds.append(botId)
+        }
+    }
+}
+
+/// Multi-bot group room detail screen with live WebSocket events, per-bot provider/model badges,
+/// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
+public struct RoomDetailView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let roomId: String
+    private let initialRoomName: String
+    private let store: RoomDetailStore
+    private let allBots: [BotSummary]
+    private let realtimeClient: any RoomRealtimeClient
+    private let sessionScope: MobileScope?
+    private let estopActive: Bool
+
+    @State private var editSheetPresented = false
+    @FocusState private var composerFocused: Bool
+
+    public init(
+        roomId: String,
+        initialRoomName: String,
+        store: RoomDetailStore,
+        allBots: [BotSummary],
+        realtimeClient: any RoomRealtimeClient,
+        sessionScope: MobileScope? = .standard,
+        estopActive: Bool = false
+    ) {
+        self.roomId = roomId
+        self.initialRoomName = initialRoomName
+        self.store = store
+        self.allBots = allBots
+        self.realtimeClient = realtimeClient
+        self.sessionScope = sessionScope
+        self.estopActive = estopActive
+    }
+
+    private var canMutate: Bool {
+        MobileBotActionGate.canMutateRoom(scope: sessionScope, estopActive: estopActive)
+    }
+
+    private var botById: [String: BotSummary] {
+        Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
+    }
+
+    private func memberCandidates(for room: RoomSummary?) -> [RoomMentionParser.MentionCandidate] {
+        guard let room else { return [] }
+        let memberIds = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
+        let detailById = Dictionary(uniqueKeysWithValues: room.memberDetails.map { ($0.botId, $0) })
+        return memberIds.map { botId in
+            let bot = botById[botId]
+            let detail = detailById[botId]
+            let slug = detail?.slug ?? bot?.slug ?? botId
+            let displayName = detail?.displayName ?? bot?.displayName ?? botId
+            return RoomMentionParser.MentionCandidate(botId: botId, slug: slug, displayName: displayName)
+        }
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        let room = state.room
+        let candidates = memberCandidates(for: room)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let error = state.errorMessage {
+                    RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
+                }
+
+                if let room {
+                    roomHeaderCard(room, palette: palette)
+
+                    if let haltReason = room.haltReason, !haltReason.isEmpty {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "exclamationmark.triangle",
+                            title: "그룹 대화가 중단되었습니다",
+                            detail: haltReason
+                        )
+                        .accessibilityIdentifier("room-halt-reason-banner")
+                    }
+
+                    if let starterPrompt = room.starterPrompt, !starterPrompt.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("시작 주제")
+                                .font(AgentFlowFont.xxxs.weight(.bold))
+                                .foregroundStyle(palette.fg4)
+                            Text(starterPrompt)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    }
+                } else if state.isLoading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, AgentFlowSpace.u6)
+                }
+
+                if let progress = state.liveProgress {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = state.progressStartedAt.map { max(0, context.date.timeIntervalSince($0)) } ?? 0
+                        let silence = state.lastProgressAt.map { max(0, context.date.timeIntervalSince($0)) } ?? 0
+                        WorkingCardView(
+                            model: roomWorkingCardModel(
+                                progress: progress,
+                                elapsedSeconds: elapsed,
+                                silenceSeconds: silence
+                            ),
+                            isInRoom: true,
+                            onStop: canMutate ? { store.send(.stopRoom) } : nil
+                        )
+                    }
+                }
+
+                if let room {
+                    if room.messages.isEmpty && state.liveProgress == nil {
+                        EmptyStateCard(
+                            title: "아직 메시지가 없습니다",
+                            detail: "아래 입력창에서 @봇 이름으로 특정 봇을 부르거나 전체 그룹에 메시지를 보내 보세요."
+                        )
+                    } else {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            ForEach(room.messages) { message in
+                                messageCard(message, room: room, palette: palette)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.top, AgentFlowSpace.u3)
+            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+        }
+        .refreshable {
+            store.send(.refresh)
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .screenBackground(palette)
+        .navigationTitle(room?.name ?? initialRoomName)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            if canMutate {
+                if state.isRunning {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(state.isStopping ? "중단 중…" : WorkingCopyCatalog.stopLabel) {
+                            store.send(.stopRoom)
+                        }
+                        .disabled(state.isStopping)
+                        .accessibilityIdentifier("room-stop-button")
+                    }
+                }
+                if room != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(UserFacingCopy.editRoomMembersTitle) {
+                            editSheetPresented = true
+                        }
+                        .accessibilityIdentifier("room-edit-members-button")
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composerBar(room: room, candidates: candidates, palette: palette)
+        }
+        .sheet(isPresented: $editSheetPresented) {
+            if let room {
+                EditRoomMembersSheetView(
+                    room: room,
+                    allBots: allBots,
+                    isUpdating: state.isUpdatingMembers
+                ) { nextName, nextBotIds, nextMode in
+                    store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode))
+                }
+            }
+        }
+        .onAppear {
+            store.send(.open(roomId: roomId))
+        }
+        .task(id: roomId) {
+            for await event in realtimeClient.streamRoomEvents(roomId: roomId) {
+                if Task.isCancelled { break }
+                store.send(.realtimeEvent(event, receivedAt: Date()))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func roomHeaderCard(_ room: RoomSummary, palette: AgentFlowPalette) -> some View {
+        let isDark = colorScheme == .dark
+        let tone = statusTone(for: room)
+        let tint = palette.color(for: tone)
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                KindTag(room.roomMode.labelKo)
+                Text(UserFacingCopy.roomStateLabelKo(room.state))
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+                Spacer(minLength: 0)
+                Text("단계 \(room.hopCount)/\(room.maxHops)")
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            let details = resolvedMemberDetails(for: room)
+            if !details.isEmpty {
+                AgentFlowWrapLayout(spacing: 6) {
+                    ForEach(details) { member in
+                        let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
+                        HStack(spacing: 5) {
+                            BotCharacterView(
+                                seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
+                                state: room.turnOwner == member.botId ? .working : .idle,
+                                size: 16,
+                                groundColor: palette.s2
+                            )
+                            Text(resolvedName)
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                            if let providerBadge = member.providerModelBadge {
+                                Text(providerBadge)
+                                    .font(AgentFlowFont.monoXxs)
+                                    .foregroundStyle(palette.fg3)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule(style: .continuous).fill(palette.s2))
+                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                    }
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
+    @ViewBuilder
+    private func messageCard(
+        _ message: RoomMessage,
+        room: RoomSummary,
+        palette: AgentFlowPalette
+    ) -> some View {
+        switch message.senderRole {
+        case .user:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("나")
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    if let createdAt = message.createdAt {
+                        Text(RelativeAge.label(from: createdAt, now: Date()))
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                }
+                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(AgentFlowSpace.u3)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+
+        case .system:
+            InlineNotice(
+                tone: message.isFailed ? .failed : .idle,
+                icon: message.isFailed ? "exclamationmark.triangle" : "info.circle",
+                title: "시스템 안내",
+                detail: message.content
+            )
+
+        case .assistant, .unknown:
+            let botId = message.senderBotId ?? "bot"
+            let memberDetail = room.memberDetails.first { $0.botId == botId }
+            let matchedBot = botById[botId]
+            let senderName = memberDetail?.displayName ?? matchedBot?.displayName ?? botId
+            let providerBadge = message.providerModelBadge ?? memberDetail?.providerModelBadge
+
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    BotCharacterView(
+                        seed: memberDetail?.slug ?? matchedBot?.slug ?? botId,
+                        state: message.isFailed ? .blocked : .idle,
+                        size: 24,
+                        groundColor: palette.s1
+                    )
+                    Text(senderName)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                    if let providerBadge {
+                        KindTag(providerBadge)
+                            .accessibilityIdentifier("room-message-provider-badge-\(message.messageId)")
+                    }
+                    Spacer(minLength: 0)
+                    if message.hop > 0 {
+                        Text("단계 \(message.hop)")
+                            .font(AgentFlowFont.monoXxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                    if message.isFailed {
+                        KindTag("실패")
+                    }
+                }
+
+                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg2)
+                    .lineSpacing(5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+
+                if let handoffTo = message.handoffTo, !handoffTo.isEmpty {
+                    let nextName = botById[handoffTo]?.displayName ?? handoffTo
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.fg3)
+                        Text("다음 담당: \(nextName)")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                        if let summary = message.handoffSummary, !summary.isEmpty {
+                            Text("· \(summary)")
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(palette.fg4)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .agentFlowCard(borderColor: message.isFailed ? palette.failed.opacity(0.45) : nil)
+        }
+    }
+
+    @ViewBuilder
+    private func composerBar(
+        room: RoomSummary?,
+        candidates: [RoomMentionParser.MentionCandidate],
+        palette: AgentFlowPalette
+    ) -> some View {
+        let activeQuery = RoomMentionParser.activeQuery(in: store.state.composerText)
+        let suggestionList = activeQuery.map {
+            RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
+        } ?? candidates
+        let canSendNow = canMutate
+            && (room?.canSendMessage ?? true)
+            && !store.state.isSending
+            && !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        VStack(spacing: AgentFlowSpace.u2) {
+            if !suggestionList.isEmpty && canMutate {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(suggestionList) { candidate in
+                            Button {
+                                store.send(.insertMention(token: candidate.insertToken))
+                            } label: {
+                                Text("@\(candidate.displayName)")
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg2)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule(style: .continuous).fill(palette.s1))
+                                    .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                            }
+                            .buttonStyle(TactilePillButtonStyle())
+                            .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                TextField(
+                    (room?.isCompleted == true) ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력",
+                    text: Binding(
+                        get: { store.state.composerText },
+                        set: { store.send(.updateComposer($0)) }
+                    )
+                )
+                .focused($composerFocused)
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                .disabled(!canMutate || !(room?.canSendMessage ?? true))
+                .accessibilityIdentifier("room-composer-field")
+
+                Button {
+                    store.send(.sendMessage(candidates: candidates, now: Date()))
+                    composerFocused = false
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.actionInk)
+                        .frame(width: 44, height: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
+                }
+                .buttonStyle(.plain)
+                .opacity(canSendNow ? 1.0 : 0.36)
+                .disabled(!canSendNow)
+                .accessibilityLabel("보내기")
+                .accessibilityIdentifier("room-composer-send")
+            }
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.top, AgentFlowSpace.u2)
+        .padding(.bottom, AgentFlowSpace.u3)
+        .background(palette.s2, ignoresSafeAreaEdges: .bottom)
+        .overlay(alignment: .top) {
+            Rectangle().fill(palette.line2).frame(height: 0.5)
+        }
+    }
+
+    private func resolvedMemberDetails(for room: RoomSummary) -> [RoomMemberDetail] {
+        if !room.memberDetails.isEmpty {
+            return room.memberDetails.sorted { $0.ordinal < $1.ordinal }
+        }
+        return room.members.enumerated().map { idx, botId in
+            RoomMemberDetail(botId: botId, ordinal: idx)
+        }
+    }
+
+    private func statusTone(for room: RoomSummary) -> StatusTone {
+        if room.isActive { return .running }
+        if room.isCompleted { return .done }
+        if room.isHalted { return .needs }
+        return .idle
+    }
+
+    private func roomWorkingCardModel(
+        progress: RoomProgressEvent,
+        elapsedSeconds: Double,
+        silenceSeconds: Double
+    ) -> WorkingCardModel {
+        let isLate = silenceSeconds >= WorkingElapsedFormatter.lateSilenceThresholdSeconds
+        let cardState: WorkingCardState = isLate ? .late : .running
+        let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
+        let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
+        let detailText = [progress.provider, progress.model]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        let stepLabel = progress.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? stage.defaultStepLabelKo
+            : progress.label
+        return WorkingCardModel(
+            id: "\(progress.roomId)-\(progress.botId)",
+            isPlain: false,
+            botName: botName,
+            botIdentity: botById[progress.botId]?.visualIdentity ?? BotVisualIdentity.derived(from: progress.botId),
+            stage: stage,
+            state: cardState,
+            elapsedSeconds: elapsedSeconds,
+            steps: [
+                WorkingStep(
+                    id: "room-progress-\(progress.botId)",
+                    kind: stage == .writing ? .writing : (stage == .reading ? .file : .command),
+                    label: stepLabel,
+                    detail: detailText.isEmpty ? nil : detailText,
+                    status: .running
+                )
+            ],
+            liveHeartbeatLabel: cardState == .running ? progress.label : nil,
+            note: isLate ? .lateSilence(seconds: max(20, Int(silenceSeconds.rounded(.down)))) : nil
+        )
+    }
+}

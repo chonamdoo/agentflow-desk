@@ -8,21 +8,32 @@ public struct ThreadsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let bots: BotsStore
     private let connection: ConnectionStore
+    private let estopActive: Bool
     private let onOpenBot: (BotSummary) -> Void
+    private let onOpenRoom: ((RoomSummary) -> Void)?
     private let onOpenCatalog: (() -> Void)?
+    private let onDeleteBot: ((String) -> Void)?
     private let onPair: () -> Void
+    @State private var createRoomPresented = false
+    @State private var pendingDeleteBot: BotSummary?
 
     public init(
         bots: BotsStore,
         connection: ConnectionStore,
+        estopActive: Bool = false,
         onOpenBot: @escaping (BotSummary) -> Void,
+        onOpenRoom: ((RoomSummary) -> Void)? = nil,
         onOpenCatalog: (() -> Void)? = nil,
+        onDeleteBot: ((String) -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
         self.bots = bots
         self.connection = connection
+        self.estopActive = estopActive
         self.onOpenBot = onOpenBot
+        self.onOpenRoom = onOpenRoom
         self.onOpenCatalog = onOpenCatalog
+        self.onDeleteBot = onDeleteBot
         self.onPair = onPair
     }
 
@@ -89,6 +100,10 @@ public struct ThreadsView: View {
                 }
 
                 ForEach(state.bots) { bot in
+                    let canDelete = MobileBotActionGate.canDeleteBot(
+                        scope: connection.state.activeProfile?.scope,
+                        estopActive: estopActive
+                    ) && onDeleteBot != nil
                     Button {
                         onOpenBot(bot)
                     } label: {
@@ -101,6 +116,9 @@ public struct ThreadsView: View {
                                 Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
+                                if let modeBadge = bot.executionMode.badgeLabelKo {
+                                    KindTag(modeBadge)
+                                }
                             }
                             Spacer(minLength: 0)
                             VStack(alignment: .trailing, spacing: 4) {
@@ -117,35 +135,86 @@ public struct ThreadsView: View {
                         .agentFlowCard()
                     }
                     .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu {
+                        if canDelete {
+                            Button(role: .destructive) {
+                                pendingDeleteBot = bot
+                            } label: {
+                                Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
+                            }
+                        }
+                    }
                 }
 
-                if !state.rooms.isEmpty {
-                    SectionHeading(text: "그룹 대화")
-                    ForEach(state.rooms) { room in
-                        let roomEntries = WorkingCardMapper.roomEntries(for: room, bots: state.bots)
-                        if !roomEntries.isEmpty {
-                            WorkingRoomStackView(
-                                roomName: room.name,
-                                entries: roomEntries
-                            )
-                        } else {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(room.name)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                    Text(room.metaLine)
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg3)
+                if connection.state.activeProfile != nil {
+                    let canCreateRoom = MobileBotActionGate.canMutateRoom(
+                        scope: connection.state.activeProfile?.scope,
+                        estopActive: estopActive
+                    )
+                    HStack {
+                        SectionHeading(text: "그룹 대화")
+                        Spacer(minLength: 0)
+                        if canCreateRoom {
+                            Button {
+                                bots.send(.clearRoomCreationNotice)
+                                createRoomPresented = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(UserFacingCopy.createRoomTitle)
+                                        .font(AgentFlowFont.xxs.weight(.semibold))
                                 }
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.fg4)
+                                .foregroundStyle(palette.fg)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 32)
+                                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                             }
-                            .padding(13)
-                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                            .agentFlowCard()
+                            .buttonStyle(TactilePillButtonStyle())
+                            .padding(.top, AgentFlowSpace.u3)
+                            .accessibilityIdentifier("threads-create-room-button")
+                        }
+                    }
+
+                    if state.rooms.isEmpty {
+                        EmptyStateCard(
+                            title: "그룹 대화가 없습니다",
+                            detail: "봇 2명 이상을 묶어 함께 논의하는 그룹 대화를 만들 수 있습니다."
+                        )
+                    } else {
+                        ForEach(state.rooms) { room in
+                            let roomEntries = WorkingCardMapper.roomEntries(for: room, bots: state.bots)
+                            Button {
+                                onOpenRoom?(room)
+                            } label: {
+                                if !roomEntries.isEmpty {
+                                    WorkingRoomStackView(
+                                        roomName: room.name,
+                                        entries: roomEntries
+                                    )
+                                } else {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(room.name)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                            Text(room.metaLine)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .padding(13)
+                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                    .agentFlowCard()
+                                }
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                            .accessibilityIdentifier("threads-room-row-\(room.id)")
                         }
                     }
                 }
@@ -160,6 +229,48 @@ public struct ThreadsView: View {
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botsTitle)
+        .sheet(isPresented: $createRoomPresented) {
+            CreateRoomSheetView(
+                bots: state.bots,
+                isCreating: state.isCreatingRoom,
+                errorMessage: state.roomActionError
+            ) { roomName, mode, botIds, starterPrompt in
+                bots.send(
+                    .createRoom(
+                        name: roomName,
+                        mode: mode,
+                        botIds: botIds,
+                        maxHops: nil,
+                        coordinatorBotId: botIds.first,
+                        starterPrompt: starterPrompt
+                    )
+                )
+            }
+        }
+        .onChange(of: state.lastCreatedRoom) { _, created in
+            guard let created else { return }
+            createRoomPresented = false
+            bots.send(.clearRoomCreationNotice)
+            onOpenRoom?(created)
+        }
+        .alert(
+            UserFacingCopy.deleteBotConfirmTitle,
+            isPresented: Binding(
+                get: { pendingDeleteBot != nil },
+                set: { if !$0 { pendingDeleteBot = nil } }
+            ),
+            presenting: pendingDeleteBot
+        ) { bot in
+            Button("삭제", role: .destructive) {
+                onDeleteBot?(bot.id)
+                pendingDeleteBot = nil
+            }
+            Button("취소", role: .cancel) {
+                pendingDeleteBot = nil
+            }
+        } message: { bot in
+            Text("\(bot.displayName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
+        }
         .onAppear {
             if connection.state.activeProfile != nil {
                 bots.send(.loadResumableSessions)
@@ -204,6 +315,8 @@ public struct BotLiveRunView: View {
     private let routineError: String?
     private let botToggleBusy: Bool
     private let botToggleError: String?
+    private let botDeleteBusy: Bool
+    private let botDeleteError: String?
     private let workflowRuns: [WorkflowRunSummary]
     private let handoffsByRunId: [String: [WorkflowHandoffSummary]]
     private let workflowBusyRunIds: Set<String>
@@ -218,6 +331,7 @@ public struct BotLiveRunView: View {
     private let onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)?
     private let onToggleMcp: ((String, Bool) -> Void)?
     private let onToggleBotState: ((Bool) -> Void)?
+    private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
@@ -237,6 +351,7 @@ public struct BotLiveRunView: View {
     @State private var finishedElapsedSeconds: Double = 0
     @State private var userStopped = false
     @State private var lastSubmittedPrompt: String?
+    @State private var deleteAlertPresented = false
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -273,6 +388,8 @@ public struct BotLiveRunView: View {
         routineError: String? = nil,
         botToggleBusy: Bool = false,
         botToggleError: String? = nil,
+        botDeleteBusy: Bool = false,
+        botDeleteError: String? = nil,
         workflowRuns: [WorkflowRunSummary] = [],
         handoffsByRunId: [String: [WorkflowHandoffSummary]] = [:],
         workflowBusyRunIds: Set<String> = [],
@@ -287,6 +404,7 @@ public struct BotLiveRunView: View {
         onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)? = nil,
         onToggleMcp: ((String, Bool) -> Void)? = nil,
         onToggleBotState: ((Bool) -> Void)? = nil,
+        onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
@@ -332,6 +450,8 @@ public struct BotLiveRunView: View {
         self.routineError = routineError
         self.botToggleBusy = botToggleBusy
         self.botToggleError = botToggleError
+        self.botDeleteBusy = botDeleteBusy
+        self.botDeleteError = botDeleteError
         self.workflowRuns = workflowRuns
         self.handoffsByRunId = handoffsByRunId
         self.workflowBusyRunIds = workflowBusyRunIds
@@ -346,6 +466,7 @@ public struct BotLiveRunView: View {
         self.onOpenQaDetail = onOpenQaDetail
         self.onToggleMcp = onToggleMcp
         self.onToggleBotState = onToggleBotState
+        self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
         self.onCompleteHandoff = onCompleteHandoff
         self.onLoadScreenshot = onLoadScreenshot
@@ -386,13 +507,16 @@ public struct BotLiveRunView: View {
                         HStack(spacing: AgentFlowSpace.u2) {
                             KindTag(UserFacingCopy.botRoleLabelKo(botSummary.role))
                             KindTag("확인 기준 · \(botSummary.approvalMode.labelKo)")
+                            if let modeBadge = botSummary.executionMode.badgeLabelKo {
+                                KindTag(modeBadge)
+                                    .accessibilityIdentifier("bot-detail-exec-mode-badge")
+                            }
                             if browserCapabilities.readEnabled {
                                 KindTag(browserCapabilities.statusLabelKo)
                             }
                         }
                     }
 
-                    // BP-5: Installed bot pause/resume control
                     botStateControlSection(botSummary, palette: palette)
                 }
 
@@ -708,8 +832,23 @@ public struct BotLiveRunView: View {
                 }
             }
         }
-        .onChange(of: state) { _, _ in
-            lastEventAt = Date()
+        .onChange(of: state.lastHeartbeatSequence) { _, _ in
+            if state.isRunning {
+                lastEventAt = Date()
+            }
+        }
+        .onChange(of: state) { _, nextState in
+            if nextState.isRunning {
+                lastEventAt = Date()
+            }
+        }
+        .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
+            Button("삭제", role: .destructive) {
+                onDeleteBot?()
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
         }
         .onAppear {
             if state.isRunning, runStartedAt == nil {
@@ -777,28 +916,45 @@ public struct BotLiveRunView: View {
     private func botStateControlSection(_ botSummary: BotSummary, palette: AgentFlowPalette) -> some View {
         let isPaused = botSummary.state == .paused
         let canToggle = MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive)
+        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let botToggleError {
                 RefusalNoticeBanner(title: "봇 상태를 바꾸지 못했습니다", detail: botToggleError)
+            }
+            if let botDeleteError {
+                RefusalNoticeBanner(title: "봇을 삭제하지 못했습니다", detail: botDeleteError)
             }
             if estopActive {
                 InlineNotice(
                     tone: .failed,
                     icon: "hand.raised.fill",
                     title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
-                    detail: "전체 봇 멈춤이 켜져 있어 개별 봇을 다시 켤 수 없습니다."
+                    detail: "전체 봇 멈춤이 켜져 있어 개별 봇을 다시 켜거나 삭제할 수 없습니다."
                 )
             }
-            if let onToggleBotState {
-                Button {
-                    onToggleBotState(isPaused)
-                } label: {
-                    Text(botToggleBusy ? "처리 중…" : (isPaused ? UserFacingCopy.resumeBotLabel : UserFacingCopy.pauseThisBotLabel))
-                        .frame(maxWidth: .infinity)
+            HStack(spacing: AgentFlowSpace.u2) {
+                if let onToggleBotState {
+                    Button {
+                        onToggleBotState(isPaused)
+                    } label: {
+                        Text(botToggleBusy ? "처리 중…" : (isPaused ? UserFacingCopy.resumeBotLabel : UserFacingCopy.pauseThisBotLabel))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .disabled(!canToggle || botToggleBusy)
+                    .accessibilityIdentifier("bot-pause-resume-button")
                 }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(!canToggle || botToggleBusy)
-                .accessibilityIdentifier("bot-pause-resume-button")
+                if canDelete {
+                    Button {
+                        deleteAlertPresented = true
+                    } label: {
+                        Text(botDeleteBusy ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(DangerButtonStyle())
+                    .disabled(botDeleteBusy)
+                    .accessibilityIdentifier("bot-delete-button")
+                }
             }
         }
     }
@@ -1072,9 +1228,26 @@ public enum WorkingCardMapper {
             elapsedSeconds: elapsedSeconds,
             steps: steps,
             streamingText: cardState == .running ? streamingMessage?.text : nil,
+            liveHeartbeatLabel: cardState == .running ? sessionState.liveProgressLabel : nil,
             note: note,
             details: details
         )
+    }
+
+    public static func stage(forProgressPhase rawPhase: String?) -> WorkingStage {
+        let normalized = rawPhase?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch normalized {
+        case "pass1", "thinking", "planning", "rewrite":
+            return .thinking
+        case "reading", "search", "inspect":
+            return .reading
+        case "writing", "drafting", "streaming":
+            return .writing
+        case "pass2", "executing", "tools", "command":
+            return .usingTools
+        default:
+            return .thinking
+        }
     }
 
     public static func roomEntries(
@@ -1182,6 +1355,9 @@ public enum WorkingCardMapper {
         }
         if let activeTool = sessionState.toolCalls.last(where: { !$0.isFinished }) {
             return stepKind(for: activeTool.name) == .file ? .reading : .usingTools
+        }
+        if let progressPhase = sessionState.liveProgressPhase, !progressPhase.isEmpty {
+            return stage(forProgressPhase: progressPhase)
         }
         if let lastRunning = steps.last(where: { $0.status == .running }) {
             switch lastRunning.kind {

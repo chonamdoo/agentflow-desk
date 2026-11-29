@@ -141,3 +141,60 @@ public struct GlobalHaltUseCase: Sendable {
         }
     }
 }
+
+/// Validates and creates a multi-bot group room with at least two unique member bots.
+public struct CreateRoomUseCase: Sendable {
+    private let repository: any BotRepository
+
+    public init(repository: any BotRepository) {
+        self.repository = repository
+    }
+
+    public func execute(
+        name: String,
+        mode: String = RoomMode.coordinator.rawValue,
+        botIds: [String],
+        maxHops: Int? = nil,
+        coordinatorBotId: String? = nil,
+        starterPrompt: String? = nil
+    ) async throws -> RoomSummary {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw DomainError.invalidInput("그룹 대화 이름을 입력해 주세요.")
+        }
+        var seen = Set<String>()
+        let uniqueBots = botIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard uniqueBots.count >= 2 else {
+            throw DomainError.invalidInput("그룹 대화에는 봇을 2명 이상 선택해야 합니다.")
+        }
+        let cleanedPrompt = starterPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrompt = (cleanedPrompt?.isEmpty == false) ? cleanedPrompt : nil
+        return try await repository.createRoom(
+            name: trimmedName,
+            mode: mode,
+            botIds: uniqueBots,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId ?? uniqueBots.first,
+            starterPrompt: effectivePrompt
+        )
+    }
+}
+
+/// Deletes an installed bot after explicit user confirmation.
+public struct DeleteBotUseCase: Sendable {
+    private let repository: any BotRepository
+
+    public init(repository: any BotRepository) {
+        self.repository = repository
+    }
+
+    public func execute(botId: String) async throws {
+        let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DomainError.invalidInput("삭제할 봇을 찾을 수 없습니다.")
+        }
+        try await repository.deleteBot(botId: trimmed)
+    }
+}

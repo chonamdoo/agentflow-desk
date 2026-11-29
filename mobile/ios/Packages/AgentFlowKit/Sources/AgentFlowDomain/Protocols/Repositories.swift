@@ -77,6 +77,31 @@ public protocol BotRepository: Sendable {
     func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer]
     func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem]
     func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary]
+    func deleteBot(botId: String) async throws
+    func fetchRoomDetail(roomId: String) async throws -> RoomSummary
+    func createRoom(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?
+    ) async throws -> RoomSummary
+    func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?
+    ) async throws -> RoomSummary
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?
+    ) async throws -> RoomSummary
+    func stopRoom(roomId: String) async throws -> RoomSummary
 }
 
 public extension BotRepository {
@@ -150,6 +175,55 @@ public extension BotRepository {
     func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary] {
         []
     }
+
+    func deleteBot(botId: String) async throws {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 봇을 삭제할 수 없습니다.")
+    }
+
+    func fetchRoomDetail(roomId: String) async throws -> RoomSummary {
+        throw DomainError.networkFailure("그룹 대화 정보를 불러올 수 없습니다.")
+    }
+
+    func createRoom(
+        name: String,
+        mode: String,
+        botIds: [String],
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?
+    ) async throws -> RoomSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 만들 수 없습니다.")
+    }
+
+    func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?
+    ) async throws -> RoomSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 수정할 수 없습니다.")
+    }
+
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?
+    ) async throws -> RoomSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+    }
+
+    func stopRoom(roomId: String) async throws -> RoomSummary {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 멈출 수 없습니다.")
+    }
+}
+
+/// Streams live room events (`room.message`, `room.updated`, `room.completed`, `room.halted`, `room.progress`)
+/// for a specific room over the Desk realtime WebSocket.
+public protocol RoomRealtimeClient: Sendable {
+    func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent>
 }
 
 public protocol InboxRepository: Sendable {
