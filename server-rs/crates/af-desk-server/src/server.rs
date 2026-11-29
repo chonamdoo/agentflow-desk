@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use crate::auth::{
     AuthConfig, AuthDecision, AuthVerifiers, authorize_request, authorize_request_with_verifiers,
     decode_hono_path, first_host_header, forbidden_network_response, has_upgrade_header,
-    is_loopback_ip, joined_host_header,
+    is_loopback_ip, joined_host_header, resolve_pathname,
 };
 use crate::body_limit::{ATTACHMENT_API_BODY_LIMIT_BYTES, resolve_api_body_limit};
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_start_path};
@@ -49,7 +49,8 @@ use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
 use crate::routes_batch4::{
     Batch4HttpContext, Batch4HttpOutcome, Batch4State, Batch4WsParams, NativeWsFuture,
-    sync_db_events_and_notify, try_handle_batch4_http, try_handle_batch4_ws,
+    ReadyzContext, handle_readyz, sync_db_events_and_notify, try_handle_batch4_http,
+    try_handle_batch4_ws,
 };
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
@@ -1525,12 +1526,28 @@ async fn handle_http_request(
             proxy_only: true,
         },
         AuthDecision::Respond(resp) => {
-            drain_early_body(&parts.headers, body).await;
-            ctx.chunk_watch.prune_before(req_id + 1);
-            if is_ws_upgrade {
-                return Ok(ws_rejected_response(boxed_response(resp), is_head));
+            let resolved_path = resolve_pathname(parts.uri.path());
+            let decoded_path = decode_hono_path(&resolved_path);
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && !is_ws_upgrade
+                && matches!(parts.method, Method::GET | Method::HEAD)
+                && decoded_path == "/readyz"
+            {
+                AuthParts {
+                    set_cookie: None,
+                    strip_query_token: false,
+                    resolved_path,
+                    decoded_path,
+                    proxy_only: false,
+                }
+            } else {
+                drain_early_body(&parts.headers, body).await;
+                ctx.chunk_watch.prune_before(req_id + 1);
+                if is_ws_upgrade {
+                    return Ok(ws_rejected_response(boxed_response(resp), is_head));
+                }
+                return Ok(finalize_local_response(resp, is_head));
             }
-            return Ok(finalize_local_response(resp, is_head));
         }
     };
 
@@ -1862,7 +1879,7 @@ fn is_boot_hold_blocked(
 
 fn is_native_wave0_path(method: &Method, decoded_path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
-        && matches!(decoded_path, "/api/health" | "/api/host/status")
+        && matches!(decoded_path, "/api/health" | "/api/host/status" | "/readyz")
 }
 
 async fn dispatch_authenticated(
@@ -1903,6 +1920,26 @@ async fn dispatch_authenticated(
         has_upstream: state.upstream.is_some(),
     };
     if let Some(resp) = try_handle_wave0(&parts.method, &decoded_path, &wave0_ctx).await {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
+    if !proxy_only
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && decoded_path == "/readyz"
+    {
+        let resp = handle_readyz(&ReadyzContext {
+            db: state.db.as_ref(),
+            realtime: &state.batch4_state,
+            host_state: &state.host_state,
+            version: &state.config.version,
+            instance_id: &state.config.instance_id,
+            csp_host: csp_host_ref,
+            skip_csp,
+        })
+        .await;
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,

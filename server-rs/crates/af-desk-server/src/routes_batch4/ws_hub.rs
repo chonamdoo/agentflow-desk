@@ -1,21 +1,24 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use af_desk_db::{DeskDb, EventRecord, normalize_provider_id};
 use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::agy_account::{is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir};
 use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch4::Batch4State;
+use crate::routes_batch4::{Batch4State, EVENT_DRAIN_PAGE_SIZE};
 
 const MAX_TRACKED_TERMINAL_IDS: usize = 512;
+const WS_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct BoundedIdSet {
@@ -116,12 +119,85 @@ pub async fn serve_socket(
     }
 }
 
+async fn drain_ws_events_to_head(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    db: &Arc<DeskDb>,
+    cursor_seq: &mut i64,
+    progress_gate: &mut TerminalProgressGate,
+) -> Result<(), ()> {
+    let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await else {
+        return Ok(());
+    };
+
+    if *cursor_seq > 0
+        && let Some(min_available) = min_seq
+        && min_available > *cursor_seq + 1
+    {
+        let resync = json!({
+            "type": "resync_required",
+            "reason": "retention_gap",
+            "requestedFromSeq": *cursor_seq,
+            "minAvailableSeq": min_available,
+            "headSeq": target
+        });
+        if ws
+            .send(Message::Text(resync.to_string().into()))
+            .await
+            .is_err()
+        {
+            return Err(());
+        }
+    }
+
+    while *cursor_seq < target {
+        let since = *cursor_seq;
+        let Ok(events) = run_db(db, move |d| {
+            d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)
+        })
+        .await
+        else {
+            return Ok(());
+        };
+        if events.is_empty() {
+            *cursor_seq = target;
+            break;
+        }
+        let page_len = events.len();
+        let deduped: Vec<EventRecord> = events.into_iter().filter(|ev| ev.seq > since).collect();
+        if let Some(last) = deduped.last() {
+            let last_seq = last.seq;
+            progress_gate.record_persisted(&deduped);
+            let frame = json!({
+                "type": "events",
+                "events": deduped
+            });
+            if ws
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+            *cursor_seq = last_seq;
+        }
+        if page_len < EVENT_DRAIN_PAGE_SIZE {
+            *cursor_seq = (*cursor_seq).max(target);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    Ok(())
+}
+
 async fn run_main_ws(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
 ) {
+    let mut db_rx = realtime.db_notify_tx.subscribe();
+    let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
     let welcome = json!({
         "type": "hello",
@@ -138,12 +214,13 @@ async fn run_main_ws(
     }
 
     let mut cursor_seq = head_seq;
-    let mut db_rx = realtime.db_notify_tx.subscribe();
-    let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut progress_gate = TerminalProgressGate::default();
+    let mut reconcile_ticker = tokio::time::interval(WS_RECONCILE_INTERVAL);
+    reconcile_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    reconcile_ticker.tick().await;
+
     loop {
         tokio::select! {
-            biased;
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -162,19 +239,11 @@ async fn run_main_ws(
                                 .unwrap_or(head_seq)
                                 .max(0);
                             cursor_seq = from_seq;
-                            let events = run_db(&db, move |d| d.list_events_after(from_seq, 500))
+                            if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
                                 .await
-                                .unwrap_or_default();
-                            if let Some(last) = events.last() {
-                                progress_gate.record_persisted(&events);
-                                cursor_seq = last.seq;
-                                let frame = json!({
-                                    "type": "events",
-                                    "events": events
-                                });
-                                if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
-                                    break;
-                                }
+                                .is_err()
+                            {
+                                break;
                             }
                         } else if msg_type == "snapshot" {
                             let seq_now = run_db(&db, |d| d.head_seq()).await.unwrap_or(cursor_seq);
@@ -196,24 +265,15 @@ async fn run_main_ws(
             }
             ev = db_rx.recv() => {
                 match ev {
-                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let since = cursor_seq;
-                        let events = run_db(&db, move |d| d.list_events_after(since, 500))
+                    Ok(()) | Err(RecvError::Lagged(_)) => {
+                        if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
                             .await
-                            .unwrap_or_default();
-                        if let Some(last) = events.last() {
-                            progress_gate.record_persisted(&events);
-                            cursor_seq = last.seq;
-                            let frame = json!({
-                                "type": "events",
-                                "events": events
-                            });
-                            if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
-                                break;
-                            }
+                            .is_err()
+                        {
+                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(RecvError::Closed) => break,
                 }
             }
             ephemeral = ephemeral_rx.recv() => {
@@ -236,8 +296,23 @@ async fn run_main_ws(
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => {
+                        if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            _ = reconcile_ticker.tick() => {
+                if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
