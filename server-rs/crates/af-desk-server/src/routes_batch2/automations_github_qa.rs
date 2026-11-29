@@ -1,19 +1,61 @@
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::Arc;
 
 use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
+use crate::auth::with_csp_header;
+use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub(crate) struct QaContext<'a> {
+    pub manager: &'a Arc<QaBrowserManager>,
+    pub body: &'a [u8],
+    pub csp_host: Option<&'a str>,
+    pub skip_csp: bool,
+}
+
+pub(crate) async fn handle_local_qa(
+    method: &Method,
+    path: &str,
+    ctx: QaContext<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let reply = qa_routes::handle(method, path, ctx.manager, ctx.body).await?;
+    Some(match reply {
+        Ok(qa_routes::Reply::Json(status, payload)) => {
+            json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+        }
+        Ok(qa_routes::Reply::Png(bytes)) => {
+            let response = Response::builder()
+                .header(CONTENT_TYPE, "image/png")
+                .header(CACHE_CONTROL, "no-store")
+                .body(Full::new(Bytes::from(bytes)))
+                .expect("static QA image headers are valid");
+            if ctx.skip_csp {
+                response
+            } else {
+                with_csp_header(response, ctx.csp_host)
+            }
+        }
+        Err(err) => json_error_opts(
+            err.status,
+            err.code,
+            &err.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    })
+}
 
 pub async fn handle(
     method: &Method,

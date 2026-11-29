@@ -1,0 +1,255 @@
+mod cdp;
+mod diagnostics;
+mod mobile;
+mod network;
+mod policy;
+mod process;
+pub(crate) mod routes;
+mod session;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyper::StatusCode;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, watch};
+use tokio::time::Instant;
+use url::Url;
+use uuid::Uuid;
+
+use policy::Viewport;
+use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
+use session::Session;
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const REAPER_INTERVAL: Duration = Duration::from_secs(60);
+
+type SessionHandle = Arc<Mutex<Option<Session>>>;
+pub(crate) type QaResult<T> = Result<T, QaError>;
+
+pub(crate) struct QaBrowserManager {
+    profiles: PathBuf,
+    browser: RwLock<Option<PathBuf>>,
+    sessions: Mutex<BTreeMap<Uuid, SessionHandle>>,
+    lifecycle: RwLock<()>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl QaBrowserManager {
+    pub fn start(data_dir: &Path, shutdown: watch::Receiver<bool>) -> std::io::Result<Arc<Self>> {
+        let manager = Arc::new(Self {
+            profiles: prepare_profiles(data_dir)?,
+            browser: RwLock::new(find_browser()),
+            sessions: Mutex::new(BTreeMap::new()),
+            lifecycle: RwLock::new(()),
+            shutdown: shutdown.clone(),
+        });
+        manager.spawn_reaper(shutdown);
+        Ok(manager)
+    }
+
+    pub async fn set_test_binary(&self, binary: PathBuf) {
+        *self.browser.write().await = Some(binary);
+    }
+
+    async fn list(&self) -> Value {
+        let handles: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+        let mut summaries = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Some(session) = handle.lock().await.as_ref() {
+                summaries.push(session.summary().await);
+            }
+        }
+        let browser = self.browser.read().await;
+        json!({"browserAvailable": browser.is_some(), "browserPath": *browser, "sessions": summaries})
+    }
+
+    async fn create(self: &Arc<Self>, viewport: Viewport, url: Option<Url>) -> QaResult<Value> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move { manager.create_session(viewport, url).await })
+            .await
+            .map_err(|_| QaError::browser("Browser session task failed"))?
+    }
+
+    async fn create_session(&self, viewport: Viewport, url: Option<Url>) -> QaResult<Value> {
+        let _lifecycle = self.lifecycle.read().await;
+        if *self.shutdown.borrow() {
+            return Err(QaError::shutting_down());
+        }
+        let binary = self
+            .browser
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| QaError::unavailable("Headless browser is unavailable"))?;
+        let id = Uuid::new_v4();
+        let profile = PrivateDirectory::create(self.profiles.join(id.to_string()))
+            .map_err(|_| QaError::browser("Could not create browser profile"))?;
+        let process = BrowserProcess::launch(&binary, profile).await?;
+        let session =
+            Session::initialize(id, process, viewport, url, self.shutdown.clone()).await?;
+        if *self.shutdown.borrow() {
+            session.close().await?;
+            return Err(QaError::shutting_down());
+        }
+        let summary = session.summary().await;
+        self.sessions
+            .lock()
+            .await
+            .insert(id, Arc::new(Mutex::new(Some(session))));
+        Ok(summary)
+    }
+
+    async fn get(&self, id: Uuid) -> QaResult<SessionHandle> {
+        self.sessions
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(QaError::not_found)
+    }
+
+    async fn close(self: &Arc<Self>, id: Uuid) -> QaResult<()> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let _lifecycle = manager.lifecycle.read().await;
+            let handle = manager
+                .sessions
+                .lock()
+                .await
+                .remove(&id)
+                .ok_or_else(QaError::not_found)?;
+            let session = handle.lock().await.take().ok_or_else(QaError::not_found)?;
+            session.close().await
+        })
+        .await
+        .map_err(|_| QaError::browser("Browser session task failed"))?
+    }
+
+    fn spawn_reaper(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval_at(Instant::now() + REAPER_INTERVAL, REAPER_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return,
+                    _ = ticker.tick() => {
+                        let Some(manager) = weak.upgrade() else { return };
+                        manager.reap_idle().await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn reap_idle(&self) {
+        let _lifecycle = self.lifecycle.read().await;
+        let mut expired = Vec::new();
+        self.sessions.lock().await.retain(|_, handle| {
+            let Ok(mut guard) = handle.try_lock() else {
+                return true;
+            };
+            let Some(session) = guard.as_ref() else {
+                return false;
+            };
+            if session.last_activity.elapsed() < IDLE_TIMEOUT {
+                return true;
+            }
+            expired.extend(guard.take());
+            false
+        });
+        futures_util::future::join_all(expired.into_iter().map(Session::close)).await;
+    }
+
+    pub async fn shutdown(&self) {
+        let _lifecycle = self.lifecycle.write().await;
+        let handles = std::mem::take(&mut *self.sessions.lock().await);
+        futures_util::future::join_all(handles.into_values().map(|handle| async move {
+            let session = handle.lock().await.take();
+            if let Some(session) = session {
+                let _ = session.close().await;
+            }
+        }))
+        .await;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct QaError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl QaError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: &str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+
+    fn blocked() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "ssrf_blocked",
+            "Browser destination is blocked",
+        )
+    }
+
+    fn unavailable(message: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "capability_unavailable",
+            message,
+        )
+    }
+
+    fn shutting_down() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "Desk server is shutting down",
+        )
+    }
+
+    fn browser(message: &str) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, "qa_operation_failed", message)
+    }
+
+    fn timeout(message: &str) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, "qa_timeout", message)
+    }
+
+    fn not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "qa_session_not_found",
+            "Browser session does not exist",
+        )
+    }
+
+    fn command(method: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "qa_operation_failed",
+            format!("Browser command failed: {method}"),
+        )
+    }
+
+    fn navigation(error: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "qa_operation_failed",
+            format!("Browser navigation failed: {}", diagnostics::redact(error)),
+        )
+    }
+}
