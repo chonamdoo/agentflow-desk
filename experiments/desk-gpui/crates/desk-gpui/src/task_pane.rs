@@ -43,7 +43,6 @@ pub struct ProjectTaskSidebarItem {
     pub status_key: String,
     pub is_card_state: bool,
     pub is_draft: bool,
-    pub is_pm_role: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +151,6 @@ pub enum SidebarTaskDeleteAction {
     DeleteTask {
         project_id: String,
         session_id: String,
-        is_pm_role: bool,
     },
     None,
 }
@@ -166,7 +164,6 @@ pub fn resolve_task_delete_action(task: &ProjectTaskSidebarItem) -> SidebarTaskD
         SidebarTaskDeleteAction::DeleteTask {
             project_id: task.project_id.clone(),
             session_id: session_id.clone(),
-            is_pm_role: task.is_pm_role,
         }
     } else {
         SidebarTaskDeleteAction::None
@@ -341,7 +338,7 @@ pub type SessionSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NewSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ProjectSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type ProjectTaskSelectHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
-pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
+pub type ProjectTaskDeleteHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type BotSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type RoomSelectHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type NavClickHandler = Arc<dyn Fn() + Send + Sync>;
@@ -440,14 +437,9 @@ impl TaskListPane {
         &mut self,
         project_id: &str,
         session_id: &str,
-        is_pm_role: bool,
         cx: &mut Context<Self>,
     ) {
-        (self.callbacks.on_delete_project_task)(
-            project_id.to_string(),
-            session_id.to_string(),
-            is_pm_role,
-        );
+        (self.callbacks.on_delete_project_task)(project_id.to_string(), session_id.to_string());
         cx.notify();
     }
 
@@ -2342,7 +2334,6 @@ fn render_sidebar_project_task_row(
         SidebarTaskDeleteAction::DeleteTask {
             project_id: del_pid,
             session_id: sid,
-            is_pm_role: task_is_pm_role,
         } => {
             trailing = trailing.child(
                 div()
@@ -2361,7 +2352,7 @@ fn render_sidebar_project_task_row(
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.handle_task_delete_click(&del_pid, &sid, task_is_pm_role, cx);
+                        this.handle_task_delete_click(&del_pid, &sid, cx);
                     }))
                     .child(icon_svg(
                         IconName::Trash,
@@ -2865,7 +2856,6 @@ mod tests {
                 status_key: "idle".to_string(),
                 is_card_state: false,
                 is_draft: false,
-                is_pm_role: false,
             })
             .collect();
 
@@ -2903,7 +2893,6 @@ mod tests {
             status_key: "draft".to_string(),
             is_card_state: false,
             is_draft: true,
-            is_pm_role: false,
         };
         let needs_card = ProjectTaskSidebarItem {
             id: "card-1".to_string(),
@@ -2913,7 +2902,6 @@ mod tests {
             status_key: "NEEDS_YOU".to_string(),
             is_card_state: true,
             is_draft: false,
-            is_pm_role: false,
         };
         let running_session = ProjectTaskSidebarItem {
             id: "sess-2".to_string(),
@@ -2923,7 +2911,6 @@ mod tests {
             status_key: "running".to_string(),
             is_card_state: false,
             is_draft: false,
-            is_pm_role: false,
         };
 
         assert_eq!(draft.title, "새 작업");
@@ -2969,7 +2956,6 @@ mod tests {
             status_key: "draft".into(),
             is_card_state: false,
             is_draft: true,
-            is_pm_role: false,
         };
         let session_task = ProjectTaskSidebarItem {
             id: "sess-1".into(),
@@ -2979,7 +2965,6 @@ mod tests {
             status_key: "idle".into(),
             is_card_state: false,
             is_draft: false,
-            is_pm_role: false,
         };
         let pm_task = ProjectTaskSidebarItem {
             id: "sess-pm".into(),
@@ -2989,7 +2974,6 @@ mod tests {
             status_key: "idle".into(),
             is_card_state: false,
             is_draft: false,
-            is_pm_role: true,
         };
         let card_without_session = ProjectTaskSidebarItem {
             id: "card-1".into(),
@@ -2999,7 +2983,6 @@ mod tests {
             status_key: "WORKING".into(),
             is_card_state: true,
             is_draft: false,
-            is_pm_role: false,
         };
 
         assert_eq!(
@@ -3013,7 +2996,6 @@ mod tests {
             SidebarTaskDeleteAction::DeleteTask {
                 project_id: "proj-a".into(),
                 session_id: "sess-1".into(),
-                is_pm_role: false,
             }
         );
         assert_eq!(
@@ -3021,7 +3003,6 @@ mod tests {
             SidebarTaskDeleteAction::DeleteTask {
                 project_id: "proj-a".into(),
                 session_id: "sess-pm".into(),
-                is_pm_role: true,
             }
         );
         assert_eq!(
