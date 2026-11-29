@@ -876,6 +876,142 @@ impl DeskDb {
         })
     }
 
+    /// Lists all routines across all non-archived bots joined with bot metadata and trigger state.
+    pub fn list_all_bot_routines(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.watch_id, c.bot_id, COALESCE(b.display_name, c.bot_id), b.avatar_seed, \
+                 COALESCE(b.role, ''), c.routine_id, c.watermark_json, c.watch_disabled, \
+                 c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
+                 FROM bot_watch_cursors c \
+                 INNER JOIN bots b ON b.bot_id = c.bot_id \
+                 LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
+                 WHERE b.state != 'archived' \
+                 ORDER BY c.updated_at DESC, c.routine_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let wm_raw: String = r.get(6)?;
+                    let wm = parse_json_str(&wm_raw, json!({}));
+                    let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                    let disabled = r.get::<_, i64>(7)? != 0;
+                    let state: String = r.get(9)?;
+                    Ok(json!({
+                        "watchId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "botName": r.get::<_, String>(2)?,
+                        "botAvatarKey": r.get::<_, Option<String>>(3)?,
+                        "botRole": r.get::<_, String>(4)?,
+                        "routineId": r.get::<_, String>(5)?,
+                        "state": state,
+                        "paused": disabled || state == "paused",
+                        "watchDisabled": disabled,
+                        "meta": meta,
+                        "updatedAt": r.get::<_, i64>(8)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Lists historical routine runs across non-archived bots whose `created_at` falls in `[since_ms, until_ms]`.
+    pub fn list_all_bot_routine_runs(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<Value>, DbError> {
+        let clamped_limit = (limit.clamp(1, 2000)) as i64;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, COALESCE(b.display_name, r.bot_id), b.avatar_seed, \
+                 r.routine_id, r.domain, r.state, r.created_at, r.updated_at, r.finished_at \
+                 FROM bot_runs r \
+                 INNER JOIN bots b ON b.bot_id = r.bot_id \
+                 WHERE r.routine_id IS NOT NULL \
+                   AND b.state != 'archived' \
+                   AND r.created_at BETWEEN ?1 AND ?2 \
+                 ORDER BY r.created_at DESC \
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![since_ms, until_ms, clamped_limit], |r| {
+                    Ok(json!({
+                        "runId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "botName": r.get::<_, String>(2)?,
+                        "botAvatarKey": r.get::<_, Option<String>>(3)?,
+                        "routineId": r.get::<_, String>(4)?,
+                        "domain": r.get::<_, String>(5)?,
+                        "state": r.get::<_, String>(6)?,
+                        "createdAt": r.get::<_, i64>(7)?,
+                        "updatedAt": r.get::<_, i64>(8)?,
+                        "finishedAt": r.get::<_, Option<i64>>(9)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Lists currently active routine runs (`RUNNING` or `WAITING_APPROVAL`) across non-archived bots.
+    pub fn list_active_bot_routine_runs(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, COALESCE(b.display_name, r.bot_id), b.avatar_seed, \
+                 r.routine_id, r.domain, r.state, r.created_at, r.updated_at, r.finished_at \
+                 FROM bot_runs r \
+                 INNER JOIN bots b ON b.bot_id = r.bot_id \
+                 WHERE r.routine_id IS NOT NULL \
+                   AND b.state != 'archived' \
+                   AND r.finished_at IS NULL \
+                   AND r.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                 ORDER BY r.created_at ASC \
+                 LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "runId": r.get::<_, String>(0)?,
+                        "botId": r.get::<_, String>(1)?,
+                        "botName": r.get::<_, String>(2)?,
+                        "botAvatarKey": r.get::<_, Option<String>>(3)?,
+                        "routineId": r.get::<_, String>(4)?,
+                        "domain": r.get::<_, String>(5)?,
+                        "state": r.get::<_, String>(6)?,
+                        "createdAt": r.get::<_, i64>(7)?,
+                        "updatedAt": r.get::<_, i64>(8)?,
+                        "finishedAt": r.get::<_, Option<i64>>(9)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Returns `true` when the given bot routine already has an active unfinished run.
+    pub fn has_active_bot_routine_run(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bot_runs \
+                     WHERE bot_id = ?1 AND routine_id = ?2 \
+                       AND finished_at IS NULL \
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                     LIMIT 1",
+                    params![bot_id, routine_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
     pub fn list_qa_evidence(
         &self,
         project_id: Option<&str>,

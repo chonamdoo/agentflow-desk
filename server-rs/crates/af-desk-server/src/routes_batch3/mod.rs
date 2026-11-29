@@ -132,6 +132,9 @@ pub async fn try_handle_batch3(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/schedules/calendar" {
+        return crate::schedule::handle_calendar_route(method, ctx).await;
+    }
     if (trimmed == "/sessions"
         || trimmed.starts_with("/sessions/")
         || trimmed == "/inbox"

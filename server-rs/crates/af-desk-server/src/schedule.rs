@@ -1,0 +1,1416 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::DeskDb;
+use af_desk_db::migrate::DbError;
+use af_desk_db::write::now_millis;
+use bytes::Bytes;
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::routes_batch3::Batch3Context;
+use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+use crate::routes_wave0::json_response_opts;
+
+const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
+const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
+const MAX_OCCURRENCES_PER_ROUTINE: usize = 500;
+const UPCOMING_LOOKAHEAD_MS: i64 = 30 * 86_400_000;
+const NEXT_RUN_LOOKAHEAD_MS: i64 = 366 * 86_400_000;
+const SCHEDULER_TICK_SECS: u64 = 30;
+const DEFAULT_MISSED_GRACE_MS: i64 = 90_000;
+const MAX_CATCH_UP_SLOTS: usize = 5;
+const RUN_DEDUP_WINDOW_MS: i64 = 60_000;
+
+/// Parsed standard 5-field cron expression (`minute hour day-of-month month day-of-week`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCron {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    days_of_month: [bool; 32],
+    months: [bool; 13],
+    days_of_week: [bool; 7],
+    dom_restricted: bool,
+    dow_restricted: bool,
+}
+
+impl ParsedCron {
+    /// Parses a standard 5-field cron expression supporting `*`, `*/n`, `a,b`, `a-b`, `a-b/n`, and `0`/`7` for Sunday.
+    pub fn parse(expr: &str) -> Result<Self, String> {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(format!(
+                "Expected 5 cron fields, got {}",
+                fields.len()
+            ));
+        }
+
+        let mut minutes = [false; 60];
+        let mut hours = [false; 24];
+        let mut days_of_month = [false; 32];
+        let mut months = [false; 13];
+        let mut days_of_week = [false; 7];
+
+        parse_cron_field(fields[0], 0, 59, &mut minutes, parse_u32_token)?;
+        parse_cron_field(fields[1], 0, 23, &mut hours, parse_u32_token)?;
+        let dom_restricted = fields[2] != "*";
+        parse_cron_field(fields[2], 1, 31, &mut days_of_month, parse_u32_token)?;
+        parse_cron_field(fields[3], 1, 12, &mut months, parse_month_token)?;
+        let dow_restricted = fields[4] != "*";
+        parse_dow_field(fields[4], &mut days_of_week)?;
+
+        if !minutes.iter().any(|&v| v)
+            || !hours.iter().any(|&v| v)
+            || !days_of_month.iter().any(|&v| v)
+            || !months.iter().any(|&v| v)
+            || !days_of_week.iter().any(|&v| v)
+        {
+            return Err("Cron expression matches zero timestamps".to_string());
+        }
+
+        Ok(Self {
+            minutes,
+            hours,
+            days_of_month,
+            months,
+            days_of_week,
+            dom_restricted,
+            dow_restricted,
+        })
+    }
+
+    fn matches_day(&self, day_of_month: u32, weekday_sun0: u32) -> bool {
+        let dom_ok = (day_of_month as usize) < self.days_of_month.len()
+            && self.days_of_month[day_of_month as usize];
+        let dow_ok = (weekday_sun0 as usize) < self.days_of_week.len()
+            && self.days_of_week[weekday_sun0 as usize];
+        match (self.dom_restricted, self.dow_restricted) {
+            (true, true) => dom_ok || dow_ok,
+            (true, false) => dom_ok,
+            (false, true) => dow_ok,
+            (false, false) => true,
+        }
+    }
+
+    /// Expands matching timestamps (UTC epoch milliseconds) within `[start_ms, end_ms]` evaluated in `offset`.
+    pub fn expand_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        offset: FixedOffset,
+        limit: usize,
+    ) -> Vec<i64> {
+        if end_ms < start_ms || limit == 0 {
+            return Vec::new();
+        }
+        let Some(start_utc) = DateTime::from_timestamp_millis(start_ms) else {
+            return Vec::new();
+        };
+        let Some(end_utc) = DateTime::from_timestamp_millis(end_ms) else {
+            return Vec::new();
+        };
+
+        let start_local = start_utc.with_timezone(&offset);
+        let end_local = end_utc.with_timezone(&offset);
+
+        let mut cur_naive = start_local.naive_local();
+        if cur_naive.second() > 0 || cur_naive.nanosecond() > 0 {
+            cur_naive = match cur_naive
+                .with_second(0)
+                .and_then(|dt| dt.with_nanosecond(0))
+            {
+                Some(dt) => dt + chrono::Duration::minutes(1),
+                None => return Vec::new(),
+            };
+        }
+        let end_naive = end_local.naive_local();
+        let max_year = end_naive.year().saturating_add(1);
+
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        while cur_naive <= end_naive && out.len() < limit && steps < 20_000 {
+            steps += 1;
+            if cur_naive.year() > max_year {
+                break;
+            }
+            let month = cur_naive.month() as usize;
+            if !self.months[month] {
+                let Some(next) = advance_to_next_month(cur_naive, &self.months) else {
+                    break;
+                };
+                cur_naive = next;
+                continue;
+            }
+
+            let dom = cur_naive.day();
+            let dow = cur_naive.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow) {
+                let Some(next) = advance_to_next_day(cur_naive) else {
+                    break;
+                };
+                cur_naive = next;
+                continue;
+            }
+
+            let hour = cur_naive.hour() as usize;
+            if !self.hours[hour] {
+                if let Some(next_h) = ((hour + 1)..24).find(|&h| self.hours[h]) {
+                    let Some(next) = cur_naive
+                        .date()
+                        .and_hms_opt(next_h as u32, 0, 0)
+                    else {
+                        break;
+                    };
+                    cur_naive = next;
+                } else {
+                    let Some(next) = advance_to_next_day(cur_naive) else {
+                        break;
+                    };
+                    cur_naive = next;
+                }
+                continue;
+            }
+
+            let minute = cur_naive.minute() as usize;
+            if !self.minutes[minute] {
+                if let Some(next_m) = ((minute + 1)..60).find(|&m| self.minutes[m]) {
+                    let Some(next) = cur_naive
+                        .date()
+                        .and_hms_opt(hour as u32, next_m as u32, 0)
+                    else {
+                        break;
+                    };
+                    cur_naive = next;
+                } else {
+                    cur_naive += chrono::Duration::minutes((60 - minute) as i64);
+                }
+                continue;
+            }
+
+            if let Some(dt) = offset.from_local_datetime(&cur_naive).single() {
+                let ts = dt.timestamp_millis();
+                if ts >= start_ms && ts <= end_ms {
+                    out.push(ts);
+                }
+            }
+            cur_naive += chrono::Duration::minutes(1);
+        }
+        out
+    }
+}
+
+fn advance_to_next_day(dt: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+    dt.date().succ_opt()?.and_hms_opt(0, 0, 0)
+}
+
+fn advance_to_next_month(
+    dt: chrono::NaiveDateTime,
+    months: &[bool; 13],
+) -> Option<chrono::NaiveDateTime> {
+    let mut year = dt.year();
+    let mut month = dt.month() + 1;
+    for _ in 0..24 {
+        if month > 12 {
+            month = 1;
+            year = year.checked_add(1)?;
+        }
+        if months[month as usize] {
+            return NaiveDate::from_ymd_opt(year, month, 1)?.and_hms_opt(0, 0, 0);
+        }
+        month += 1;
+    }
+    None
+}
+
+fn parse_u32_token(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid cron numeric value '{raw}'"))
+}
+
+fn parse_month_token(raw: &str) -> Result<u32, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "JAN" => Ok(1),
+        "FEB" => Ok(2),
+        "MAR" => Ok(3),
+        "APR" => Ok(4),
+        "MAY" => Ok(5),
+        "JUN" => Ok(6),
+        "JUL" => Ok(7),
+        "AUG" => Ok(8),
+        "SEP" => Ok(9),
+        "OCT" => Ok(10),
+        "NOV" => Ok(11),
+        "DEC" => Ok(12),
+        _ => parse_u32_token(&upper),
+    }
+}
+
+fn parse_dow_token(raw: &str) -> Result<u32, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "SUN" | "SUNDAY" | "일" => Ok(0),
+        "MON" | "MONDAY" | "월" => Ok(1),
+        "TUE" | "TUESDAY" | "화" => Ok(2),
+        "WED" | "WEDNESDAY" | "수" => Ok(3),
+        "THU" | "THURSDAY" | "목" => Ok(4),
+        "FRI" | "FRIDAY" | "금" => Ok(5),
+        "SAT" | "SATURDAY" | "토" => Ok(6),
+        _ => {
+            let n = parse_u32_token(&upper)?;
+            if n <= 7 {
+                Ok(n)
+            } else {
+                Err(format!("Weekday out of range: {n}"))
+            }
+        }
+    }
+}
+
+fn parse_cron_field(
+    raw: &str,
+    min_val: u32,
+    max_val: u32,
+    slots: &mut [bool],
+    parse_val: fn(&str) -> Result<u32, String>,
+) -> Result<(), String> {
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("Empty cron list item".to_string());
+        }
+        let (range_part, step) = match part.split_once('/') {
+            Some((lhs, rhs)) => {
+                let s = rhs
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid cron step '{rhs}'"))?;
+                if s == 0 {
+                    return Err("Cron step must be >= 1".to_string());
+                }
+                (lhs.trim(), s)
+            }
+            None => (part, 1),
+        };
+        let (start, end) = if range_part == "*" {
+            (min_val, max_val)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let lo = parse_val(a)?;
+            let hi = parse_val(b)?;
+            if lo < min_val || hi > max_val || lo > hi {
+                return Err(format!("Cron range out of bounds: {range_part}"));
+            }
+            (lo, hi)
+        } else {
+            let single = parse_val(range_part)?;
+            if single < min_val || single > max_val {
+                return Err(format!("Cron value out of bounds: {single}"));
+            }
+            if part.contains('/') {
+                (single, max_val)
+            } else {
+                (single, single)
+            }
+        };
+        let mut cur = start;
+        while cur <= end {
+            slots[cur as usize] = true;
+            cur = cur.saturating_add(step);
+            if cur == u32::MAX {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_dow_field(raw: &str, slots: &mut [bool; 7]) -> Result<(), String> {
+    let mut wide = [false; 8];
+    parse_cron_field(raw, 0, 7, &mut wide, parse_dow_token)?;
+    slots.copy_from_slice(&wide[..7]);
+    if wide[7] {
+        slots[0] = true;
+    }
+    Ok(())
+}
+
+/// Resolves a timezone string (IANA preset or `UTC±HH:MM`) to a `FixedOffset`, falling back to `fallback_offset_minutes`.
+pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i32) -> FixedOffset {
+    let fallback_mins = fallback_offset_minutes.clamp(-720, 840);
+    if let Some(raw) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(mins) = named_timezone_offset_minutes(raw)
+            && let Some(off) = FixedOffset::east_opt(mins * 60)
+        {
+            return off;
+        }
+        if let Some(mins) = parse_utc_offset_minutes(raw)
+            && let Some(off) = FixedOffset::east_opt(mins * 60)
+        {
+            return off;
+        }
+    }
+    FixedOffset::east_opt(fallback_mins * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
+}
+
+fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
+    match name.to_ascii_lowercase().as_str() {
+        "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
+        "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
+        "america/los_angeles" | "pst" => Some(-480),
+        "america/denver" | "mst" => Some(-420),
+        "america/chicago" | "cst" => Some(-360),
+        "america/new_york" | "est" => Some(-300),
+        "europe/berlin" | "europe/paris" | "cet" => Some(60),
+        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
+        "australia/sydney" => Some(600),
+        _ => None,
+    }
+}
+
+fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
+    let stripped = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
+        (1, r)
+    } else if let Some(r) = stripped.strip_prefix('-') {
+        (-1, r)
+    } else {
+        return None;
+    };
+    let (h_str, m_str) = match rest.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (rest, "0"),
+    };
+    let hours: i32 = h_str.parse().ok()?;
+    let mins: i32 = m_str.parse().ok()?;
+    if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) {
+        return None;
+    }
+    let total = sign * (hours * 60 + mins);
+    (-720..=840).contains(&total).then_some(total)
+}
+
+/// Formats a canonical timezone display label from an east-of-UTC offset in minutes.
+pub fn timezone_label_for_offset(tz_offset_minutes: i32) -> String {
+    let clamped = tz_offset_minutes.clamp(-720, 840);
+    match clamped {
+        540 => "Asia/Seoul".to_string(),
+        0 => "UTC".to_string(),
+        -480 => "America/Los_Angeles".to_string(),
+        -300 => "America/New_York".to_string(),
+        _ => {
+            let sign = if clamped >= 0 { '+' } else { '-' };
+            let abs = clamped.abs();
+            format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+        }
+    }
+}
+
+fn parse_time_of_day(raw: Option<&str>) -> Option<(u32, u32)> {
+    let trimmed = raw?.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    let h: u32 = h_str.trim().parse().ok()?;
+    let m: u32 = m_str.trim().parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+fn parse_days_of_week(meta: &Value) -> Vec<u32> {
+    let Some(arr) = meta.get("daysOfWeek").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let parsed = if let Some(s) = item.as_str() {
+            parse_dow_token(s).ok().map(|d| if d == 7 { 0 } else { d })
+        } else if let Some(n) = item.as_u64() {
+            (n <= 7).then_some(if n == 7 { 0 } else { n as u32 })
+        } else {
+            None
+        };
+        if let Some(dow) = parsed
+            && !out.contains(&dow)
+        {
+            out.push(dow);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn parse_interval_minutes(meta: &Value) -> Option<u32> {
+    let mins = meta
+        .get("intervalMinutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hours = meta
+        .get("intervalHours")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = mins.saturating_add(hours.saturating_mul(60));
+    if total > 0 {
+        return Some(total.min(365 * 24 * 60) as u32);
+    }
+    None
+}
+
+fn resolve_schedule_mode(meta: &Value) -> String {
+    if let Some(mode) = meta
+        .get("scheduleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return mode.to_ascii_lowercase();
+    }
+    if meta
+        .get("cron")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "custom".to_string();
+    }
+    if parse_interval_minutes(meta).is_some() {
+        return "interval".to_string();
+    }
+    if meta.get("dayOfMonth").and_then(Value::as_u64).is_some() {
+        return "monthly".to_string();
+    }
+    if !parse_days_of_week(meta).is_empty() {
+        return "weekly".to_string();
+    }
+    if parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str)).is_some() {
+        return "daily".to_string();
+    }
+    "off".to_string()
+}
+
+fn effective_cron_for_preset(mode: &str, meta: &Value) -> Option<String> {
+    let explicit_cron = meta
+        .get("cron")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (hour, minute) = parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str))
+        .unwrap_or((9, 0));
+
+    match mode {
+        "daily" => Some(format!("{minute} {hour} * * *")),
+        "weekdays" => Some(format!("{minute} {hour} * * 1-5")),
+        "weekly" => {
+            let days = parse_days_of_week(meta);
+            if days.is_empty() {
+                if let Some(c) = explicit_cron {
+                    return Some(c.to_string());
+                }
+                return Some(format!("{minute} {hour} * * 1-5"));
+            }
+            let list = days
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            Some(format!("{minute} {hour} * * {list}"))
+        }
+        "monthly" => {
+            let dom = meta
+                .get("dayOfMonth")
+                .and_then(Value::as_u64)
+                .filter(|&d| (1..=31).contains(&d))
+                .unwrap_or(1);
+            Some(format!("{minute} {hour} {dom} * *"))
+        }
+        "custom" => explicit_cron.map(ToString::to_string),
+        _ => None,
+    }
+}
+
+/// Expands scheduled occurrences (UTC epoch milliseconds) for a routine metadata payload within `[start_ms, end_ms]`.
+pub fn expand_routine_occurrences(
+    meta: &Value,
+    start_ms: i64,
+    end_ms: i64,
+    fallback_tz_offset_minutes: i32,
+    limit: usize,
+) -> Vec<i64> {
+    if end_ms < start_ms || limit == 0 {
+        return Vec::new();
+    }
+    let capped_limit = limit.min(MAX_OCCURRENCES_PER_ROUTINE);
+    let mode = resolve_schedule_mode(meta);
+    let offset = resolve_timezone_offset(
+        meta.get("timezone").and_then(Value::as_str),
+        fallback_tz_offset_minutes,
+    );
+
+    if mode == "off" || mode == "first_chat" {
+        return Vec::new();
+    }
+
+    if mode == "interval" {
+        let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
+        let step_ms = i64::from(interval_mins) * 60_000;
+        let offset_ms = i64::from(offset.local_minus_utc()) * 1000;
+        let shifted_start = start_ms.saturating_add(offset_ms);
+        let rem = shifted_start.rem_euclid(step_ms);
+        let first_shifted = if rem == 0 {
+            shifted_start
+        } else {
+            shifted_start.saturating_add(step_ms - rem)
+        };
+        let mut cur = first_shifted.saturating_sub(offset_ms);
+        let mut out = Vec::new();
+        while cur <= end_ms && out.len() < capped_limit {
+            if cur >= start_ms {
+                out.push(cur);
+            }
+            match cur.checked_add(step_ms) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        return out;
+    }
+
+    let Some(cron_expr) = effective_cron_for_preset(&mode, meta) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = ParsedCron::parse(&cron_expr) else {
+        return Vec::new();
+    };
+    parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+}
+
+/// Formats a concise human-readable Korean schedule summary from `routineMeta`.
+pub fn format_schedule_summary(meta: &Value) -> String {
+    let mode = resolve_schedule_mode(meta);
+    let time_label = parse_time_of_day(meta.get("timeOfDay").and_then(Value::as_str))
+        .map(|(h, m)| format!("{h:02}:{m:02}"))
+        .unwrap_or_else(|| "09:00".to_string());
+    match mode.as_str() {
+        "daily" => format!("매일 {time_label}"),
+        "weekdays" => format!("평일 {time_label}"),
+        "weekly" => {
+            let days = parse_days_of_week(meta);
+            if days.is_empty() || days == vec![1, 2, 3, 4, 5] {
+                format!("매주 평일 {time_label}")
+            } else {
+                let labels: Vec<&str> = days
+                    .iter()
+                    .filter_map(|&d| match d {
+                        0 => Some("일"),
+                        1 => Some("월"),
+                        2 => Some("화"),
+                        3 => Some("수"),
+                        4 => Some("목"),
+                        5 => Some("금"),
+                        6 => Some("토"),
+                        _ => None,
+                    })
+                    .collect();
+                format!("매주 {} {time_label}", labels.join("·"))
+            }
+        }
+        "monthly" => {
+            let dom = meta
+                .get("dayOfMonth")
+                .and_then(Value::as_u64)
+                .filter(|&d| (1..=31).contains(&d))
+                .unwrap_or(1);
+            format!("매월 {dom}일 {time_label}")
+        }
+        "interval" => {
+            let mins = parse_interval_minutes(meta).unwrap_or(60);
+            if mins >= 60 && mins.is_multiple_of(60) {
+                format!("매 {}시간", mins / 60)
+            } else {
+                format!("매 {mins}분")
+            }
+        }
+        "custom" => meta
+            .get("cron")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("직접 입력")
+            .to_string(),
+        "first_chat" => "첫 대화 시".to_string(),
+        _ => "수동만".to_string(),
+    }
+}
+
+/// Selects which due occurrence slots should trigger while preventing missed-burst replay unless `missed_policy == "catch_up"`.
+pub fn select_due_slots(
+    occurrences_in_window: &[i64],
+    now_ms: i64,
+    missed_policy: &str,
+    max_catch_up: usize,
+) -> Vec<i64> {
+    if occurrences_in_window.is_empty() {
+        return Vec::new();
+    }
+    match missed_policy.trim().to_ascii_lowercase().as_str() {
+        "catch_up" => {
+            let cap = max_catch_up.clamp(1, MAX_CATCH_UP_SLOTS);
+            let start = occurrences_in_window.len().saturating_sub(cap);
+            occurrences_in_window[start..].to_vec()
+        }
+        "run_once" => occurrences_in_window.last().copied().into_iter().collect(),
+        _ => {
+            let latest = *occurrences_in_window.last().expect("non-empty");
+            if now_ms.saturating_sub(latest) <= DEFAULT_MISSED_GRACE_MS {
+                vec![latest]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn map_run_state_to_calendar_status(state: &str) -> &'static str {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "RUNNING" | "WAITING_APPROVAL" | "QUEUED" => "running",
+        "FAILED" | "CANCELLED" | "ESTOPPED" | "ERROR" => "failed",
+        _ => "completed",
+    }
+}
+
+fn routine_title(routine: &Value) -> String {
+    routine
+        .get("meta")
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| routine.get("routineId").and_then(Value::as_str))
+        .unwrap_or("Routine")
+        .to_string()
+}
+
+/// Parameters for building a schedule calendar payload.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleCalendarQuery {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub tz_offset_minutes: i32,
+    pub upcoming_limit: usize,
+    pub now_ms: i64,
+}
+
+/// Builds the complete JSON response payload for `GET /api/schedules/calendar`.
+pub fn build_schedule_calendar(
+    db: &DeskDb,
+    query: ScheduleCalendarQuery,
+) -> Result<Value, DbError> {
+    let routines_raw = db.list_all_bot_routines()?;
+    let historical_runs = db.list_all_bot_routine_runs(query.start_ms, query.end_ms, 500)?;
+    let active_runs = db.list_active_bot_routine_runs()?;
+
+    let mut routine_index: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut routine_items = Vec::with_capacity(routines_raw.len());
+
+    let mut occurrences: Vec<(i64, String, Value)> = Vec::new();
+    let mut historical_slots: Vec<(String, String, i64)> = Vec::new();
+
+    for routine in &routines_raw {
+        let bot_id = routine
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let routine_id = routine
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let title = routine_title(routine);
+        let summary = format_schedule_summary(&meta);
+        routine_index.insert((bot_id.clone(), routine_id.clone()), (title.clone(), summary.clone()));
+    }
+
+    for run in &historical_runs {
+        let run_id = run
+            .get("runId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bot_id = run
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bot_name = run
+            .get("botName")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id);
+        let bot_avatar_key = run
+            .get("botAvatarKey")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let routine_id = run
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let created_at = run
+            .get("createdAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let state = run
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("COMPLETED");
+        let status = map_run_state_to_calendar_status(state);
+        let (title, summary) = routine_index
+            .get(&(bot_id.to_string(), routine_id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| (routine_id.to_string(), String::new()));
+
+        historical_slots.push((bot_id.to_string(), routine_id.to_string(), created_at));
+        occurrences.push((
+            created_at,
+            routine_id.to_string(),
+            json!({
+                "id": format!("run:{run_id}"),
+                "routineId": routine_id,
+                "botId": bot_id,
+                "botName": bot_name,
+                "botAvatarKey": bot_avatar_key,
+                "title": title,
+                "scheduledAtMs": created_at,
+                "status": status,
+                "runId": run_id,
+                "scheduleSummary": summary,
+            }),
+        ));
+    }
+
+    let projection_start = query.start_ms.max(query.now_ms);
+    let mut upcoming_projected: Vec<(i64, String, Value)> = Vec::new();
+    let upcoming_end = query.now_ms.saturating_add(UPCOMING_LOOKAHEAD_MS);
+
+    for routine in &routines_raw {
+        let bot_id = routine
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bot_name = routine
+            .get("botName")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id);
+        let bot_avatar_key = routine
+            .get("botAvatarKey")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let routine_id = routine
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let paused = routine
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = routine
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or(if paused { "paused" } else { "enabled" });
+        let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let title = routine_title(routine);
+        let schedule_mode = resolve_schedule_mode(&meta);
+        let cron_val = meta
+            .get("cron")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null);
+        let schedule_summary = format_schedule_summary(&meta);
+        let routine_tz = meta
+            .get("timezone")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| timezone_label_for_offset(query.tz_offset_minutes));
+
+        let next_run_at_ms = if paused {
+            None
+        } else {
+            expand_routine_occurrences(
+                &meta,
+                query.now_ms.saturating_add(1),
+                query.now_ms.saturating_add(NEXT_RUN_LOOKAHEAD_MS),
+                query.tz_offset_minutes,
+                1,
+            )
+            .into_iter()
+            .next()
+        };
+
+        routine_items.push(json!({
+            "routineId": routine_id,
+            "botId": bot_id,
+            "botName": bot_name,
+            "botAvatarKey": bot_avatar_key,
+            "title": title,
+            "scheduleMode": schedule_mode,
+            "cron": cron_val,
+            "scheduleSummary": schedule_summary,
+            "timezone": routine_tz,
+            "paused": paused,
+            "state": state,
+            "nextRunAtMs": next_run_at_ms,
+        }));
+
+        if projection_start <= query.end_ms {
+            let slots = expand_routine_occurrences(
+                &meta,
+                projection_start,
+                query.end_ms,
+                query.tz_offset_minutes,
+                MAX_OCCURRENCES_PER_ROUTINE,
+            );
+            let occ_status = if paused { "paused" } else { "upcoming" };
+            for ts in slots {
+                let dup = historical_slots.iter().any(|(b, r, run_ts)| {
+                    b == bot_id
+                        && r == routine_id
+                        && (run_ts.saturating_sub(ts)).abs() <= RUN_DEDUP_WINDOW_MS
+                });
+                if dup {
+                    continue;
+                }
+                occurrences.push((
+                    ts,
+                    routine_id.to_string(),
+                    json!({
+                        "id": format!("occ:{routine_id}:{ts}"),
+                        "routineId": routine_id,
+                        "botId": bot_id,
+                        "botName": bot_name,
+                        "botAvatarKey": bot_avatar_key,
+                        "title": title,
+                        "scheduledAtMs": ts,
+                        "status": occ_status,
+                        "runId": Value::Null,
+                        "scheduleSummary": schedule_summary,
+                    }),
+                ));
+            }
+        }
+
+        if !paused {
+            let per_routine_cap = query.upcoming_limit.clamp(1, 50);
+            let future_slots = expand_routine_occurrences(
+                &meta,
+                query.now_ms.saturating_add(1),
+                upcoming_end,
+                query.tz_offset_minutes,
+                per_routine_cap,
+            );
+            for ts in future_slots {
+                upcoming_projected.push((
+                    ts,
+                    routine_id.to_string(),
+                    json!({
+                        "routineId": routine_id,
+                        "botId": bot_id,
+                        "botName": bot_name,
+                        "botAvatarKey": bot_avatar_key,
+                        "title": title,
+                        "scheduledAtMs": ts,
+                        "status": "upcoming",
+                        "scheduleSummary": schedule_summary,
+                    }),
+                ));
+            }
+        }
+    }
+
+    occurrences.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let sorted_occurrences: Vec<Value> = occurrences.into_iter().map(|(_, _, v)| v).collect();
+
+    upcoming_projected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut upcoming: Vec<Value> = Vec::with_capacity(query.upcoming_limit);
+    for run in active_runs {
+        if upcoming.len() >= query.upcoming_limit {
+            break;
+        }
+        let bot_id = run
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bot_name = run
+            .get("botName")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id);
+        let bot_avatar_key = run
+            .get("botAvatarKey")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let routine_id = run
+            .get("routineId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let created_at = run
+            .get("createdAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(query.now_ms);
+        let (title, summary) = routine_index
+            .get(&(bot_id.to_string(), routine_id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| (routine_id.to_string(), String::new()));
+        upcoming.push(json!({
+            "routineId": routine_id,
+            "botId": bot_id,
+            "botName": bot_name,
+            "botAvatarKey": bot_avatar_key,
+            "title": title,
+            "scheduledAtMs": created_at,
+            "status": "running",
+            "scheduleSummary": summary,
+        }));
+    }
+    for (_, _, item) in upcoming_projected {
+        if upcoming.len() >= query.upcoming_limit {
+            break;
+        }
+        upcoming.push(item);
+    }
+
+    Ok(json!({
+        "timezone": timezone_label_for_offset(query.tz_offset_minutes),
+        "startMs": query.start_ms,
+        "endMs": query.end_ms,
+        "routines": routine_items,
+        "occurrences": sorted_occurrences,
+        "upcoming": upcoming,
+    }))
+}
+
+/// Handles `GET /api/schedules/calendar` behind the standard API authentication gate.
+pub async fn handle_calendar_route(
+    method: &Method,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if *method != Method::GET {
+        return None;
+    }
+    let q = parse_query_map(ctx.raw_query);
+    let now_ms = now_millis();
+    let tz_offset_minutes = q
+        .get("tzOffsetMinutes")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0)
+        .clamp(-720, 840);
+    let default_start_ms = {
+        let offset = resolve_timezone_offset(None, tz_offset_minutes);
+        Utc::now()
+            .with_timezone(&offset)
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|dt| offset.from_local_datetime(&dt).single())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(now_ms)
+    };
+    let start_ms = q
+        .get("startMs")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(default_start_ms);
+    let raw_end_ms = q
+        .get("endMs")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or_else(|| start_ms.saturating_add(DEFAULT_CALENDAR_WINDOW_MS));
+    let end_ms = if raw_end_ms <= start_ms {
+        start_ms.saturating_add(DEFAULT_CALENDAR_WINDOW_MS)
+    } else {
+        raw_end_ms.min(start_ms.saturating_add(MAX_CALENDAR_WINDOW_MS))
+    };
+    let upcoming_limit = q
+        .get("upcomingLimit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+
+    let query = ScheduleCalendarQuery {
+        start_ms,
+        end_ms,
+        tz_offset_minutes,
+        upcoming_limit,
+        now_ms,
+    };
+    let b1 = ctx.as_batch1();
+    let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query)).await;
+    Some(match res {
+        Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, &b1),
+    })
+}
+
+/// Tracks per-routine dispatch cursors across background scheduler ticks.
+#[derive(Debug, Default)]
+pub struct RoutineSchedulerState {
+    pub last_tick_ms: i64,
+    pub last_dispatched_slot_ms: HashMap<String, i64>,
+}
+
+impl RoutineSchedulerState {
+    /// Initializes scheduler state anchored at `now_ms` so pre-existing past windows are not replayed on startup.
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            last_tick_ms: now_ms,
+            last_dispatched_slot_ms: HashMap::new(),
+        }
+    }
+}
+
+/// Evaluates all enabled bot routines for a single scheduler tick, enforcing global estop, pause, and overlap guards.
+pub fn run_scheduler_tick_sync(
+    db: &DeskDb,
+    state: &mut RoutineSchedulerState,
+    now_ms: i64,
+) -> Result<usize, DbError> {
+    let (estop, _) = db.get_estop()?;
+    if estop {
+        state.last_tick_ms = now_ms;
+        return Ok(0);
+    }
+
+    let routines = db.list_all_bot_routines()?;
+    let mut started = 0usize;
+
+    for routine in routines {
+        let paused = routine
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let watch_disabled = routine
+            .get("watchDisabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let routine_state = routine
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("enabled");
+        if paused || watch_disabled || routine_state == "paused" {
+            continue;
+        }
+        let Some(bot_id) = routine.get("botId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(routine_id) = routine.get("routineId").and_then(Value::as_str) else {
+            continue;
+        };
+        let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let since_ms = state
+            .last_dispatched_slot_ms
+            .get(routine_id)
+            .copied()
+            .unwrap_or(state.last_tick_ms);
+        if now_ms <= since_ms {
+            continue;
+        }
+        let missed_policy = meta
+            .get("missedPolicy")
+            .and_then(Value::as_str)
+            .unwrap_or("skip");
+        let max_catch_up = meta
+            .get("maxCatchUp")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        let lookback_floor = match missed_policy.trim().to_ascii_lowercase().as_str() {
+            "catch_up" | "run_once" => now_ms.saturating_sub(86_400_000),
+            _ => now_ms.saturating_sub(DEFAULT_MISSED_GRACE_MS),
+        };
+        let expand_start = since_ms.saturating_add(1).max(lookback_floor);
+        let window_occurrences = expand_routine_occurrences(
+            &meta,
+            expand_start,
+            now_ms,
+            0,
+            MAX_OCCURRENCES_PER_ROUTINE,
+        );
+        if window_occurrences.is_empty() {
+            continue;
+        }
+        let due_slots = select_due_slots(&window_occurrences, now_ms, missed_policy, max_catch_up);
+        let latest_window_slot = *window_occurrences.last().expect("non-empty");
+        if due_slots.is_empty() {
+            state
+                .last_dispatched_slot_ms
+                .insert(routine_id.to_string(), latest_window_slot);
+            continue;
+        }
+        if db.has_active_bot_routine_run(bot_id, routine_id)? {
+            state
+                .last_dispatched_slot_ms
+                .insert(routine_id.to_string(), latest_window_slot);
+            continue;
+        }
+        let prompt_md = meta
+            .get("promptMd")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for slot_ms in due_slots {
+            if db.has_active_bot_routine_run(bot_id, routine_id)? {
+                break;
+            }
+            let run_input = json!({
+                "domain": "custom",
+                "routineId": routine_id,
+                "prompt": prompt_md,
+            });
+            if db.create_bot_run(bot_id, &run_input).is_ok() {
+                started += 1;
+            }
+            state
+                .last_dispatched_slot_ms
+                .insert(routine_id.to_string(), slot_ms);
+        }
+        state
+            .last_dispatched_slot_ms
+            .entry(routine_id.to_string())
+            .and_modify(|prev| {
+                if latest_window_slot > *prev {
+                    *prev = latest_window_slot;
+                }
+            })
+            .or_insert(latest_window_slot);
+    }
+
+    state.last_tick_ms = now_ms;
+    Ok(started)
+}
+
+/// Spawns the 30-second background routine scheduler task that exits cleanly on `shutdown_rx`.
+pub fn spawn_routine_scheduler(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut scheduler_state = RoutineSchedulerState::new(now_millis());
+        let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let tick_now = now_millis();
+                    let prev_state = std::mem::take(&mut scheduler_state);
+                    let tick_db = Arc::clone(&db);
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut st = prev_state;
+                        let count = run_scheduler_tick_sync(&tick_db, &mut st, tick_now);
+                        (st, count)
+                    })
+                    .await;
+                    match res {
+                        Ok((next_state, Ok(started))) => {
+                            scheduler_state = next_state;
+                            if started > 0 {
+                                sync_db_events_and_notify(&db, &realtime).await;
+                            }
+                        }
+                        Ok((next_state, Err(_))) => {
+                            scheduler_state = next_state;
+                        }
+                        Err(_) => {
+                            scheduler_state = RoutineSchedulerState::new(now_millis());
+                        }
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use serde_json::json;
+
+    use super::{
+        ParsedCron, expand_routine_occurrences, format_schedule_summary, resolve_timezone_offset,
+        select_due_slots,
+    };
+
+    fn ts_ms(iso: &str) -> i64 {
+        DateTime::parse_from_rfc3339(iso)
+            .expect("valid rfc3339")
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn cron_parser_handles_wildcards_steps_ranges_lists_and_sunday_0_or_7() {
+        let offset = resolve_timezone_offset(Some("Asia/Seoul"), 540);
+        let cron = ParsedCron::parse("*/15 9-10 * * 0,7").expect("parse cron");
+        let start = ts_ms("2026-11-29T08:00:00+09:00");
+        let end = ts_ms("2026-11-29T11:00:00+09:00");
+        let occ = cron.expand_in_range(start, end, offset, 50);
+        assert_eq!(
+            occ,
+            vec![
+                ts_ms("2026-11-29T09:00:00+09:00"),
+                ts_ms("2026-11-29T09:15:00+09:00"),
+                ts_ms("2026-11-29T09:30:00+09:00"),
+                ts_ms("2026-11-29T09:45:00+09:00"),
+                ts_ms("2026-11-29T10:00:00+09:00"),
+                ts_ms("2026-11-29T10:15:00+09:00"),
+                ts_ms("2026-11-29T10:30:00+09:00"),
+                ts_ms("2026-11-29T10:45:00+09:00"),
+            ]
+        );
+
+        let range_step = ParsedCron::parse("10-40/15 8 * * 1-5").expect("range step");
+        let mon_start = ts_ms("2026-11-30T00:00:00+09:00");
+        let mon_end = ts_ms("2026-11-30T23:59:00+09:00");
+        assert_eq!(
+            range_step.expand_in_range(mon_start, mon_end, offset, 20),
+            vec![
+                ts_ms("2026-11-30T08:10:00+09:00"),
+                ts_ms("2026-11-30T08:25:00+09:00"),
+                ts_ms("2026-11-30T08:40:00+09:00"),
+            ]
+        );
+
+        assert!(ParsedCron::parse("0 9 * *").is_err());
+        assert!(ParsedCron::parse("60 9 * * *").is_err());
+        assert!(ParsedCron::parse("*/0 9 * * *").is_err());
+    }
+
+    #[test]
+    fn expand_routine_occurrences_covers_all_presets_and_custom_cron() {
+        let week_start = ts_ms("2026-11-23T00:00:00+09:00");
+        let week_end = ts_ms("2026-11-29T23:59:59+09:00");
+
+        let daily = json!({
+            "scheduleMode": "daily",
+            "timeOfDay": "09:30",
+            "timezone": "Asia/Seoul"
+        });
+        let daily_occ = expand_routine_occurrences(&daily, week_start, week_end, 540, 100);
+        assert_eq!(daily_occ.len(), 7);
+        assert_eq!(daily_occ[0], ts_ms("2026-11-23T09:30:00+09:00"));
+        assert_eq!(daily_occ[6], ts_ms("2026-11-29T09:30:00+09:00"));
+        assert_eq!(format_schedule_summary(&daily), "매일 09:30");
+
+        let weekdays = json!({
+            "scheduleMode": "weekdays",
+            "timeOfDay": "08:00",
+            "timezone": "Asia/Seoul"
+        });
+        let wd_occ = expand_routine_occurrences(&weekdays, week_start, week_end, 540, 100);
+        assert_eq!(wd_occ.len(), 5);
+        assert_eq!(wd_occ[0], ts_ms("2026-11-23T08:00:00+09:00"));
+        assert_eq!(wd_occ[4], ts_ms("2026-11-27T08:00:00+09:00"));
+        assert_eq!(format_schedule_summary(&weekdays), "평일 08:00");
+
+        let weekly = json!({
+            "scheduleMode": "weekly",
+            "timeOfDay": "14:00",
+            "daysOfWeek": ["mon", "wed", "fri"],
+            "timezone": "Asia/Seoul"
+        });
+        let wk_occ = expand_routine_occurrences(&weekly, week_start, week_end, 540, 100);
+        assert_eq!(
+            wk_occ,
+            vec![
+                ts_ms("2026-11-23T14:00:00+09:00"),
+                ts_ms("2026-11-25T14:00:00+09:00"),
+                ts_ms("2026-11-27T14:00:00+09:00"),
+            ]
+        );
+        assert_eq!(format_schedule_summary(&weekly), "매주 월·수·금 14:00");
+
+        let monthly = json!({
+            "scheduleMode": "monthly",
+            "dayOfMonth": 25,
+            "timeOfDay": "10:15",
+            "timezone": "Asia/Seoul"
+        });
+        let mo_occ = expand_routine_occurrences(&monthly, week_start, week_end, 540, 100);
+        assert_eq!(mo_occ, vec![ts_ms("2026-11-25T10:15:00+09:00")]);
+        assert_eq!(format_schedule_summary(&monthly), "매월 25일 10:15");
+
+        let interval = json!({
+            "scheduleMode": "interval",
+            "intervalMinutes": 30,
+            "timezone": "Asia/Seoul"
+        });
+        let int_start = ts_ms("2026-11-29T10:05:00+09:00");
+        let int_end = ts_ms("2026-11-29T12:00:00+09:00");
+        let int_occ = expand_routine_occurrences(&interval, int_start, int_end, 540, 100);
+        assert_eq!(
+            int_occ,
+            vec![
+                ts_ms("2026-11-29T10:30:00+09:00"),
+                ts_ms("2026-11-29T11:00:00+09:00"),
+                ts_ms("2026-11-29T11:30:00+09:00"),
+                ts_ms("2026-11-29T12:00:00+09:00"),
+            ]
+        );
+        assert_eq!(format_schedule_summary(&interval), "매 30분");
+
+        let interval_hours = json!({
+            "scheduleMode": "interval",
+            "intervalHours": 2,
+            "timezone": "Asia/Seoul"
+        });
+        assert_eq!(format_schedule_summary(&interval_hours), "매 2시간");
+
+        let custom = json!({
+            "scheduleMode": "custom",
+            "cron": "0 18 * * 2,4",
+            "timezone": "Asia/Seoul"
+        });
+        let custom_occ = expand_routine_occurrences(&custom, week_start, week_end, 540, 100);
+        assert_eq!(
+            custom_occ,
+            vec![
+                ts_ms("2026-11-24T18:00:00+09:00"),
+                ts_ms("2026-11-26T18:00:00+09:00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn select_due_slots_advances_safely_without_burst_unless_catch_up() {
+        let slots = vec![1_000_000, 1_060_000, 1_120_000, 1_180_000];
+        let now_stale = 1_500_000;
+        assert!(select_due_slots(&slots, now_stale, "skip", 3).is_empty());
+
+        let now_fresh = 1_200_000;
+        assert_eq!(select_due_slots(&slots, now_fresh, "skip", 3), vec![1_180_000]);
+        assert_eq!(
+            select_due_slots(&slots, now_stale, "run_once", 3),
+            vec![1_180_000]
+        );
+        assert_eq!(
+            select_due_slots(&slots, now_stale, "catch_up", 2),
+            vec![1_120_000, 1_180_000]
+        );
+    }
+}

@@ -126,6 +126,8 @@ impl ServerState {
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
         let batch2_state = Arc::new(Batch2State::default());
+        let batch3_state = Arc::new(Batch3State::default());
+        let batch4_state = Arc::new(Batch4State::default());
         let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
@@ -172,6 +174,15 @@ impl ServerState {
                     }
                 });
             }
+            if std::env::var("AFDESK_DISABLE_ROUTINE_SCHEDULER").as_deref() != Ok("1")
+                && let Some(sched_db) = &db
+            {
+                crate::schedule::spawn_routine_scheduler(
+                    Arc::clone(sched_db),
+                    Arc::clone(&batch4_state),
+                    shutdown_tx.subscribe(),
+                );
+            }
         }
         Ok(Self {
             config,
@@ -186,8 +197,8 @@ impl ServerState {
             data_dir,
             web_dir,
             batch2_state,
-            batch3_state: Arc::new(Batch3State::default()),
-            batch4_state: Arc::new(Batch4State::default()),
+            batch3_state,
+            batch4_state,
             model_discovery,
             shutdown_tx,
             resume_deadline_tx,

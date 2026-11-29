@@ -1241,23 +1241,39 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let routine_id = input
+            .get("routineId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
                 tx.execute(
-                    "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, \
+                    "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, \
                      authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'owner', 0, 1, ?5, ?6, ?7, ?8, ?8)",
-                    params![run_id, bid, domain, chain_id, policy_epoch, initial_state, token_budget, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'owner', 0, 1, ?6, ?7, ?8, ?9, ?9)",
+                    params![
+                        run_id,
+                        bid,
+                        domain,
+                        chain_id,
+                        routine_id,
+                        policy_epoch,
+                        initial_state,
+                        token_budget,
+                        now
+                    ],
                 )?;
                 tx.execute(
                     "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state, started_at) \
                      VALUES (?1, ?2, 1, 'llm_turn', 'write_external', 1, 'gated', ?3)",
                     params![step_id, run_id, now],
                 )?;
-                let event_payload = json!({ "runId": run_id, "botId": bid, "stepId": step_id, "state": initial_state });
+                let event_payload = json!({ "runId": run_id, "botId": bid, "stepId": step_id, "routineId": routine_id, "state": initial_state });
                 append_bot_run_event_on_conn(
                     tx,
                     &run_id,
@@ -1269,6 +1285,7 @@ impl DeskDb {
                 Ok(json!({
                     "runId": run_id,
                     "botId": bid,
+                    "routineId": routine_id,
                     "stepId": step_id,
                     "domain": domain,
                     "state": initial_state,
