@@ -97,7 +97,12 @@ impl Session {
     }
 
     pub async fn input(&mut self, input: Input<'_>) -> QaResult<()> {
-        input.dispatch(&self.cdp).await
+        let navigated = matches!(input, Input::Back | Input::Reload);
+        input.dispatch(&self.cdp).await?;
+        if navigated {
+            self.cdp.refresh_metadata().await?;
+        }
+        Ok(())
     }
 
     pub async fn screenshot(&mut self) -> QaResult<Vec<u8>> {

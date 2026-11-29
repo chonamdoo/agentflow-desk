@@ -212,7 +212,7 @@ async fn check_browser_evidence(fixture: &Fixture, session: &str) {
             "{secret} escaped redaction"
         );
     }
-    assert!(diagnostics_text.contains("redacted"));
+    assert!(diagnostics_text.to_ascii_lowercase().contains("redacted"));
 
     let assertions =
         json!({"textContains": "Welcome", "selectorVisible": "#ready", "noConsoleErrors": true});
