@@ -20,16 +20,38 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS, ProviderCli,
-    build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
+    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS,
+    ProviderCli, build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
     resolve_agy_env_for_session,
 };
 
-pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to spawn external tools/orchestrators or access Desktop GUI.";
+pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), and never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI.";
 
-const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
-const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to spawn external tools/orchestrators or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
-const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Do not spawn external orchestrators, sub-agents, or request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
+const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego). Never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
+const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
+    "--sandbox",
+    "read-only",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--disable",
+    "hooks",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "skills.bundled.enabled=false",
+    "--",
+];
+const CLAUDE_BOT_ISOLATION_ARGS: &[&str] = &[
+    "--tools",
+    "",
+    "--setting-sources",
+    "",
+    "--no-session-persistence",
+];
+const AGY_BOT_ISOLATION_ARGS: &[&str] = &["--mode", "plan", "--sandbox"];
 const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
@@ -346,6 +368,44 @@ struct BotCliTurn {
     instructions: Option<String>,
 }
 
+fn build_bot_pass_invocation(
+    provider: &str,
+    prompt: &str,
+    model: Option<&str>,
+    agy_env: Option<&std::collections::BTreeMap<String, String>>,
+    role_prompt: &str,
+    handoff_context: Option<&str>,
+) -> CliInvocation {
+    let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+        provider,
+        prompt,
+        resume_token: None,
+        model,
+        effort: None,
+        agy_env,
+        role_prompt: Some(role_prompt),
+        handoff_context,
+    });
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "codex" => {
+            invocation.args.splice(
+                invocation.args.len() - 1..invocation.args.len() - 1,
+                CODEX_BOT_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned()),
+            );
+        }
+        "claude" | "claude-code" => invocation.args.extend(
+            CLAUDE_BOT_ISOLATION_ARGS
+                .iter()
+                .map(|arg| (*arg).to_owned()),
+        ),
+        "agy" | "antigravity" => invocation
+            .args
+            .extend(AGY_BOT_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned())),
+        _ => {}
+    }
+    invocation
+}
+
 impl BotCliTurn {
     async fn resolve(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<Self, CliTurnError> {
         let bot_id = turn.bot_id().to_owned();
@@ -396,48 +456,14 @@ impl BotCliTurn {
         heartbeat_interval: Duration,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<String, CliTurnError> {
-        let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
-            provider: &self.provider,
+        let invocation = build_bot_pass_invocation(
+            &self.provider,
             prompt,
-            resume_token: None,
-            model: self.model.as_deref(),
-            effort: None,
-            agy_env: self.agy_env.as_ref(),
-            role_prompt: Some(role_prompt),
-            handoff_context: self.context.as_deref(),
-        });
-        match self.provider.as_str() {
-            "codex" => {
-                let args = [
-                    "--sandbox",
-                    "read-only",
-                    "-c",
-                    "approval_policy=\"never\"",
-                    "-c",
-                    "mcp_servers={}",
-                    "--",
-                ];
-                invocation.args.splice(
-                    invocation.args.len() - 1..invocation.args.len() - 1,
-                    args.map(str::to_owned),
-                );
-            }
-            "claude" => invocation.args.extend(
-                [
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--setting-sources",
-                    "",
-                    "--no-session-persistence",
-                ]
-                .map(str::to_owned),
-            ),
-            "agy" => invocation.args.extend(
-                ["--mode", "plan", "--sandbox", "--disable-slash-commands"].map(str::to_owned),
-            ),
-            _ => {}
-        }
+            self.model.as_deref(),
+            self.agy_env.as_ref(),
+            role_prompt,
+            self.context.as_deref(),
+        );
         let output = self
             .cli
             .run_with_progress(&self.provider, &invocation, heartbeat_interval, on_progress)
@@ -898,6 +924,8 @@ mod tests {
         for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
             assert!(prompt.contains("Refer to AgentFlow only as AgentFlow"));
             assert!(prompt.contains("bots, workflows, and sessions"));
+            assert!(prompt.contains("ego-browser"));
+            assert!(prompt.contains("Never invoke external browsers"));
             for banned in ["Orca", "OpenBot", "CodeDen", "Ego"] {
                 assert!(
                     prompt.contains(banned),
@@ -905,6 +933,22 @@ mod tests {
                 );
             }
             assert!(prompt.contains("Never mention or recommend external orchestrator"));
+        }
+
+        for boundary in [
+            RESPONSE_GUIDANCE,
+            DEEP_DRILL_PASS1_PROMPT,
+            DEEP_DRILL_PASS1_BOUNDARY,
+            DEEP_DRILL_PASS2_BOUNDARY,
+        ] {
+            assert!(boundary.contains("ego-browser"));
+            assert!(boundary.contains("external browsers"));
+            for banned in ["Orca", "OpenBot", "CodeDen", "Ego"] {
+                assert!(
+                    boundary.contains(banned),
+                    "expected explicit boundary prohibition for {banned}"
+                );
+            }
         }
 
         for pass1_prompt in [&default_pass1, &custom_pass1] {
@@ -917,6 +961,142 @@ mod tests {
         assert!(default_pass1.contains(DEEP_DRILL_PASS1_PROMPT));
         assert!(pass2.contains("read-only"));
         assert!(pass2.contains("Desktop/GUI"));
+    }
+
+    #[test]
+    fn bot_cli_invocations_enforce_isolation_flags_for_codex_claude_and_agy() {
+        let codex = build_bot_pass_invocation(
+            "codex",
+            "audit ledger",
+            Some("gpt-5.4"),
+            None,
+            "role instructions",
+            None,
+        );
+        assert_eq!(
+            codex.args,
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "browser_use_external",
+                "--disable",
+                "browser_use_full_cdp_access",
+                "--disable",
+                "in_app_browser",
+                "--disable",
+                "computer_use",
+                "--disable",
+                "plugins",
+                "--disable",
+                "remote_plugin",
+                "--disable",
+                "apps",
+                "--disable",
+                "skill_search",
+                "--disable",
+                "skill_mcp_dependency_install",
+                "--enable",
+                "skip_host_skill_discovery",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "plugins={}",
+                "-c",
+                r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
+                "-m",
+                "gpt-5.4",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--disable",
+                "hooks",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "skills.bundled.enabled=false",
+                "--",
+                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
+            ]
+        );
+        assert_eq!(
+            codex.args.iter().filter(|arg| *arg == "mcp_servers={}").count(),
+            1
+        );
+
+        let claude = build_bot_pass_invocation(
+            "claude",
+            "audit ledger",
+            Some("opus"),
+            None,
+            "role instructions",
+            None,
+        );
+        assert_eq!(
+            claude.args,
+            vec![
+                "-p",
+                "audit ledger",
+                "--output-format",
+                "json",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
+                "--append-system-prompt",
+                "role instructions",
+                "--model",
+                "opus",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--no-session-persistence",
+            ]
+        );
+        assert_eq!(
+            claude
+                .args
+                .iter()
+                .filter(|arg| *arg == "--strict-mcp-config")
+                .count(),
+            1
+        );
+
+        let agy = build_bot_pass_invocation(
+            "agy",
+            "audit ledger",
+            Some("gemini-4-neon"),
+            None,
+            "role instructions",
+            None,
+        );
+        assert_eq!(
+            agy.args,
+            vec![
+                "-p",
+                "[Role & Workspace Context]\nrole instructions\n\n[User Message]\naudit ledger",
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--model",
+                "gemini-4-neon",
+                "--mode",
+                "plan",
+                "--sandbox",
+            ]
+        );
+        assert_eq!(
+            agy.args
+                .iter()
+                .filter(|arg| *arg == "--disable-slash-commands")
+                .count(),
+            1
+        );
     }
 
     #[test]
