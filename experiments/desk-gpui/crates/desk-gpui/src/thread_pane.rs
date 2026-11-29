@@ -613,7 +613,13 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) {
         let normalized = selection.and_then(|sel| {
-            normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
+            normalize_selection(
+                &providers,
+                &sel,
+                true,
+                lock_provider_for_session || self.session_id.is_some(),
+            )
+            .or(Some(sel))
         });
         let unchanged = self.picker_providers == providers
             && self.model_selection == normalized

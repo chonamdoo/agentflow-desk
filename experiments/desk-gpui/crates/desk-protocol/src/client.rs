@@ -1465,8 +1465,10 @@ mod tests {
             .update_session(
                 "sess-model-1",
                 &UpdateSessionRequest {
+                    provider: None,
                     model: Some(Some("opus".to_string())),
                     effort: Some(Some("high".to_string())),
+                    account_id: None,
                 },
             )
             .await

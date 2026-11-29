@@ -397,6 +397,81 @@ struct SessionModelMeta {
     status: String,
 }
 
+fn normalize_session_provider_id(id: &str) -> &str {
+    let trimmed = id.trim();
+    if trimmed.eq_ignore_ascii_case("claude-code") {
+        "claude"
+    } else if trimmed.eq_ignore_ascii_case("antigravity") {
+        "agy"
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_session_model_patch(
+    current_provider: Option<&str>,
+    selection: &ModelSelection,
+    accounts: &[ProviderAccountWithStatus],
+) -> (Option<String>, Option<Option<String>>) {
+    let next_norm = normalize_session_provider_id(&selection.provider);
+    let same_provider = current_provider
+        .map(normalize_session_provider_id)
+        .is_some_and(|curr| !curr.is_empty() && curr == next_norm);
+    if same_provider {
+        (None, None)
+    } else {
+        let account_id = resolve_account_id_for_provider(accounts, Some(next_norm), None);
+        (Some(next_norm.to_string()), Some(account_id))
+    }
+}
+
+fn resolve_active_session_selection(
+    meta: &SessionModelMeta,
+    picker_providers: &[PickerProvider],
+    role_def: Option<&ModelSelection>,
+) -> Option<ModelSelection> {
+    let raw_provider = if !meta.provider.trim().is_empty() {
+        meta.provider.as_str()
+    } else if let Some(def) = role_def {
+        def.provider.as_str()
+    } else {
+        return None;
+    };
+    let provider = normalize_session_provider_id(raw_provider).to_string();
+    if provider.is_empty() {
+        return None;
+    }
+    let provider_info = picker_providers
+        .iter()
+        .find(|p| normalize_session_provider_id(&p.id) == provider);
+    let role_matches = role_def.filter(|d| normalize_session_provider_id(&d.provider) == provider);
+    let model = meta
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| role_matches.and_then(|d| d.model.clone()))
+        .or_else(|| {
+            provider_info
+                .and_then(|p| resolve_selected_model(p, None))
+                .map(|m| m.id.clone())
+        });
+    let req_effort = meta
+        .effort
+        .as_deref()
+        .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
+    let effort = match provider_info {
+        Some(p) => clamp_effort_for_model(p, model.as_deref(), req_effort),
+        None => meta.effort.clone(),
+    };
+    Some(ModelSelection {
+        provider: provider_info
+            .map(|p| p.id.clone())
+            .unwrap_or(provider),
+        model,
+        effort,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ProjectDefaultModel {
     provider: Option<String>,
@@ -464,6 +539,7 @@ struct DeskApp {
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
+    session_providers_slot: Arc<Mutex<HashMap<String, String>>>,
     picker_providers: Vec<PickerProvider>,
     settings_providers: serde_json::Value,
     sessions_meta: HashMap<String, SessionModelMeta>,
@@ -555,6 +631,8 @@ impl DeskApp {
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let session_roles_slot: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_providers_slot: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let task_ui_tx = backend.ui_tx.clone();
@@ -685,10 +763,12 @@ impl DeskApp {
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
+        let provider_accounts_for_model = provider_accounts_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
         let session_roles_for_change = session_roles_slot.clone();
+        let session_providers_for_change = session_providers_slot.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
@@ -782,10 +862,24 @@ impl DeskApp {
             );
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
+                    let current_provider = session_providers_for_change
+                        .lock()
+                        .expect("session_providers")
+                        .get(&sid)
+                        .cloned();
+                    let (next_provider, next_account_id) = resolve_session_model_patch(
+                        current_provider.as_deref(),
+                        &selection,
+                        &provider_accounts_for_model
+                            .lock()
+                            .expect("provider_accounts"),
+                    );
                     backend_for_model.update_session_model(
                         sid.clone(),
+                        next_provider,
                         selection.model.clone(),
                         selection.effort.clone(),
+                        next_account_id,
                     );
                     let role = session_roles_for_change
                         .lock()
@@ -1583,6 +1677,7 @@ impl DeskApp {
             draft_model_slot,
             draft_models_by_project,
             session_roles_slot,
+            session_providers_slot,
             picker_providers: Vec::new(),
             settings_providers: serde_json::Value::Null,
             sessions_meta: HashMap::new(),
@@ -2176,109 +2271,64 @@ impl DeskApp {
 
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
         let enabled_providers = self.enabled_picker_providers();
-        let (selection, lock_provider_for_session) =
-            if let Some(sid) = self.active_session_id.as_deref()
-                && let Some(meta) = self.sessions_meta.get(sid)
-            {
-                let role_def = self.resolve_role_default(&meta.role);
-                let provider = if !meta.provider.trim().is_empty() {
-                    meta.provider.clone()
-                } else if let Some(def) = &role_def {
-                    def.provider.clone()
-                } else {
-                    String::new()
-                };
-                if provider.is_empty() {
-                    (None, true)
-                } else {
-                    let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
-                    let role_matches = role_def
-                        .as_ref()
-                        .filter(|d| d.provider == provider);
-                    let model = meta
-                        .model
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
+        let is_active_session = self.active_session_id.is_some();
+        let selection = if let Some(sid) = self.active_session_id.as_deref()
+            && let Some(meta) = self.sessions_meta.get(sid)
+        {
+            let role_def = self.resolve_role_default(&meta.role);
+            resolve_active_session_selection(meta, &self.picker_providers, role_def.as_ref())
+        } else if self.center_mode == CenterMode::Project
+            && let Some(pid) = self.active_project_id.as_deref()
+        {
+            let saved_project_draft = self
+                .draft_models_by_project
+                .lock()
+                .expect("draft_models_by_project")
+                .get(pid)
+                .filter(|saved| !self.is_provider_disabled(&saved.provider))
+                .cloned();
+            if let Some(saved) = saved_project_draft {
+                Some(saved)
+            } else {
+                let role_def = self.resolve_role_default("pm");
+                let proj_def = self.project_defaults.get(pid);
+                let provider = proj_def
+                    .and_then(|d| d.provider.clone())
+                    .filter(|p| !self.is_provider_disabled(p))
+                    .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
+                    .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
+                provider.map(|prov| {
+                    let provider_info = enabled_providers.iter().find(|p| p.id == prov);
+                    let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
+                    let model = proj_def
+                        .and_then(|d| d.model.clone())
                         .or_else(|| role_matches.and_then(|d| d.model.clone()))
                         .or_else(|| {
                             provider_info
                                 .and_then(|p| resolve_selected_model(p, None))
                                 .map(|m| m.id.clone())
                         });
-                    let req_effort = meta
-                        .effort
-                        .as_deref()
+                    let req_effort = proj_def
+                        .and_then(|d| d.effort.as_deref())
                         .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
                     let effort = provider_info
-                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort))
-                        .or_else(|| meta.effort.clone());
-                    (
-                        Some(ModelSelection {
-                            provider,
-                            model,
-                            effort,
-                        }),
-                        true,
-                    )
-                }
-            } else if self.center_mode == CenterMode::Project
-                && let Some(pid) = self.active_project_id.as_deref()
-            {
-                let saved_project_draft = self
-                    .draft_models_by_project
-                    .lock()
-                    .expect("draft_models_by_project")
-                    .get(pid)
-                    .filter(|saved| !self.is_provider_disabled(&saved.provider))
-                    .cloned();
-                if let Some(saved) = saved_project_draft {
-                    (Some(saved), false)
-                } else {
-                    let role_def = self.resolve_role_default("pm");
-                    let proj_def = self.project_defaults.get(pid);
-                    let provider = proj_def
-                        .and_then(|d| d.provider.clone())
-                        .filter(|p| !self.is_provider_disabled(p))
-                        .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
-                        .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
-                    let sel = provider.map(|prov| {
-                        let provider_info = enabled_providers.iter().find(|p| p.id == prov);
-                        let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
-                        let model = proj_def
-                            .and_then(|d| d.model.clone())
-                            .or_else(|| role_matches.and_then(|d| d.model.clone()))
-                            .or_else(|| {
-                                provider_info
-                                    .and_then(|p| resolve_selected_model(p, None))
-                                    .map(|m| m.id.clone())
-                            });
-                        let req_effort = proj_def
-                            .and_then(|d| d.effort.as_deref())
-                            .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
-                        let effort = provider_info
-                            .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
-                        ModelSelection {
-                            provider: prov,
-                            model,
-                            effort,
-                        }
-                    });
-                    (sel, false)
-                }
-            } else {
-                (self.resolve_role_default("orchestrator"), false)
-            };
+                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
+                    ModelSelection {
+                        provider: prov,
+                        model,
+                        effort,
+                    }
+                })
+            }
+        } else {
+            self.resolve_role_default("orchestrator")
+        };
 
-        if !lock_provider_for_session {
+        if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
-        let providers = if lock_provider_for_session {
-            self.picker_providers.clone()
-        } else {
-            enabled_providers
-        };
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_model_picker_state(providers, selection, lock_provider_for_session, cx);
+            pane.set_model_picker_state(enabled_providers, selection, false, cx);
         });
     }
 
@@ -4770,6 +4820,7 @@ impl DeskApp {
 
         let mut sessions_meta = HashMap::new();
         let mut session_roles = HashMap::new();
+        let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
 
         if let Some(snap) = &state.snapshot {
@@ -4814,6 +4865,7 @@ impl DeskApp {
             }
             for s in &snap.sessions {
                 session_roles.insert(s.id.clone(), s.role.clone());
+                session_providers.insert(s.id.clone(), s.provider.clone());
                 sessions_meta.insert(
                     s.id.clone(),
                     SessionModelMeta {
@@ -5195,6 +5247,7 @@ impl DeskApp {
 
         self.sessions_meta = sessions_meta;
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
+        *self.session_providers_slot.lock().expect("session_providers") = session_providers;
         self.project_defaults = project_defaults;
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
@@ -5298,16 +5351,11 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
 fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
     let created_label = msg.created_at.as_ref().and_then(|v| {
         if let Some(s) = v.as_str() {
-            return s
-                .split_once('T')
-                .map(|(_, t)| t.chars().take(5).collect::<String>());
+            return crate::backend::format_iso_hhmm(s);
         }
-        v.as_i64().filter(|&ms| ms > 0).map(|ms| {
-            let total_secs = (ms / 1000).rem_euclid(86_400);
-            let hours = total_secs / 3600;
-            let mins = (total_secs % 3600) / 60;
-            format!("{hours:02}:{mins:02}")
-        })
+        v.as_i64()
+            .filter(|&ms| ms > 0)
+            .map(crate::backend::format_epoch_ms_hhmm)
     });
     let work_titles = msg
         .work_refs
@@ -10089,6 +10137,165 @@ mod tests {
         assert_eq!(
             resolve_account_id_for_provider(&accounts, Some("codex"), None),
             None
+        );
+    }
+
+    #[test]
+    fn backend_format_iso_hhmm_with_offset_converts_utc_to_local_and_rolls_over() {
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T04:39:10.123456+00:00", 540)
+                .as_deref(),
+            Some("13:39")
+        );
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T23:30:00Z", 540).as_deref(),
+            Some("08:30")
+        );
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T01:30:00Z", -300).as_deref(),
+            Some("20:30")
+        );
+    }
+
+    #[test]
+    fn resolve_session_model_patch_preserves_account_when_provider_unchanged() {
+        use desk_protocol::{
+            AccountAuthState, AccountQuotaSnapshot, HostCompatibility, ProfileIsolation,
+            ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+        };
+        let make_acc = |id: &str, kind: &str| ProviderAccountWithStatus {
+            account: ProviderAccount {
+                id: id.to_string(),
+                provider_kind: kind.to_string(),
+                label: id.to_string(),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: ProfileIsolation::HostDefault,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled: true,
+                priority: 0,
+                default_model: None,
+                default_effort: None,
+                created_at: "2026-11-29T00:00:00Z".to_string(),
+                updated_at: "2026-11-29T00:00:00Z".to_string(),
+                archived_at: None,
+            },
+            status: ProviderAccountStatus {
+                account_id: id.to_string(),
+                auth_state: AccountAuthState::Ready,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: AccountQuotaSnapshot {
+                    windows: Vec::new(),
+                    worst_remaining_percent: None,
+                    status: "ok".to_string(),
+                    resets_at: None,
+                },
+                cooldown_until: None,
+                last_checked_at: None,
+                host_compatibility: HostCompatibility::LocalAndCloud,
+                error_message: None,
+            },
+        };
+        let accounts = vec![make_acc("claude-1", "claude"), make_acc("agy-1", "agy")];
+        let same = ModelSelection {
+            provider: "claude".to_string(),
+            model: Some("sonnet".to_string()),
+            effort: Some("high".to_string()),
+        };
+        assert_eq!(
+            resolve_session_model_patch(Some("claude"), &same, &accounts),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_session_model_patch(Some("claude-code"), &same, &accounts),
+            (None, None)
+        );
+
+        let to_agy = ModelSelection {
+            provider: "antigravity".to_string(),
+            model: Some("gemini-3".to_string()),
+            effort: None,
+        };
+        assert_eq!(
+            resolve_session_model_patch(Some("claude"), &to_agy, &accounts),
+            (Some("agy".to_string()), Some(Some("agy-1".to_string())))
+        );
+
+        let to_codex_unconfigured = ModelSelection {
+            provider: "codex".to_string(),
+            model: Some("gpt-6.2-sol".to_string()),
+            effort: Some("medium".to_string()),
+        };
+        assert_eq!(
+            resolve_session_model_patch(Some("claude"), &to_codex_unconfigured, &accounts),
+            (Some("codex".to_string()), Some(None))
+        );
+    }
+
+    #[test]
+    fn resolve_active_session_selection_normalizes_legacy_provider_aliases() {
+        use crate::model_picker::{PickerModelOption, PickerProvider};
+        let providers = vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                models: vec![PickerModelOption {
+                    id: "opus".to_string(),
+                    label: "Claude Opus".to_string(),
+                    resolved_id: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("medium".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "AGY".to_string(),
+                supports_effort: false,
+                models: vec![PickerModelOption {
+                    id: "gemini-3".to_string(),
+                    label: "Gemini 3".to_string(),
+                    resolved_id: None,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    is_default: true,
+                }],
+            },
+        ];
+        let claude_legacy = SessionModelMeta {
+            role: "pm".to_string(),
+            provider: "claude-code".to_string(),
+            model: None,
+            effort: Some("high".to_string()),
+            project_id: None,
+            cwd: "/tmp".to_string(),
+            branch: None,
+            worktree_path: None,
+            status: "idle".to_string(),
+        };
+        assert_eq!(
+            resolve_active_session_selection(&claude_legacy, &providers, None),
+            Some(ModelSelection {
+                provider: "claude".to_string(),
+                model: Some("opus".to_string()),
+                effort: Some("high".to_string()),
+            })
+        );
+
+        let agy_legacy = SessionModelMeta {
+            provider: "antigravity".to_string(),
+            ..claude_legacy
+        };
+        assert_eq!(
+            resolve_active_session_selection(&agy_legacy, &providers, None),
+            Some(ModelSelection {
+                provider: "agy".to_string(),
+                model: Some("gemini-3".to_string()),
+                effort: None,
+            })
         );
     }
 }

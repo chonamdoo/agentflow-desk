@@ -4,7 +4,55 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
 use crate::read::get_session_on_conn;
+use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+
+/// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
+pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let normalized = match normalize_provider_id(&lower) {
+        "antigravity" => "agy",
+        other => other,
+    };
+    if is_known_provider_id(normalized) || normalized == "agy" {
+        Some(normalized.to_string())
+    } else {
+        None
+    }
+}
+
+fn patch_optional_nullable_text(
+    patch: &Value,
+    keys: &[&str],
+    current: Option<String>,
+    strict_code: Option<&'static str>,
+) -> Result<Option<String>, DbError> {
+    for key in keys {
+        if let Some(val) = patch.get(*key) {
+            return match val {
+                Value::Null => Ok(None),
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+                }
+                _ => {
+                    if let Some(code) = strict_code {
+                        Err(DbError::InvalidInput {
+                            code,
+                            message: format!("Field '{key}' must be a string or null"),
+                        })
+                    } else {
+                        Ok(current)
+                    }
+                }
+            };
+        }
+    }
+    Ok(current)
+}
 
 fn json_text(value: Option<&Value>) -> Option<String> {
     value.and_then(|v| {
@@ -21,6 +69,8 @@ struct MutableSessionRow {
     root_thread_id: Option<String>,
     title: Option<String>,
     status: String,
+    provider: String,
+    account_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     autonomy: String,
@@ -34,8 +84,8 @@ fn ensure_session_mutable(
     session_id: &str,
 ) -> Result<MutableSessionRow, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT role, root_thread_id, title, status, model, effort, autonomy, progress, \
-         plan_mode, archived_at FROM sessions WHERE id = ?1 LIMIT 1",
+        "SELECT role, root_thread_id, title, status, provider, account_id, model, effort, \
+         autonomy, progress, plan_mode, archived_at FROM sessions WHERE id = ?1 LIMIT 1",
     )?;
     let row = stmt
         .query_row([session_id], |r| {
@@ -44,12 +94,14 @@ fn ensure_session_mutable(
                 root_thread_id: r.get(1)?,
                 title: r.get(2)?,
                 status: r.get(3)?,
-                model: r.get(4)?,
-                effort: r.get(5)?,
-                autonomy: r.get(6)?,
-                progress: r.get(7)?,
-                plan_mode: r.get::<_, i64>(8)? != 0,
-                archived_at: r.get(9)?,
+                provider: r.get(4)?,
+                account_id: r.get(5)?,
+                model: r.get(6)?,
+                effort: r.get(7)?,
+                autonomy: r.get(8)?,
+                progress: r.get(9)?,
+                plan_mode: r.get::<_, i64>(10)? != 0,
+                archived_at: r.get(11)?,
             })
         })
         .optional()?;
@@ -428,16 +480,46 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .unwrap_or(current.status);
-                let model = patch_clone
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or(current.model);
-                let effort = patch_clone
-                    .get("effort")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or(current.effort);
+                let current_norm_provider = normalize_session_provider_id(&current.provider)
+                    .unwrap_or_else(|| current.provider.clone());
+                let (provider, provider_changed) = match patch_clone.get("provider") {
+                    None | Some(Value::Null) => (current.provider, false),
+                    Some(Value::String(raw)) => {
+                        let Some(norm) = normalize_session_provider_id(raw) else {
+                            return Err(DbError::InvalidInput {
+                                code: "unknown_provider",
+                                message: format!("Unknown provider: {}", raw.trim()),
+                            });
+                        };
+                        let changed = norm != current_norm_provider;
+                        (norm, changed)
+                    }
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "unknown_provider",
+                            message: "Field 'provider' must be a known provider ID string"
+                                .to_string(),
+                        });
+                    }
+                };
+                let account_id = patch_optional_nullable_text(
+                    &patch_clone,
+                    &["accountId", "account_id"],
+                    current.account_id,
+                    Some("invalid_account_id"),
+                )?;
+                let model = patch_optional_nullable_text(
+                    &patch_clone,
+                    &["model"],
+                    current.model,
+                    None,
+                )?;
+                let effort = patch_optional_nullable_text(
+                    &patch_clone,
+                    &["effort"],
+                    current.effort,
+                    None,
+                )?;
                 let autonomy = patch_clone
                     .get("autonomy")
                     .and_then(Value::as_str)
@@ -453,17 +535,22 @@ impl DeskDb {
                     .and_then(Value::as_bool)
                     .unwrap_or(current.plan_mode);
                 tx.execute(
-                    "UPDATE sessions SET title = ?2, status = ?3, model = ?4, effort = ?5, \
-                     autonomy = ?6, progress = ?7, plan_mode = ?8, updated_at = ?9 WHERE id = ?1",
+                    "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
+                     model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
+                     resume_token = CASE WHEN ?11 != 0 THEN NULL ELSE resume_token END, \
+                     updated_at = ?12 WHERE id = ?1",
                     params![
                         sid,
                         title,
                         status,
+                        provider,
+                        account_id,
                         model,
                         effort,
                         autonomy,
                         progress,
                         i64::from(plan_mode),
+                        i64::from(provider_changed),
                         now
                     ],
                 )?;
