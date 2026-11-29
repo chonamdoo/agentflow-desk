@@ -3732,6 +3732,17 @@ impl DeskApp {
                     self.backend.request_thread(sid, t_gen);
                 }
             }
+            BackendMsg::SessionTurnProgress {
+                session_id,
+                turn_id,
+                label,
+                phase,
+                heartbeat,
+            } => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_turn_progress(&session_id, &turn_id, label, phase, heartbeat, cx);
+                });
+            }
             BackendMsg::ThreadLoaded {
                 session_id,
                 generation,
@@ -3786,6 +3797,7 @@ impl DeskApp {
                         if is_active {
                             pane.restore_failed_draft(&draft);
                         }
+                        pane.clear_working_phase();
                         pane.error_message = Some(err.clone());
                     }
                     cx.notify();
@@ -4973,6 +4985,11 @@ impl DeskApp {
                 });
                 self.backend.refresh_bot_scope(bot_id);
                 cx.notify();
+            }
+            BackendMsg::BotChatProgress { bot_id, progress } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_chat_progress(&bot_id, progress, cx);
+                });
             }
             BackendMsg::BotChatChanged { bot_id, progress } => {
                 if let Some(progress) = progress {

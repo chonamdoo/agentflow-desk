@@ -423,6 +423,7 @@ pub struct WorkingCardData {
     pub stage: WorkingStage,
     pub visual_state: WorkingVisualState,
     pub elapsed_ms: u64,
+    pub phase_label: Option<String>,
     pub done_summary: Option<String>,
     pub steps: Vec<WorkingStep>,
     pub streaming_prose: Option<String>,
@@ -433,6 +434,20 @@ pub struct WorkingCardData {
 }
 
 impl WorkingCardData {
+    pub fn header_status_label(&self) -> String {
+        if self.visual_state == WorkingVisualState::Active
+            && let Some(label) = self
+                .phase_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return label.to_string();
+        }
+        self.visual_state
+            .header_status_label(self.done_summary.as_deref())
+    }
+
     pub fn shows_steps(&self) -> bool {
         if self.steps.is_empty() {
             return false;
@@ -757,9 +772,7 @@ fn render_working_header(
 ) -> Div {
     let is_plain = data.header.is_plain();
     let elapsed_text = data.formatted_elapsed();
-    let status_text = data
-        .visual_state
-        .header_status_label(data.done_summary.as_deref());
+    let status_text = data.header_status_label();
     let elapsed_color = data.visual_state.elapsed_color_hex(is_plain, palette);
     let status_color = data.visual_state.status_color_hex(palette);
 
@@ -1429,6 +1442,7 @@ mod tests {
             stage,
             visual_state,
             elapsed_ms: 9_000,
+            phase_label: None,
             done_summary: None,
             steps: vec![
                 WorkingStep::done(WorkingStepKind::Thinking, "무엇을 할지 고르는 중", None),
@@ -1823,6 +1837,7 @@ mod tests {
             stage: WorkingStage::Thinking,
             visual_state: WorkingVisualState::Active,
             elapsed_ms: 3_000,
+            phase_label: None,
             done_summary: None,
             steps: Vec::new(),
             streaming_prose: None,
@@ -1873,5 +1888,29 @@ mod tests {
             time_breakdown: None,
         };
         let _ = render_working_card(&expanded, &callbacks, &DARK_PALETTE, false);
+    }
+
+    #[test]
+    fn active_working_card_displays_phase_label_and_falls_back_when_finished() {
+        let mut card = sample_card(
+            WorkingHeaderKind::Plain,
+            WorkingStage::Thinking,
+            WorkingVisualState::Active,
+        );
+        assert_eq!(card.header_status_label(), "작업 중");
+        card.phase_label = Some("1단계 심화 프롬프트 재작성 중…".to_string());
+        assert_eq!(card.header_status_label(), "1단계 심화 프롬프트 재작성 중…");
+
+        card.visual_state = WorkingVisualState::Late;
+        assert_eq!(card.header_status_label(), "응답이 늦습니다");
+
+        card.visual_state = WorkingVisualState::Done;
+        assert_eq!(card.header_status_label(), "완료");
+
+        card.visual_state = WorkingVisualState::Stopped;
+        assert_eq!(card.header_status_label(), "사람이 멈췄습니다");
+
+        card.visual_state = WorkingVisualState::Failed;
+        assert_eq!(card.header_status_label(), "멈춤 — 명령이 실패했습니다");
     }
 }

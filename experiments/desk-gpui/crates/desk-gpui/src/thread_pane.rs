@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,10 +49,10 @@ use crate::theme::{
     status_badge,
 };
 use crate::ui_components::{
-    BotMentionCandidate, HoverPausableTimer, MentionSegment, apply_at_mention,
-    extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
+    BotMentionCandidate, HoverPausableTimer, MentionSegment, UserMessageBubbleStyle,
+    apply_at_mention, extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
     render_bot_mention_popup, render_mcp_preview_tray, render_restart_recovery_card,
-    render_user_message_with_mentions,
+    render_user_message_bubble, render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
@@ -476,6 +476,7 @@ pub struct ThreadPane {
     working_details_expanded: bool,
     working_stopped_by_user: bool,
     working_last_prompt: Option<String>,
+    working_progress: ThreadTurnProgressTracker,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels: HashMap<String, String>,
@@ -567,6 +568,7 @@ impl ThreadPane {
             working_details_expanded: false,
             working_stopped_by_user: false,
             working_last_prompt: None,
+            working_progress: ThreadTurnProgressTracker::default(),
             working_tick_gen: 0,
             working_tick_task: None,
             submitted_a2ui_labels: HashMap::new(),
@@ -938,6 +940,7 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_details_expanded = false;
         self.working_last_prompt = Some(text.clone());
+        self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.force_scroll_to_bottom = true;
         self.snap_to_bottom();
@@ -982,8 +985,41 @@ impl ThreadPane {
         self.working_details_expanded = false;
         self.working_stopped_by_user = false;
         self.working_last_prompt = None;
+        self.working_progress.reset();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
+    }
+
+    /// Clears the live phase label when a turn errors or terminates.
+    pub fn clear_working_phase(&mut self) {
+        self.working_progress.finish_turn();
+    }
+
+    /// Applies an `agent.turn.progress` update to the active session without re-entering a finished turn.
+    pub fn apply_turn_progress(
+        &mut self,
+        session_id: &str,
+        turn_id: &str,
+        label: String,
+        phase: Option<String>,
+        heartbeat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let applied = self.working_progress.apply_progress(
+            self.session_id.as_deref(),
+            self.is_turn_active(),
+            session_id,
+            turn_id,
+            &label,
+            phase.as_deref(),
+            heartbeat,
+            &mut self.working_last_activity_at,
+            now,
+        );
+        if applied {
+            cx.notify();
+        }
     }
 
     fn is_turn_active(&self) -> bool {
@@ -1032,6 +1068,7 @@ impl ThreadPane {
             });
             self.working_tick_task = Some(task);
         } else {
+            self.working_progress.finish_turn();
             if let Some(started) = self.working_started_at
                 && self.working_final_elapsed_ms.is_none()
             {
@@ -1046,7 +1083,7 @@ impl ThreadPane {
     }
 
     fn build_working_card_data(&self, now: Instant) -> Option<WorkingCardData> {
-        build_thread_working_card_data(
+        let mut card = build_thread_working_card_data(
             self.session_id.as_deref().unwrap_or("draft"),
             &self.session_status,
             self.sending,
@@ -1058,7 +1095,11 @@ impl ThreadPane {
             self.working_stopped_by_user,
             self.working_details_expanded,
             now,
-        )
+        )?;
+        if card.visual_state == WorkingVisualState::Active {
+            card.phase_label = self.working_progress.phase_label.clone();
+        }
+        Some(card)
     }
 
     fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
@@ -1070,6 +1111,7 @@ impl ThreadPane {
         }
         self.sending = false;
         self.working_stopped_by_user = true;
+        self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
         self.trigger_stop_or_interrupt();
@@ -1110,6 +1152,7 @@ impl ThreadPane {
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
         self.working_details_expanded = false;
+        self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         (self.on_send)(text);
         cx.notify();
@@ -1226,11 +1269,14 @@ impl ThreadPane {
                 self.working_last_activity_at = Some(now);
             }
             self.working_final_elapsed_ms = None;
-        } else if let Some(started) = self.working_started_at
-            && self.working_final_elapsed_ms.is_none()
-        {
-            let elapsed = now.saturating_duration_since(started).as_millis();
-            self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+        } else {
+            self.working_progress.finish_turn();
+            if let Some(started) = self.working_started_at
+                && self.working_final_elapsed_ms.is_none()
+            {
+                let elapsed = now.saturating_duration_since(started).as_millis();
+                self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+            }
         }
         if let Some(sel) = &self.selected_item_id
             && !self.items.iter().any(|it| &it.id == sel)
@@ -1440,6 +1486,7 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_details_expanded = false;
         self.working_last_prompt = Some(prompt_preview.clone());
+        self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.force_scroll_to_bottom = true;
         self.snap_to_bottom();
@@ -3474,42 +3521,24 @@ fn render_user_message(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut bubble = div()
-        .relative()
-        .max_w(px(560.0))
-        .px_4()
-        .py_2p5()
-        .rounded(px(18.0))
-        .rounded_br(px(5.0))
-        .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap_2()
-        .text_size(px(14.0))
-        .line_height(px(22.0))
-        .text_color(rgb(palette.fg));
-
     let user_code_bg = palette.tint_bg(palette.ember);
-    if has_mentions {
-        bubble = bubble.child(render_user_message_with_mentions(
-            &item.body,
-            mention_candidates,
-            palette,
-        ));
+    let bubble_body: AnyElement = if has_mentions {
+        render_user_message_with_mentions(&item.body, mention_candidates, palette)
     } else if paragraphs.is_empty() {
-        bubble = bubble.child(div().w_full().min_w_0().child(SelectableText::new(
-            make_block_id(ix, 0, 0),
-            render_inline_markdown(&item.body, palette, rgb(palette.fg), user_code_bg),
-            selection.clone(),
-            focus_handle.clone(),
-            palette.mode,
-        )));
+        div()
+            .min_w_0()
+            .child(SelectableText::new(
+                make_block_id(ix, 0, 0),
+                render_inline_markdown(&item.body, palette, rgb(palette.fg), user_code_bg),
+                selection.clone(),
+                focus_handle.clone(),
+                palette.mode,
+            ))
+            .into_any_element()
     } else {
+        let mut para_col = div().min_w_0().flex().flex_col().gap_2();
         for (p_ix, para) in paragraphs.into_iter().enumerate() {
-            bubble = bubble.child(div().w_full().min_w_0().child(SelectableText::new(
+            para_col = para_col.child(div().min_w_0().child(SelectableText::new(
                 make_block_id(ix, 0, p_ix),
                 render_inline_markdown(para, palette, rgb(palette.fg), user_code_bg),
                 selection.clone(),
@@ -3517,7 +3546,10 @@ fn render_user_message(
                 palette.mode,
             )));
         }
-    }
+        para_col.into_any_element()
+    };
+
+    let bubble = render_user_message_bubble(UserMessageBubbleStyle::THREAD, palette, bubble_body);
 
     let copy_id = item.id.clone();
     let copy_body = item.body.clone();
@@ -3554,11 +3586,13 @@ fn render_user_message(
     }
 
     let col = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
         .flex()
         .flex_col()
         .items_end()
-        .max_w_full()
-        .child(bubble)
+        .child(div().w_full().min_w_0().flex().justify_end().child(bubble))
         .child(footer);
 
     let ctx_body = item.body.clone();
@@ -3567,6 +3601,7 @@ fn render_user_message(
         div()
             .id(("thread-user", ix))
             .w_full()
+            .min_w_0()
             .py_2()
             .flex()
             .justify_end()
@@ -3607,7 +3642,13 @@ fn render_assistant_message(
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks = parse_message_blocks(&item.body);
-    let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
+    let mut content = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap_3();
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
@@ -3616,6 +3657,7 @@ fn render_assistant_message(
                     div()
                         .w_full()
                         .min_w_0()
+                        .max_w_full()
                         .text_size(px(14.0))
                         .line_height(px(24.0))
                         .text_color(rgb(palette.fg))
@@ -3858,6 +3900,8 @@ fn render_assistant_message(
         div()
             .id(("thread-assistant", ix))
             .w_full()
+            .min_w_0()
+            .max_w_full()
             .py_2p5()
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
@@ -4667,6 +4711,7 @@ pub(crate) fn build_thread_working_card_data(
         stage,
         visual_state,
         elapsed_ms,
+        phase_label: None,
         done_summary,
         steps,
         streaming_prose: None,
@@ -4679,6 +4724,69 @@ pub(crate) fn build_thread_working_card_data(
         details_expanded: working_details_expanded,
         waiting_in_room: false,
     })
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadTurnProgressTracker {
+    pub active_turn_id: Option<String>,
+    pub phase_label: Option<String>,
+    pub finished_turn_ids: HashSet<String>,
+}
+
+impl ThreadTurnProgressTracker {
+    pub(crate) fn begin_turn(&mut self) {
+        self.active_turn_id = None;
+        self.phase_label = None;
+    }
+
+    pub(crate) fn finish_turn(&mut self) {
+        if let Some(turn_id) = self.active_turn_id.take() {
+            self.finished_turn_ids.insert(turn_id);
+        }
+        self.phase_label = None;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.active_turn_id = None;
+        self.phase_label = None;
+        self.finished_turn_ids.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_progress(
+        &mut self,
+        active_session_id: Option<&str>,
+        is_turn_active: bool,
+        session_id: &str,
+        turn_id: &str,
+        label: &str,
+        _phase: Option<&str>,
+        _heartbeat: bool,
+        working_last_activity_at: &mut Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if active_session_id != Some(session_id) || !is_turn_active {
+            return false;
+        }
+        let turn_key = turn_id.trim();
+        if !turn_key.is_empty() {
+            if self.finished_turn_ids.contains(turn_key) {
+                return false;
+            }
+            if let Some(active) = self.active_turn_id.as_deref()
+                && active != turn_key
+            {
+                return false;
+            }
+            self.active_turn_id = Some(turn_key.to_string());
+        }
+        *working_last_activity_at = Some(now);
+        let trimmed_label = label.trim();
+        if !trimmed_label.is_empty() {
+            self.phase_label = Some(trimmed_label.to_string());
+        }
+        true
+    }
 }
 
 fn thread_now_epoch_ms() -> u64 {
@@ -5558,5 +5666,93 @@ mod tests {
             controller.model_picker_tab_provider.as_deref(),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn turn_progress_resets_liveness_displays_phase_and_rejects_late_events() {
+        let base = Instant::now();
+        let mut tracker = ThreadTurnProgressTracker::default();
+        let mut last_activity = Some(base);
+
+        assert!(!tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-other",
+            "turn-1",
+            "다른 세션 진행 중…",
+            Some("thinking"),
+            false,
+            &mut last_activity,
+            base + Duration::from_secs(10),
+        ));
+        assert_eq!(last_activity, Some(base));
+        assert_eq!(tracker.phase_label, None);
+
+        let at_25s = base + Duration::from_secs(25);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "도구 결과 분석 중…",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            at_25s,
+        ));
+        assert_eq!(last_activity, Some(at_25s));
+        assert_eq!(tracker.phase_label.as_deref(), Some("도구 결과 분석 중…"));
+
+        let mut card = build_thread_working_card_data(
+            "sess-1",
+            "working",
+            false,
+            &[],
+            None,
+            Some(base),
+            last_activity,
+            None,
+            false,
+            false,
+            at_25s + Duration::from_secs(4),
+        )
+        .expect("active card after progress");
+        card.phase_label = tracker.phase_label.clone();
+        assert_eq!(card.visual_state, WorkingVisualState::Active);
+        assert!(card.note.is_none());
+        assert_eq!(card.header_status_label(), "도구 결과 분석 중…");
+
+        tracker.finish_turn();
+        assert_eq!(tracker.phase_label, None);
+        assert_eq!(tracker.active_turn_id, None);
+
+        let at_35s = base + Duration::from_secs(35);
+        assert!(!tracker.apply_progress(
+            Some("sess-1"),
+            false,
+            "sess-1",
+            "turn-1",
+            "늦은 하트비트",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            at_35s,
+        ));
+        assert_eq!(last_activity, Some(at_25s));
+        assert_eq!(tracker.phase_label, None);
+
+        assert!(!tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "완료된 턴의 늦은 하트비트",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            at_35s,
+        ));
+        assert_eq!(last_activity, Some(at_25s));
+        assert_eq!(tracker.phase_label, None);
     }
 }
