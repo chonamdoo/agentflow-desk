@@ -197,6 +197,7 @@ fn ws_events_classify_all_realtime_sync_notices_1_to_1() {
                 bot_id: "bot-1".to_string(),
                 conversation_id: None,
                 event_type: "bot.routine.created".to_string(),
+                progress: None,
             },
         ]
     );

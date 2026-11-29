@@ -66,6 +66,8 @@ pub struct BotSummary {
     pub kind: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
     #[serde(default)]
     pub soul_sha256: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -496,6 +498,8 @@ pub struct BotDetail {
     pub provider_preference: Option<BotProviderPreference>,
     #[serde(default)]
     pub instructions_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
     #[serde(default)]
     pub current_run_id: Option<String>,
     #[serde(default)]
@@ -811,6 +815,10 @@ pub struct BotPatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soul_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_level: Option<u8>,
@@ -849,6 +857,8 @@ impl BotPatchRequest {
     pub fn is_empty(&self) -> bool {
         self.display_name.is_none()
             && self.role.is_none()
+            && self.instructions_md.is_none()
+            && self.execution_mode.is_none()
             && self.soul_sha256.is_none()
             && self.autonomy_level.is_none()
             && self.approval_mode.is_none()
@@ -1037,6 +1047,8 @@ pub struct CreateBotRequest {
     pub autonomy_level: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_template_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2039,6 +2051,7 @@ mod tests {
             role: "자료를 조사하고 핵심 브리프를 작성합니다.".to_string(),
             autonomy_level: 1,
             instructions_md: None,
+            execution_mode: None,
             origin_template_id: None,
             exec_host_id: None,
             agent_harness: None,
@@ -2051,8 +2064,88 @@ mod tests {
         assert_eq!(value["kind"], "specialist");
         assert_eq!(value["autonomyLevel"], 1);
         assert!(value.get("instructionsMd").is_none());
+        assert!(value.get("executionMode").is_none());
         assert!(value.get("originTemplateId").is_none());
         assert!(value.get("capabilities").is_none());
+        assert_eq!(
+            serde_json::from_value::<CreateBotRequest>(value).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn execution_modes_and_instructions_round_trip() {
+        for mode in ["single_pass", "rewrite_and_execute"] {
+            let detail: BotDetail = serde_json::from_value(serde_json::json!({
+                "bot": {"botId": "bot-1", "slug": "deep-drill", "executionMode": mode},
+                "executionMode": mode,
+                "instructionsMd": "첫 줄\n둘째 줄",
+            }))
+            .unwrap();
+            assert_eq!(detail.execution_mode.as_deref(), Some(mode));
+            assert_eq!(detail.bot.execution_mode.as_deref(), Some(mode));
+            let detail_json = serde_json::to_value(&detail).unwrap();
+            assert_eq!(detail_json["executionMode"], mode);
+            assert_eq!(detail_json["bot"]["executionMode"], mode);
+            assert_eq!(detail_json["instructionsMd"], "첫 줄\n둘째 줄");
+            assert_eq!(
+                serde_json::from_value::<BotDetail>(detail_json).unwrap(),
+                detail
+            );
+
+            let create = CreateBotRequest {
+                slug: "deep-drill".to_string(),
+                display_name: "딥 드릴".to_string(),
+                kind: "specialist".to_string(),
+                role: "심화 실행".to_string(),
+                autonomy_level: 0,
+                instructions_md: detail.instructions_md.clone(),
+                execution_mode: Some(mode.to_string()),
+                origin_template_id: None,
+                exec_host_id: None,
+                agent_harness: None,
+                capabilities: None,
+                avatar_seed: None,
+            };
+            let create_json = serde_json::to_value(&create).unwrap();
+            assert_eq!(create_json["executionMode"], mode);
+            assert_eq!(create_json["instructionsMd"], "첫 줄\n둘째 줄");
+            assert_eq!(
+                serde_json::from_value::<CreateBotRequest>(create_json).unwrap(),
+                create
+            );
+
+            let patch_json = serde_json::json!({"executionMode": mode, "instructionsMd": ""});
+            let patch: BotPatchRequest = serde_json::from_value(patch_json.clone()).unwrap();
+            assert!(!patch.is_empty());
+            assert_eq!(patch.execution_mode.as_deref(), Some(mode));
+            assert_eq!(patch.instructions_md.as_deref(), Some(""));
+            assert_eq!(serde_json::to_value(&patch).unwrap(), patch_json);
+        }
+    }
+
+    #[test]
+    fn legacy_bot_payloads_omit_execution_mode_and_empty_patch_fields() {
+        let detail: BotDetail =
+            serde_json::from_value(serde_json::json!({"bot": {"botId": "bot-1"}})).unwrap();
+        assert_eq!(detail.execution_mode, None);
+        assert_eq!(detail.bot.execution_mode, None);
+        assert_eq!(detail.instructions_md, None);
+        let detail_json = serde_json::to_value(detail).unwrap();
+        assert!(detail_json.get("executionMode").is_none());
+        assert!(detail_json["bot"].get("executionMode").is_none());
+
+        let patch_json = serde_json::json!({});
+        let patch: BotPatchRequest = serde_json::from_value(patch_json.clone()).unwrap();
+        assert!(patch.is_empty());
+        assert_eq!(serde_json::to_value(patch).unwrap(), patch_json);
+        for patch_json in [
+            serde_json::json!({"instructionsMd": ""}),
+            serde_json::json!({"executionMode": "single_pass"}),
+        ] {
+            let patch: BotPatchRequest = serde_json::from_value(patch_json).unwrap();
+            assert!(!patch.is_empty());
+        }
     }
 
     #[test]

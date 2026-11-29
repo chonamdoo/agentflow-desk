@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use desk_protocol::realtime::BotChatPhase;
 use desk_protocol::{RawEventEnvelope, classify_realtime_event_notices};
 use serde_json::json;
 
@@ -306,6 +307,24 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
         ("bots.estop.updated", json!({ "estop": true, "active": true })),
         ("bot.created", json!({ "botId": "bot-2" })),
         ("bot.approval.created", json!({ "botId": "bot-2" })),
+        (
+            "bot.chat.message",
+            json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "pass1" }),
+        ),
+        (
+            "bot.chat.message",
+            json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "pass2" }),
+        ),
+        ("bot.capability.updated", json!({ "botId": "deep-bot" })),
+        (
+            "bot.chat.message",
+            json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "done" }),
+        ),
+        (
+            "bot.chat.message",
+            json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "failed" }),
+        ),
+        ("bot.chat.message", json!({ "botId": "deep-bot" })),
     ];
 
     let mut mapped = Vec::new();
@@ -345,6 +364,50 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
         mapped.get(5),
         Some(BackendMsg::BotApprovalsChanged { bot_id: Some(b) }) if b == "bot-2"
     ));
+    for (index, phase) in [
+        (6, BotChatPhase::Pass1),
+        (7, BotChatPhase::Pass2),
+        (9, BotChatPhase::Done),
+        (10, BotChatPhase::Failed),
+    ] {
+        assert!(matches!(
+            mapped.get(index),
+            Some(BackendMsg::BotChatChanged { bot_id, progress: Some(progress) })
+                if bot_id == "deep-bot" && progress.message_id == "msg-1" && progress.phase == phase
+        ));
+    }
+    assert!(matches!(
+        mapped.get(8),
+        Some(BackendMsg::BotScopeChanged(bot_id)) if bot_id == "deep-bot"
+    ));
+    assert!(matches!(
+        mapped.get(11),
+        Some(BackendMsg::BotChatChanged { bot_id, progress: None }) if bot_id == "deep-bot"
+    ));
+}
+
+#[test]
+fn deep_drill_mentions_match_the_name_and_insert_the_registered_slug() {
+    let view = crate::bot_summary_to_view(desk_protocol::BotSummary {
+        bot_id: "deep-bot".to_string(),
+        slug: "deep-drill".to_string(),
+        display_name: "딥 드릴".to_string(),
+        execution_mode: Some("rewrite_and_execute".to_string()),
+        ..Default::default()
+    });
+    let candidates = [crate::bot_mention_candidate(&view)];
+    for query in ["딥", "deep-drill"] {
+        let matches = crate::ui_components::filter_mention_candidates(&candidates, query);
+        assert_eq!(matches, vec![&candidates[0]]);
+        assert_eq!(matches[0].display_name, "딥 드릴");
+        let draft = format!("세션에서 @{query}");
+        let (range, _) =
+            crate::ui_components::extract_at_mention_query(&draft, draft.len()).unwrap();
+        assert_eq!(
+            crate::ui_components::apply_at_mention(&draft, range, matches[0].mention_name()).0,
+            "세션에서 @deep-drill "
+        );
+    }
 }
 
 #[test]

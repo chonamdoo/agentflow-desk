@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker};
@@ -13,7 +14,94 @@ use serde_json::Value;
 use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{StatusTone, ThemePalette, danger_pill_colors, radius, status_pill, type_scale};
+use crate::theme::{
+    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
+    type_scale,
+};
+
+pub const DEEP_DRILL_SLUG: &str = "deep-drill";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BotExecutionMode {
+    #[default]
+    SinglePass,
+    RewriteAndExecute,
+}
+
+impl BotExecutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SinglePass => "single_pass",
+            Self::RewriteAndExecute => "rewrite_and_execute",
+        }
+    }
+
+    pub fn from_wire(value: Option<&str>) -> Self {
+        if value == Some(Self::RewriteAndExecute.as_str()) {
+            Self::RewriteAndExecute
+        } else {
+            Self::SinglePass
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SinglePass => "일반 실행",
+            Self::RewriteAndExecute => "2단계 심화 자동 실행",
+        }
+    }
+}
+
+pub fn render_bot_execution_selector(
+    mode: BotExecutionMode,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_select: impl Fn(&BotExecutionMode, &mut Window, &mut App) + 'static,
+) -> Div {
+    let on_select = Rc::new(on_select);
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .p_1()
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .children(
+            [
+                BotExecutionMode::SinglePass,
+                BotExecutionMode::RewriteAndExecute,
+            ]
+            .map(|choice| {
+                let selected = choice == mode;
+                let (selected_bg, selected_fg) = primary_action_style(palette, enabled);
+                let on_select = on_select.clone();
+                div()
+                    .id(choice.as_str())
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::SM))
+                    .when(selected, |button| button.bg(selected_bg))
+                    .text_color(if selected {
+                        selected_fg
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .text_xs()
+                    .text_center()
+                    .whitespace_nowrap()
+                    .when(enabled && !selected, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(palette.s2)))
+                            .on_click(move |_, window, cx| on_select(&choice, window, cx))
+                    })
+                    .child(choice.label())
+            }),
+        )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotMentionCandidate {
@@ -22,6 +110,21 @@ pub struct BotMentionCandidate {
     pub slug: String,
     pub role: String,
     pub avatar_key: Option<String>,
+}
+
+impl BotMentionCandidate {
+    pub fn mention_name(&self) -> &str {
+        if self.slug == DEEP_DRILL_SLUG
+            || self
+                .slug
+                .strip_prefix(DEEP_DRILL_SLUG)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+        {
+            &self.slug
+        } else {
+            &self.display_name
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1127,6 +1230,25 @@ pub fn render_delete_blocker_banner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_execution_controls_use_readable_dark_and_light_tokens() {
+        use crate::theme::ThemeMode;
+
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        for palette in [dark, light] {
+            let (selected_bg, selected_fg) = primary_action_style(palette, true);
+            let (pill_fg, pill_bg, pill_border) = palette.badge_colors(StatusTone::Running);
+            assert_ne!(selected_bg, selected_fg);
+            assert_ne!(selected_bg, rgb(palette.sunk));
+            assert_ne!(pill_fg, Hsla::from(pill_bg));
+            assert_ne!(pill_border, pill_bg);
+            assert_ne!(palette.fg, palette.sunk);
+        }
+        assert_ne!(dark.sunk, light.sunk);
+        assert_ne!(dark.fg, light.fg);
+    }
 
     fn sample_candidates() -> Vec<BotMentionCandidate> {
         vec![

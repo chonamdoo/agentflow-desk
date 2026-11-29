@@ -726,6 +726,7 @@ struct DeskApp {
     active_session_id: Option<String>,
     active_bot_id: Option<String>,
     bots_count: usize,
+    bot_roster_snapshot_at: Option<Instant>,
     bots_estop: bool,
     initial_session_loaded: bool,
     server_error: Option<String>,
@@ -1140,6 +1141,8 @@ impl DeskApp {
         let backend_for_bot_deny_approval = backend.clone();
         let backend_for_bot_avatar = backend.clone();
         let backend_for_bot_model = backend.clone();
+        let backend_for_bot_mode = backend.clone();
+        let bot_instructions_tx = backend.ui_tx.clone();
         let backend_for_bot_qa_approve = backend.clone();
         let backend_for_bot_qa_discard = backend.clone();
         let backend_for_bot_qa_rerun = backend.clone();
@@ -1297,6 +1300,21 @@ impl DeskApp {
                             card.card_id.clone(),
                         ));
                         backend_for_bot_deny_approval.deny_bot_approval_card(card);
+                    }),
+                    on_update_execution_mode: Arc::new(move |bot_id, mode| {
+                        backend_for_bot_mode.patch_bot_settings(
+                            bot_id,
+                            desk_protocol::BotPatchRequest {
+                                execution_mode: Some(mode.as_str().to_string()),
+                                ..Default::default()
+                            },
+                        );
+                    }),
+                    on_edit_bot_instructions: Arc::new(move |bot_id, instructions| {
+                        let _ = bot_instructions_tx.try_send(BackendMsg::OpenBotInstructions {
+                            bot_id,
+                            instructions,
+                        });
                     }),
                     on_update_bot_avatar: Arc::new(move |bot_id, avatar_seed| {
                         backend_for_bot_avatar.update_bot_avatar_seed(bot_id, avatar_seed);
@@ -1493,6 +1511,7 @@ impl DeskApp {
 
         let backend_for_add_bot = backend.clone();
         let backend_for_create_room = backend.clone();
+        let backend_for_save_instructions = backend.clone();
         let backend_for_load_tpl = backend.clone();
         let backend_for_preview_tpl = backend.clone();
         let backend_for_preview_link = backend.clone();
@@ -1510,6 +1529,15 @@ impl DeskApp {
                     let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
                 }),
             );
+            modal.set_on_save_instructions(Arc::new(move |bot_id, instructions| {
+                backend_for_save_instructions.patch_bot_settings(
+                    bot_id,
+                    desk_protocol::BotPatchRequest {
+                        instructions_md: Some(instructions),
+                        ..Default::default()
+                    },
+                );
+            }));
             modal.set_on_create_room(Arc::new(move |req| {
                 backend_for_create_room.create_room(req);
             }));
@@ -1973,6 +2001,7 @@ impl DeskApp {
             active_session_id: args.session_id.clone(),
             active_bot_id: None,
             bots_count: 0,
+            bot_roster_snapshot_at: None,
             bots_estop: false,
             initial_session_loaded: args.session_id.is_some(),
             server_error: initial_server_error.clone(),
@@ -2958,10 +2987,14 @@ impl DeskApp {
                 match conn_state {
                     ConnectionState::Open => {
                         self.surface_state.on_heartbeat_ok(current_hms());
+                        if let Some(bot_id) = self.active_bot_id.clone() {
+                            self.backend.refresh_bot_scope(bot_id);
+                        }
                     }
                     ConnectionState::Disconnected => {
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
+                        self.bots_pane.update(cx, |pane, _| pane.reset_chat_streams());
                     }
                     ConnectionState::Connecting => {}
                 }
@@ -3182,6 +3215,7 @@ impl DeskApp {
                     });
                 }
                 self.bots_pane.update(cx, |pane, cx| {
+                    pane.reset_chat_streams();
                     pane.notify_wake(cx);
                 });
                 self.backend.refresh_bots();
@@ -3820,6 +3854,43 @@ impl DeskApp {
                 self.schedule_workspace_focus();
                 cx.notify();
             }
+            BackendMsg::OpenBotInstructions {
+                bot_id,
+                instructions,
+            } => {
+                self.show_add_bot_modal = true;
+                self.pending_add_bot_focus = true;
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.open_instructions_editor(bot_id, &instructions);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::BotSettingsPatched { bot_id, result } => {
+                let editing = self.show_add_bot_modal
+                    && self.add_bot_modal.read(cx).state.editing_bot_id.as_deref() == Some(&bot_id);
+                if editing {
+                    match &result {
+                        Ok(_) => {
+                            self.show_add_bot_modal = false;
+                            self.add_bot_modal
+                                .update(cx, |modal, _| modal.state.reset());
+                            self.schedule_workspace_focus();
+                        }
+                        Err(message) => {
+                            self.add_bot_modal.update(cx, |modal, cx| {
+                                modal.state.submitting = false;
+                                modal.state.error_message = Some(message.clone());
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_bot_settings_patch(&bot_id, result, cx)
+                });
+                cx.notify();
+            }
             BackendMsg::BotTemplatesLoaded(result) => {
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.import_state.apply_templates_result(result);
@@ -3858,7 +3929,8 @@ impl DeskApp {
                 }
             },
             BackendMsg::BotCreated(result) => match result {
-                Ok(created) => {
+                Ok((created, created_at)) => {
+                    self.bot_roster_snapshot_at = self.bot_roster_snapshot_at.max(Some(created_at));
                     self.show_add_bot_modal = false;
                     self.add_bot_modal.update(cx, |modal, _| {
                         modal.state.reset();
@@ -3867,10 +3939,16 @@ impl DeskApp {
                     self.center_mode = CenterMode::Bots;
                     self.last_workspace_mode = CenterMode::Bots;
                     self.pending_bot_focus = true;
-                    self.bots_pane.update(cx, |pane, cx| {
-                        pane.select_bot_external(created.bot_id.clone(), cx);
+                    let view = bot_summary_to_view(*created);
+                    let candidate = bot_mention_candidate(&view);
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.upsert_mention_candidate(candidate.clone(), cx);
                     });
-                    self.backend.load_bot_scope(created.bot_id);
+                    self.bots_pane.update(cx, |pane, cx| {
+                        let bot_id = view.bot_id.clone();
+                        pane.upsert_created_bot(view, candidate, cx);
+                        pane.select_bot_external(bot_id, cx);
+                    });
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
@@ -4279,7 +4357,18 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::BotsLoaded { estop, bots } => {
+            BackendMsg::BotsLoaded {
+                estop,
+                bots,
+                requested_at,
+            } => {
+                if self
+                    .bot_roster_snapshot_at
+                    .is_some_and(|latest| requested_at < latest)
+                {
+                    return;
+                }
+                self.bot_roster_snapshot_at = Some(requested_at);
                 self.bots_estop = estop;
                 self.bots_count = bots.len();
                 let next_selected = self
@@ -4299,7 +4388,6 @@ impl DeskApp {
                 self.schedule_pane.update(cx, |pane, cx| {
                     pane.set_has_bots(has_bots, cx);
                 });
-                let slugs: Vec<String> = bots.iter().map(|b| b.slug.clone()).collect();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
                 let distinct_levels = {
@@ -4344,17 +4432,7 @@ impl DeskApp {
                     .iter()
                     .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
                     .collect();
-                let mention_candidates: Vec<BotMentionCandidate> = slugs
-                    .into_iter()
-                    .zip(views.iter())
-                    .map(|(slug, view)| BotMentionCandidate {
-                        bot_id: view.bot_id.clone(),
-                        display_name: display_bot_title(view).to_string(),
-                        slug,
-                        role: view.role.clone(),
-                        avatar_key: view.avatar_seed.clone(),
-                    })
-                    .collect();
+                let mention_candidates: Vec<_> = views.iter().map(bot_mention_candidate).collect();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
@@ -4375,7 +4453,6 @@ impl DeskApp {
             BackendMsg::BotScopeLoaded {
                 bot_id,
                 runs,
-                messages,
                 walkthrough,
                 genui_blocks,
                 routines,
@@ -4384,17 +4461,19 @@ impl DeskApp {
                 workflows,
                 workflow_runs,
                 detail_loaded,
+                settings,
+                requested_at,
                 provider_preference,
                 provider_binding,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
-                let msg_views: Vec<BotChatMessageView> =
-                    messages.into_iter().map(bot_chat_msg_to_view).collect();
                 let walkthrough_view = walkthrough.map(walkthrough_to_view);
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
-                    pane.set_messages(&bot_id, msg_views, cx);
+                    if let Some(settings) = settings {
+                        pane.set_bot_settings(&bot_id, requested_at, settings, cx);
+                    }
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
                     pane.set_routines(&bot_id, routines, cx);
@@ -4892,23 +4971,29 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.apply_chat_done(&bot_id, &message_id, &content, cx);
                 });
-                if self.active_bot_id.is_none()
-                    || self.active_bot_id.as_deref() == Some(bot_id.as_str())
-                {
-                    self.backend.load_bot_scope(bot_id);
-                } else {
-                    self.backend.refresh_bot_scope(bot_id);
-                }
+                self.backend.refresh_bot_scope(bot_id);
                 cx.notify();
             }
-            BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotChatChanged(bot_id) => {
-                if self.active_bot_id.is_none()
-                    || self.active_bot_id.as_deref() == Some(bot_id.as_str())
-                {
-                    self.backend.load_bot_scope(bot_id);
-                } else {
-                    self.backend.refresh_bot_scope(bot_id);
+            BackendMsg::BotChatChanged { bot_id, progress } => {
+                if let Some(progress) = progress {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.apply_chat_progress(&bot_id, progress, cx);
+                    });
                 }
+                self.backend.refresh_bot_messages(bot_id);
+            }
+            BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotScopeChanged(bot_id) => {
+                self.backend.refresh_bot_scope(bot_id);
+            }
+            BackendMsg::BotMessagesLoaded {
+                bot_id,
+                messages,
+                requested_at,
+            } => {
+                let messages = messages.into_iter().map(bot_chat_msg_to_view).collect();
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_messages(&bot_id, requested_at, messages, cx)
+                });
             }
             BackendMsg::BotBrowserCapabilities {
                 bot_id,
@@ -6059,12 +6144,14 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
     let name = if !bot.display_name.trim().is_empty() {
         bot.display_name
     } else if !bot.slug.trim().is_empty() {
-        bot.slug
+        bot.slug.clone()
     } else {
         bot.bot_id.clone()
     };
     BotListItemView {
         bot_id: bot.bot_id,
+        slug: bot.slug,
+        execution_mode: bot.execution_mode,
         name,
         role: bot.role,
         origin_template_id: bot.origin_template_id,
@@ -6076,6 +6163,16 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         policy_epoch: bot.policy_epoch,
         soul_sha256: bot.soul_sha256,
         is_primary,
+    }
+}
+
+fn bot_mention_candidate(bot: &BotListItemView) -> BotMentionCandidate {
+    BotMentionCandidate {
+        bot_id: bot.bot_id.clone(),
+        display_name: display_bot_title(bot).to_string(),
+        slug: bot.slug.clone(),
+        role: bot.role.clone(),
+        avatar_key: bot.avatar_seed.clone(),
     }
 }
 

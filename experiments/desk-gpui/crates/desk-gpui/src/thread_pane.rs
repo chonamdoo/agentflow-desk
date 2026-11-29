@@ -664,6 +664,17 @@ impl ThreadPane {
         self.mention_dismissed_start = None;
     }
 
+    pub fn upsert_mention_candidate(
+        &mut self,
+        candidate: BotMentionCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        self.mention_candidates
+            .retain(|current| current.bot_id != candidate.bot_id);
+        self.mention_candidates.push(candidate);
+        cx.notify();
+    }
+
     fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
         if self.sending || self.composer.is_composing() || (self.search_open && self.search_focused)
         {
@@ -1592,8 +1603,7 @@ impl ThreadPane {
                     return;
                 }
                 "enter" | "tab" => {
-                    let display_name = filtered[active_ix].display_name.clone();
-                    self.apply_mention_pick(range, &display_name, cx);
+                    self.apply_mention_pick(range, filtered[active_ix].mention_name(), cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -3337,7 +3347,7 @@ impl Render for ThreadPane {
                 Arc::new(move |picked, window, app| {
                     let range = replace_range.clone();
                     pane_for_pick.update(app, |this, cx| {
-                        this.apply_mention_pick(range, &picked.display_name, cx);
+                        this.apply_mention_pick(range, picked.mention_name(), cx);
                         this.focus_handle.focus(window);
                     });
                 }),
