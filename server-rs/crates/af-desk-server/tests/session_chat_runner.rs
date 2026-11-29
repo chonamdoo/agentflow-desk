@@ -1213,6 +1213,21 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (plain_code, plain_msg) = extract_cli_error("claude", "", "plain stderr failure", Some(2));
     assert_eq!(plain_code, "cli_exit_nonzero");
     assert_eq!(plain_msg, "plain stderr failure");
+
+    let prefixed_json = r#"{"is_error":true,"result":"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Too many requests in flight\"},\"session_id\":\"nested-sid\"}","session_id":"outer-sid"}"#;
+    let (pref_code, pref_msg) = extract_cli_error("claude", prefixed_json, "", Some(1));
+    assert_eq!(pref_code, "usage_limit_reached");
+    assert!(pref_msg.contains("Too many requests in flight"));
+    assert!(!pref_msg.contains("nested-sid"));
+    assert!(!pref_msg.contains("outer-sid"));
+    assert!(!pref_msg.contains('{'));
+    assert!(!pref_msg.contains('}'));
+
+    let prefixed_stderr = r#"API Error: 503 {"type":"error","error":{"message":"Upstream overloaded"},"request_id":"req-9"}"#;
+    let (stderr_pref_code, stderr_pref_msg) = extract_cli_error("agy", "", prefixed_stderr, Some(1));
+    assert_eq!(stderr_pref_code, "cli_exit_nonzero");
+    assert_eq!(stderr_pref_msg, "Upstream overloaded");
+    assert!(!stderr_pref_msg.contains('{'));
 }
 
 #[tokio::test]
@@ -1375,6 +1390,53 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     .expect("unknown provider patch");
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_patch["error"]["code"], "unknown_provider");
+
+    let (st, disable_codex) = http_req(
+        port,
+        Method::PATCH,
+        "/api/providers/codex",
+        Some(json!({ "enabled": false })),
+    )
+    .await
+    .expect("disable codex");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disable_codex["enabled"], false);
+    assert_eq!(disable_codex["disabled"], json!(["codex"]));
+
+    let (st, blocked_switch) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "codex" })),
+    )
+    .await
+    .expect("switch to disabled codex");
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(blocked_switch["error"]["code"], "provider_disabled");
+
+    let (st, same_prov_ok) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "claude-code", "title": "Updated Title" })),
+    )
+    .await
+    .expect("same provider patch allowed");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(same_prov_ok["provider"], "claude");
+    assert_eq!(same_prov_ok["title"], "Updated Title");
+    assert_eq!(same_prov_ok["resumeToken"], "claude-tok-77");
+
+    let (st, enable_codex) = http_req(
+        port,
+        Method::PATCH,
+        "/api/providers/codex",
+        Some(json!({ "enabled": true })),
+    )
+    .await
+    .expect("re-enable codex");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(enable_codex["enabled"], true);
 
     let (st, switched) = http_req(
         port,

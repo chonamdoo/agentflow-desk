@@ -7,7 +7,8 @@ use crate::read::get_session_on_conn;
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
-fn normalize_session_provider_id(raw: &str) -> Option<String> {
+/// Normalizes a session provider ID or alias (`claude-code` -> `claude`, `antigravity` -> `agy`) when valid.
+pub fn normalize_session_provider_id(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;

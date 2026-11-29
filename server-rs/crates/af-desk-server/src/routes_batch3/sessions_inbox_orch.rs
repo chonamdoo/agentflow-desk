@@ -1,8 +1,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use af_desk_db::write_sessions::normalize_session_provider_id;
 use af_desk_db::{
-    DbError, DeskDb, SessionRecord, resolve_session_body_with_enabled_provider,
+    DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
+    resolve_session_body_with_enabled_provider,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -260,7 +262,26 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let res = run_db(ctx.db, move |db| db.update_session(&sid, &body)).await;
+            let disabled = read_disabled_providers(ctx.data_dir);
+            let res = run_db(ctx.db, move |db| {
+                if let Some(Value::String(raw_provider)) = body.get("provider")
+                    && let Some(norm) = normalize_session_provider_id(raw_provider)
+                {
+                    let current = db.get_session(&sid)?;
+                    let current_norm = normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone());
+                    if norm != current_norm && is_provider_disabled(&norm, &disabled) {
+                        return Err(DbError::Conflict {
+                            code: "provider_disabled",
+                            message: format!(
+                                "Provider '{norm}' is disabled in Settings -> Providers"
+                            ),
+                        });
+                    }
+                }
+                db.update_session(&sid, &body)
+            })
+            .await;
             if res.is_ok() {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }

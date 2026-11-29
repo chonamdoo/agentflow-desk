@@ -540,19 +540,36 @@ fn extract_direct_json_error_message(val: &Value) -> Option<String> {
         .or_else(|| non_empty_trimmed(val.get("error_description")))
 }
 
+fn unwrap_embedded_json_object(raw: &str) -> Option<(Option<String>, Value)> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if start >= end {
+        return None;
+    }
+    let nested = serde_json::from_str::<Value>(&trimmed[start..=end]).ok()?;
+    if !nested.is_object() {
+        return None;
+    }
+    let prefix = trimmed[..start].trim().trim_end_matches(':').trim();
+    let prefix_opt = (!prefix.is_empty()).then(|| prefix.to_string());
+    Some((prefix_opt, nested))
+}
+
+fn strip_embedded_json_message(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some((prefix_opt, nested)) = unwrap_embedded_json_object(trimmed) {
+        if let Some(inner) = extract_direct_json_error_message(&nested) {
+            return strip_embedded_json_message(&inner).or(prefix_opt);
+        }
+        return prefix_opt;
+    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn extract_clean_json_error_message(val: &Value) -> Option<String> {
     let raw = extract_direct_json_error_message(val)?;
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{')
-        && let Ok(nested) = serde_json::from_str::<Value>(trimmed)
-        && nested.is_object()
-    {
-        return extract_direct_json_error_message(&nested).filter(|inner| {
-            !(inner.starts_with('{')
-                && serde_json::from_str::<Value>(inner).is_ok_and(|v| v.is_object()))
-        });
-    }
-    Some(trimmed.to_string())
+    strip_embedded_json_message(&raw)
 }
 
 fn find_structured_error_object(raw: &str) -> Option<Value> {
@@ -613,6 +630,8 @@ fn text_indicates_rate_limit(text: &str) -> bool {
         || lower.contains("http 429")
         || lower.contains("status 429")
         || lower.contains("status: 429")
+        || lower.contains("error: 429")
+        || lower.contains("error 429")
 }
 
 fn text_indicates_auth_error(text: &str) -> bool {
@@ -629,6 +648,10 @@ fn text_indicates_auth_error(text: &str) -> bool {
         || lower.contains("http 401")
         || lower.contains("401 unauthorized")
         || lower.contains("403 forbidden")
+        || lower.contains("error: 401")
+        || lower.contains("error 401")
+        || lower.contains("error: 403")
+        || lower.contains("error 403")
 }
 
 fn provider_display_label(provider: &str) -> &str {
@@ -681,6 +704,69 @@ fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
     )
 }
 
+fn classify_error_from_parts(
+    provider: &str,
+    human_reason: Option<String>,
+    raw_hint: Option<&str>,
+    status_code: Option<i64>,
+    tags: &[String],
+    fallback_code: &'static str,
+) -> (&'static str, String) {
+    let is_rate_limit = status_code == Some(429)
+        || tags.iter().any(|t| {
+            t == "usage_limit_reached"
+                || t.contains("rate_limit")
+                || t.contains("quota")
+                || t == "too_many_requests"
+        })
+        || raw_hint.is_some_and(text_indicates_rate_limit)
+        || human_reason
+            .as_deref()
+            .is_some_and(text_indicates_rate_limit);
+
+    if is_rate_limit {
+        let reason = human_reason
+            .unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
+        let msg = format_usage_limit_message(provider, &reason);
+        return (
+            "usage_limit_reached",
+            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        );
+    }
+
+    let is_auth = matches!(status_code, Some(401 | 403))
+        || tags.iter().any(|t| {
+            t.contains("auth")
+                || t.contains("unauthorized")
+                || t == "permission_error"
+                || t == "invalid_api_key"
+                || t == "token_expired"
+                || t == "login_required"
+        })
+        || raw_hint.is_some_and(text_indicates_auth_error)
+        || human_reason
+            .as_deref()
+            .is_some_and(text_indicates_auth_error);
+
+    if is_auth {
+        let reason = human_reason
+            .unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
+        let msg = format_auth_required_message(provider, &reason);
+        return (
+            "auth_required",
+            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        );
+    }
+
+    let label = provider_display_label(provider);
+    let reason = human_reason
+        .unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
+    (
+        fallback_code,
+        truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
+    )
+}
+
 /// Extracts a concise error code and sanitized human-readable message from provider CLI output.
 pub fn extract_cli_error(
     provider: &str,
@@ -693,66 +779,35 @@ pub fn extract_cli_error(
         .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
 
     if let Some((err_obj, alt_stream)) = structured {
+        let raw_direct = extract_direct_json_error_message(&err_obj);
+        let embedded = raw_direct
+            .as_deref()
+            .and_then(unwrap_embedded_json_object);
         let mut human_reason = extract_clean_json_error_message(&err_obj);
         if human_reason.is_none()
             && !alt_stream.is_empty()
             && parse_json_objects_rev(alt_stream).is_empty()
         {
-            human_reason = Some(alt_stream.to_string());
+            human_reason = strip_embedded_json_message(alt_stream);
         }
 
-        let status_code = extract_http_status_code(&err_obj);
-        let tags = collect_error_tags(&err_obj);
-        let is_rate_limit = status_code == Some(429)
-            || tags.iter().any(|t| {
-                t == "usage_limit_reached"
-                    || t.contains("rate_limit")
-                    || t.contains("quota")
-                    || t == "too_many_requests"
-            })
-            || human_reason
-                .as_deref()
-                .is_some_and(text_indicates_rate_limit);
-
-        if is_rate_limit {
-            let reason = human_reason
-                .unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
-            let msg = format_usage_limit_message(provider, &reason);
-            return (
-                "usage_limit_reached",
-                truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            );
+        let status_code = extract_http_status_code(&err_obj).or_else(|| {
+            embedded
+                .as_ref()
+                .and_then(|(_, nested)| extract_http_status_code(nested))
+        });
+        let mut tags = collect_error_tags(&err_obj);
+        if let Some((_, nested)) = &embedded {
+            tags.extend(collect_error_tags(nested));
         }
 
-        let is_auth = matches!(status_code, Some(401 | 403))
-            || tags.iter().any(|t| {
-                t.contains("auth")
-                    || t.contains("unauthorized")
-                    || t == "permission_error"
-                    || t == "invalid_api_key"
-                    || t == "token_expired"
-                    || t == "login_required"
-            })
-            || human_reason
-                .as_deref()
-                .is_some_and(text_indicates_auth_error);
-
-        if is_auth {
-            let reason = human_reason
-                .unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
-            let msg = format_auth_required_message(provider, &reason);
-            return (
-                "auth_required",
-                truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            );
-        }
-
-        let label = provider_display_label(provider);
-        let reason = human_reason
-            .unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
-        return (
+        return classify_error_from_parts(
+            provider,
+            human_reason,
+            raw_direct.as_deref(),
+            status_code,
+            &tags,
             "cli_error",
-            truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
         );
     }
 
@@ -767,23 +822,27 @@ pub fn extract_cli_error(
         )
     };
 
-    if text_indicates_rate_limit(&plain) {
-        let msg = format_usage_limit_message(provider, &plain);
-        return (
-            "usage_limit_reached",
-            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+    if let Some((_, nested)) = unwrap_embedded_json_object(&plain) {
+        let clean = strip_embedded_json_message(&plain);
+        let status_code = extract_http_status_code(&nested);
+        let tags = collect_error_tags(&nested);
+        return classify_error_from_parts(
+            provider,
+            clean,
+            Some(&plain),
+            status_code,
+            &tags,
+            "cli_exit_nonzero",
         );
     }
-    if text_indicates_auth_error(&plain) {
-        let msg = format_auth_required_message(provider, &plain);
-        return (
-            "auth_required",
-            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-        );
-    }
-    (
+
+    classify_error_from_parts(
+        provider,
+        Some(plain),
+        None,
+        None,
+        &[],
         "cli_exit_nonzero",
-        truncate_utf8_chars(&plain, MAX_ERROR_MESSAGE_CHARS).to_string(),
     )
 }
 
