@@ -117,11 +117,13 @@ impl McpMarketplaceProviderTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpMarketplaceHostKind {
-    LocalMac,
     CloudVm,
+    #[default]
+    #[serde(other)]
+    LocalMac,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +185,7 @@ pub struct McpCatalogEntry {
     pub transport: McpMarketplaceTransport,
     pub host_compat: McpMarketplaceHostCompat,
     pub risk_tier: McpMarketplaceRiskTier,
+    #[serde(default)]
     pub default_action_classes: Vec<String>,
     #[serde(default)]
     pub pinned_package: Option<McpMarketplacePinnedPackage>,
@@ -200,12 +203,16 @@ pub struct McpCatalogEntry {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpMarketplaceCatalogResponse {
+    #[serde(default, alias = "catalog")]
     pub entries: Vec<McpCatalogEntry>,
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub current_host_kind: McpMarketplaceHostKind,
+    #[serde(default)]
     pub remote_updated_at: Option<u64>,
 }
 
@@ -353,9 +360,10 @@ pub struct McpMarketplaceInstallView {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpMarketplaceInstallsResponse {
+    #[serde(default)]
     pub installs: Vec<McpMarketplaceInstallView>,
 }
 

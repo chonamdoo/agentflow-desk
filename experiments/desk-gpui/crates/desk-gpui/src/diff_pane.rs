@@ -3251,7 +3251,7 @@ fn render_virtual_row(
     }
 }
 
-fn has_no_workspace_state(
+pub(crate) fn has_no_workspace_state(
     has_session_id: bool,
     has_file_list: bool,
     has_diff_files: bool,

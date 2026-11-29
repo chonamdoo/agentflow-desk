@@ -75,10 +75,15 @@ pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> Ap
     let applied = match raw.event_type.as_str() {
         "project.created" | "project.updated" => apply_project_upsert(snapshot, &raw.payload),
         "project.rekeyed" => apply_project_rekeyed(snapshot, &raw.payload),
-        "project.archived" => apply_project_archived(snapshot, &raw.payload),
+        "project.archived" | "project.removed" | "project.deleted" => {
+            apply_project_removed(snapshot, &raw.payload)
+        }
         "projects.reordered" => apply_projects_reordered(snapshot, &raw.payload),
         "session.created" => apply_session_event(snapshot, &raw.payload, true),
-        "session.updated" => apply_session_event(snapshot, &raw.payload, false),
+        "session.updated" | "session.unarchived" => {
+            apply_session_event(snapshot, &raw.payload, false)
+        }
+        "session.archived" => apply_session_archived(snapshot, raw),
         "inbox.created" | "inbox.updated" => apply_inbox_upsert(snapshot, &raw.payload),
         "automation.saved" => apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation"),
         "automation.deleted" => apply_automation_deleted(snapshot, &raw.payload),
@@ -111,12 +116,6 @@ struct ProjectRekeyPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProjectArchivedPayload {
-    project_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ProjectsReorderedPayload {
     project_ids: Vec<String>,
 }
@@ -140,29 +139,40 @@ struct SettingsPayload {
     settings: Value,
 }
 
+fn remove_project_from_snapshot(snapshot: &mut Snapshot, project_id: &str) {
+    snapshot.projects.retain(|p| p.id != project_id);
+    if let Some(af) = snapshot.af.as_mut() {
+        af.projects.retain(|p| p.id != project_id);
+    }
+}
+
+fn extract_project_id_from_payload(payload: &Value) -> Option<&str> {
+    payload
+        .get("projectId")
+        .or_else(|| payload.get("id"))
+        .or_else(|| payload.get("project").and_then(|p| p.get("id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn apply_project_upsert(snapshot: &mut Snapshot, payload: &Value) -> bool {
     let Ok(parsed) = serde_json::from_value::<ProjectPayload>(payload.clone()) else {
         return false;
     };
-    let project = parsed.project;
-    if let Some(af) = snapshot.af.as_ref() {
-        if let Some(matching_af) = af.projects.iter().find(|p| p.id == project.id)
-            && let Some(existing) = snapshot.projects.iter_mut().find(|p| p.id == matching_af.id)
-        {
-            let mut updated = project;
-            updated.id = matching_af.id.clone();
-            updated.path = matching_af.path.clone();
-            *existing = updated;
-        }
+    let mut project = parsed.project;
+    if project.archived_at.is_some() {
+        remove_project_from_snapshot(snapshot, &project.id);
         return true;
     }
-
-    if project.archived_at.is_some() {
-        snapshot.projects.retain(|p| p.id != project.id);
-    } else {
-        upsert_by_id(&mut snapshot.projects, project, |p| p.id.as_str());
-        sort_projects(&mut snapshot.projects);
+    if let Some(af) = snapshot.af.as_ref()
+        && let Some(matching_af) = af.projects.iter().find(|p| p.id == project.id)
+    {
+        project.id = matching_af.id.clone();
+        project.path = matching_af.path.clone();
     }
+    upsert_by_id(&mut snapshot.projects, project, |p| p.id.as_str());
+    sort_projects(&mut snapshot.projects);
     true
 }
 
@@ -257,13 +267,11 @@ fn apply_inbox_upsert(snapshot: &mut Snapshot, payload: &Value) -> bool {
     true
 }
 
-fn apply_project_archived(snapshot: &mut Snapshot, payload: &Value) -> bool {
-    let Ok(parsed) = serde_json::from_value::<ProjectArchivedPayload>(payload.clone()) else {
+fn apply_project_removed(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Some(project_id) = extract_project_id_from_payload(payload) else {
         return false;
     };
-    if snapshot.af.is_none() {
-        snapshot.projects.retain(|p| p.id != parsed.project_id);
-    }
+    remove_project_from_snapshot(snapshot, project_id);
     true
 }
 
@@ -337,7 +345,65 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         shift_archived_count(&mut snapshot.archived_session_counts, count_project, delta);
     }
 
+    if next_session.role == "orchestrator"
+        && next_session.archived_at.is_none()
+        && let Some(role_sessions) = snapshot
+            .role_sessions
+            .as_mut()
+            .and_then(Value::as_object_mut)
+    {
+        role_sessions.insert(
+            "orchestrator".to_string(),
+            Value::String(next_session.id.clone()),
+        );
+    }
+
     upsert_by_id(&mut snapshot.sessions, next_session, |s| s.id.as_str());
+    true
+}
+
+fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bool {
+    if raw.payload.get("session").is_some() {
+        return apply_session_event(snapshot, &raw.payload, false);
+    }
+    let session_id = raw
+        .payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(session_id) = session_id else {
+        return false;
+    };
+    let Some(existing) = snapshot.sessions.iter_mut().find(|s| s.id == session_id) else {
+        return true;
+    };
+    if existing.archived_at.is_some() {
+        return true;
+    }
+    let archived_at = raw
+        .payload
+        .get("archivedAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw.ts.as_str())
+        .to_string();
+    existing.archived_at = Some(archived_at);
+    let role_is_orch = existing.role == "orchestrator";
+    let project_id = existing.project_id.clone();
+    if !role_is_orch {
+        shift_archived_count(
+            &mut snapshot.archived_session_counts,
+            project_id.as_deref(),
+            1,
+        );
+    }
     true
 }
 

@@ -1,0 +1,399 @@
+use std::collections::HashMap;
+
+use desk_protocol::{RawEventEnvelope, classify_realtime_event_notices};
+use serde_json::json;
+
+use crate::backend::{BackendMsg, map_realtime_notice_to_backend_msg};
+use crate::diff_pane::has_no_workspace_state;
+use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
+use crate::theme::{ThemeMode, ThemePalette};
+use crate::{
+    CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
+    ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta,
+    apply_session_model_patch_confirmed, apply_session_model_patch_failed,
+    build_delete_confirm_copy, build_sidebar_project_items, home_start_fresh_button_label,
+    next_session_for_project, resolve_active_session_selection,
+    resolve_empty_project_session_fallback, resolve_project_selection_target,
+    resolve_session_model_patch, should_enter_workspace_empty_on_project_remove,
+    workspace_empty_subtitle,
+};
+
+fn sample_project_overview(id: &str, name: &str, session_ids: &[&str]) -> ProjectOverview {
+    let tasks = session_ids
+        .iter()
+        .map(|sid| ProjectTaskItem {
+            id: (*sid).to_string(),
+            session_id: Some((*sid).to_string()),
+            project_id: id.to_string(),
+            project_name: name.to_string(),
+            title: format!("Task {sid}"),
+            origin: "앱 대화".to_string(),
+            status_key: "idle".to_string(),
+            is_card_state: false,
+            branch_or_worktree: None,
+            af_run: None,
+            af_request_id: None,
+        })
+        .collect();
+    ProjectOverview {
+        id: id.to_string(),
+        name: name.to_string(),
+        branch: Some("main".to_string()),
+        is_af_managed: false,
+        held: false,
+        working_count: 0,
+        merge_ready_count: 0,
+        pending_confirm_count: 0,
+        primary_session_id: session_ids.first().map(|s| (*s).to_string()),
+        tasks,
+    }
+}
+
+fn sample_picker_providers() -> Vec<PickerProvider> {
+    vec![
+        PickerProvider {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            supports_effort: true,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "claude-opus-4-6".to_string(),
+                label: "Claude Opus 4.6".to_string(),
+                description: None,
+                resolved_id: None,
+                efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                default_effort: Some("medium".to_string()),
+                is_default: true,
+            }],
+        },
+        PickerProvider {
+            id: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            supports_effort: true,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "gpt-5.4".to_string(),
+                label: "GPT-5.4".to_string(),
+                description: None,
+                resolved_id: None,
+                efforts: vec!["medium".to_string(), "high".to_string()],
+                default_effort: Some("high".to_string()),
+                is_default: true,
+            }],
+        },
+        PickerProvider {
+            id: "agy".to_string(),
+            display_name: "AGY".to_string(),
+            supports_effort: false,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "gemini-4-neon-high".to_string(),
+                label: "Gemini 4 Neon High".to_string(),
+                description: None,
+                resolved_id: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: true,
+            }],
+        },
+    ]
+}
+
+fn sample_session_meta(provider: &str, model: Option<&str>, effort: Option<&str>) -> SessionModelMeta {
+    SessionModelMeta {
+        role: "pm".to_string(),
+        provider: provider.to_string(),
+        model: model.map(str::to_string),
+        effort: effort.map(str::to_string),
+        project_id: Some("proj-a".to_string()),
+        cwd: "/tmp/proj-a".to_string(),
+        branch: Some("main".to_string()),
+        worktree_path: None,
+        status: "idle".to_string(),
+    }
+}
+
+#[test]
+fn deleting_active_project_last_conversation_enters_workspace_empty_without_ghost_draft() {
+    let projects = vec![sample_project_overview("proj-a", "Alpha", &[])];
+    assert_eq!(
+        next_session_for_project(&projects, "proj-a", Some("sess-last")),
+        None
+    );
+    assert_eq!(
+        resolve_empty_project_session_fallback(
+            CenterMode::Project,
+            Some("proj-a"),
+            Some("proj-a"),
+        ),
+        EmptyProjectSessionFallback::EnterWorkspaceEmpty
+    );
+
+    let sidebar = build_sidebar_project_items(&projects, None);
+    assert_eq!(sidebar.len(), 1);
+    assert!(
+        sidebar[0].tasks.is_empty(),
+        "empty project after deleting last conversation must not emit a ghost draft row"
+    );
+    assert!(has_no_workspace_state(false, false, false, false, false));
+}
+
+#[test]
+fn deleting_non_active_project_or_conversation_preserves_active_workspace() {
+    assert_eq!(
+        resolve_empty_project_session_fallback(
+            CenterMode::Project,
+            Some("proj-a"),
+            Some("proj-b"),
+        ),
+        EmptyProjectSessionFallback::ClearSessionOnly
+    );
+    assert_eq!(
+        resolve_empty_project_session_fallback(
+            CenterMode::Home,
+            Some("proj-a"),
+            Some("proj-a"),
+        ),
+        EmptyProjectSessionFallback::ClearSessionOnly
+    );
+
+    assert!(
+        !should_enter_workspace_empty_on_project_remove(
+            CenterMode::Project,
+            "proj-b",
+            Some("proj-a"),
+            None,
+            true,
+        ),
+        "removing a non-active project while viewing proj-a must not kick proj-a into WorkspaceEmpty"
+    );
+    assert!(should_enter_workspace_empty_on_project_remove(
+        CenterMode::Project,
+        "proj-a",
+        Some("proj-a"),
+        None,
+        true,
+    ));
+    assert!(should_enter_workspace_empty_on_project_remove(
+        CenterMode::Project,
+        "proj-a",
+        None,
+        None,
+        true,
+    ));
+}
+
+#[test]
+fn clicking_zero_conversation_project_enters_new_task_draft() {
+    let projects = vec![sample_project_overview("proj-empty", "Empty Project", &[])];
+    assert_eq!(
+        resolve_project_selection_target(&projects, "proj-empty", None, None),
+        ProjectSelectionTarget::OpenNewTaskDraft {
+            project_name: Some("Empty Project".to_string()),
+        }
+    );
+}
+
+#[test]
+fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_on_failure() {
+    let providers = sample_picker_providers();
+    let mut pending: HashMap<String, (u64, ModelSelection)> = HashMap::new();
+    let mut sessions_meta: HashMap<String, SessionModelMeta> = HashMap::new();
+    let mut session_providers: HashMap<String, String> = HashMap::new();
+
+    sessions_meta.insert(
+        "sess-1".to_string(),
+        sample_session_meta("agy", Some("gemini-4-neon-high"), None),
+    );
+    session_providers.insert("sess-1".to_string(), "agy".to_string());
+
+    let codex_sel = ModelSelection {
+        provider: "codex".to_string(),
+        model: Some("gpt-5.4".to_string()),
+        effort: Some("high".to_string()),
+    };
+    let (next_provider, _) = resolve_session_model_patch(Some("agy"), &codex_sel, &[]);
+    assert_eq!(next_provider.as_deref(), Some("codex"));
+
+    pending.insert("sess-1".to_string(), (1, codex_sel.clone()));
+    session_providers.insert("sess-1".to_string(), "codex".to_string());
+
+    let displayed_during_race = pending
+        .get("sess-1")
+        .map(|(_, sel)| sel.clone())
+        .or_else(|| resolve_active_session_selection(&sessions_meta["sess-1"], &providers, None));
+    assert_eq!(displayed_during_race, Some(codex_sel.clone()));
+
+    let claude_sel = ModelSelection {
+        provider: "claude".to_string(),
+        model: Some("claude-opus-4-6".to_string()),
+        effort: Some("medium".to_string()),
+    };
+    pending.insert("sess-1".to_string(), (2, claude_sel.clone()));
+    session_providers.insert("sess-1".to_string(), "claude".to_string());
+
+    let stale_matched = apply_session_model_patch_confirmed(
+        &mut pending,
+        &mut sessions_meta,
+        &mut session_providers,
+        ConfirmedSessionModelPatch {
+            session_id: "sess-1",
+            patch_gen: 1,
+            provider: "codex",
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
+        },
+    );
+    assert!(!stale_matched);
+    assert_eq!(pending.get("sess-1").map(|(g, _)| *g), Some(2));
+    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("claude"));
+
+    let failed_matched = apply_session_model_patch_failed(
+        &mut pending,
+        &sessions_meta,
+        &mut session_providers,
+        "sess-1",
+        2,
+    );
+    assert!(failed_matched);
+    assert!(!pending.contains_key("sess-1"));
+    assert_eq!(
+        session_providers.get("sess-1").map(String::as_str),
+        Some("agy"),
+        "failed patch must revert session_providers so subsequent retries still send provider"
+    );
+
+    pending.insert("sess-1".to_string(), (3, codex_sel.clone()));
+    session_providers.insert("sess-1".to_string(), "codex".to_string());
+    let confirmed = apply_session_model_patch_confirmed(
+        &mut pending,
+        &mut sessions_meta,
+        &mut session_providers,
+        ConfirmedSessionModelPatch {
+            session_id: "sess-1",
+            patch_gen: 3,
+            provider: "codex",
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
+        },
+    );
+    assert!(confirmed);
+    assert!(!pending.contains_key("sess-1"));
+    assert_eq!(sessions_meta["sess-1"].provider, "codex");
+    assert_eq!(sessions_meta["sess-1"].model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(sessions_meta["sess-1"].effort.as_deref(), Some("high"));
+    assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("codex"));
+}
+
+#[test]
+fn ws_events_map_to_live_gpui_refresh_backend_messages() {
+    let cases = vec![
+        (
+            "providers.updated",
+            json!({ "provider": "agy", "reason": "discovery" }),
+        ),
+        (
+            "schedule.updated",
+            json!({ "action": "routine_updated", "botId": "bot-1", "routineId": "rt-1" }),
+        ),
+        (
+            "af.compositions.updated",
+            json!({ "action": "saved", "projectId": "proj-a", "compositionId": "wf-1" }),
+        ),
+        ("bots.estop.updated", json!({ "estop": true, "active": true })),
+        ("bot.created", json!({ "botId": "bot-2" })),
+        ("bot.approval.created", json!({ "botId": "bot-2" })),
+    ];
+
+    let mut mapped = Vec::new();
+    for (idx, (event_type, payload)) in cases.into_iter().enumerate() {
+        let env = RawEventEnvelope {
+            seq: (idx + 1) as u64,
+            session_id: None,
+            event_type: event_type.to_string(),
+            payload,
+            ts: "2026-11-29T02:00:00.000Z".to_string(),
+        };
+        for notice in classify_realtime_event_notices(&env) {
+            if let Some(msg) = map_realtime_notice_to_backend_msg(notice) {
+                mapped.push(msg);
+            }
+        }
+    }
+
+    assert!(matches!(
+        mapped.first(),
+        Some(BackendMsg::ProvidersUpdated { reason: Some(r) }) if r == "discovery"
+    ));
+    assert!(matches!(
+        mapped.get(1),
+        Some(BackendMsg::ScheduleUpdated { bot_id: Some(b) }) if b == "bot-1"
+    ));
+    assert!(matches!(
+        mapped.get(2),
+        Some(BackendMsg::AfCompositionsUpdated { project_id: Some(p) }) if p == "proj-a"
+    ));
+    assert!(matches!(mapped.get(3), Some(BackendMsg::BotsEstopUpdated(Some(true)))));
+    assert!(matches!(
+        mapped.get(4),
+        Some(BackendMsg::BotsListChanged { bot_id: Some(b) }) if b == "bot-2"
+    ));
+    assert!(matches!(
+        mapped.get(5),
+        Some(BackendMsg::BotApprovalsChanged { bot_id: Some(b) }) if b == "bot-2"
+    ));
+}
+
+#[test]
+fn home_start_fresh_and_theme_tokens_comply_with_adr0008_and_zero_external_brands() {
+    assert_eq!(home_start_fresh_button_label(false), "새 대화");
+    assert_eq!(home_start_fresh_button_label(true), "초기화 중…");
+
+    let dark = ThemePalette::for_mode(ThemeMode::Dark);
+    let light = ThemePalette::for_mode(ThemeMode::Light);
+    assert_ne!(dark.bg, light.bg);
+    assert_ne!(dark.s1, light.s1);
+    assert_ne!(dark.fg, light.fg);
+    for palette in [dark, light] {
+        assert_ne!(palette.s1, palette.fg);
+        assert_ne!(palette.s2, palette.fg);
+        assert_ne!(palette.bg, palette.fg);
+        assert_ne!(palette.sunk, palette.fg);
+    }
+
+    let project_delete_copy = build_delete_confirm_copy(&PendingDeleteConfirm::Project {
+        project_id: "proj-a".to_string(),
+        project_name: "Alpha".to_string(),
+        is_af_managed: false,
+        workspace_count: 2,
+    });
+    let task_delete_copy = build_delete_confirm_copy(&PendingDeleteConfirm::Task {
+        project_id: "proj-a".to_string(),
+        session_id: "sess-1".to_string(),
+        task_title: "작업 정리".to_string(),
+    });
+
+    let ui_strings = [
+        home_start_fresh_button_label(false),
+        home_start_fresh_button_label(true),
+        workspace_empty_subtitle(false),
+        workspace_empty_subtitle(true),
+        project_delete_copy.title,
+        project_delete_copy.body.as_str(),
+        task_delete_copy.title,
+        task_delete_copy.body.as_str(),
+    ];
+    let forbidden_brands = ["orca", "openbot", "codeden", "opendesign"];
+    for copy in ui_strings {
+        let lower = copy.to_ascii_lowercase();
+        for brand in forbidden_brands {
+            assert!(
+                !lower.contains(brand),
+                "UI copy `{copy}` must not contain external brand `{brand}`"
+            );
+        }
+    }
+}

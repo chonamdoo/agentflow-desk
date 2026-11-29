@@ -16,7 +16,9 @@ use crate::provider_accounts::{ProviderFailoverEvent, parse_provider_failover_ev
 use crate::qa::{QaPlatform, QaVerdict};
 use crate::resilience::jittered_backoff_for_attempt;
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
-use crate::types::{HostMode, RawEventEnvelope, ResyncReason, WsClientMessage, WsServerMessage};
+use crate::types::{
+    HostMode, RawEventEnvelope, ResyncReason, Snapshot, WsClientMessage, WsServerMessage,
+};
 
 /// Tuning options for the `/ws` realtime loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +112,38 @@ pub enum RealtimeNotice {
         instance_id: Option<String>,
     },
     ProviderFailover(ProviderFailoverEvent),
+    ProvidersUpdated {
+        provider: Option<String>,
+        reason: Option<String>,
+    },
+    ScheduleUpdated {
+        action: Option<String>,
+        bot_id: Option<String>,
+        routine_id: Option<String>,
+    },
+    AfCompositionsUpdated {
+        project_id: Option<String>,
+        composition_id: Option<String>,
+        action: Option<String>,
+    },
+    SessionArchived {
+        session_id: String,
+        project_id: Option<String>,
+    },
+    ProjectRemoved {
+        project_id: String,
+    },
+    BotsEstopUpdated {
+        active: Option<bool>,
+    },
+    BotsUpdated {
+        bot_id: Option<String>,
+        event_type: String,
+    },
+    BotApprovalsUpdated {
+        bot_id: Option<String>,
+        event_type: String,
+    },
     HeartbeatAck,
     HeartbeatMissed,
     ConnectionChanged(ConnectionState),
@@ -122,6 +156,7 @@ pub enum RealtimeNotice {
 /// Handle controlling a running `/ws` synchronization task.
 #[derive(Debug)]
 pub struct RealtimeHandle {
+    state_tx: watch::Sender<DeskState>,
     state_rx: watch::Receiver<DeskState>,
     notice_tx: broadcast::Sender<RealtimeNotice>,
     shutdown_tx: watch::Sender<bool>,
@@ -132,6 +167,21 @@ impl RealtimeHandle {
     /// Returns a clone of the latest state receiver.
     pub fn state(&self) -> watch::Receiver<DeskState> {
         self.state_rx.clone()
+    }
+
+    /// Merges a freshly fetched HTTP snapshot into the live state channel without regressing newer WS sequence numbers.
+    pub fn replace_snapshot(&self, snapshot: Snapshot) -> DeskState {
+        self.state_tx.send_modify(|state| {
+            if snapshot.seq >= state.last_seq {
+                state.last_seq = snapshot.seq;
+                state.inbox = snapshot.inbox.clone();
+                state.snapshot = Some(snapshot);
+            } else if let Some(current) = state.snapshot.as_mut() {
+                current.runner = snapshot.runner;
+                current.runners = snapshot.runners;
+            }
+        });
+        self.state_rx.borrow().clone()
     }
 
     /// Subscribes to discrete realtime lifecycle notifications.
@@ -200,13 +250,14 @@ impl RealtimeClient {
             client: self.client.clone(),
             options: self.options,
             jitter_seed,
-            state_tx,
+            state_tx: state_tx.clone(),
             notice_tx: notice_tx.clone(),
             shutdown_rx,
         };
         let task = tokio::spawn(runner.run());
 
         Ok(RealtimeHandle {
+            state_tx,
             state_rx,
             notice_tx,
             shutdown_tx,
@@ -393,12 +444,10 @@ impl RealtimeLoop {
                         if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
-                        if let Some(notice) = parse_qa_or_host_event(raw) {
-                            extra_notices.push(notice);
-                        }
+                        extra_notices.extend(classify_realtime_event_notices(raw));
                         if matches!(
                             raw.event_type.as_str(),
-                            "inbox.created" | "inbox.updated" | "project.rekeyed"
+                            "inbox.created" | "inbox.updated" | "inbox.retried" | "project.rekeyed"
                         ) {
                             inbox_changed = true;
                         }
@@ -569,8 +618,20 @@ impl RealtimeLoop {
     }
 }
 
+fn is_archived_session_payload(payload: &Value) -> bool {
+    payload.get("archived").and_then(Value::as_bool) == Some(true)
+        || payload
+            .get("session")
+            .and_then(|s| s.get("archivedAt"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
     let ty = raw.event_type.as_str();
+    if ty == "session.updated" && is_archived_session_payload(&raw.payload) {
+        return None;
+    }
     let is_transcript_event = ty.starts_with("agent.turn.")
         || ty.starts_with("agent.item.")
         || ty.starts_with("agent.thread.")
@@ -711,6 +772,184 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, Str
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     Some((bot_id, conversation_id, event_type.to_string()))
+}
+
+fn extract_non_empty_str(val: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn extract_archived_session_notice(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    let payload = &raw.payload;
+    let session_id = extract_non_empty_str(payload, &["sessionId", "id"])
+        .or_else(|| {
+            payload
+                .get("session")
+                .and_then(|s| extract_non_empty_str(s, &["id"]))
+        })
+        .or_else(|| {
+            raw.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })?;
+    let project_id = extract_non_empty_str(payload, &["projectId", "project_id"]).or_else(|| {
+        payload
+            .get("session")
+            .and_then(|s| extract_non_empty_str(s, &["projectId", "project_id"]))
+    });
+    Some(RealtimeNotice::SessionArchived {
+        session_id,
+        project_id,
+    })
+}
+
+fn extract_bot_id(payload: &Value) -> Option<String> {
+    extract_non_empty_str(payload, &["botId", "bot_id"])
+        .or_else(|| {
+            payload
+                .get("bot")
+                .and_then(|b| extract_non_empty_str(b, &["botId", "bot_id", "id"]))
+        })
+        .or_else(|| {
+            payload
+                .get("routine")
+                .and_then(|r| extract_non_empty_str(r, &["botId", "bot_id"]))
+        })
+        .or_else(|| {
+            payload
+                .get("run")
+                .and_then(|r| extract_non_empty_str(r, &["botId", "bot_id"]))
+        })
+}
+
+fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> {
+    let ty = raw.event_type.as_str();
+    let payload = &raw.payload;
+    let bot_id = extract_bot_id(payload);
+    let conversation_id = extract_non_empty_str(payload, &["conversationId", "conversation_id"]);
+    let mut notices = Vec::new();
+
+    match ty {
+        "bots.estop.updated" | "bots.estop" => {
+            let active = payload
+                .get("active")
+                .or_else(|| payload.get("estop"))
+                .and_then(Value::as_bool);
+            notices.push(RealtimeNotice::BotsEstopUpdated { active });
+        }
+        "bot.created" | "bot.updated" | "bot.deleted" => {
+            notices.push(RealtimeNotice::BotsUpdated {
+                bot_id,
+                event_type: ty.to_string(),
+            });
+        }
+        "bot.approval.created" | "bot.approval.consumed" | "bot.approval.denied" => {
+            notices.push(RealtimeNotice::BotApprovalsUpdated {
+                bot_id,
+                event_type: ty.to_string(),
+            });
+        }
+        "bot.routine.created" | "bot.routine.updated" | "bot.routine.deleted"
+        | "bot.run.created" => {
+            let routine_id = extract_non_empty_str(payload, &["routineId", "routine_id"])
+                .or_else(|| {
+                    payload
+                        .get("routine")
+                        .and_then(|r| extract_non_empty_str(r, &["routineId", "id"]))
+                });
+            notices.push(RealtimeNotice::ScheduleUpdated {
+                action: Some(ty.to_string()),
+                bot_id: bot_id.clone(),
+                routine_id,
+            });
+            if let Some(bid) = bot_id {
+                notices.push(RealtimeNotice::BotChatUpdated {
+                    bot_id: bid,
+                    conversation_id,
+                    event_type: ty.to_string(),
+                });
+            }
+        }
+        _ if ty.starts_with("bot.chat.")
+            || ty.starts_with("bot.run.")
+            || ty.starts_with("bot.page.")
+            || ty.starts_with("bot.tool.")
+            || ty.starts_with("bot.binding.")
+            || ty.starts_with("bot.capability.")
+            || ty.starts_with("bot.watch.")
+            || ty.starts_with("bot.skill.") =>
+        {
+            let synthetic = serde_json::json!({
+                "type": ty,
+                "payload": payload,
+            });
+            if let Some(genui) = crate::genui::parse_bot_genui_ws_event(&synthetic) {
+                notices.push(RealtimeNotice::BotGenUiBlock {
+                    bot_id: genui.bot_id,
+                    block_id: genui.block_id,
+                });
+            } else if let Some(stream) = parse_bot_chat_stream_ws_event(&synthetic) {
+                notices.push(stream);
+            } else if let Some(bid) = bot_id {
+                notices.push(RealtimeNotice::BotChatUpdated {
+                    bot_id: bid,
+                    conversation_id,
+                    event_type: ty.to_string(),
+                });
+            }
+        }
+        _ => {}
+    }
+
+    notices
+}
+
+/// Maps a `/ws` `RawEventEnvelope` into discrete `RealtimeNotice` triggers for live UI synchronization.
+pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> {
+    if let Some(notice) = parse_qa_or_host_event(raw) {
+        return vec![notice];
+    }
+
+    let payload = &raw.payload;
+    match raw.event_type.as_str() {
+        "providers.updated" => vec![RealtimeNotice::ProvidersUpdated {
+            provider: extract_non_empty_str(payload, &["provider", "providerId"]),
+            reason: extract_non_empty_str(payload, &["reason"]),
+        }],
+        "schedule.updated" => vec![RealtimeNotice::ScheduleUpdated {
+            action: extract_non_empty_str(payload, &["action"]),
+            bot_id: extract_bot_id(payload),
+            routine_id: extract_non_empty_str(payload, &["routineId", "routine_id"]),
+        }],
+        "af.compositions.updated" => vec![RealtimeNotice::AfCompositionsUpdated {
+            project_id: extract_non_empty_str(payload, &["projectId", "project_id"]),
+            composition_id: extract_non_empty_str(payload, &["compositionId", "id"]),
+            action: extract_non_empty_str(payload, &["action"]),
+        }],
+        "session.archived" => extract_archived_session_notice(raw).into_iter().collect(),
+        "session.updated" if is_archived_session_payload(payload) => {
+            extract_archived_session_notice(raw).into_iter().collect()
+        }
+        "project.removed" | "project.archived" | "project.deleted" => {
+            let project_id = extract_non_empty_str(payload, &["projectId", "id"]).or_else(|| {
+                payload
+                    .get("project")
+                    .and_then(|p| extract_non_empty_str(p, &["id"]))
+            });
+            project_id
+                .map(|pid| RealtimeNotice::ProjectRemoved { project_id: pid })
+                .into_iter()
+                .collect()
+        }
+        _ => classify_bot_envelope_notices(raw),
+    }
 }
 
 fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {

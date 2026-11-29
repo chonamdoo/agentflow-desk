@@ -126,6 +126,23 @@ pub enum BackendMsg {
     StateUpdated(Box<DeskState>),
     StateError(String),
     RealtimeResynced,
+    ProvidersUpdated {
+        reason: Option<String>,
+    },
+    ScheduleUpdated {
+        bot_id: Option<String>,
+    },
+    AfCompositionsUpdated {
+        project_id: Option<String>,
+    },
+    BotsEstopUpdated(Option<bool>),
+    BotsListChanged {
+        bot_id: Option<String>,
+    },
+    BotApprovalsChanged {
+        bot_id: Option<String>,
+    },
+    OrchestratorStartedFresh(Result<Option<String>, String>),
     SelectSession(String),
     SelectProject(String),
     NavigateHome,
@@ -253,6 +270,9 @@ pub enum BackendMsg {
     SessionModelPatched {
         session_id: String,
         patch_gen: u64,
+        provider: String,
+        model: Option<String>,
+        effort: Option<String>,
     },
     SessionModelPatchFailed {
         session_id: String,
@@ -1068,6 +1088,31 @@ impl BackendController {
         });
     }
 
+    pub fn start_fresh_orchestrator(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::OrchestratorStartedFresh(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client.start_fresh_orchestrator().await {
+                Ok(new_sid) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    Ok(new_sid)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::OrchestratorStartedFresh(result))
+                .await;
+        });
+    }
+
     pub fn archive_session(&self, project_id: String, session_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
@@ -1231,6 +1276,7 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let req = StartSessionRequest {
                 project_id: submit.project_id,
@@ -1245,6 +1291,14 @@ impl BackendController {
                 create_worktree: Some(submit.create_worktree),
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
+            if matches!(
+                res,
+                Ok(StartSessionOutcome::Started { .. }
+                    | StartSessionOutcome::Queued { .. }
+                    | StartSessionOutcome::Joined { .. })
+            ) {
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            }
             let _ = tx.send(BackendMsg::SessionStarted(res)).await;
         });
     }
@@ -1259,6 +1313,11 @@ impl BackendController {
         account_id: Option<Option<String>>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionModelPatchFailed {
+                session_id,
+                patch_gen,
+                message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -1270,21 +1329,27 @@ impl BackendController {
                 effort: Some(effort),
                 account_id,
             };
-            if let Err(err) = client.update_session(&session_id, &req).await {
-                let _ = tx
-                    .send(BackendMsg::SessionModelPatchFailed {
-                        session_id,
-                        patch_gen,
-                        message: err.to_string(),
-                    })
-                    .await;
-                return;
-            }
+            let updated = match client.update_session(&session_id, &req).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::SessionModelPatchFailed {
+                            session_id,
+                            patch_gen,
+                            message: err.to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
                     session_id,
                     patch_gen,
+                    provider: updated.provider,
+                    model: updated.model,
+                    effort: updated.effort,
                 })
                 .await;
         });
@@ -3838,25 +3903,96 @@ async fn refresh_snapshot_and_emit(
     let Ok(snap) = client.get_snapshot().await else {
         return;
     };
-    let base_state = rt_slot
-        .lock()
-        .expect("realtime slot")
-        .as_ref()
-        .map(|h| h.state().borrow().clone());
-    let mut next_state = base_state.unwrap_or_else(|| DeskState {
-        snapshot: None,
-        inbox: Vec::new(),
-        last_seq: 0,
-        connection: ConnectionState::Open,
-        resync_count: 0,
-        last_error: None,
-    });
-    next_state.last_seq = next_state.last_seq.max(snap.seq);
-    next_state.inbox = snap.inbox.clone();
-    next_state.snapshot = Some(snap);
+    let next_state = {
+        let guard = rt_slot.lock().expect("realtime slot");
+        if let Some(handle) = guard.as_ref() {
+            handle.replace_snapshot(snap)
+        } else {
+            let inbox = snap.inbox.clone();
+            let seq = snap.seq;
+            DeskState {
+                snapshot: Some(snap),
+                inbox,
+                last_seq: seq,
+                connection: ConnectionState::Open,
+                resync_count: 0,
+                last_error: None,
+            }
+        }
+    };
     let _ = tx
         .send(BackendMsg::StateUpdated(Box::new(next_state)))
         .await;
+}
+
+/// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
+pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<BackendMsg> {
+    match notice {
+        RealtimeNotice::SessionTranscriptChanged { session_id } => {
+            Some(BackendMsg::SessionTranscriptChanged(session_id))
+        }
+        RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
+            Some(BackendMsg::BotGenUiBlockChanged(bot_id))
+        }
+        RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::BotBrowserStep(ev)),
+        RealtimeNotice::BotBrowserWall(ev) => Some(BackendMsg::BotBrowserWall(ev)),
+        RealtimeNotice::BotChatDelta {
+            bot_id,
+            message_id,
+            seq,
+            delta,
+            ..
+        } => Some(BackendMsg::BotChatDelta {
+            bot_id,
+            message_id,
+            seq,
+            delta,
+        }),
+        RealtimeNotice::BotChatDone {
+            bot_id,
+            message_id,
+            content,
+            ..
+        } => Some(BackendMsg::BotChatDone {
+            bot_id,
+            message_id,
+            content,
+        }),
+        RealtimeNotice::BotChatUpdated { bot_id, .. } => Some(BackendMsg::BotChatChanged(bot_id)),
+        RealtimeNotice::Resynced { .. } => Some(BackendMsg::RealtimeResynced),
+        RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
+        RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
+        RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
+        RealtimeNotice::ProviderFailover(event) => Some(BackendMsg::ProviderFailoverToast(event)),
+        RealtimeNotice::ProvidersUpdated { reason, .. } => {
+            Some(BackendMsg::ProvidersUpdated { reason })
+        }
+        RealtimeNotice::ScheduleUpdated { bot_id, .. } => {
+            Some(BackendMsg::ScheduleUpdated { bot_id })
+        }
+        RealtimeNotice::AfCompositionsUpdated { project_id, .. } => {
+            Some(BackendMsg::AfCompositionsUpdated { project_id })
+        }
+        RealtimeNotice::BotsEstopUpdated { active } => Some(BackendMsg::BotsEstopUpdated(active)),
+        RealtimeNotice::BotsUpdated { bot_id, .. } => Some(BackendMsg::BotsListChanged { bot_id }),
+        RealtimeNotice::BotApprovalsUpdated { bot_id, .. } => {
+            Some(BackendMsg::BotApprovalsChanged { bot_id })
+        }
+        RealtimeNotice::QaResult {
+            project_id, af_run, ..
+        } => Some(BackendMsg::QaResultUpdated { project_id, af_run }),
+        RealtimeNotice::ConnectionChanged(conn_state) => {
+            Some(BackendMsg::RealtimeConnectionChanged(conn_state))
+        }
+        RealtimeNotice::SnapshotLoaded { .. }
+        | RealtimeNotice::EventsApplied { .. }
+        | RealtimeNotice::InboxUpdated { .. }
+        | RealtimeNotice::RunnerUpdated
+        | RealtimeNotice::BotBrowserScreenshot(_)
+        | RealtimeNotice::SessionArchived { .. }
+        | RealtimeNotice::ProjectRemoved { .. }
+        | RealtimeNotice::ServerError { .. } => None,
+    }
 }
 
 async fn start_realtime_on(
@@ -3905,22 +4041,10 @@ async fn start_realtime_with_policy(
                 *rt_slot.lock().expect("realtime slot") = Some(handle);
                 let tx_notices = tx.clone();
                 let client_notices = client.clone();
+                let rt_slot_notices = rt_slot.clone();
                 tokio::spawn(async move {
                     loop {
                         match notice_rx.recv().await {
-                            Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::SessionTranscriptChanged(session_id))
-                                    .await;
-                            }
-                            Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::BotGenUiBlockChanged(bot_id))
-                                    .await;
-                            }
-                            Ok(RealtimeNotice::BotBrowserStep(ev)) => {
-                                let _ = tx_notices.send(BackendMsg::BotBrowserStep(ev)).await;
-                            }
                             Ok(RealtimeNotice::BotBrowserScreenshot(ev)) => {
                                 let tx_shot = tx_notices.clone();
                                 let client_shot = client_notices.clone();
@@ -3937,74 +4061,23 @@ async fn start_realtime_with_policy(
                                         .await;
                                 });
                             }
-                            Ok(RealtimeNotice::BotBrowserWall(ev)) => {
-                                let _ = tx_notices.send(BackendMsg::BotBrowserWall(ev)).await;
-                            }
-                            Ok(RealtimeNotice::BotChatDelta {
-                                bot_id,
-                                message_id,
-                                seq,
-                                delta,
-                                ..
-                            }) => {
+                            Ok(RealtimeNotice::ProvidersUpdated { reason, .. }) => {
+                                let client_snap = client_notices.clone();
+                                let rt_snap = rt_slot_notices.clone();
+                                let tx_snap = tx_notices.clone();
+                                tokio::spawn(async move {
+                                    refresh_snapshot_and_emit(&client_snap, &rt_snap, &tx_snap)
+                                        .await;
+                                });
                                 let _ = tx_notices
-                                    .send(BackendMsg::BotChatDelta {
-                                        bot_id,
-                                        message_id,
-                                        seq,
-                                        delta,
-                                    })
+                                    .send(BackendMsg::ProvidersUpdated { reason })
                                     .await;
                             }
-                            Ok(RealtimeNotice::BotChatDone {
-                                bot_id,
-                                message_id,
-                                content,
-                                ..
-                            }) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::BotChatDone {
-                                        bot_id,
-                                        message_id,
-                                        content,
-                                    })
-                                    .await;
+                            Ok(notice) => {
+                                if let Some(msg) = map_realtime_notice_to_backend_msg(notice) {
+                                    let _ = tx_notices.send(msg).await;
+                                }
                             }
-                            Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::BotChatChanged(bot_id))
-                                    .await;
-                            }
-                            Ok(RealtimeNotice::Resynced { .. }) => {
-                                let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
-                            }
-                            Ok(RealtimeNotice::HeartbeatAck) => {
-                                let _ = tx_notices.send(BackendMsg::HeartbeatAck).await;
-                            }
-                            Ok(RealtimeNotice::HeartbeatMissed) => {
-                                let _ = tx_notices.send(BackendMsg::HeartbeatMissed).await;
-                            }
-                            Ok(RealtimeNotice::HostModeChanged { mode, .. }) => {
-                                let _ = tx_notices.send(BackendMsg::HostModeChanged(mode)).await;
-                            }
-                            Ok(RealtimeNotice::ProviderFailover(event)) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::ProviderFailoverToast(event))
-                                    .await;
-                            }
-                            Ok(RealtimeNotice::QaResult {
-                                project_id, af_run, ..
-                            }) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::QaResultUpdated { project_id, af_run })
-                                    .await;
-                            }
-                            Ok(RealtimeNotice::ConnectionChanged(conn_state)) => {
-                                let _ = tx_notices
-                                    .send(BackendMsg::RealtimeConnectionChanged(conn_state))
-                                    .await;
-                            }
-                            Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
                             }
