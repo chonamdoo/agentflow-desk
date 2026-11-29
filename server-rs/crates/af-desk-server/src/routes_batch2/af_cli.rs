@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::ProjectionReader;
-use af_desk_db::write::{new_uuid, now_iso, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
     redact_text_secrets_untruncated_json, redacted_marker,
@@ -163,115 +163,8 @@ pub async fn handle(
         return Some(af_result_response(res, ctx));
     }
 
-    if path == "/af/compositions" && *method == Method::GET {
-        let dir = compositions_dir(ctx.data_dir);
-        let list = list_compositions(&dir);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "compositions": list }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    if path == "/af/compositions/check" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let valid = body.get("steps").and_then(Value::as_array).is_some()
-            || body.get("nodes").and_then(Value::as_array).is_some()
-            || body.is_object();
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": valid, "issues": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    if let Some(id) = path.strip_prefix("/af/compositions/") {
-        if id.is_empty() || id.contains('/') || id.contains("..") {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Invalid composition id",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        let dir = compositions_dir(ctx.data_dir);
-        let file = dir.join(format!("{id}.json"));
-        return match *method {
-            Method::GET => {
-                let Ok(raw) = fs::read(&file) else {
-                    return Some(json_error_opts(
-                        StatusCode::NOT_FOUND,
-                        "composition_not_found",
-                        "Composition not found",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                };
-                let val: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
-                let sha = sha256_lower_hex(&raw);
-                Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "id": id, "sha256": sha, "composition": val }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ))
-            }
-            Method::PUT => {
-                let body = match parse_json_body(ctx.body, ctx) {
-                    Ok(v) => v,
-                    Err(r) => return Some(*r),
-                };
-                let expected = body.get("expectedSha256").and_then(Value::as_str);
-                if let Some(exp) = expected
-                    && let Ok(cur_raw) = fs::read(&file)
-                {
-                    let cur_sha = sha256_lower_hex(&cur_raw);
-                    if cur_sha != exp {
-                        return Some(json_error_opts(
-                            StatusCode::CONFLICT,
-                            "composition_conflict",
-                            "Composition changed concurrently",
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                }
-                let content = body.get("composition").unwrap_or(&body);
-                if write_json_atomic(&file, content).is_err() {
-                    return Some(json_error_opts(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "write_failed",
-                        "Failed to save composition",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let saved_raw = fs::read(&file).unwrap_or_default();
-                let sha = sha256_lower_hex(&saved_raw);
-                Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "id": id, "sha256": sha, "composition": content }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ))
-            }
-            Method::DELETE => {
-                let _ = fs::remove_file(&file);
-                Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ))
-            }
-            _ => None,
-        };
+    if path == "/af/compositions" || path.starts_with("/af/compositions/") {
+        return super::af_compositions::handle(method, path, ctx).await;
     }
 
     if path == "/af/incidents" && *method == Method::GET {
@@ -810,8 +703,108 @@ fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             }
             out
         }
-        "start" | "pm-start" | "publish" | "abort" | "pause" | "resume" | "unhold" | "approve"
-        | "decide" | "act" | "merge" | "retro" => vec![op.to_string()],
+        "start" | "pm-start" => {
+            let mut out = vec![if op == "pm-start" {
+                "pm-start".to_string()
+            } else {
+                "start".to_string()
+            }];
+            let request_id = non_empty_body_str(body, &["request_id", "requestId"])
+                .map(ToString::to_string)
+                .unwrap_or_else(new_uuid);
+            let origin = non_empty_body_str(body, &["origin"])
+                .map(ToString::to_string)
+                .or_else(|| {
+                    non_empty_body_str(body, &["card"]).map(|c| format!("card:{c}"))
+                })
+                .unwrap_or_else(|| format!("desk:{request_id}"));
+            out.push("--request-id".to_string());
+            out.push(request_id);
+            out.push("--origin".to_string());
+            out.push(origin);
+            if let Some(title) = non_empty_body_str(body, &["title"]) {
+                out.push("--title".to_string());
+                out.push(title.to_string());
+            }
+            if let Some(provider) = non_empty_body_str(body, &["provider"]) {
+                let norm = af_desk_db::normalize_provider_id(provider);
+                out.push("--provider".to_string());
+                out.push(norm.to_string());
+            }
+            if let Some(comp) = non_empty_body_str(body, &["composition"]) {
+                out.push("--composition".to_string());
+                out.push(comp.to_string());
+            }
+            if let Some(route) = non_empty_body_str(body, &["route"]) {
+                out.push("--route".to_string());
+                out.push(route.to_string());
+            }
+            if let Some(flow) = non_empty_body_str(body, &["flow"]) {
+                out.push("--flow".to_string());
+                out.push(flow.to_string());
+            }
+            if let Some(reason) = non_empty_body_str(body, &["reason"]) {
+                out.push("--reason".to_string());
+                out.push(reason.to_string());
+            }
+            if let Some(spec) = non_empty_body_str(body, &["spec"]) {
+                out.push("--spec".to_string());
+                out.push(spec.to_string());
+            }
+            if let Some(profile) = non_empty_body_str(body, &["profile"]) {
+                out.push("--profile".to_string());
+                out.push(profile.to_string());
+            }
+            if let Some(model) = non_empty_body_str(body, &["model"])
+                && !model.eq_ignore_ascii_case("default")
+            {
+                let spec = if model.contains('=') {
+                    model.to_string()
+                } else {
+                    format!("worker={model}")
+                };
+                out.push("--model".to_string());
+                out.push(spec);
+            }
+            if let Some(effort) = non_empty_body_str(body, &["effort"]) {
+                let spec = if effort.contains('=') {
+                    effort.to_string()
+                } else {
+                    format!("worker={effort}")
+                };
+                out.push("--effort".to_string());
+                out.push(spec);
+            }
+            if body.get("managed").and_then(Value::as_bool) == Some(true) {
+                out.push("--managed".to_string());
+            }
+            if body.get("allowDirty").and_then(Value::as_bool) == Some(true) {
+                out.push("--allow-dirty".to_string());
+            }
+            if body
+                .get("reuseExistingWorktree")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                out.push("--reuse-existing-worktree".to_string());
+            }
+            if body.get("noApproval").and_then(Value::as_bool) == Some(true) {
+                out.push("--no-approval".to_string());
+            }
+            if let Some(extra) = body.get("argv").and_then(Value::as_array) {
+                for item in extra {
+                    if let Some(s) = item.as_str() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(task) = non_empty_body_str(body, &["task", "prompt"]) {
+                out.push(task.to_string());
+            }
+            return Ok(Some((out, needs_project)));
+        }
+        "publish" | "abort" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act"
+        | "merge" | "retro" => vec![op.to_string()],
         _ => return Ok(None),
     };
     if let Some(run) = body.get("run").and_then(Value::as_str) {
@@ -1473,32 +1466,6 @@ fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Option<PathBuf> 
     path.map(PathBuf::from).filter(|p| p.is_dir())
 }
 
-fn compositions_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("compositions")
-}
-
-fn list_compositions(dir: &Path) -> Vec<Value> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("json")
-            && let Some(id) = p.file_stem().and_then(|s| s.to_str())
-            && let Ok(raw) = fs::read(&p)
-        {
-            let val: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
-            out.push(json!({
-                "id": id,
-                "sha256": sha256_lower_hex(&raw),
-                "composition": val,
-            }));
-        }
-    }
-    out
-}
-
 fn read_json_object(path: &Path) -> Value {
     if let Ok(raw) = fs::read_to_string(path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -1518,4 +1485,56 @@ fn read_incidents_store(data_dir: &Path) -> Value {
         return val;
     }
     json!({ "incidents": [], "drafts": {} })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::build_af_op_argv;
+
+    #[test]
+    fn build_af_op_argv_start_passes_flags_and_worker_model_effort() {
+        let (argv, needs_project) = build_af_op_argv(
+            "start",
+            &json!({
+                "project": "p1",
+                "title": "Fix login",
+                "composition": ".agent-flow/compositions/fast.yaml",
+                "requestId": "req-42",
+                "origin": "card:c1",
+                "provider": "claude-code",
+                "model": "opus",
+                "effort": "high",
+                "managed": true,
+                "task": "Fix the login flow"
+            }),
+        )
+        .expect("build argv")
+        .expect("some argv");
+
+        assert!(needs_project);
+        assert_eq!(
+            argv,
+            vec![
+                "start",
+                "--request-id",
+                "req-42",
+                "--origin",
+                "card:c1",
+                "--title",
+                "Fix login",
+                "--provider",
+                "claude",
+                "--composition",
+                ".agent-flow/compositions/fast.yaml",
+                "--model",
+                "worker=opus",
+                "--effort",
+                "worker=high",
+                "--managed",
+                "Fix the login flow",
+            ]
+        );
+    }
 }

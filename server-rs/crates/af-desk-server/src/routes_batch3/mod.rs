@@ -86,6 +86,7 @@ impl<'a> Batch3Context<'a> {
             state: self.b2,
             data_dir: self.data_dir,
             host_state: self.host_state,
+            model_discovery: None,
             install_token: self.install_token,
             version: self.version,
             port: self.port,

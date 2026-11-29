@@ -1529,9 +1529,18 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     fs::create_dir_all(&bin_dir).expect("bin");
     fs::create_dir_all(&repo_dir).expect("repo");
 
-    for name in ["claude", "codex", "agy"] {
-        write_executable(&bin_dir.join(name), "#!/bin/sh\nexit 0\n");
-    }
+    write_executable(
+        &bin_dir.join("claude"),
+        "#!/bin/sh\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
+    );
+    write_executable(
+        &bin_dir.join("codex"),
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\"}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+    );
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\necho 'Fetching available models...'\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+    );
 
     let calls_log = root.join("calls.log");
     let fake_cli = root.join("fake-codex-logger");
@@ -1595,6 +1604,20 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    for prov in ["claude", "codex", "agy"] {
+        let (st, refreshed) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/providers/{prov}/refresh-models"),
+            Some(json!({})),
+        )
+        .await
+        .expect("refresh provider models");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(refreshed["id"], prov);
+        assert_eq!(refreshed["status"], "live");
+    }
+
     let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None)
         .await
         .expect("get snapshot");
@@ -1610,13 +1633,22 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert!(provider_ids.contains(&"codex"));
     assert!(provider_ids.contains(&"agy"));
 
+    let claude_entry = providers
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .expect("claude provider in snapshot");
+    assert_eq!(claude_entry["capabilities"]["discoveryStatus"], "live");
+    assert_eq!(claude_entry["models"][0]["resolvedId"], "claude-live-1");
+
     let agy_entry = providers
         .iter()
         .find(|p| p["id"] == "agy")
         .expect("agy provider in snapshot");
     assert_eq!(agy_entry["displayName"], "Antigravity");
     assert_eq!(agy_entry["capabilities"]["reasoningEffort"], true);
-    assert_eq!(agy_entry["models"].as_array().expect("agy models").len(), 6);
+    assert_eq!(agy_entry["capabilities"]["discoveryStatus"], "live");
+    assert_eq!(agy_entry["models"].as_array().expect("agy models").len(), 1);
+    assert_eq!(agy_entry["models"][0]["id"], "gemini-4-neon-high");
 
     let (st, refreshed) = http_req(
         port,
@@ -1628,8 +1660,35 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     .expect("refresh codex models");
     assert_eq!(st, StatusCode::OK);
     assert_eq!(refreshed["id"], "codex");
+    assert_eq!(refreshed["status"], "live");
     let codex_models = refreshed["models"].as_array().expect("codex models array");
     assert!(codex_models.iter().any(|m| m["id"] == "gpt-5.4"));
+
+    write_executable(&bin_dir.join("agy"), "#!/bin/sh\necho 'broken agy cli' >&2\nexit 1\n");
+    let (st, failed_refresh) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/agy/refresh-models",
+        Some(json!({})),
+    )
+    .await
+    .expect("refresh failed agy");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(failed_refresh["status"], "failed");
+    assert_eq!(failed_refresh["models"], json!([]));
+
+    let (st, fail_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("get snapshot after agy fail");
+    assert_eq!(st, StatusCode::OK);
+    let agy_failed = fail_snap["runner"]["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "agy")
+        .expect("agy entry");
+    assert_eq!(agy_failed["capabilities"]["discoveryStatus"], "failed");
+    assert_eq!(agy_failed["models"], json!([]));
 
     let (st, created) = http_req(
         port,

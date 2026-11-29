@@ -7,6 +7,7 @@ pub mod boot_hold;
 pub mod config;
 pub mod http1;
 pub mod lock;
+pub mod model_discovery;
 pub mod proxy;
 pub mod routes_batch1;
 pub mod routes_batch2;

@@ -179,7 +179,8 @@ fn resolve_provider_binary_in_dirs(
     None
 }
 
-fn probe_installed_provider_binary(
+/// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
+pub fn probe_installed_provider_binary(
     provider: &str,
     home_dir: Option<&Path>,
     env_path: Option<&str>,
@@ -485,7 +486,7 @@ pub fn build_cli_invocation(
                 let norm_effort = e.to_ascii_lowercase();
                 if matches!(
                     norm_effort.as_str(),
-                    "minimal" | "low" | "medium" | "high" | "xhigh"
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
                 ) {
                     args.push("-c".to_string());
                     args.push(format!("model_reasoning_effort={norm_effort}"));
@@ -527,6 +528,181 @@ pub fn build_cli_invocation(
     }
 
     CliInvocation { args, env }
+}
+
+/// Resolved provider, model, and effort for a workflow default or per-step override.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedWorkflowStepModel {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub inherited: bool,
+}
+
+/// Normalizes a workflow composition ID or relative selector path into a lookup key for `af.workflowDefaults`.
+pub fn normalize_workflow_default_key(selector_or_id: &str) -> String {
+    let trimmed = selector_or_id.trim();
+    let without_prefix = trimmed
+        .strip_prefix("./.agent-flow/compositions/")
+        .or_else(|| trimmed.strip_prefix(".agent-flow/compositions/"))
+        .unwrap_or(trimmed);
+    let without_suffix = if without_prefix.len() >= 5
+        && without_prefix[without_prefix.len() - 5..].eq_ignore_ascii_case(".yaml")
+    {
+        &without_prefix[..without_prefix.len() - 5]
+    } else {
+        without_prefix
+    };
+    without_suffix.trim().to_string()
+}
+
+fn normalize_workflow_provider(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "claude" | "claude-code" => Some("claude".to_string()),
+        "codex" => Some("codex".to_string()),
+        "agy" | "antigravity" => Some("agy".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_workflow_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(ToString::to_string)
+}
+
+fn normalize_workflow_effort(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn lookup_workflow_default_entry<'a>(settings: &'a Value, flow_key: &str) -> Option<&'a Value> {
+    let map = settings
+        .get("af")
+        .and_then(|af| af.get("workflowDefaults"))
+        .and_then(Value::as_object)?;
+    let norm_key = normalize_workflow_default_key(flow_key);
+    if norm_key.is_empty() {
+        return None;
+    }
+    if let Some(exact) = map.get(&norm_key) {
+        return Some(exact);
+    }
+    map.iter()
+        .find(|(k, _)| normalize_workflow_default_key(k) == norm_key)
+        .map(|(_, v)| v)
+}
+
+fn resolve_entry_with_base(
+    entry: Option<&Value>,
+    base: &ResolvedWorkflowStepModel,
+) -> ResolvedWorkflowStepModel {
+    let Some(obj) = entry.and_then(Value::as_object) else {
+        return ResolvedWorkflowStepModel {
+            provider: base.provider.clone(),
+            model: base.model.clone(),
+            effort: base.effort.clone(),
+            inherited: true,
+        };
+    };
+
+    let explicit_provider = normalize_workflow_provider(obj.get("provider").and_then(Value::as_str));
+    let provider = explicit_provider
+        .clone()
+        .unwrap_or_else(|| base.provider.clone());
+    let same_provider = provider == base.provider;
+
+    let has_model_key = obj.contains_key("model");
+    let explicit_model = normalize_workflow_model(obj.get("model").and_then(Value::as_str));
+    let model = if has_model_key {
+        explicit_model.clone()
+    } else if same_provider {
+        base.model.clone()
+    } else {
+        None
+    };
+
+    let has_effort_key = obj.contains_key("effort");
+    let explicit_effort = normalize_workflow_effort(obj.get("effort").and_then(Value::as_str));
+    let effort = if has_effort_key {
+        explicit_effort.clone()
+    } else if same_provider && !has_model_key {
+        base.effort.clone()
+    } else {
+        None
+    };
+
+    let has_override = explicit_provider.is_some() || has_model_key || has_effort_key;
+    ResolvedWorkflowStepModel {
+        provider,
+        model,
+        effort,
+        inherited: !has_override,
+    }
+}
+
+/// Resolves the workflow default and per-step model settings using precedence `workflowDefault.steps[stepId] > workflowDefault > fallbackProvider`.
+pub fn resolve_workflow_models(
+    settings: &Value,
+    flow_key: &str,
+    step_ids: &[String],
+    fallback_provider: Option<&str>,
+) -> (ResolvedWorkflowStepModel, BTreeMap<String, ResolvedWorkflowStepModel>) {
+    let fallback = ResolvedWorkflowStepModel {
+        provider: normalize_workflow_provider(fallback_provider)
+            .unwrap_or_else(|| "claude".to_string()),
+        model: None,
+        effort: None,
+        inherited: true,
+    };
+    let workflow_entry = lookup_workflow_default_entry(settings, flow_key);
+    let workflow_default = resolve_entry_with_base(workflow_entry, &fallback);
+
+    let steps_obj = workflow_entry
+        .and_then(|entry| entry.get("steps"))
+        .and_then(Value::as_object);
+    let mut steps = BTreeMap::new();
+    for step_id in step_ids {
+        let trimmed = step_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let step_entry = steps_obj.and_then(|m| m.get(trimmed));
+        steps.insert(
+            trimmed.to_string(),
+            resolve_entry_with_base(step_entry, &workflow_default),
+        );
+    }
+
+    (workflow_default, steps)
+}
+
+/// Resolves a single workflow step's provider/model/effort (`workflowDefault.steps[stepId] > workflowDefault > fallbackProvider`) and builds its CLI invocation.
+pub fn resolve_workflow_step_invocation(
+    settings: &Value,
+    flow_key: &str,
+    step_id: &str,
+    fallback_provider: Option<&str>,
+    prompt: &str,
+    resume_token: Option<&str>,
+    agy_env: Option<&BTreeMap<String, String>>,
+) -> (ResolvedWorkflowStepModel, CliInvocation) {
+    let step_ids = [step_id.to_string()];
+    let (default_model, mut steps) =
+        resolve_workflow_models(settings, flow_key, &step_ids, fallback_provider);
+    let resolved = steps.remove(step_id.trim()).unwrap_or(default_model);
+    let invocation = build_cli_invocation(
+        &resolved.provider,
+        prompt,
+        resume_token,
+        resolved.model.as_deref(),
+        resolved.effort.as_deref(),
+        agy_env,
+    );
+    (resolved, invocation)
 }
 
 fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
@@ -1481,7 +1657,7 @@ mod tests {
     use super::{
         build_cli_invocation, build_local_provider_catalog_with_env,
         build_local_provider_catalog_with_probe, models_for_provider,
-        resolve_provider_binary_in_dirs,
+        resolve_provider_binary_in_dirs, resolve_workflow_step_invocation,
     };
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -1604,6 +1780,152 @@ mod tests {
                 "model_reasoning_effort=xhigh",
                 "ship it",
             ]
+        );
+
+        let codex_ultra = build_cli_invocation(
+            "codex",
+            "deep task",
+            None,
+            Some("gpt-5.4"),
+            Some("ultra"),
+            None,
+        );
+        assert_eq!(
+            codex_ultra.args,
+            vec![
+                "exec",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=ultra",
+                "deep task",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_workflow_step_invocation_follows_step_then_workflow_then_fallback() {
+        let settings = json!({
+            "af": {
+                "workflowDefaults": {
+                    ".agent-flow/compositions/fast-flow.yaml": {
+                        "provider": "claude-code",
+                        "model": "opus",
+                        "effort": "high",
+                        "steps": {
+                            "work": {
+                                "provider": "codex",
+                                "model": "gpt-5.4",
+                                "effort": "max"
+                            },
+                            "survey": {
+                                "provider": "antigravity",
+                                "model": "gemini-4-neon-high",
+                                "effort": "medium"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (work_model, work_inv) = resolve_workflow_step_invocation(
+            &settings,
+            "fast-flow",
+            "work",
+            Some("claude"),
+            "run work",
+            None,
+            None,
+        );
+        assert_eq!(work_model.provider, "codex");
+        assert_eq!(work_model.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(work_model.effort.as_deref(), Some("max"));
+        assert!(!work_model.inherited);
+        assert_eq!(
+            work_inv.args,
+            vec![
+                "exec",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=max",
+                "run work",
+            ]
+        );
+
+        let (survey_model, survey_inv) = resolve_workflow_step_invocation(
+            &settings,
+            "fast-flow",
+            "survey",
+            Some("claude"),
+            "run survey",
+            None,
+            None,
+        );
+        assert_eq!(survey_model.provider, "agy");
+        assert_eq!(survey_model.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(survey_model.effort.as_deref(), Some("medium"));
+        assert!(!survey_model.inherited);
+        assert_eq!(
+            survey_inv.args,
+            vec![
+                "-p",
+                "run survey",
+                "--output-format",
+                "json",
+                "--model",
+                "gemini-4-neon-high",
+                "--effort",
+                "medium",
+            ]
+        );
+
+        let (review_model, review_inv) = resolve_workflow_step_invocation(
+            &settings,
+            "fast-flow",
+            "review",
+            Some("codex"),
+            "run review",
+            None,
+            None,
+        );
+        assert_eq!(review_model.provider, "claude");
+        assert_eq!(review_model.model.as_deref(), Some("opus"));
+        assert_eq!(review_model.effort.as_deref(), Some("high"));
+        assert!(review_model.inherited);
+        assert_eq!(
+            review_inv.args,
+            vec![
+                "-p",
+                "run review",
+                "--output-format",
+                "json",
+                "--model",
+                "opus",
+                "--effort",
+                "high",
+            ]
+        );
+
+        let (fallback_model, fallback_inv) = resolve_workflow_step_invocation(
+            &settings,
+            "core-stage1",
+            "plan",
+            Some("antigravity"),
+            "run plan",
+            None,
+            None,
+        );
+        assert_eq!(fallback_model.provider, "agy");
+        assert!(fallback_model.model.is_none());
+        assert!(fallback_model.effort.is_none());
+        assert!(fallback_model.inherited);
+        assert_eq!(
+            fallback_inv.args,
+            vec!["-p", "run plan", "--output-format", "json"]
         );
     }
 }

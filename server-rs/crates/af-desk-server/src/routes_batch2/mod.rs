@@ -1,4 +1,5 @@
 pub mod af_cli;
+pub mod af_compositions;
 pub mod automations_github_qa;
 pub mod network_mobile_config;
 pub mod projects_settings;
@@ -22,6 +23,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch1::Batch1Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
@@ -492,6 +494,7 @@ pub struct Batch2Context<'a> {
     pub state: &'a Arc<Batch2State>,
     pub data_dir: &'a Path,
     pub host_state: &'a HostRuntimeState,
+    pub model_discovery: Option<&'a Arc<ModelDiscoveryCache>>,
     pub install_token: &'a str,
     pub version: &'a str,
     pub port: u16,
@@ -509,6 +512,7 @@ impl<'a> Batch2Context<'a> {
             version: self.version,
             started_at: Instant::now(),
             host_state: self.host_state,
+            model_discovery: self.model_discovery,
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
             host_mode: self.host_state.current_mode(),

@@ -329,10 +329,32 @@ pub async fn handle(
                 });
             }
             (&Method::POST, Some("refresh-models")) => {
-                let models = crate::session_runner::models_for_provider(&id);
+                let accounts = run_db(ctx.db, |db| db.list_provider_accounts())
+                    .await
+                    .unwrap_or_default();
+                let payload = if let Some(cache) = ctx.model_discovery {
+                    let res = cache.refresh_provider(ctx.data_dir, &id, &accounts).await;
+                    serde_json::to_value(res).unwrap_or_else(|_| {
+                        json!({
+                            "id": id,
+                            "models": [],
+                            "status": "failed",
+                            "error": "Serialization error",
+                            "fetchedAt": Value::Null,
+                        })
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "models": [],
+                        "status": "failed",
+                        "error": "Model discovery cache unavailable",
+                        "fetchedAt": Value::Null,
+                    })
+                };
                 return Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "id": id, "models": models }),
+                    &payload,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));

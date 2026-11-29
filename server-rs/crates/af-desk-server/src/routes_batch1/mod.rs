@@ -18,6 +18,7 @@ use http_body_util::Full;
 use hyper::Response;
 
 use crate::config::HostMode;
+use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
 pub struct Batch1Context<'a> {
@@ -26,6 +27,7 @@ pub struct Batch1Context<'a> {
     pub version: &'a str,
     pub started_at: Instant,
     pub host_state: &'a HostRuntimeState,
+    pub model_discovery: Option<&'a Arc<ModelDiscoveryCache>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub host_mode: HostMode,
