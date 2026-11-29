@@ -48,10 +48,11 @@ pub enum IconName {
     Pencil,
     Link,
     Trash,
+    Calendar,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 37] = [
+    pub const ALL: [IconName; 38] = [
         IconName::BrandMark,
         IconName::Home,
         IconName::Folder,
@@ -89,6 +90,7 @@ impl IconName {
         IconName::Pencil,
         IconName::Link,
         IconName::Trash,
+        IconName::Calendar,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -140,6 +142,7 @@ impl IconName {
             IconName::Pencil => "icons/pencil.svg",
             IconName::Link => "icons/link.svg",
             IconName::Trash => "icons/trash.svg",
+            IconName::Calendar => "icons/calendar.svg",
         }
     }
 
@@ -182,6 +185,7 @@ impl IconName {
             IconName::Pencil => include_bytes!("../../../assets/icons/pencil.svg"),
             IconName::Link => include_bytes!("../../../assets/icons/link.svg"),
             IconName::Trash => include_bytes!("../../../assets/icons/trash.svg"),
+            IconName::Calendar => include_bytes!("../../../assets/icons/calendar.svg"),
         }
     }
 }

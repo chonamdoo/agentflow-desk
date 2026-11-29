@@ -37,6 +37,7 @@ pub mod realtime;
 pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;
+pub mod schedule;
 pub mod search;
 pub mod sessions;
 pub mod state;
@@ -190,6 +191,9 @@ pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,
     allowed_image_mime, frame_firing, label_slack_mentions, open_parts, read_firing,
     routine_parts, sanitize_attachment_mime, sanitize_user_content_parts, slack_mentions_as_names,
+};
+pub use schedule::{
+    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
 };
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,

@@ -26,6 +26,7 @@ pub enum SidebarSelection {
     Home,
     Confirm,
     Connections,
+    Schedule,
     Project(String),
     Bot(String),
     Room(String),
@@ -361,6 +362,7 @@ pub struct SidebarCallbacks {
     pub on_select_confirm: NavClickHandler,
     pub on_select_connections: NavClickHandler,
     pub on_open_workflows: NavClickHandler,
+    pub on_select_schedule: NavClickHandler,
     pub on_select_settings: NavClickHandler,
     pub on_open_web: NavClickHandler,
     pub on_toggle_theme: NavClickHandler,
@@ -1343,11 +1345,13 @@ impl Render for TaskListPane {
         let home_active = self.active_selection == SidebarSelection::Home;
         let confirm_active = self.active_selection == SidebarSelection::Confirm;
         let connections_active = self.active_selection == SidebarSelection::Connections;
+        let schedule_active = self.active_selection == SidebarSelection::Schedule;
         let confirm_count = self.confirm_count;
         let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
         let on_connections = self.callbacks.on_select_connections.clone();
         let on_open_workflows = self.callbacks.on_open_workflows.clone();
+        let on_schedule = self.callbacks.on_select_schedule.clone();
         let on_add_project = self.callbacks.on_add_project.clone();
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
@@ -1397,6 +1401,15 @@ impl Render for TaskListPane {
                 None,
                 palette,
                 move || on_open_workflows(),
+            ))
+            .child(render_primary_sidebar_row(
+                "sidebar-nav-schedule",
+                IconName::Calendar,
+                "스케줄",
+                schedule_active,
+                None,
+                palette,
+                move || on_schedule(),
             ))
             .child(
                 div()
