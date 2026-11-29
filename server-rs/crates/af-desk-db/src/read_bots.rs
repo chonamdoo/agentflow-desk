@@ -4,6 +4,7 @@ use std::path::Path;
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
@@ -182,7 +183,160 @@ fn projection_runs_list(proj_conn: &Connection) -> Vec<Value> {
     out
 }
 
+pub const SINGLE_PASS: &str = "single_pass";
+pub const REWRITE_AND_EXECUTE: &str = "rewrite_and_execute";
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotProviderPreference {
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub account_id: Option<String>,
+}
+
+const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level,
+    exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at,
+    exec_host_id, origin_template_id, avatar_seed, binding_generation, memory_generation, memory_token_cap,
+    (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || bot_id) FROM bots";
+
+fn bot_execution_mode(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some(REWRITE_AND_EXECUTE) => REWRITE_AND_EXECUTE,
+        _ => SINGLE_PASS,
+    }
+}
+
+fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "botId": r.get::<_, String>(0)?,
+        "slug": r.get::<_, String>(1)?,
+        "displayName": r.get::<_, String>(2)?,
+        "kind": r.get::<_, String>(3)?,
+        "role": r.get::<_, String>(4)?,
+        "soulSha256": r.get::<_, String>(5)?,
+        "autonomyLevel": r.get::<_, i64>(6)?,
+        "execTier": r.get::<_, i64>(7)?,
+        "bindingId": r.get::<_, Option<String>>(8)?,
+        "policyEpoch": r.get::<_, i64>(9)?,
+        "state": r.get::<_, String>(10)?,
+        "parentBotId": r.get::<_, Option<String>>(11)?,
+        "expiresAt": r.get::<_, Option<i64>>(12)?,
+        "createdAt": r.get::<_, i64>(13)?,
+        "updatedAt": r.get::<_, i64>(14)?,
+        "execHostId": r.get::<_, Option<String>>(15)?,
+        "originTemplateId": r.get::<_, Option<String>>(16)?,
+        "avatarSeed": r.get::<_, Option<String>>(17)?,
+        "bindingGeneration": r.get::<_, i64>(18)?,
+        "memoryGeneration": r.get::<_, i64>(19)?,
+        "memoryTokenCap": r.get::<_, Option<i64>>(20)?,
+        "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref())
+    }))
+}
+
+fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
+    conn.query_row(
+        &format!("{BOT_SELECT} WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1"),
+        [bot_id],
+        bot_row,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "bot_not_found",
+        message: format!("Bot {bot_id} not found"),
+    })
+}
+
+fn bot_flag_on_conn(
+    conn: &Connection,
+    prefix: &str,
+    bot_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1",
+            [format!("{prefix}:{bot_id}")],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn bot_provider_preference_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<Option<BotProviderPreference>, DbError> {
+    if let Some(raw) = bot_flag_on_conn(conn, "bot_provider_pref", bot_id)? {
+        return Ok(Some(serde_json::from_str(&raw)?));
+    }
+    Ok(bot_flag_on_conn(conn, "bot_pref", bot_id)?
+        .and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
 impl DeskDb {
+    pub fn list_bots(&self) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!("{BOT_SELECT} ORDER BY created_at DESC"))?;
+            let rows = stmt
+                .query_map([], bot_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_bot(&self, bot_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| get_bot_on_conn(conn, bot_id))
+    }
+
+    pub fn get_bot_instructions_md(&self, bot_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| bot_flag_on_conn(conn, "bot_soul", bot_id))
+    }
+
+    pub fn get_bot_execution_mode(&self, bot_id: &str) -> Result<String, DbError> {
+        self.with_conn(|conn| {
+            let mode = bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?;
+            Ok(bot_execution_mode(mode.as_deref()).to_owned())
+        })
+    }
+
+    pub fn get_bot_provider_preference(
+        &self,
+        bot_id: &str,
+    ) -> Result<Option<BotProviderPreference>, DbError> {
+        self.with_conn(|conn| bot_provider_preference_on_conn(conn, bot_id))
+    }
+
+    pub fn get_bot_detail_payload(&self, bot_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let bot = get_bot_on_conn(conn, bot_id)?;
+            let id = bot["botId"].as_str().unwrap_or(bot_id);
+            Ok(json!({
+                "bot": bot,
+                "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
+                "executionMode": bot["executionMode"],
+                "providerPreference": bot_provider_preference_on_conn(conn, id)?,
+            }))
+        })
+    }
+
+    pub fn list_prior_bot_chat_messages(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        before_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, role, content FROM bot_chat_messages
+                 WHERE bot_id = ?1 AND conversation_id = ?2 AND seq < ?3
+                 ORDER BY seq DESC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![bot_id, conversation_id, before_seq, limit], |row| {
+                Ok(json!({"seq": row.get::<_, i64>(0)?, "role": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?}))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn list_bot_approvals(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
         let bid = bot_id.map(ToString::to_string);
         self.with_conn(|conn| {
@@ -541,9 +695,12 @@ impl DeskDb {
                 "SELECT message_id, conversation_id, bot_id, seq, role, content, client_message_id, \
                  linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code, \
                  tool_events_json, created_at \
-                 FROM bot_chat_messages \
-                 WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2) \
-                 ORDER BY created_at ASC, seq ASC LIMIT 200",
+                 FROM (
+                     SELECT * FROM bot_chat_messages
+                     WHERE bot_id = ?1 AND (?2 IS NULL OR conversation_id = ?2)
+                     ORDER BY created_at DESC, seq DESC, message_id DESC LIMIT 200
+                 )
+                 ORDER BY created_at ASC, seq ASC, message_id ASC",
             )?;
             let rows = stmt
                 .query_map(params![bot_id, cid.as_deref()], |r| {

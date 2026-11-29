@@ -666,6 +666,14 @@ async fn phase2_turns_skills_and_materialize_http_end_to_end() {
     };
 
     let srv = spawn_server(config, None).await.expect("spawn server");
+    let fake_cli = temp.join("fake-bot-chat.sh");
+    write_executable_script(
+        &fake_cli,
+        r#"#!/bin/sh
+printf '%s\n' '{"result":"Fixture bot reply"}'
+"#,
+    );
+    srv.set_test_provider_bin(Some(fake_cli));
     let base = srv.port();
 
     let (st, _) = http_req(
@@ -735,6 +743,26 @@ async fn phase2_turns_skills_and_materialize_http_end_to_end() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, messages) = http_req(
+                base,
+                token,
+                Method::GET,
+                "/api/bots/bot-p2/messages?conversationId=conv-p2",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            if messages["messages"][1]["content"] == "Fixture bot reply" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fake bot chat finished before preparing context");
 
     let tools_a = json!([
         { "tool": "read_project_file", "schemaSha256": sha256_lower_hex(b"read-schema") },

@@ -3012,6 +3012,33 @@ pub fn inspect_text_for_persistence(text: &str) -> SecretVerdict {
     inspect_text_inner(text, 0)
 }
 
+pub fn inspect_chat_markdown_for_persistence(text: &str) -> SecretVerdict {
+    let verdict = inspect_text_for_persistence(text);
+    if verdict
+        != (SecretVerdict::Indeterminate {
+            reason: "json_parse_error",
+        })
+    {
+        return verdict;
+    }
+
+    let mut remaining = text;
+    while let Some(start) = find_prefixed_json_start(remaining) {
+        let mut values =
+            serde_json::Deserializer::from_str(&remaining[start..]).into_iter::<Value>();
+        if !matches!(values.next(), Some(Ok(Value::Object(_) | Value::Array(_)))) {
+            return verdict;
+        }
+        let (segment, suffix) = remaining.split_at(start + values.byte_offset());
+        let segment_verdict = inspect_text_for_persistence(segment);
+        if segment_verdict != SecretVerdict::Clean {
+            return segment_verdict;
+        }
+        remaining = suffix;
+    }
+    inspect_text_for_persistence(remaining)
+}
+
 pub fn inspect_json_for_persistence(text: &str) -> SecretVerdict {
     if text.len() > MAX_PERSISTENCE_INSPECT_BYTES {
         return SecretVerdict::Indeterminate {
@@ -3039,6 +3066,27 @@ mod tests {
     use http::header::HeaderValue;
 
     use super::*;
+
+    #[test]
+    fn chat_markdown_checks_each_json_document_and_surrounding_text() {
+        let safe = "Result:\n```json\n{\"count\":2}\n```\nValidated with {\"total\":2} records.";
+        assert_eq!(
+            inspect_chat_markdown_for_persistence(safe),
+            SecretVerdict::Clean
+        );
+        for unsafe_text in [
+            r#"Report {"token":"test-only-value"} rest."#,
+            r#"Report {"count":2}, authorization: {"field":"test-only-value"} rest."#,
+            r#"Report {"count":2}. Bearer test_only_credential"#,
+            r#"Report {"count":2}. Malformed {"next":"unfinished"#,
+        ] {
+            assert_ne!(
+                inspect_chat_markdown_for_persistence(unsafe_text),
+                SecretVerdict::Clean,
+                "{unsafe_text}"
+            );
+        }
+    }
 
     #[test]
     fn redacts_percent_encoded_and_case_insensitive_location_params() {
