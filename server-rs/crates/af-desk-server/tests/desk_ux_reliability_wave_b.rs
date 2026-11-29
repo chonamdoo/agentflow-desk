@@ -157,7 +157,16 @@ async fn o1_project_remove_force_cleanup_and_structured_error_codes() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
+    let fake_cli = root.join("fake-provider");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nsleep 0.3\necho '{\"result\":\"ok\"}'\n",
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
     let srv = spawn_server(cfg, None).await.expect("spawn");
+    srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
     let (st, blocked) = http_req(
@@ -267,7 +276,16 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
+    let fake_cli = root.join("fake-provider");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nsleep 0.3\necho '{\"result\":\"ok\"}'\n",
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
     let srv = spawn_server(cfg, None).await.expect("spawn");
+    srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
     let (st, proj) = http_req(
@@ -559,7 +577,16 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
+    let fake_cli = root.join("fake-provider");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nsleep 0.3\necho '{\"result\":\"ok\"}'\n",
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+
     let srv = spawn_server(cfg, None).await.expect("spawn");
+    srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
     let (st, setup_agy) = http_req(port, Method::POST, "/api/setup/login/agy", Some(json!({}))).await;

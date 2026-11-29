@@ -560,7 +560,7 @@ fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> boo
             .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
 }
 
-fn select_active_account_for_provider(
+pub(crate) fn select_active_account_for_provider(
     accounts: &[Value],
     provider: &str,
     requested_account_id: Option<&str>,

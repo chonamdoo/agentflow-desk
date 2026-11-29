@@ -4,8 +4,8 @@ pub mod qa_summary_turn;
 pub mod sessions_inbox_orch;
 pub mod studios_workbench_factory;
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,7 @@ use crate::routes_batch1::Batch1Context;
 use crate::routes_batch2::{
     Batch2Context, Batch2State, parse_json_body, parse_json_body_or_empty_obj,
 };
+use crate::routes_batch4::Batch4State;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
 #[derive(Default)]
@@ -36,12 +37,15 @@ pub struct Batch3State {
     pub bot_backups: Mutex<Vec<Value>>,
     pub global_kill_switch: Mutex<bool>,
     pub studios_loaded: AtomicBool,
+    pub active_turns: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    pub test_provider_bin: Mutex<Option<PathBuf>>,
 }
 
 pub struct Batch3Context<'a> {
     pub db: &'a Arc<DeskDb>,
     pub b2: &'a Arc<Batch2State>,
     pub state: &'a Arc<Batch3State>,
+    pub realtime: &'a Arc<Batch4State>,
     pub data_dir: &'a Path,
     pub host_state: &'a HostRuntimeState,
     pub install_token: &'a str,

@@ -114,9 +114,13 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     )
     .expect("write settings");
 
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port: 0,
+        port,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-b1".to_string(),
         host_mode: HostMode::Normal,
@@ -133,7 +137,7 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     };
 
     let state = Arc::new(
-        ServerState::from_config(cfg, 0, None)
+        ServerState::from_config(cfg, port, None)
             .await
             .expect("from_config"),
     );
@@ -193,35 +197,8 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
         .expect("seed b1");
     }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let mut cfg2 = Config {
-        host: "127.0.0.1".to_string(),
-        port,
-        token: TEST_TOKEN.to_string(),
-        version: "0.7.10-b1".to_string(),
-        host_mode: HostMode::Normal,
-        headless_host: true,
-        instance_id: "inst-b1".to_string(),
-        legacy_upstream: None,
-        shadow_log: None,
-        allowed_origins: Vec::new(),
-        resume_cmd: None,
-        lock_home: root.join("lock2"),
-        data_dir: Some(data_dir.clone()),
-        web_dir: Some(web_dir.clone()),
-        migrations_dir: Some(migrations_dir()),
-    };
-    cfg2.port = port;
-    let state2 = Arc::new(
-        ServerState::from_config(cfg2, port, None)
-            .await
-            .expect("from_config 2"),
-    );
     let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state2);
+    let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
         let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
     });
@@ -347,7 +324,6 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     assert!(String::from_utf8_lossy(&body).contains("SPA"));
 
     srv_task.abort();
-    state2.release_lock();
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }

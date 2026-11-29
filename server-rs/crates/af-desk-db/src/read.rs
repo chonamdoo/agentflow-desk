@@ -194,13 +194,78 @@ fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
     })
 }
 
+fn normalize_legacy_item(session_id: &str, position: i64, mut item: Value) -> Value {
+    let has_kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_kind {
+        if let Some(input) = item
+            .get("input")
+            .filter(|v| v.get("text").and_then(Value::as_str).is_some())
+        {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("legacy-{session_id}-{position}"));
+            return json!({
+                "id": id,
+                "kind": "user_message",
+                "status": "completed",
+                "input": input.clone()
+            });
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            let attachments = item
+                .get("attachments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("legacy-{session_id}-{position}"));
+            return json!({
+                "id": id,
+                "kind": "user_message",
+                "status": "completed",
+                "input": {
+                    "text": text,
+                    "attachments": attachments
+                }
+            });
+        }
+    }
+    if let Some(obj) = item.as_object_mut()
+        && obj.get("kind").and_then(Value::as_str) == Some("user_message")
+        && !obj.contains_key("id")
+    {
+        obj.insert(
+            "id".to_string(),
+            Value::String(format!("legacy-{session_id}-{position}")),
+        );
+    }
+    item
+}
+
 fn row_to_item(row: &Row<'_>) -> rusqlite::Result<ItemRecord> {
+    let session_id: String = row.get(0)?;
+    let position: i64 = row.get(3)?;
+    let raw_item = parse_json_req(row.get(4)?, json!({}));
+    let item = normalize_legacy_item(&session_id, position, raw_item);
     Ok(ItemRecord {
-        session_id: row.get(0)?,
+        session_id,
         thread_id: row.get(1)?,
         turn_id: row.get(2)?,
-        position: row.get(3)?,
-        item: parse_json_req(row.get(4)?, json!({})),
+        position,
+        item,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
     })

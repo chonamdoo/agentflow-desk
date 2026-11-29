@@ -95,7 +95,16 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         resume_cmd: None,
     };
 
+    let fake_cli = temp.join("fake-provider");
+    fs::write(&fake_cli, "#!/bin/sh\necho '{\"result\":\"ok\"}'\n").expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
     let srv = spawn_server(config, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
     let base = srv.port();
 
     let (st, list) = http_req(base, token, Method::GET, "/api/providers", None).await;

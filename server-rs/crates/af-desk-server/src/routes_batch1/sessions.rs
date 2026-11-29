@@ -125,7 +125,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     turns.len()
                 ));
                 for item in &items {
-                    if let Some(text) = item.item.get("text").and_then(Value::as_str) {
+                    if let Some(text) = item
+                        .item
+                        .get("text")
+                        .or_else(|| item.item.get("input").and_then(|v| v.get("text")))
+                        .and_then(Value::as_str)
+                    {
                         let role = item
                             .item
                             .get("kind")
