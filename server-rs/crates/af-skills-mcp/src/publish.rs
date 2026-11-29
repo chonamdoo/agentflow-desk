@@ -1,4 +1,7 @@
 use serde::Deserialize;
+use serde_json::json;
+
+use crate::wire::{ProtocolMode, SERVER_NAME, validate_mode_supported};
 
 const EMBEDDED_PUBLISH_CONFIG: &str = include_str!("../publish.config.json");
 
@@ -6,6 +9,22 @@ const EMBEDDED_PUBLISH_CONFIG: &str = include_str!("../publish.config.json");
 #[serde(deny_unknown_fields)]
 pub struct PublishConfig {
     pub releases: Vec<String>,
+}
+
+/// Supported client configuration snippet targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientConfigTarget {
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Parsed CLI options for `desk-skills`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOptions {
+    pub only_id: Option<String>,
+    pub mode: ProtocolMode,
+    pub print_config: Option<ClientConfigTarget>,
 }
 
 /// Parses and validates embedded `publish.config.json` release entries (`id@version`).
@@ -30,16 +49,159 @@ pub fn parse_publish_config_str(raw: &str) -> Result<Vec<(String, String)>, Stri
     Ok(out)
 }
 
-/// Parses CLI arguments, permitting ONLY zero flags or `--only <id>`.
-pub fn parse_cli_args(args: &[String]) -> Result<Option<String>, String> {
-    match args {
-        [] => Ok(None),
-        [flag, id] if flag == "--only" && !id.trim().is_empty() && !id.starts_with('-') => {
-            Ok(Some(id.trim().to_string()))
+/// Parses CLI arguments for `desk-skills`.
+pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut only_id: Option<String> = None;
+    let mut explicit_mode: Option<ProtocolMode> = None;
+    let mut no_beta = false;
+    let mut print_config: Option<ClientConfigTarget> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--only" => {
+                if only_id.is_some() {
+                    return Err("Duplicate '--only' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--only")?;
+                only_id = Some(val);
+            }
+            "--no-beta" => {
+                if explicit_mode.is_some() {
+                    return Err("Cannot combine '--no-beta' with '--mode'".to_string());
+                }
+                if no_beta {
+                    return Err("Duplicate '--no-beta' flag".to_string());
+                }
+                no_beta = true;
+            }
+            "--mode" => {
+                if no_beta {
+                    return Err("Cannot combine '--mode' with '--no-beta'".to_string());
+                }
+                if explicit_mode.is_some() {
+                    return Err("Duplicate '--mode' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--mode")?;
+                let parsed = match val.as_str() {
+                    "unified" => ProtocolMode::Unified,
+                    "standard" => ProtocolMode::StandardOnly,
+                    "sep2640-only" => ProtocolMode::Sep2640Only,
+                    other => {
+                        return Err(format!(
+                            "Unsupported mode '{other}': expected unified, standard, or sep2640-only"
+                        ));
+                    }
+                };
+                validate_mode_supported(parsed)?;
+                explicit_mode = Some(parsed);
+            }
+            "--print-config" => {
+                if print_config.is_some() {
+                    return Err("Duplicate '--print-config' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--print-config")?;
+                let target = match val.as_str() {
+                    "claude" => ClientConfigTarget::Claude,
+                    "codex" => ClientConfigTarget::Codex,
+                    "agy" => ClientConfigTarget::Agy,
+                    other => {
+                        return Err(format!(
+                            "Unsupported client config target '{other}': expected claude, codex, or agy"
+                        ));
+                    }
+                };
+                print_config = Some(target);
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>"
+                ));
+            }
         }
-        _ => Err(
-            "Unsupported arguments: desk-skills accepts only optional '--only <skill-id>'"
-                .to_string(),
-        ),
+        i += 1;
     }
+
+    let mode = if no_beta {
+        ProtocolMode::StandardOnly
+    } else if let Some(m) = explicit_mode {
+        m
+    } else {
+        ProtocolMode::compile_default()
+    };
+
+    Ok(CliOptions {
+        only_id,
+        mode,
+        print_config,
+    })
+}
+
+/// Renders ready-to-use MCP client registration config for Claude Code, Codex CLI, or agy CLI.
+pub fn render_client_config(
+    target: ClientConfigTarget,
+    bin_path: &str,
+    opts: &CliOptions,
+) -> String {
+    let mut cli_args: Vec<String> = Vec::new();
+    match opts.mode {
+        ProtocolMode::Unified => {}
+        ProtocolMode::StandardOnly => {
+            if cfg!(feature = "sep2640-beta") {
+                cli_args.push("--no-beta".to_string());
+            }
+        }
+        ProtocolMode::Sep2640Only => {
+            cli_args.push("--mode".to_string());
+            cli_args.push("sep2640-only".to_string());
+        }
+    }
+    if let Some(ref only) = opts.only_id {
+        cli_args.push("--only".to_string());
+        cli_args.push(only.clone());
+    }
+
+    match target {
+        ClientConfigTarget::Claude => {
+            let payload = json!({
+                "mcpServers": {
+                    (SERVER_NAME): {
+                        "type": "stdio",
+                        "command": bin_path,
+                        "args": cli_args
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&payload).expect("serialize claude config")
+        }
+        ClientConfigTarget::Agy => {
+            let payload = json!({
+                "mcpServers": {
+                    (SERVER_NAME): {
+                        "command": bin_path,
+                        "args": cli_args
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&payload).expect("serialize agy config")
+        }
+        ClientConfigTarget::Codex => {
+            let cmd_escaped = serde_json::to_string(bin_path).expect("escape bin_path");
+            let args_escaped = serde_json::to_string(&cli_args).expect("escape cli_args");
+            format!("[mcp_servers.{SERVER_NAME}]\ncommand = {cmd_escaped}\nargs = {args_escaped}")
+        }
+    }
+}
+
+fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    let Some(val) = args.get(*index + 1) else {
+        return Err(format!("Flag '{flag}' requires a value"));
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(format!("Flag '{flag}' requires a non-flag value"));
+    }
+    *index += 1;
+    Ok(trimmed.to_string())
 }

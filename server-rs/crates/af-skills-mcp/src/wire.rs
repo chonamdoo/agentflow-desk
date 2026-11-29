@@ -1,120 +1,126 @@
-use std::collections::BTreeMap;
+use af_skill_bundle::registry::ReviewedRelease;
+use serde_json::{Value, json};
 
-use af_skill_bundle::lock::verify_release_bytes;
-use af_skill_bundle::registry::{ReviewedRelease, reviewed_releases};
-use serde_json::{Map, Value, json};
+#[cfg(feature = "sep2640-beta")]
+use crate::beta_sep2640;
+use crate::catalog::{RpcErr, SkillCatalog};
+use crate::mcp_standard;
 
-use crate::publish::load_embedded_publish_config;
-
-pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
-pub const SKILLS_EXTENSION_KEY: &str = "io.modelcontextprotocol/skills";
 pub const SERVER_NAME: &str = "desk-skills";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Published immutable skill entry exposed over read-only stdio SEP-2640 wire.
-#[derive(Debug, Clone)]
-pub struct PublishedSkillEntry {
-    pub uri: String,
-    pub id: String,
-    pub version: String,
-    pub name: String,
-    pub description: String,
-    pub raw_text: String,
-    pub byte_len: u64,
-    pub digest: String,
-    pub manifest: Map<String, Value>,
+/// Protocol exposure mode for `desk-skills`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolMode {
+    Unified,
+    StandardOnly,
+    Sep2640Only,
 }
 
-/// In-memory read-only SEP-2640 server state derived strictly from verified reviewed releases.
+impl ProtocolMode {
+    /// Returns the compile-time default protocol mode.
+    pub fn compile_default() -> Self {
+        if cfg!(feature = "sep2640-beta") {
+            Self::Unified
+        } else {
+            Self::StandardOnly
+        }
+    }
+
+    /// Returns the CLI identifier string for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::StandardOnly => "standard",
+            Self::Sep2640Only => "sep2640-only",
+        }
+    }
+}
+
+/// Validates that the requested `ProtocolMode` is compiled into this binary.
+pub fn validate_mode_supported(mode: ProtocolMode) -> Result<(), String> {
+    if mode != ProtocolMode::StandardOnly && !cfg!(feature = "sep2640-beta") {
+        return Err(format!(
+            "Protocol mode '{}' is unavailable because feature 'sep2640-beta' is disabled",
+            mode.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// In-memory read-only MCP wire dispatcher backed by the immutable `SkillCatalog`.
 #[derive(Debug, Clone)]
 pub struct SkillsWireState {
-    allowlist_by_uri: BTreeMap<String, PublishedSkillEntry>,
-    ordered_uris: Vec<String>,
-    page_size: usize,
-}
-
-pub fn canonical_skill_uri(id: &str, version: &str) -> String {
-    format!("skill://desk/{id}/{version}/SKILL.md")
+    catalog: SkillCatalog,
+    mode: ProtocolMode,
 }
 
 impl SkillsWireState {
-    /// Builds a verified server allowlist from the embedded reviewed registry and publish config.
+    /// Builds a verified dispatcher from the embedded reviewed registry in the compile-default mode.
     pub fn from_embedded(only_id: Option<&str>) -> Result<Self, String> {
-        let releases = reviewed_releases().map_err(|e| e.to_string())?;
-        let publish_specs = load_embedded_publish_config()?;
-        Self::from_releases(releases, &publish_specs, only_id, 50)
+        Self::from_embedded_with_mode(only_id, ProtocolMode::compile_default())
     }
 
-    /// Builds a verified server allowlist from caller-supplied reviewed releases and publish specs.
+    /// Builds a verified dispatcher from the embedded reviewed registry in a specific protocol mode.
+    pub fn from_embedded_with_mode(
+        only_id: Option<&str>,
+        mode: ProtocolMode,
+    ) -> Result<Self, String> {
+        validate_mode_supported(mode)?;
+        let catalog = SkillCatalog::from_embedded(only_id)?;
+        Ok(Self { catalog, mode })
+    }
+
+    /// Builds a verified dispatcher from caller-supplied releases in the compile-default mode.
     pub fn from_releases(
         releases: &[ReviewedRelease],
         publish_specs: &[(String, String)],
         only_id: Option<&str>,
         page_size: usize,
     ) -> Result<Self, String> {
-        let mut allowlist_by_uri = BTreeMap::new();
-        let mut ordered_uris = Vec::new();
-
-        for (pub_id, pub_ver) in publish_specs {
-            if let Some(filter) = only_id
-                && pub_id != filter
-            {
-                continue;
-            }
-            let Some(found) = releases
-                .iter()
-                .find(|r| &r.id == pub_id && &r.release.version == pub_ver)
-            else {
-                return Err(format!(
-                    "Published skill {pub_id}@{pub_ver} was not found in reviewed registry"
-                ));
-            };
-            if found.release.revoked {
-                return Err(format!(
-                    "Published skill {pub_id}@{pub_ver} is revoked and cannot be served"
-                ));
-            }
-            let parsed = verify_release_bytes(&found.id, &found.release, found.raw_skill_md)
-                .map_err(|e| format!("Embedded release failed verification: {e}"))?;
-            let raw_text = std::str::from_utf8(found.raw_skill_md)
-                .map_err(|e| format!("SKILL.md UTF-8 error: {e}"))?
-                .to_string();
-            let uri = canonical_skill_uri(&found.id, &found.release.version);
-            let digest = format!("sha256:{}", found.release.files[0].sha256);
-            let entry = PublishedSkillEntry {
-                uri: uri.clone(),
-                id: found.id.clone(),
-                version: found.release.version.clone(),
-                name: parsed.name.clone(),
-                description: parsed.description.clone(),
-                raw_text,
-                byte_len: found.release.files[0].bytes,
-                digest,
-                manifest: parsed.raw_frontmatter,
-            };
-            if allowlist_by_uri.insert(uri.clone(), entry).is_none() {
-                ordered_uris.push(uri);
-            }
-        }
-
-        if ordered_uris.is_empty() {
-            return Err("No active reviewed skills selected for publication".to_string());
-        }
-
-        Ok(Self {
-            allowlist_by_uri,
-            ordered_uris,
-            page_size: page_size.max(1),
-        })
+        Self::from_releases_with_mode(
+            releases,
+            publish_specs,
+            only_id,
+            page_size,
+            ProtocolMode::compile_default(),
+        )
     }
 
+    /// Builds a verified dispatcher from caller-supplied releases in a specific protocol mode.
+    pub fn from_releases_with_mode(
+        releases: &[ReviewedRelease],
+        publish_specs: &[(String, String)],
+        only_id: Option<&str>,
+        page_size: usize,
+        mode: ProtocolMode,
+    ) -> Result<Self, String> {
+        validate_mode_supported(mode)?;
+        let catalog = SkillCatalog::from_releases(releases, publish_specs, only_id, page_size)?;
+        Ok(Self { catalog, mode })
+    }
+
+    /// Sets pagination page size.
     pub fn with_page_size(mut self, page_size: usize) -> Self {
-        self.page_size = page_size.max(1);
+        self.catalog = self.catalog.with_page_size(page_size);
         self
     }
 
+    /// Switches protocol mode after validating compile-time feature support.
+    pub fn with_mode(mut self, mode: ProtocolMode) -> Result<Self, String> {
+        validate_mode_supported(mode)?;
+        self.mode = mode;
+        Ok(self)
+    }
+
+    /// Returns the active protocol mode.
+    pub fn mode(&self) -> ProtocolMode {
+        self.mode
+    }
+
+    /// Returns ordered canonical URIs served by this instance.
     pub fn uris(&self) -> &[String] {
-        &self.ordered_uris
+        self.catalog.uris()
     }
 
     /// Dispatches one JSON-RPC 2.0 request object, returning `None` for notifications.
@@ -144,17 +150,21 @@ impl SkillsWireState {
                 "Invalid Request: id must not be null",
             ));
         };
-        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-        let result = match method {
-            "server/discover" | "initialize" => Ok(discover_payload()),
-            "ping" => Ok(json!({})),
-            "skills/list" => self.handle_skills_list(&params),
-            "skills/get" => self.handle_skills_get(&params),
-            "resources/list" => self.handle_resources_list(&params),
-            "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
-            "resources/read" => self.handle_resources_read(&params),
-            _ => Err((-32601, format!("Method not found: {method}"))),
+
+        let empty_params = json!({});
+        let params = match obj.get("params") {
+            None => &empty_params,
+            Some(v) if v.is_object() => v,
+            Some(_) => {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: params must be an object",
+                ));
+            }
         };
+
+        let result = self.dispatch_method(method, params);
 
         Some(match result {
             Ok(payload) => json!({
@@ -166,156 +176,82 @@ impl SkillsWireState {
         })
     }
 
-    fn paginate_indices(
-        &self,
-        params: &Value,
-    ) -> Result<(usize, usize, Option<String>), (i64, String)> {
-        let start = match params.get("cursor").and_then(Value::as_str) {
-            None => 0usize,
-            Some(c) => c
-                .parse::<usize>()
-                .map_err(|_| (-32602, format!("Invalid cursor '{c}'")))?,
-        };
-        if start > self.ordered_uris.len() {
-            return Err((-32602, "Cursor out of range".to_string()));
-        }
-        let end = (start + self.page_size).min(self.ordered_uris.len());
-        let next_cursor = (end < self.ordered_uris.len()).then(|| end.to_string());
-        Ok((start, end, next_cursor))
-    }
+    fn dispatch_method(&self, method: &str, params: &Value) -> Result<Value, RpcErr> {
+        let expose_tools_and_prompts = self.mode != ProtocolMode::Sep2640Only;
 
-    fn handle_skills_list(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let (start, end, next_cursor) = self.paginate_indices(params)?;
-        let skills: Vec<Value> = self.ordered_uris[start..end]
-            .iter()
-            .filter_map(|uri| self.allowlist_by_uri.get(uri))
-            .map(skill_list_item_json)
-            .collect();
-        let mut obj = Map::new();
-        obj.insert("skills".to_string(), Value::Array(skills));
-        if let Some(nc) = next_cursor {
-            obj.insert("nextCursor".to_string(), Value::String(nc));
-        }
-        Ok(Value::Object(obj))
-    }
-
-    fn handle_skills_get(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
-            (
-                -32602,
-                "Missing required string parameter 'uri'".to_string(),
-            )
-        })?;
-        let Some(entry) = self.allowlist_by_uri.get(uri) else {
-            return Err((-32602, format!("Unknown or unapproved skill URI: {uri}")));
-        };
-        Ok(json!({
-            "resultType": "inline",
-            "ttlMs": 300_000,
-            "cacheScope": "session",
-            "skill": {
-                "uri": entry.uri,
-                "name": entry.name,
-                "version": entry.version,
-                "description": entry.description,
-                "manifest": entry.manifest,
-                "files": [
-                    {
-                        "uri": entry.uri,
-                        "relPath": "SKILL.md",
-                        "mimeType": "text/markdown",
-                        "bytes": entry.byte_len,
-                        "digest": entry.digest,
-                        "text": entry.raw_text
-                    }
-                ]
+        match method {
+            "ping" => Ok(json!({})),
+            "initialize" => Ok(self.build_initialize_payload(params, expose_tools_and_prompts)),
+            "resources/list" => mcp_standard::handle_resources_list(&self.catalog, params),
+            "resources/templates/list" => Ok(mcp_standard::handle_resources_templates_list()),
+            "resources/read" => mcp_standard::handle_resources_read(&self.catalog, params),
+            "tools/list" if expose_tools_and_prompts => Ok(mcp_standard::handle_tools_list()),
+            "tools/call" if expose_tools_and_prompts => {
+                mcp_standard::handle_tools_call(&self.catalog, params)
             }
-        }))
-    }
-
-    fn handle_resources_list(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let (start, end, next_cursor) = self.paginate_indices(params)?;
-        let resources: Vec<Value> = self.ordered_uris[start..end]
-            .iter()
-            .filter_map(|uri| self.allowlist_by_uri.get(uri))
-            .map(|entry| {
-                json!({
-                    "uri": entry.uri,
-                    "name": format!("{}/SKILL.md", entry.name),
-                    "description": entry.description,
-                    "mimeType": "text/markdown",
-                    "size": entry.byte_len,
-                    "digest": entry.digest
-                })
-            })
-            .collect();
-        let mut obj = Map::new();
-        obj.insert("resources".to_string(), Value::Array(resources));
-        if let Some(nc) = next_cursor {
-            obj.insert("nextCursor".to_string(), Value::String(nc));
-        }
-        Ok(Value::Object(obj))
-    }
-
-    fn handle_resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
-            (
-                -32602,
-                "Missing required string parameter 'uri'".to_string(),
-            )
-        })?;
-        let Some(entry) = self.allowlist_by_uri.get(uri) else {
-            return Err((-32602, format!("Unknown resource URI: {uri}")));
-        };
-        Ok(json!({
-            "contents": [
+            "prompts/list" if expose_tools_and_prompts => {
+                mcp_standard::handle_prompts_list(&self.catalog, params)
+            }
+            "prompts/get" if expose_tools_and_prompts => {
+                mcp_standard::handle_prompts_get(&self.catalog, params)
+            }
+            _ => {
+                #[cfg(feature = "sep2640-beta")]
+                if self.mode != ProtocolMode::StandardOnly
+                    && let Some(beta_result) = beta_sep2640::try_dispatch(
+                        &self.catalog,
+                        method,
+                        params,
+                        SERVER_NAME,
+                        SERVER_VERSION,
+                        expose_tools_and_prompts,
+                    )
                 {
-                    "uri": entry.uri,
-                    "mimeType": "text/markdown",
-                    "text": entry.raw_text
+                    return beta_result;
                 }
-            ]
-        }))
-    }
-}
-
-fn discover_payload() -> Value {
-    json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
-        "serverInfo": {
-            "name": SERVER_NAME,
-            "version": SERVER_VERSION
-        },
-        "capabilities": {
-            "resources": {
-                "listChanged": false
-            },
-            "extensions": {
-                SKILLS_EXTENSION_KEY: {
-                    "listChanged": false
-                }
+                Err((-32601, format!("Method not found: {method}")))
             }
         }
-    })
-}
+    }
 
-fn skill_list_item_json(entry: &PublishedSkillEntry) -> Value {
-    json!({
-        "uri": entry.uri,
-        "name": entry.name,
-        "version": entry.version,
-        "description": entry.description,
-        "manifest": entry.manifest,
-        "files": [
-            {
-                "uri": entry.uri,
-                "relPath": "SKILL.md",
-                "mimeType": "text/markdown",
-                "bytes": entry.byte_len,
-                "digest": entry.digest
+    fn build_initialize_payload(&self, params: &Value, expose_tools_and_prompts: bool) -> Value {
+        #[cfg(feature = "sep2640-beta")]
+        let (extra_supported, default_version, inject_beta): (
+            Option<&str>,
+            &str,
+            Option<mcp_standard::CapabilityInjector>,
+        ) = match self.mode {
+            ProtocolMode::Unified => (
+                Some(beta_sep2640::BETA_PROTOCOL_VERSION),
+                mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION,
+                Some(beta_sep2640::inject_capabilities),
+            ),
+            ProtocolMode::Sep2640Only => (
+                Some(beta_sep2640::BETA_PROTOCOL_VERSION),
+                beta_sep2640::BETA_PROTOCOL_VERSION,
+                Some(beta_sep2640::inject_capabilities),
+            ),
+            ProtocolMode::StandardOnly => {
+                (None, mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION, None)
             }
-        ]
-    })
+        };
+        #[cfg(not(feature = "sep2640-beta"))]
+        let (extra_supported, default_version, inject_beta): (
+            Option<&str>,
+            &str,
+            Option<mcp_standard::CapabilityInjector>,
+        ) = (None, mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION, None);
+
+        mcp_standard::initialize_payload(
+            params,
+            SERVER_NAME,
+            SERVER_VERSION,
+            expose_tools_and_prompts,
+            extra_supported,
+            default_version,
+            inject_beta,
+        )
+    }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
