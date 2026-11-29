@@ -129,6 +129,22 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
     conn.execute(&sql, [])
 }
 
+/// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
+pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    let now = now_iso();
+    let turns_changed = conn.execute(
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
+         WHERE status IN ('running', 'starting')",
+        [&now],
+    )?;
+    let sessions_changed = conn.execute(
+        "UPDATE sessions SET status = 'idle', updated_at = ?1 \
+         WHERE archived_at IS NULL AND status IN ('running', 'starting')",
+        [&now],
+    )?;
+    Ok(turns_changed + sessions_changed)
+}
+
 /// Archives duplicate empty non-archived `pm`/`orchestrator` sessions, keeping the newest active one per scope.
 pub fn repair_duplicate_empty_role_sessions_on_conn(
     conn: &Connection,
@@ -199,6 +215,44 @@ fn active_role_session_id_on_conn(
     .optional()
 }
 
+fn extract_initial_prompt_text(input: &Value) -> Option<&str> {
+    input
+        .get("input")
+        .and_then(|v| v.get("text"))
+        .or_else(|| input.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn derive_first_line_title(text: &str) -> Option<String> {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let truncated = crate::validation::truncate_utf8_chars(first_line, 72).trim_end();
+    (!truncated.is_empty()).then(|| truncated.to_string())
+}
+
+fn extract_message_text(body: &Value) -> String {
+    body.get("input")
+        .and_then(|v| v.get("text"))
+        .or_else(|| body.get("text"))
+        .or_else(|| body.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_message_attachments(body: &Value) -> Vec<Value> {
+    body.get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| body.get("attachments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
@@ -209,12 +263,17 @@ pub(crate) fn create_session_on_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let default_role = if project_id.is_some() {
+        "pm"
+    } else {
+        "worker"
+    };
     let role = input
         .get("role")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("worker")
+        .unwrap_or(default_role)
         .to_string();
     let parent_session_id = input
         .get("parentSessionId")
@@ -245,7 +304,10 @@ pub(crate) fn create_session_on_conn(
     let title = input
         .get("title")
         .and_then(Value::as_str)
-        .map(ToString::to_string);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| extract_initial_prompt_text(input).and_then(derive_first_line_title));
     let provider = input
         .get("provider")
         .and_then(Value::as_str)
@@ -329,6 +391,10 @@ pub(crate) fn create_session_on_conn(
             account_id,
             issue_json
         ],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+        params![id, root_thread_id, now],
     )?;
     let created = get_session_on_conn(tx, &id)?;
     let seq = append_event_on_conn(
@@ -469,54 +535,223 @@ impl DeskDb {
                 let thread_id = payload
                     .get("threadId")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .or(session.root_thread_id.clone())
                     .unwrap_or_else(|| sid.clone());
+                tx.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+                    params![sid, thread_id, now],
+                )?;
+
+                if matches!(act.as_str(), "interrupt" | "stop") {
+                    let last_open_turn: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT id, thread_id FROM turns \
+                             WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                            [&sid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                        params![sid, now],
+                    )?;
+                    let new_status = if act == "stop" { "stopped" } else { "idle" };
+                    tx.execute(
+                        "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![sid, new_status, now],
+                    )?;
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    let eff_thread_id = last_open_turn
+                        .as_ref()
+                        .map(|(_, tid)| tid.clone())
+                        .unwrap_or_else(|| thread_id.clone());
+                    let turn_id_val = last_open_turn
+                        .as_ref()
+                        .map(|(tid, _)| Value::String(tid.clone()))
+                        .unwrap_or(Value::Null);
+                    let turn_payload = last_open_turn.as_ref().map(|(tid, th_id)| {
+                        json!({
+                            "id": tid,
+                            "sessionId": sid,
+                            "threadId": th_id,
+                            "status": "interrupted",
+                            "completedAt": now
+                        })
+                    });
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "agent.turn.completed",
+                        &json!({
+                            "sessionId": sid,
+                            "threadId": eff_thread_id,
+                            "turnId": turn_id_val,
+                            "turn": turn_payload,
+                            "interrupted": true
+                        }),
+                    )?;
+                    let seq = append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated }),
+                    )?;
+                    return Ok(json!({
+                        "ok": true,
+                        "seq": seq,
+                        "sessionId": sid,
+                        "threadId": eff_thread_id,
+                        "turnId": turn_id_val,
+                        "itemId": Value::Null,
+                        "status": new_status
+                    }));
+                }
+
+                if act == "compact" {
+                    let last_open_turn: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT id, thread_id FROM turns \
+                             WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
+                             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                            [&sid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "UPDATE turns SET status = 'completed', completed_at = COALESCE(completed_at, ?2) \
+                         WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                        params![sid, now],
+                    )?;
+                    tx.execute(
+                        "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1",
+                        params![sid, now],
+                    )?;
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    let seq = append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated }),
+                    )?;
+                    let eff_thread_id = last_open_turn
+                        .as_ref()
+                        .map(|(_, tid)| tid.clone())
+                        .unwrap_or_else(|| thread_id.clone());
+                    let turn_id_val = last_open_turn
+                        .as_ref()
+                        .map(|(tid, _)| Value::String(tid.clone()))
+                        .unwrap_or(Value::Null);
+                    return Ok(json!({
+                        "ok": true,
+                        "seq": seq,
+                        "sessionId": sid,
+                        "threadId": eff_thread_id,
+                        "turnId": turn_id_val,
+                        "itemId": Value::Null,
+                        "status": "idle"
+                    }));
+                }
+
+                let text = extract_message_text(&payload);
+                let attachments = extract_message_attachments(&payload);
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return Err(DbError::InvalidInput {
+                        code: "empty_message",
+                        message: "Message text or attachment is required".to_string(),
+                    });
+                }
+
+                tx.execute(
+                    "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+                     WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
+                    params![sid, now],
+                )?;
+
                 let turn_id = new_uuid();
                 let item_id = new_uuid();
-                let turn_status = if act == "stop" || act == "interrupt" {
-                    "interrupted"
-                } else {
-                    "running"
-                };
-                let new_status = match act.as_str() {
-                    "stop" => "stopped",
-                    "interrupt" => "interrupted",
-                    "compact" => "idle",
-                    _ => "running",
-                };
+
                 tx.execute(
                     "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![sid, turn_id, thread_id, turn_status, now, act],
+                     VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
+                    params![sid, turn_id, thread_id, now, act],
                 )?;
                 let next_pos: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
                     [&sid],
                     |r| r.get(0),
                 )?;
-                let data_json = serde_json::to_string(&payload)?;
+                let item_json = json!({
+                    "id": item_id,
+                    "kind": "user_message",
+                    "status": "completed",
+                    "input": {
+                        "text": text,
+                        "attachments": attachments
+                    }
+                });
+                let data_json = serde_json::to_string(&item_json)?;
                 tx.execute(
                     "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                    params![sid, item_id, thread_id, turn_id, next_pos, act, "completed", data_json, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7, ?7)",
+                    params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
                 )?;
+
+                let derived_title = if session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty())
+                {
+                    None
+                } else {
+                    derive_first_line_title(&text)
+                };
                 tx.execute(
-                    "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![sid, new_status, now],
+                    "UPDATE sessions SET status = 'running', \
+                     title = COALESCE(NULLIF(TRIM(title), ''), ?2), \
+                     updated_at = ?3 WHERE id = ?1",
+                    params![sid, derived_title, now],
                 )?;
-                let event_type = format!("session.{act}");
-                let seq = append_event_on_conn(
+                let updated = get_session_on_conn(tx, &sid)?;
+                let turn_json = json!({
+                    "id": turn_id,
+                    "sessionId": sid,
+                    "threadId": thread_id,
+                    "status": "running",
+                    "startedAt": now,
+                    "kind": act
+                });
+                append_event_on_conn(
                     tx,
                     Some(&sid),
-                    &event_type,
+                    "agent.turn.started",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": thread_id,
+                        "turn": turn_json
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.item.completed",
                     &json!({
                         "sessionId": sid,
                         "threadId": thread_id,
                         "turnId": turn_id,
-                        "itemId": item_id,
-                        "action": act
+                        "item": item_json
                     }),
+                )?;
+                let seq = append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -525,7 +760,309 @@ impl DeskDb {
                     "threadId": thread_id,
                     "turnId": turn_id,
                     "itemId": item_id,
-                    "status": new_status
+                    "status": "running"
+                }))
+            })
+        })
+    }
+
+    /// Transitions a `'queued'` turn to `'running'` when background execution begins.
+    pub fn start_queued_session_turn(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        let tid = thread_id.to_string();
+        let trid = turn_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE turns SET status = 'running' \
+                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
+                    params![sid, trid],
+                )?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE sessions SET status = 'running', updated_at = ?2 \
+                     WHERE id = ?1 AND archived_at IS NULL",
+                    params![sid, now],
+                )?;
+                let updated = get_session_on_conn(tx, &sid)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.turn.started",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": tid,
+                        "turn": {
+                            "id": trid,
+                            "sessionId": sid,
+                            "threadId": tid,
+                            "status": "running",
+                            "startedAt": now
+                        }
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Persists an `assistant_message` item, marks the turn `'completed'`, saves `resume_token`, and returns the session to `'idle'`.
+    pub fn complete_session_turn(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        assistant_text: &str,
+        resume_token: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let sid = session_id.to_string();
+        let tid = thread_id.to_string();
+        let trid = turn_id.to_string();
+        let text = assistant_text.to_string();
+        let resume = resume_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let turn_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                        params![sid, trid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(st) = turn_status else {
+                    return Err(DbError::NotFound {
+                        code: "turn_not_found",
+                        message: format!("Turn {trid} not found for session {sid}"),
+                    });
+                };
+                if !matches!(st.as_str(), "running" | "starting" | "queued") {
+                    return Ok(json!({
+                        "ok": false,
+                        "skipped": true,
+                        "sessionId": sid,
+                        "turnId": trid,
+                        "status": st
+                    }));
+                }
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+                    params![sid, tid, now],
+                )?;
+                let item_id = new_uuid();
+                let next_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
+                let item_json = json!({
+                    "id": item_id,
+                    "kind": "assistant_message",
+                    "status": "completed",
+                    "text": text
+                });
+                let data_json = serde_json::to_string(&item_json)?;
+                tx.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",
+                    params![sid, item_id, tid, trid, next_pos, data_json, now],
+                )?;
+                tx.execute(
+                    "UPDATE turns SET status = 'completed', completed_at = ?3 \
+                     WHERE session_id = ?1 AND id = ?2",
+                    params![sid, trid, now],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET \
+                     status = CASE WHEN status IN ('running', 'starting', 'queued') THEN 'idle' ELSE status END, \
+                     resume_token = COALESCE(?2, resume_token), \
+                     updated_at = ?3 \
+                     WHERE id = ?1",
+                    params![sid, resume, now],
+                )?;
+                let updated = get_session_on_conn(tx, &sid)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.item.completed",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": tid,
+                        "turnId": trid,
+                        "item": item_json
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.turn.completed",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": tid,
+                        "turnId": trid,
+                        "turn": {
+                            "id": trid,
+                            "sessionId": sid,
+                            "threadId": tid,
+                            "status": "completed",
+                            "completedAt": now
+                        }
+                    }),
+                )?;
+                let seq = append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": seq,
+                    "sessionId": sid,
+                    "threadId": tid,
+                    "turnId": trid,
+                    "itemId": item_id,
+                    "status": updated.status
+                }))
+            })
+        })
+    }
+
+    /// Persists an `error` item, marks the turn `'failed'`, and returns the session to `'idle'`.
+    pub fn fail_session_turn(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<Value, DbError> {
+        let sid = session_id.to_string();
+        let tid = thread_id.to_string();
+        let trid = turn_id.to_string();
+        let code = error_code.to_string();
+        let msg = error_message.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let turn_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                        params![sid, trid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(st) = turn_status else {
+                    return Err(DbError::NotFound {
+                        code: "turn_not_found",
+                        message: format!("Turn {trid} not found for session {sid}"),
+                    });
+                };
+                if !matches!(st.as_str(), "running" | "starting" | "queued") {
+                    return Ok(json!({
+                        "ok": false,
+                        "skipped": true,
+                        "sessionId": sid,
+                        "turnId": trid,
+                        "status": st
+                    }));
+                }
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+                    params![sid, tid, now],
+                )?;
+                let item_id = new_uuid();
+                let next_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
+                let error_val = json!({
+                    "code": code,
+                    "message": msg,
+                    "recoverable": true
+                });
+                let item_json = json!({
+                    "id": item_id,
+                    "kind": "error",
+                    "status": "failed",
+                    "error": error_val
+                });
+                let data_json = serde_json::to_string(&item_json)?;
+                let error_json = serde_json::to_string(&error_val)?;
+                tx.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'error', 'failed', ?6, ?7, ?7)",
+                    params![sid, item_id, tid, trid, next_pos, data_json, now],
+                )?;
+                tx.execute(
+                    "UPDATE turns SET status = 'failed', completed_at = ?3, error = ?4 \
+                     WHERE session_id = ?1 AND id = ?2",
+                    params![sid, trid, now, error_json],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET \
+                     status = CASE WHEN status IN ('running', 'starting', 'queued') THEN 'idle' ELSE status END, \
+                     updated_at = ?2 \
+                     WHERE id = ?1",
+                    params![sid, now],
+                )?;
+                let updated = get_session_on_conn(tx, &sid)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.item.completed",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": tid,
+                        "turnId": trid,
+                        "item": item_json
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "agent.turn.failed",
+                    &json!({
+                        "sessionId": sid,
+                        "threadId": tid,
+                        "turnId": trid,
+                        "error": error_val
+                    }),
+                )?;
+                let seq = append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": seq,
+                    "sessionId": sid,
+                    "threadId": tid,
+                    "turnId": trid,
+                    "itemId": item_id,
+                    "status": updated.status
                 }))
             })
         })
@@ -564,6 +1101,10 @@ impl DeskDb {
                 let turn_id = new_uuid();
                 let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
                 tx.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+                    params![sid, thread_id, now],
+                )?;
+                tx.execute(
                     "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind)
                      VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
                     params![sid, turn_id, thread_id, now],
@@ -585,6 +1126,7 @@ impl DeskDb {
                 Ok(json!({
                     "ok": true,
                     "sessionId": sid,
+                    "threadId": thread_id,
                     "alreadyQueued": false,
                     "turnId": turn_id,
                 }))

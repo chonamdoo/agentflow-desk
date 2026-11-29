@@ -247,6 +247,13 @@ impl RunningServer {
         self.state.host_state.current_mode()
     }
 
+    /// Configures an in-process provider CLI binary override for isolated test runs.
+    pub fn set_test_provider_bin(&self, bin: Option<PathBuf>) {
+        if let Ok(mut guard) = self.state.batch3_state.test_provider_bin.lock() {
+            *guard = bin;
+        }
+    }
+
     pub fn url(&self) -> String {
         let ip = self.local_addr.ip();
         if ip.is_ipv6() {
@@ -1885,6 +1892,7 @@ async fn dispatch_authenticated(
             db,
             b2: &state.batch2_state,
             state: &state.batch3_state,
+            realtime: &state.batch4_state,
             data_dir,
             host_state: &state.host_state,
             install_token: &state.auth.token,

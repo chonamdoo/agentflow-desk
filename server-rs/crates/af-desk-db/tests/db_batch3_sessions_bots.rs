@@ -306,20 +306,22 @@ fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     assert_eq!(steer_res["status"], "running");
     assert_eq!(db.get_session(&created.id).expect("get").status, "running");
 
+    let interrupt_res = db
+        .append_session_turn_message(&created.id, "interrupt", &json!({}))
+        .expect("interrupt turn");
+    assert_eq!(interrupt_res["status"], "idle");
+    assert!(interrupt_res["itemId"].is_null());
+    assert_eq!(db.get_session(&created.id).expect("get").status, "idle");
+    let turns_after_int = db.list_turns(&created.id).expect("turns");
+    assert!(turns_after_int.iter().all(|t| t.status == "interrupted" && t.completed_at.is_some()));
+    let items_after_int = db.list_items(&created.id).expect("items");
+    assert!(items_after_int.iter().all(|it| it.item["kind"] == "user_message"));
+
     let stop_res = db
         .append_session_turn_message(&created.id, "stop", &json!({}))
         .expect("stop turn");
     assert_eq!(stop_res["status"], "stopped");
     assert_eq!(db.get_session(&created.id).expect("get").status, "stopped");
-
-    let interrupt_res = db
-        .append_session_turn_message(&created.id, "interrupt", &json!({}))
-        .expect("interrupt turn");
-    assert_eq!(interrupt_res["status"], "interrupted");
-    assert_eq!(
-        db.get_session(&created.id).expect("get").status,
-        "interrupted"
-    );
 
     let compact_res = db
         .append_session_turn_message(&created.id, "compact", &json!({}))

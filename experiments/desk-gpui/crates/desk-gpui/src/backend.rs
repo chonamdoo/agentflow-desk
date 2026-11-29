@@ -166,11 +166,6 @@ pub enum BackendMsg {
     CloseAddProjectModal,
     AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
     DiscardProjectDraft(String),
-    RequestStartFreshProjectPm {
-        project_id: String,
-        session_id: String,
-    },
-    ProjectPmReset(Result<(String, Option<String>), String>),
     RequestArchiveSession {
         project_id: String,
         session_id: String,
@@ -1044,37 +1039,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let path = match source {
-                AddProjectSource::LocalFolder(path) => path,
-                AddProjectSource::GitClone(url) => match client.clone_project(&url).await {
-                    Ok(cloned_path) => cloned_path,
-                    Err(err) => {
-                        let _ = tx
-                            .send(BackendMsg::AddProjectResult(Err(Box::new(
-                                ProjectAddFailure::from_desk_error(err, None),
-                            ))))
-                            .await;
-                        return;
-                    }
-                },
-                AddProjectSource::CleanupV1AndAdd(path) => {
-                    if let Err(failure) = client.install_remove_v1_registrations(&path).await {
-                        let _ = tx.send(BackendMsg::AddProjectResult(Err(failure))).await;
-                        return;
-                    }
-                    path
-                }
-            };
-            let result = match client.add_project_by_path_detailed(&path).await {
-                Ok(project_id) => {
-                    if let Some(ref pid) = project_id {
-                        let _ = client.ensure_project_pm(pid).await;
-                    }
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(project_id)
-                }
-                Err(failure) => Err(failure),
-            };
+            let result = execute_add_project(&client, &rt_slot, &tx, source).await;
             let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
         });
     }
@@ -1089,40 +1054,6 @@ impl BackendController {
             if client.ensure_orchestrator().await.is_ok() {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
-        });
-    }
-
-    pub fn ensure_project_pm(&self, project_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
-        self.runtime.spawn(async move {
-            if client.ensure_project_pm(&project_id).await.is_ok() {
-                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-            }
-        });
-    }
-
-    pub fn start_fresh_project_pm(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ProjectPmReset(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        let rt_slot = self.realtime_slot.clone();
-        self.runtime.spawn(async move {
-            let result = match client.start_fresh_project_pm(&project_id, &session_id).await {
-                Ok(new_session_id) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok((project_id, new_session_id))
-                }
-                Err(err) => Err(format_start_fresh_pm_error(&err)),
-            };
-            let _ = tx.send(BackendMsg::ProjectPmReset(result)).await;
         });
     }
 
@@ -3512,26 +3443,6 @@ fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: 
     Duration::from_millis(jittered.min(max_ms))
 }
 
-fn format_start_fresh_pm_error(err: &DeskError) -> String {
-    match err {
-        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
-        DeskError::Transport(_) => {
-            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
-        }
-        DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("turn_running") {
-                return "진행 중인 답변이 끝난 뒤 대화를 비울 수 있습니다.".to_string();
-            }
-            if lower.contains("request_open") {
-                return "열려 있는 확인 요청을 먼저 처리해 주세요.".to_string();
-            }
-            format!("대화를 비우지 못했습니다 (HTTP {status}).")
-        }
-        _ => "대화를 비우지 못했습니다.".to_string(),
-    }
-}
-
 fn format_archive_session_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -3717,6 +3628,28 @@ async fn execute_remove_project_with_options(
             ))),
         }
     }
+}
+
+async fn execute_add_project(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    source: AddProjectSource,
+) -> Result<Option<String>, Box<ProjectAddFailure>> {
+    let path = match source {
+        AddProjectSource::LocalFolder(path) => path,
+        AddProjectSource::GitClone(url) => client
+            .clone_project(&url)
+            .await
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?,
+        AddProjectSource::CleanupV1AndAdd(path) => {
+            client.install_remove_v1_registrations(&path).await?;
+            path
+        }
+    };
+    let project_id = client.add_project_by_path_detailed(&path).await?;
+    refresh_snapshot_and_emit(client, rt_slot, tx).await;
+    Ok(project_id)
 }
 
 async fn refresh_snapshot_and_emit(
@@ -5267,23 +5200,105 @@ Idle: 2
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));
+    }
 
-        let turn_running = DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"turn_running"}}"#.to_string(),
-        };
+    #[tokio::test]
+    async fn execute_add_project_never_auto_creates_singleton_pm_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut recorded_requests = Vec::new();
+            let snapshot_body = serde_json::json!({
+                "seq": 1,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-new",
+                    "name": "new-repo",
+                    "path": "/tmp/new-repo",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            let responses = [
+                (
+                    "POST /api/af/project-add HTTP/1.1",
+                    serde_json::json!({
+                        "code": 0,
+                        "stdout": serde_json::json!({
+                            "project": { "id": "proj-new" }
+                        }).to_string(),
+                        "stderr": "",
+                        "timedOut": false
+                    })
+                    .to_string(),
+                ),
+                ("GET /api/snapshot HTTP/1.1", snapshot_body),
+            ];
+            for (expected_head, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                assert_eq!(first_line, expected_head);
+                recorded_requests.push(first_line);
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+            recorded_requests
+        });
+
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://{addr}"), "test-token").unwrap(),
+        )
+        .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let (tx, rx) = async_channel::unbounded();
+
+        let project_id = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            AddProjectSource::LocalFolder("/tmp/new-repo".to_string()),
+        )
+        .await
+        .expect("add_project should succeed");
+        assert_eq!(project_id.as_deref(), Some("proj-new"));
+
+        let recorded = server.await.unwrap();
         assert_eq!(
-            format_start_fresh_pm_error(&turn_running),
-            "진행 중인 답변이 끝난 뒤 대화를 비울 수 있습니다."
+            recorded,
+            vec![
+                "POST /api/af/project-add HTTP/1.1",
+                "GET /api/snapshot HTTP/1.1"
+            ]
         );
-        let request_open = DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"request_open"}}"#.to_string(),
-        };
-        assert_eq!(
-            format_start_fresh_pm_error(&request_open),
-            "열려 있는 확인 요청을 먼저 처리해 주세요."
-        );
+        assert!(recorded.iter().all(|req| !req.contains("/pm/ensure")));
+
+        match rx.try_recv().unwrap() {
+            BackendMsg::StateUpdated(state) => {
+                let snap = state.snapshot.expect("snapshot emitted");
+                assert_eq!(snap.projects.len(), 1);
+                assert!(snap.sessions.is_empty());
+            }
+            other => panic!("unexpected backend message: {:?}", std::mem::discriminant(&other)),
+        }
     }
 
     #[tokio::test]
