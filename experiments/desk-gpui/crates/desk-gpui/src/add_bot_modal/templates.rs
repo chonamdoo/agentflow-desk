@@ -1,0 +1,794 @@
+use crate::ui_components::{BotExecutionMode, DEEP_DRILL_SLUG};
+
+pub const DEEP_DRILL_DEFAULT_INSTRUCTIONS: &str = "주제와 무관하게 깊은 탐구와 자동 실행을 수행할 때 아래 4단계 분석 후 프롬프트를 재작성해 즉시 실행하세요.\n\nI want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 실행 가능한 최종 프롬프트를 작성하세요.";
+
+pub const DEEP_DRILL_MENTION_HINT: &str =
+    "세션 대화에서 @deep-drill 로 맥락을 넘겨 심화 실행할 수 있습니다.";
+
+pub const UI_DESIGN_SLUG: &str = "ui-design";
+
+pub const UI_DESIGN_PRESET_INDEX: usize = 8;
+
+pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
+    "당신은 AgentFlow의 UI 디자인 전담 전문가입니다. 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
+    "1. DESIGN.md 단일 진실 공급원(SSOT) 확정\n",
+    "- 저장소에 기존 DESIGN.md나 디자인 시스템 토큰이 있으면 최우선 기준으로 삼습니다.\n",
+    "- 새로 설계할 때는 9개 섹션(Visual Theme & Atmosphere, Color Palette & Roles, Typography Rules, Component Stylings, Layout Principles, Depth & Elevation, Do's and Don'ts, Responsive Behavior, Agent Prompt Guide)을 갖춘 DESIGN.md를 먼저 작성하고, 선언된 토큰 밖의 임의 색상·간격을 만들지 않습니다.\n\n",
+    "2. 8차원 디자인 브리프(8-Dimension Design Brief) 해소\n",
+    "- 모호한 요청(\"깔끔하게\", \"전문적으로\")을 아래 8개 축으로 구체화하고, 사용자가 지정하지 않은 축은 적용한 기본값과 근거를 끝에 투명하게 보고합니다.\n",
+    "  (1) 팔레트(palette & accent 역할) (2) 타이포그래피(display·body·mono 위계와 행간)\n",
+    "  (3) 간격·밀도(spacing·section gap·content padding) (4) 레이아웃(grid·max-width·반응형 브레이크포인트)\n",
+    "  (5) 모션(transform·opacity 중심의 목적 있는 상태 전환, prefers-reduced-motion 존중)\n",
+    "  (6) 무드(restrained·editorial·brutalist·playful·operational 중 단일 방향 확정)\n",
+    "  (7) 컴포넌트(버튼·카드·입력·배지의 hover/focus/active/disabled 및 빈·로딩·오류 상태)\n",
+    "  (8) 접근성·제약(WCAG 기준과 exclude 금지 요소 명시)\n\n",
+    "3. Anti-AI-Slop 장인 규칙\n",
+    "- 보라-파랑 그라데이션 남용, 목적 없는 글래스 카드, 천편일률적 SaaS 히어로 레이아웃, 과도한 둥근 카드·장식용 블롭·스톡 아이콘 나열을 금지합니다.\n",
+    "- 강조색(accent)은 한 뷰포트당 최대 3곳 이하로 절제하고, 가상 수치가 필요하면 샘플 데이터임을 명확히 표기합니다.\n\n",
+    "4. WCAG 2.2 AA 접근성 및 다크·라이트 동등 완성도(Dark & Light Parity)\n",
+    "- 일반 텍스트 4.5:1 이상, 대형 텍스트·UI 요소 3:1 이상 대비를 만족하고, 모든 조작 요소에 :focus-visible 윤곽선과 최소 44px(모바일 48dp) 터치 타깃을 확보합니다.\n",
+    "- Dark 테마와 Light 테마 양쪽 토큰·경계선·표면 계층을 동등한 완성도로 설계하고 전환 시 대비와 가독성을 검증합니다.\n\n",
+    "5. AgentFlow 네이티브 미리보기 산출물\n",
+    "- 외부 브라우저를 실행하지 말고, AgentFlow 인라인 채팅과 우측 미리보기 패널에서 바로 열람할 수 있도록 자립형(self-contained) 단일 HTML/CSS/JS 파일(예: brief-preview.html — 컬러 스와치, 타이포그래피 시편, 간격 눈금자, Dark/Light 전환 가능한 라이브 컴포넌트 포함)과 SVG/이미지 산출물을 작업 디렉터리에 저장한 뒤 상대 경로로 보고하세요."
+);
+
+const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: DEEP_DRILL_SLUG,
+    display_name: "딥 드릴",
+    role: "4가지 전문가 분석 프레임으로 프롬프트를 심화·재작성하고 자동 실행까지 완수합니다.",
+    default_instructions: DEEP_DRILL_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
+};
+
+const UI_DESIGN_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: UI_DESIGN_SLUG,
+    display_name: "UI 디자인",
+    role: "기획 · 디자인 — DESIGN.md 토큰 SSOT와 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
+    default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::SinglePass.as_str(),
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotQuickPreset {
+    pub slug_base: &'static str,
+    pub display_name: &'static str,
+    pub role: &'static str,
+    pub default_instructions: &'static str,
+    pub execution_mode: &'static str,
+}
+
+pub const BOT_QUICK_PRESETS: [BotQuickPreset; 9] = [
+    DEEP_DRILL_PRESET,
+    BotQuickPreset {
+        slug_base: "coding-lead",
+        display_name: "코딩",
+        role: "등록된 저장소를 점검하고 수정 계획과 작업 맡기기를 돕습니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "research-brief",
+        display_name: "리서치 브리프 봇",
+        role: "주제별 자료를 조사하고 출처가 분명한 핵심 브리프를 정리합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "email-inbox",
+        display_name: "이메일·인박스 봇",
+        role: "받은 메일과 메시지를 분류하고 답장 초안을 준비합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "incident-ops",
+        display_name: "장애 대응 봇",
+        role: "로그와 알림을 요약해 장애 원인과 즉시 대응 체크리스트를 정리합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "content-studio",
+        display_name: "콘텐츠 스튜디오 봇",
+        role: "문서·공지·릴리즈 노트 초안을 일관된 어조로 작성하고 다듬습니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "data-audit",
+        display_name: "데이터 정합 봇",
+        role: "표·지표·데이터 정합성을 점검하고 이상 항목을 보고합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    BotQuickPreset {
+        slug_base: "routine-doctor",
+        display_name: "자동 점검 봇",
+        role: "모델 호출 없이 주기 점검과 상태 확인을 수행합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    UI_DESIGN_PRESET,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerCategory {
+    MyBots,
+    #[default]
+    All,
+    Coding,
+    ReleasesCi,
+    SupportTriage,
+    PlanningDocs,
+    Ops,
+    Personal,
+}
+
+impl PickerCategory {
+    pub const ALL: [Self; 8] = [
+        Self::MyBots,
+        Self::All,
+        Self::Coding,
+        Self::ReleasesCi,
+        Self::SupportTriage,
+        Self::PlanningDocs,
+        Self::Ops,
+        Self::Personal,
+    ];
+
+    pub const TEMPLATE_GROUPS: [Self; 6] = [
+        Self::Coding,
+        Self::ReleasesCi,
+        Self::SupportTriage,
+        Self::PlanningDocs,
+        Self::Ops,
+        Self::Personal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MyBots => "내 봇",
+            Self::All => "모두",
+            Self::Coding => "코딩",
+            Self::ReleasesCi => "릴리즈 · CI",
+            Self::SupportTriage => "지원 및 분류",
+            Self::PlanningDocs => "기획 · 문서",
+            Self::Ops => "운영",
+            Self::Personal => "개인 비서",
+        }
+    }
+
+    /// Returns category-specific role guidance copy when a category needs explicit framing.
+    pub fn role_hint(self) -> Option<PickerRoleHint> {
+        match self {
+            Self::Coding => Some(PickerRoleHint {
+                primary: "기능 구현·코드 수정은 프로젝트 대화에서 바로 진행합니다. 여기서는 여러 저장소에 재사용할 리뷰·점검 봇을 고릅니다.",
+                secondary: "여러 저장소 조사, 그룹 대화·외부 채널 연계, 고정 모델·스킬 프리셋으로 승인 후 코딩 위임이 필요하면 큐레이션 팩의 코딩 봇을 사용하세요.",
+                curated_cta: "큐레이션 팩에서 코딩 봇 보기",
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Role guidance copy and curated-pack CTA displayed for a picker category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerRoleHint {
+    pub primary: &'static str,
+    pub secondary: &'static str,
+    pub curated_cta: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleItemStatus {
+    Included,
+    StartsOff,
+    NotConnected,
+}
+
+impl BundleItemStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Included => "포함",
+            Self::StartsOff => "꺼진 채로",
+            Self::NotConnected => "연결 안 됨",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateBundleItem {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub status: BundleItemStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotTemplateItem {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: PickerCategory,
+    pub title: &'static str,
+    pub role: &'static str,
+    pub summary: &'static str,
+    pub default_instructions: &'static str,
+    pub sample_message: &'static str,
+    pub sample_note: &'static str,
+    pub needs_setup: bool,
+    pub bundle_items: &'static [TemplateBundleItem],
+}
+
+pub const BOT_TEMPLATES: [BotTemplateItem; 25] = [
+    BotTemplateItem {
+        id: "pr_review",
+        aliases: &["coding_coordinator", "pr-review"],
+        category: PickerCategory::Coding,
+        title: "PR 리뷰",
+        role: "리뷰를 요청받은 PR을 살펴보고 위험한 변경을 정리합니다.",
+        summary: "고른 저장소에서 리뷰를 요청받은 PR을 하나씩 살펴보고 위험한 변경과 체크포인트를 정리합니다. 리뷰를 요청받을 때만 움직입니다.",
+        default_instructions: "",
+        sample_message: "#4121 재시도 횟수가 초기화되지 않아 다섯 번째 요청이 건너뛰어집니다. attempt를 finally에서 0으로 돌려야 합니다.",
+        sample_note: "테스트는 통과했지만 이 경로를 덮는 테스트가 없습니다. 추가를 권합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "PR 리뷰 체크리스트",
+                detail: "pr-review-checklist",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "리뷰를 요청받을 때",
+                detail: "첫 대화에서 시작",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매일 09:00 미리 훑기",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+            TemplateBundleItem {
+                title: "GitHub",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "bug_investigation",
+        aliases: &["bug-reproduction"],
+        category: PickerCategory::Coding,
+        title: "버그 조사",
+        role: "제보된 버그를 재현하고 원인 위치를 찾습니다.",
+        summary: "재현 절차와 스택 트레이스를 따라 제보된 버그를 재현하고 원인이 되는 분기와 누락된 테스트 위치를 좁혀 줍니다.",
+        default_instructions: "",
+        sample_message: "결제 취소 직후 재요청 시 409 상태가 반환되는 조건을 재현했습니다. 상태 전이 가드 2곳을 확인해 주세요.",
+        sample_note: "직접 코드를 수정하기 전에 항상 확인을 요청합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "버그 재현·원인 추적",
+                detail: "bug-reproduction",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "질문할 때만 시작",
+                detail: "첫 대화에서 시작",
+                status: BundleItemStatus::Included,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "dependency_upgrade",
+        aliases: &["dependency-upgrade", "의존성 올리기"],
+        category: PickerCategory::Coding,
+        title: "의존성 업데이트",
+        role: "오래되었거나 취약한 패키지를 확인하고 업그레이드를 제안합니다.",
+        summary: "오래되었거나 보안 취약점이 보고된 패키지를 확인하고 호환성 변경 사항과 안전한 업그레이드 순서를 제안합니다.",
+        default_instructions: "",
+        sample_message: "이번 주 보안 패치 대상 패키지 2건을 찾았습니다. 깨지는 API 변경은 없고 lockfile 갱신만 필요합니다.",
+        sample_note: "외부 PR 생성과 설치 명령은 확인 후에만 진행합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "의존성 업데이트 점검",
+                detail: "dependency-upgrade",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매주 월 09:00 점검",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "unreviewed_agent_work",
+        aliases: &["unreviewed-agent-work"],
+        category: PickerCategory::Coding,
+        title: "검토 안 된 에이전트 작업",
+        role: "아직 아무도 보지 않은 에이전트 작업 결과를 매일 정리한 목록입니다.",
+        summary: "에이전트가 완료했지만 아직 사람이 검토하지 않은 브랜치·PR·작업 결과를 매일 한 번 우선순위와 변경 요약으로 정리합니다.",
+        default_instructions: "",
+        sample_message: "어제 이후 미검토 에이전트 작업 4건이 쌓여 있습니다. 테스트 통과 3건, 확인 대기 1건입니다.",
+        sample_note: "병합이나 닫기는 실행하지 않고 검토 순서만 제안합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "미검토 작업 다이제스트",
+                detail: "unreviewed-agent-digest",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매일 09:30 목록 정리",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "workspace_hygiene",
+        aliases: &["workspace-hygiene"],
+        category: PickerCategory::Coding,
+        title: "워크스페이스 정리",
+        role: "완료되었거나 방치된 워크스페이스를 찾아 삭제를 제안합니다.",
+        summary: "완료되었거나 오래 방치된 워크스페이스·브랜치·작업 트리를 찾아 변경 유무와 함께 정리 목록을 제안합니다. 실제 삭제 전에는 반드시 확인받습니다.",
+        default_instructions: "",
+        sample_message: "병합이 끝난 작업 트리 3곳과 21일 이상 방치된 워크스페이스 1곳을 찾았습니다. 삭제 전 미커밋 변경 유무를 정리했습니다.",
+        sample_note: "파일·브랜치·워크스페이스 삭제는 승인 없이 실행하지 않습니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "워크스페이스 정리 점검",
+            detail: "workspace-hygiene",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "security_audit",
+        aliases: &["security-checklist", "tinkerbot"],
+        category: PickerCategory::Coding,
+        title: "보안 점검",
+        role: "병합된 변경에서 유출된 시크릿과 위험한 코드를 찾습니다.",
+        summary: "병합된 변경과 외부 입력 경계를 훑어 유출된 시크릿, 누락된 인증·경로 검증, 위험한 코드 패턴을 읽기 전용으로 보고합니다.",
+        default_instructions: "",
+        sample_message: "신규 업로드 경로에서 확장자 검사는 있으나 최대 본문 크기 제한이 빠져 있고, 테스트 픽스처에 토큰 형식 문자열 1건이 감지됐습니다.",
+        sample_note: "읽기 전용 점검 결과와 재현 근거만 제공합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "보안 경계·시크릿 점검",
+            detail: "security-checklist",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "release_readiness",
+        aliases: &["release-readiness", "릴리스 준비 상태"],
+        category: PickerCategory::ReleasesCi,
+        title: "릴리즈 준비 상태",
+        role: "다음 릴리즈를 막는 요소를 추적합니다.",
+        summary: "배포 전 체크리스트, 테스트 통과 여부, 아직 닫히지 않은 차단 이슈를 모아 다음 릴리즈를 막는 요소만 추려 보여 줍니다.",
+        default_instructions: "",
+        sample_message: "v2.4 배포 전 확인 5개 중 4개는 통과했고, macOS 빌드 서명 확인 1건이 남아 있습니다.",
+        sample_note: "배포 태그 생성과 릴리즈 발행은 승인 후 진행합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "릴리즈 준비 점검",
+            detail: "release-readiness",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "release_notes",
+        aliases: &["content_studio", "release-notes-style", "릴리스 노트"],
+        category: PickerCategory::ReleasesCi,
+        title: "릴리즈 노트",
+        role: "병합된 PR로 다음 릴리즈 노트 초안을 작성합니다.",
+        summary: "병합된 PR과 커밋을 사용자 기준 변경 사항으로 묶어 내부 구현 용어 없이 다음 릴리즈 노트 초안을 작성합니다.",
+        default_instructions: "",
+        sample_message: "이번 릴리즈 초안 3개 섹션을 작성했습니다. 두 번째 항목은 수치 근거 확인이 필요해 비워 두었습니다.",
+        sample_note: "공지 발행은 항상 사람 확인 뒤에만 진행합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "릴리즈 노트 작성",
+                detail: "release-notes-style",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매주 금 17:00 초안 준비",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "ci_failure_triage",
+        aliases: &["ci-failure-triage", "CI 실패 추적"],
+        category: PickerCategory::ReleasesCi,
+        title: "CI 실패",
+        role: "실패한 체크를 설명하고 불안정한 체크 목록을 관리합니다.",
+        summary: "긴 CI 로그를 끝까지 읽지 않아도 실패한 체크의 원인을 첫 줄에 설명하고, 반복적으로 흔들리는 불안정한 체크 목록을 추적합니다.",
+        default_instructions: "",
+        sample_message: "macOS 검증 작업이 lint 단계에서 멈췄습니다. 2개 파일의 미사용 import 때문이며, e2e-socket 체크는 최근 7일간 3회 간헐 실패했습니다.",
+        sample_note: "저장소 연동 후 실패 알림에 응답합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "CI 실패·불안정 체크 분류",
+                detail: "ci-failure-triage",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "GitHub Actions",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "deploy_monitoring",
+        aliases: &["deploy-monitoring", "deployment-monitor"],
+        category: PickerCategory::ReleasesCi,
+        title: "배포 모니터링",
+        role: "배포마다 바뀐 내용을 올리고 실패한 배포를 알려 줍니다.",
+        summary: "새 배포가 진행될 때마다 포함된 커밋과 변경 요약을 정리해 올리고, 실패하거나 롤백된 배포를 원인 로그와 함께 즉시 알려 줍니다.",
+        default_instructions: "",
+        sample_message: "프로덕션 배포 #184가 완료됐습니다(포함 PR 3건). 직전 스테이징 배포 #183은 헬스체크 타임아웃으로 롤백됐습니다.",
+        sample_note: "재배포와 롤백 실행은 승인 후에만 진행합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "배포 변경·실패 추적",
+                detail: "deploy-monitoring",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "배포 이벤트 감지",
+                detail: "첫 대화에서 시작",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "배포 파이프라인",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "support_triage",
+        aliases: &["support-triage"],
+        category: PickerCategory::SupportTriage,
+        title: "지원 분류",
+        role: "아무도 답하지 않은 질문 목록을 관리합니다.",
+        summary: "지원 채널과 문의함에 들어온 질문 가운데 아직 아무도 답하지 않은 항목을 경과 시간과 우선순위별로 정리해 관리합니다.",
+        default_instructions: "",
+        sample_message: "아직 답장이 없는 질문 5건 중 2건이 4시간을 넘겼습니다. 관련 문서 링크와 1차 답변 초안을 함께 붙였습니다.",
+        sample_note: "고객에게 직접 답장하지 않고 확인 후 게시합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "미응답 질문 분류",
+                detail: "support-triage",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매일 10:00 미응답 점검",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "feedback_digest",
+        aliases: &["feedback-themes"],
+        category: PickerCategory::SupportTriage,
+        title: "피드백 요약",
+        role: "피드백을 주간 주제 목록으로 정리합니다.",
+        summary: "여러 채널에 들어온 사용자 피드백을 주간 주제와 빈도별로 묶어 원문 출처와 함께 한 화면에 정리합니다.",
+        default_instructions: "",
+        sample_message: "이번 주 상위 요청은 키보드 단축키 안내(14건)와 알림 묶음 설정(9건)입니다.",
+        sample_note: "집계에 포함된 원문 출처 링크를 함께 남깁니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "피드백 주제 요약",
+            detail: "feedback-themes",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "bug_report_intake",
+        aliases: &["bug-report-intake"],
+        category: PickerCategory::SupportTriage,
+        title: "버그 리포트 접수",
+        role: "채널의 버그 리포트를 재현 단계가 담긴 추적 가능한 이슈로 바꿉니다.",
+        summary: "채널의 버그 제보에서 OS, 버전, 재현 단계를 구조화해 추적 가능한 이슈 초안으로 바꾸고 빠진 정보만 간결히 정리합니다.",
+        default_instructions: "",
+        sample_message: "제보 #31에서 앱 버전과 재현 절차를 이슈 초안으로 정리했고, 재현 직전 네트워크 전환 여부만 추가 확인이 필요합니다.",
+        sample_note: "이슈 등록과 고객 답장은 확인을 거쳐 실행합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "버그 리포트 구조화",
+                detail: "bug-report-intake",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "Linear · 지원 채널",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "issue_triage",
+        aliases: &["issue-triage", "github-issue-triage", "이슈 분류"],
+        category: PickerCategory::SupportTriage,
+        title: "GitHub 이슈 분류",
+        role: "새 이슈에 라벨을 붙이고, 중복을 찾고, 빠진 정보를 요청합니다.",
+        summary: "새 GitHub 이슈를 기존 이슈와 대조해 중복 여부를 찾고, 적절한 라벨 초안과 빠진 재현 정보 요청 댓글을 준비합니다.",
+        default_instructions: "",
+        sample_message: "새 이슈 #892는 지난주 #841과 같은 원인으로 보입니다. bug·macOS 라벨과 버전 확인 요청 초안을 준비했습니다.",
+        sample_note: "라벨 적용과 댓글 게시는 확인 후 실행합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "GitHub 이슈 분류",
+            detail: "issue-triage",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "project_brief",
+        aliases: &["status-brief"],
+        category: PickerCategory::PlanningDocs,
+        title: "프로젝트 브리핑",
+        role: "선택한 프로젝트의 주간 브리핑입니다.",
+        summary: "선택한 프로젝트에서 이번 주 바뀐 사항, 진행 중인 작업, 사람이 결정해야 할 안건만 추려 주간 브리핑으로 정리합니다.",
+        default_instructions: "",
+        sample_message: "이번 주 핵심 화면 정합성 작업은 완료됐고, 배포 일정 확정 1건만 결정이 필요합니다.",
+        sample_note: "내부 브리프 작성 위주로 안전하게 동작합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "주간 프로젝트 브리핑",
+            detail: "status-brief",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "docs_upkeep",
+        aliases: &["docs-upkeep", "docs-upkeep-audit"],
+        category: PickerCategory::PlanningDocs,
+        title: "문서 관리",
+        role: "병합된 코드와 더 이상 맞지 않는 문서를 알려 줍니다.",
+        summary: "최근 병합된 코드 변경과 README·가이드·스펙 문서를 대조해 오래된 설명과 수정이 필요한 문단을 찾아 알려 줍니다.",
+        default_instructions: "",
+        sample_message: "최근 병합된 CLI 옵션 변경 2건이 docs/getting-started.md 예시 명령에 아직 반영되지 않았습니다.",
+        sample_note: "문서 수정 PR 생성과 반영은 확인 후 진행합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "문서·코드 정합성 점검",
+                detail: "docs-upkeep-audit",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매주 금 16:00 문서 대조",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "spec_draft",
+        aliases: &["spec-format", "스펙 초안"],
+        category: PickerCategory::PlanningDocs,
+        title: "스펙 초안 작성",
+        role: "논의 내용을 공유할 수 있는 짧은 스펙으로 정리합니다.",
+        summary: "스레드와 회의 논의 내용을 목적, 비범위, 빠진 예외 케이스, 수락 기준이 담긴 짧은 스펙 초안으로 정리합니다.",
+        default_instructions: "",
+        sample_message: "요청하신 초안을 작성했습니다. 오프라인 재시도 횟수 상한은 2가지 안을 비교해 두었습니다.",
+        sample_note: "문서 저장과 공유 전에는 항상 검토를 요청합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "스펙 초안 구조화",
+            detail: "spec-format",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "backlog_cleanup",
+        aliases: &["general-coordination", "backlog-cleanup"],
+        category: PickerCategory::PlanningDocs,
+        title: "백로그 정리",
+        role: "오래된 이슈, 중복 이슈, 담당자 없는 이슈를 찾습니다.",
+        summary: "오래 멈춰 있는 이슈, 이미 해결됐거나 중복된 이슈, 담당자가 없는 이슈를 근거와 함께 추려 정리안을 제안합니다.",
+        default_instructions: "",
+        sample_message: "90일 이상 멈춘 이슈 7건 중 3건은 최근 커밋으로 이미 해결됐고, 담당자 없는 우선순위 높음 이슈가 2건 있습니다.",
+        sample_note: "상태 변경과 아카이브는 승인 뒤 반영합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "백로그 정리 점검",
+            detail: "backlog-cleanup",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: UI_DESIGN_SLUG,
+        aliases: &["ui_design", "design", "design-md", "design-brief"],
+        category: PickerCategory::PlanningDocs,
+        title: "UI 디자인",
+        role: "기획 · 디자인 — DESIGN.md 토큰 SSOT와 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
+        summary: "DESIGN.md 단일 진실 공급원과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 AgentFlow 인라인·우측 미리보기용 HTML/이미지 산출물을 제작합니다.",
+        default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
+        sample_message: "요청하신 대시보드에 맞춰 8차원 디자인 브리프를 확정하고 DESIGN.md와 brief-preview.html(다크/라이트 전환·컬러 스와치·타이포그래피·라이브 컴포넌트)을 생성했습니다.",
+        sample_note: "외부 브라우저 없이 AgentFlow 인라인 채팅과 우측 미리보기 패널에서 바로 확인할 수 있습니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "DESIGN.md 토큰 SSOT",
+                detail: "design-md",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "8차원 디자인 브리프",
+                detail: "design-brief",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "프런트엔드 UI 완성도·접근성",
+                detail: "frontend-craft",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "AgentFlow 인라인·패널 미리보기",
+                detail: "brief-preview.html",
+                status: BundleItemStatus::Included,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "ops_incident",
+        aliases: &["incident-timeline", "incident_record", "장애 대응·타임라인"],
+        category: PickerCategory::Ops,
+        title: "장애 기록",
+        role: "장애 채널의 타임라인을 기록하고 회고 문서 초안을 작성합니다.",
+        summary: "장애 채널의 경보·조치 로그를 시간순 타임라인으로 기록하고, 확인된 사실과 추정 원인을 구분한 회고 문서 초안을 작성합니다.",
+        default_instructions: "",
+        sample_message: "09:14 응답 지연 급증 시작, 09:17 워커 풀 포화 확인, 09:26 롤백 완료. 타임라인과 회고 초안을 정리했습니다.",
+        sample_note: "외부 공지와 후속 이슈 발행은 승인 후 진행합니다.",
+        needs_setup: false,
+        bundle_items: &[TemplateBundleItem {
+            title: "장애 타임라인·회고 작성",
+            detail: "incident-timeline",
+            status: BundleItemStatus::Included,
+        }],
+    },
+    BotTemplateItem {
+        id: "oncall_handover",
+        aliases: &["oncall-handover"],
+        category: PickerCategory::Ops,
+        title: "온콜 인수인계",
+        role: "알림, 장애, 남은 후속 조치를 주간으로 요약합니다.",
+        summary: "온콜 교대 시점에 맞춰 한 주간 발생한 알림, 장애 대응 기록, 아직 마무리되지 않은 후속 조치를 간결한 인수인계 문서로 요약합니다.",
+        default_instructions: "",
+        sample_message: "이번 주 알림 11건(반복 경보 4건), 주요 장애 1건 대응 완료. 캐시 만료 정책 수정 후속 조치 2건이 남아 있습니다.",
+        sample_note: "온콜 채널 연동 후 주간 인수인계 초안을 준비합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "온콜 주간 인수인계",
+                detail: "oncall-handover",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매주 월 09:00 인수인계 초안",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+            TemplateBundleItem {
+                title: "알림 · 온콜 채널",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "reply_queue",
+        aliases: &["reply-queue", "reply-draft-queue"],
+        category: PickerCategory::Personal,
+        title: "답장할 항목",
+        role: "아직 답장하지 않은 항목을 알려 줍니다.",
+        summary: "멘션·메시지·스레드 가운데 내가 아직 답장하지 않은 항목만 추려 우선순위와 짧은 답장 초안을 함께 준비합니다.",
+        default_instructions: "",
+        sample_message: "아직 답장하지 않은 항목 4건이 있습니다. 디자인 승인 요청 1건이 오늘 마감입니다.",
+        sample_note: "메시지 전송 없이 목록 정리와 답장 초안만 준비합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "미답장 항목 정리",
+                detail: "reply-draft-queue",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매일 09:00 · 15:00 확인",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "daily_standup",
+        aliases: &["daily-standup"],
+        category: PickerCategory::Personal,
+        title: "데일리 스탠드업 노트",
+        role: "어제 나와 에이전트가 한 일과 다음 할 일을 정리합니다.",
+        summary: "어제 나와 에이전트가 마친 커밋·PR·작업 기록을 모아 오늘 진행할 일과 막힌 지점을 스탠드업 노트로 정리합니다.",
+        default_instructions: "",
+        sample_message: "어제 완료 3건(PR #418 병합 포함), 오늘 예정 2건, 확인 필요 1건을 스탠드업 형식으로 정리했습니다.",
+        sample_note: "채널 공유 전에는 항상 초안을 먼저 보여 줍니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "데일리 스탠드업 정리",
+                detail: "daily-standup",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "평일 09:15 초안 작성",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "email_digest",
+        aliases: &["inbox_triage", "email-digest-triage"],
+        category: PickerCategory::Personal,
+        title: "이메일 요약",
+        role: "하루 두 번, 내 답장이 필요한 이메일을 알려 줍니다.",
+        summary: "받은편지함에서 내 답장이 필요한 이메일만 하루 두 번 추려 요약하고 답장 초안을 준비합니다. 직접 발송은 하지 않습니다.",
+        default_instructions: "",
+        sample_message: "오늘 오전 답장이 필요한 이메일 3통을 추렸습니다. 계약 일정 회신 1통은 초안까지 준비해 두었습니다.",
+        sample_note: "발송 권한 없이 읽기·요약·초안 작성만 수행합니다.",
+        needs_setup: true,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "이메일 핵심 요약",
+                detail: "email-digest-triage",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "매일 09:00 · 16:00 요약",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+            TemplateBundleItem {
+                title: "메일",
+                detail: "",
+                status: BundleItemStatus::NotConnected,
+            },
+        ],
+    },
+    BotTemplateItem {
+        id: "meeting_prep",
+        aliases: &["meeting-prep-brief", "meeting-prep"],
+        category: PickerCategory::Personal,
+        title: "미팅 준비",
+        role: "미팅마다 관련된 이슈, PR, 문서를 미리 정리합니다.",
+        summary: "예정된 미팅 전에 참석자·주제와 연결된 이슈, PR, 최근 문서를 모아 핵심 안건과 확인 질문을 미리 정리합니다.",
+        default_instructions: "",
+        sample_message: "14:00 주간 제품 미팅 관련 PR 2건, 미결 이슈 3건, 지난주 결정 사항을 한 장으로 요약했습니다.",
+        sample_note: "일정 수정 없이 읽기 전용으로 사전 브리프만 작성합니다.",
+        needs_setup: false,
+        bundle_items: &[
+            TemplateBundleItem {
+                title: "미팅 사전 브리프",
+                detail: "meeting-prep-brief",
+                status: BundleItemStatus::Included,
+            },
+            TemplateBundleItem {
+                title: "미팅 30분 전 준비",
+                detail: "",
+                status: BundleItemStatus::StartsOff,
+            },
+        ],
+    },
+];

@@ -32,84 +32,12 @@ use crate::theme::{
     type_scale,
 };
 
+mod templates;
+pub use templates::*;
+
 use crate::ui_components::{BotExecutionMode, DEEP_DRILL_SLUG, render_bot_execution_selector};
 
 actions!(desk_add_bot, [AddBotPaste]);
-
-pub const DEEP_DRILL_DEFAULT_INSTRUCTIONS: &str = "주제와 무관하게 깊은 탐구와 자동 실행을 수행할 때 아래 4단계 분석 후 프롬프트를 재작성해 즉시 실행하세요.\n\nI want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 실행 가능한 최종 프롬프트를 작성하세요.";
-
-const DEEP_DRILL_MENTION_HINT: &str =
-    "세션 대화에서 @deep-drill 로 맥락을 넘겨 심화 실행할 수 있습니다.";
-
-const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
-    slug_base: DEEP_DRILL_SLUG,
-    display_name: "딥 드릴",
-    role: "4가지 전문가 분석 프레임으로 프롬프트를 심화·재작성하고 자동 실행까지 완수합니다.",
-    default_instructions: DEEP_DRILL_DEFAULT_INSTRUCTIONS,
-    execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
-};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BotQuickPreset {
-    pub slug_base: &'static str,
-    pub display_name: &'static str,
-    pub role: &'static str,
-    pub default_instructions: &'static str,
-    pub execution_mode: &'static str,
-}
-
-pub const BOT_QUICK_PRESETS: [BotQuickPreset; 8] = [
-    DEEP_DRILL_PRESET,
-    BotQuickPreset {
-        slug_base: "coding-lead",
-        display_name: "코딩",
-        role: "등록된 저장소를 점검하고 수정 계획과 작업 맡기기를 돕습니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "research-brief",
-        display_name: "리서치 브리프 봇",
-        role: "주제별 자료를 조사하고 출처가 분명한 핵심 브리프를 정리합니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "email-inbox",
-        display_name: "이메일·인박스 봇",
-        role: "받은 메일과 메시지를 분류하고 답장 초안을 준비합니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "incident-ops",
-        display_name: "장애 대응 봇",
-        role: "로그와 알림을 요약해 장애 원인과 즉시 대응 체크리스트를 정리합니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "content-studio",
-        display_name: "콘텐츠 스튜디오 봇",
-        role: "문서·공지·릴리즈 노트 초안을 일관된 어조로 작성하고 다듬습니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "data-audit",
-        display_name: "데이터 정합 봇",
-        role: "표·지표·데이터 정합성을 점검하고 이상 항목을 보고합니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-    BotQuickPreset {
-        slug_base: "routine-doctor",
-        display_name: "자동 점검 봇",
-        role: "모델 호출 없이 주기 점검과 상태 확인을 수행합니다.",
-        default_instructions: "",
-        execution_mode: BotExecutionMode::SinglePass.as_str(),
-    },
-];
 
 pub const DEFAULT_BOT_ROLE: &str = "사용자의 요청을 정리하고 안전하게 처리하는 업무 도우미입니다.";
 
@@ -184,74 +112,6 @@ impl AddBotField {
             Self::Instructions => 10,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PickerCategory {
-    MyBots,
-    #[default]
-    All,
-    Coding,
-    ReleasesCi,
-    SupportTriage,
-    PlanningDocs,
-    Ops,
-    Personal,
-}
-
-impl PickerCategory {
-    pub const ALL: [Self; 8] = [
-        Self::MyBots,
-        Self::All,
-        Self::Coding,
-        Self::ReleasesCi,
-        Self::SupportTriage,
-        Self::PlanningDocs,
-        Self::Ops,
-        Self::Personal,
-    ];
-
-    pub const TEMPLATE_GROUPS: [Self; 6] = [
-        Self::Coding,
-        Self::ReleasesCi,
-        Self::SupportTriage,
-        Self::PlanningDocs,
-        Self::Ops,
-        Self::Personal,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::MyBots => "내 봇",
-            Self::All => "모두",
-            Self::Coding => "코딩",
-            Self::ReleasesCi => "릴리스·CI",
-            Self::SupportTriage => "분류·지원",
-            Self::PlanningDocs => "기획·문서",
-            Self::Ops => "운영",
-            Self::Personal => "개인",
-        }
-    }
-
-    /// Returns category-specific role guidance copy when a category needs explicit framing.
-    pub fn role_hint(self) -> Option<PickerRoleHint> {
-        match self {
-            Self::Coding => Some(PickerRoleHint {
-                primary: "기능 구현·코드 수정은 프로젝트 대화에서 바로 진행합니다. 여기서는 여러 저장소에 재사용할 리뷰·점검 봇을 고릅니다.",
-                secondary: "여러 저장소 조사, 그룹 대화·외부 채널 연계, 고정 모델·스킬 프리셋으로 승인 후 코딩 위임이 필요하면 큐레이션 팩의 코딩 봇을 사용하세요.",
-                curated_cta: "큐레이션 팩에서 코딩 봇 보기",
-            }),
-            _ => None,
-        }
-    }
-}
-
-/// Role guidance copy and curated-pack CTA displayed for a picker category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PickerRoleHint {
-    pub primary: &'static str,
-    pub secondary: &'static str,
-    pub curated_cta: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -386,413 +246,6 @@ impl PickerBotEntry {
         StatusTone::Idle
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BundleItemStatus {
-    Included,
-    StartsOff,
-    NotConnected,
-}
-
-impl BundleItemStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Included => "포함",
-            Self::StartsOff => "꺼진 채로",
-            Self::NotConnected => "연결 안 됨",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TemplateBundleItem {
-    pub title: &'static str,
-    pub detail: &'static str,
-    pub status: BundleItemStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BotTemplateItem {
-    pub id: &'static str,
-    pub aliases: &'static [&'static str],
-    pub category: PickerCategory,
-    pub title: &'static str,
-    pub role: &'static str,
-    pub summary: &'static str,
-    pub sample_message: &'static str,
-    pub sample_note: &'static str,
-    pub needs_setup: bool,
-    pub bundle_items: &'static [TemplateBundleItem],
-}
-
-pub const BOT_TEMPLATES: [BotTemplateItem; 18] = [
-    BotTemplateItem {
-        id: "pr_review",
-        aliases: &["coding_coordinator", "pr-review"],
-        category: PickerCategory::Coding,
-        title: "PR 리뷰",
-        role: "고른 저장소에서 내 리뷰를 기다리는 PR을 하나씩 살펴보고 변경 요약과 체크포인트를 정리합니다.",
-        summary: "고른 저장소에서 내 리뷰를 기다리는 PR을 하나씩 봅니다. 결과는 이 대화에 적고, 리뷰를 요청받을 때만 움직입니다.",
-        sample_message: "#4121 재시도 횟수가 초기화되지 않아 다섯 번째 요청이 건너뛰어집니다. attempt를 finally에서 0으로 돌려야 합니다.",
-        sample_note: "테스트는 통과했지만 이 경로를 덮는 테스트가 없습니다. 추가를 권합니다.",
-        needs_setup: true,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "PR 리뷰 체크리스트",
-                detail: "pr-review-checklist",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "리뷰를 요청받을 때",
-                detail: "첫 대화에서 시작",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 09:00 미리 훑기",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-            TemplateBundleItem {
-                title: "GitHub",
-                detail: "",
-                status: BundleItemStatus::NotConnected,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "bug_investigation",
-        aliases: &["bug-reproduction"],
-        category: PickerCategory::Coding,
-        title: "버그 조사",
-        role: "오류 로그와 재현 조건을 짚어 원인과 관련 테스트 지점을 정리합니다.",
-        summary: "재현 절차와 스택 트레이스를 따라 원인이 되는 분기와 누락된 테스트를 좁혀 줍니다.",
-        sample_message: "결제 취소 직후 재요청 시 409 상태가 반환되는 조건을 재현했습니다. 상태 전이 가드 2곳을 확인해 주세요.",
-        sample_note: "직접 코드를 수정하기 전에 항상 확인을 요청합니다.",
-        needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "버그 재현·원인 추적",
-                detail: "bug-reproduction",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "질문할 때만 시작",
-                detail: "첫 대화에서 시작",
-                status: BundleItemStatus::Included,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "dependency_upgrade",
-        aliases: &["dependency-upgrade"],
-        category: PickerCategory::Coding,
-        title: "의존성 올리기",
-        role: "패키지 버전 업데이트와 호환성 변경 사항을 확인하고 영향 범위를 정리합니다.",
-        summary: "주간 패키지 보안 권고와 메이저 변경 노트를 모아 안전하게 올릴 순서를 제안합니다.",
-        sample_message: "이번 주 보안 패치 대상 패키지 2건을 찾았습니다. 깨지는 API 변경은 없고 lockfile 갱신만 필요합니다.",
-        sample_note: "외부 PR 생성과 설치 명령은 확인 후에만 진행합니다.",
-        needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "의존성 업데이트 점검",
-                detail: "dependency-upgrade",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 월 09:00 점검",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "security_audit",
-        aliases: &["security-checklist", "tinkerbot"],
-        category: PickerCategory::Coding,
-        title: "보안 점검",
-        role: "권한 경계, 입력 검증, 비밀 노출 위험을 읽기 전용으로 점검합니다.",
-        summary: "새 라우트와 외부 입력 경계를 훑어 누락된 인증·경로 검증 항목을 보고합니다.",
-        sample_message: "신규 업로드 경로에서 확장자 검사는 있으나 최대 본문 크기 제한이 빠져 있습니다.",
-        sample_note: "읽기 전용 점검 결과와 재현 근거만 제공합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "보안 경계 점검",
-            detail: "security-checklist",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "workspace_hygiene",
-        aliases: &["workspace-hygiene"],
-        category: PickerCategory::Coding,
-        title: "워크스페이스 정리",
-        role: "오래된 브랜치, 미사용 작업 디렉터리, 남은 임시 파일을 정리 목록으로 추립니다.",
-        summary: "지울 파일과 남길 파일을 구분해 보여 주고, 실제 삭제 전에는 반드시 확인받습니다.",
-        sample_message: "병합이 끝난 작업 트리 3곳을 찾았습니다. 삭제 전 변경 유무와 마지막 커밋을 정리했습니다.",
-        sample_note: "파일·브랜치 삭제는 승인 없이 실행하지 않습니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "워크스페이스 정리 점검",
-            detail: "workspace-hygiene",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "release_readiness",
-        aliases: &["release-readiness"],
-        category: PickerCategory::ReleasesCi,
-        title: "릴리스 준비 상태",
-        role: "체크리스트, 테스트 통과 여부, 남은 차단 이슈를 릴리스 전에 한 번에 점검합니다.",
-        summary: "배포 전 체크 항목을 모아 아직 닫히지 않은 확인 사항만 추려 보여 줍니다.",
-        sample_message: "v2.4 배포 전 확인 5개 중 4개는 통과했고, iOS 빌드 서명 확인 1건이 남아 있습니다.",
-        sample_note: "배포 태그 생성과 릴리스 발행은 승인 후 진행합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "릴리스 준비 점검",
-            detail: "release-readiness",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "release_notes",
-        aliases: &["content_studio", "release-notes-style"],
-        category: PickerCategory::ReleasesCi,
-        title: "릴리스 노트",
-        role: "커밋과 머지된 PR을 사용자 기준 변경 사항으로 묶어 릴리스 노트 초안을 작성합니다.",
-        summary: "내부 구현 용어를 빼고 사용자에게 달라지는 점 중심으로 변경 노트를 정리합니다.",
-        sample_message: "이번 릴리스 초안 3개 섹션을 작성했습니다. 두 번째 항목은 수치 근거 확인이 필요해 비워 두었습니다.",
-        sample_note: "공지 발행은 항상 사람 확인 뒤에만 진행합니다.",
-        needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "릴리스 노트 작성",
-                detail: "release-notes-style",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 금 17:00 초안 준비",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "ci_failure_triage",
-        aliases: &["ci-failure-triage"],
-        category: PickerCategory::ReleasesCi,
-        title: "CI 실패 추적",
-        role: "실패한 워크플로 로그에서 원인 구간과 반복 실패 여부를 요약합니다.",
-        summary: "긴 CI 로그를 끝까지 읽지 않아도 실패한 테스트와 환경 원인을 첫 줄에 요약합니다.",
-        sample_message: "macOS 검증 작업이 lint 단계에서 멈췄습니다. 2개 파일의 미사용 import 때문이며 재실행으로 풀리지 않습니다.",
-        sample_note: "저장소 연동 후 실패 알림에 응답합니다.",
-        needs_setup: true,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "CI 실패 분류",
-                detail: "ci-failure-triage",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "GitHub Actions",
-                detail: "",
-                status: BundleItemStatus::NotConnected,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "issue_triage",
-        aliases: &["issue-triage"],
-        category: PickerCategory::SupportTriage,
-        title: "이슈 분류",
-        role: "새 이슈를 중복 여부, 영향 범위, 우선순위 기준으로 분류하고 라벨 초안을 제안합니다.",
-        summary: "비슷한 기존 이슈와 연결해 중복 접수를 줄이고 담당 흐름을 정리합니다.",
-        sample_message: "새 이슈 #892는 지난주 #841과 같은 원인으로 보입니다. 통합 여부를 확인해 주세요.",
-        sample_note: "라벨 적용과 댓글 게시는 확인 후 실행합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "이슈·지원 우선순위 분류",
-            detail: "issue-triage",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "bug_report_intake",
-        aliases: &["bug-report-intake"],
-        category: PickerCategory::SupportTriage,
-        title: "버그 리포트 접수",
-        role: "외부 고객 제보에서 재현 환경과 빠진 정보를 추려 확인 요청 초안을 만듭니다.",
-        summary: "제보 글에서 OS, 버전, 재현 단계를 구조화하고 빠진 질문만 간결히 정리합니다.",
-        sample_message: "재보 #31에서 앱 버전은 확인됐고, 재현 직전 네트워크 전환 여부가 빠져 있습니다.",
-        sample_note: "고객 답장은 확인을 거쳐 발송합니다.",
-        needs_setup: true,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "답장 대기 초안 작성",
-                detail: "reply-draft-queue",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "Linear · 지원 채널",
-                detail: "",
-                status: BundleItemStatus::NotConnected,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "feedback_digest",
-        aliases: &["feedback-themes"],
-        category: PickerCategory::SupportTriage,
-        title: "피드백 요약",
-        role: "여러 채널에 들어온 사용자 의견을 주제와 빈도별로 묶어 주간 요약을 만듭니다.",
-        summary: "반복되는 불편과 요청 수를 원문 인용과 함께 한 화면에 정리합니다.",
-        sample_message: "이번 주 상위 요청은 키보드 단축키 안내(14건)와 알림 묶음 설정(9건)입니다.",
-        sample_note: "집계에 포함된 원문 출처 링크를 함께 남깁니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "피드백 주제 요약",
-            detail: "feedback-themes",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "project_brief",
-        aliases: &["status-brief"],
-        category: PickerCategory::PlanningDocs,
-        title: "프로젝트 브리핑",
-        role: "진행 중인 작업과 막힌 지점을 한 장 브리프로 정리합니다.",
-        summary: "오늘 바뀐 사항과 사람이 결정해야 할 안건만 추려 짧게 보고합니다.",
-        sample_message: "모바일 봇 화면 정합성 작업은 완료됐고, 배포 일정 확정 1건만 결정이 필요합니다.",
-        sample_note: "내부 브리프 작성 위주로 안전하게 동작합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "상태 브리핑",
-            detail: "status-brief",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "spec_draft",
-        aliases: &["spec-format", "docs-upkeep-audit"],
-        category: PickerCategory::PlanningDocs,
-        title: "스펙 초안",
-        role: "아이디어 메모를 목적, 비범위, 수락 기준이 담긴 스펙 문서 초안으로 정리합니다.",
-        summary: "빠진 예외 케이스와 결정이 필요한 질문을 먼저 짚어 스펙 초안을 세웁니다.",
-        sample_message: "요청하신 초안을 작성했습니다. 오프라인 재시도 횟수 상한은 2가지 안을 비교해 두었습니다.",
-        sample_note: "문서 저장과 공유 전에는 항상 검토를 요청합니다.",
-        needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "스펙 초안 구조화",
-                detail: "spec-format",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "문서·코드 정합성 점검",
-                detail: "docs-upkeep-audit",
-                status: BundleItemStatus::Included,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "backlog_cleanup",
-        aliases: &["general-coordination"],
-        category: PickerCategory::PlanningDocs,
-        title: "백로그 정리",
-        role: "오래된 할 일 중 이미 해결됐거나 우선순위가 떨어진 항목을 추려 줍니다.",
-        summary: "닫아도 될 작업과 다시 쪼개야 할 작업을 근거와 함께 제안합니다.",
-        sample_message: "90일 이상 멈춘 작업 7건 중 3건은 최근 커밋으로 이미 해결된 상태입니다.",
-        sample_note: "상태 변경과 아카이브는 승인 뒤 반영합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "범용 작업 조율",
-            detail: "general-coordination",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "ops_incident",
-        aliases: &["incident-timeline"],
-        category: PickerCategory::Ops,
-        title: "장애 대응·타임라인",
-        role: "경보와 로그를 시간순으로 맞춰 장애 타임라인과 확인 체크리스트를 작성합니다.",
-        summary: "급한 장애 상황에서 사실 확인된 시각과 추정 원인을 분리해 기록합니다.",
-        sample_message: "09:14 응답 지연 급증 시작, 09:17 워커 풀 포화 기록 확인. 최근 배포는 08:40입니다.",
-        sample_note: "외부 공지와 코드 수정 위임은 승인 후 진행합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "장애 타임라인 기록",
-            detail: "incident-timeline",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "research_watch",
-        aliases: &["research_watch", "research-watch-brief"],
-        category: PickerCategory::Ops,
-        title: "자료 조사·모니터링",
-        role: "허용된 피드와 문서를 훑어 바뀐 부분만 출처와 함께 정리합니다.",
-        summary: "지정한 문서와 릴리즈 노트를 비교해 달라진 항목만 추려 브리핑합니다.",
-        sample_message: "여섯 곳을 봤고 바뀐 건 세 곳입니다. 나머지는 버전 번호만 올랐습니다.",
-        sample_note: "확인된 출처와 링크를 함께 남깁니다.",
-        needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "리서치·모니터링 브리프",
-                detail: "research-watch-brief",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 09:00 피드 확인",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
-    },
-    BotTemplateItem {
-        id: "data_analyst",
-        aliases: &["data_analyst", "eggbot"],
-        category: PickerCategory::Ops,
-        title: "데이터 정합·점검",
-        role: "표, 지표, 사용량 합계의 어긋난 부분을 찾아 정리하고 원인을 짚습니다.",
-        summary: "일별 합계와 비용 추이를 대조해 누락이나 중복 집계를 빠르게 찾습니다.",
-        sample_message: "11월 3주차 합계에서 환불 건 2개가 중복 집계돼 14만 원 차이가 났습니다.",
-        sample_note: "원본 데이터는 수정하지 않고 보고서만 생성합니다.",
-        needs_setup: false,
-        bundle_items: &[TemplateBundleItem {
-            title: "정합성 대조 점검",
-            detail: "data-reconcile",
-            status: BundleItemStatus::Included,
-        }],
-    },
-    BotTemplateItem {
-        id: "inbox_triage",
-        aliases: &["inbox_triage", "email-digest-triage", "meeting-prep-brief"],
-        category: PickerCategory::Personal,
-        title: "인박스·일정 초안",
-        role: "읽지 않은 메일과 오늘 미팅을 훑어 답장 초안과 사전 브리프를 준비합니다.",
-        summary: "답장이 필요한 메일만 모으고 초안을 작성하되 직접 발송은 하지 않습니다.",
-        sample_message: "오늘 답장이 필요한 메일 3통을 추렸습니다. 14:00 미팅 자료 요약도 함께 준비했습니다.",
-        sample_note: "발송 권한 없이 읽기·초안 작성만 수행합니다.",
-        needs_setup: true,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "이메일 핵심 요약",
-                detail: "email-digest-triage",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "미팅 사전 브리프",
-                detail: "meeting-prep-brief",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "메일·캘린더",
-                detail: "",
-                status: BundleItemStatus::NotConnected,
-            },
-        ],
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecHostChoice {
@@ -1009,6 +462,10 @@ impl AddBotModalState {
                     || tpl.role.to_lowercase().contains(&q)
                     || tpl.summary.to_lowercase().contains(&q)
                     || tpl.category.label().to_lowercase().contains(&q)
+                    || tpl
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_lowercase().contains(&q))
             })
             .collect()
     }
@@ -1067,6 +524,11 @@ impl AddBotModalState {
         self.name_composer
             .replace_text_in_range(None, &prefill_name);
         self.instructions_composer.clear();
+        if !tpl.default_instructions.is_empty() {
+            self.instructions_composer
+                .replace_text_in_range(None, tpl.default_instructions);
+            self.instructions_composer.set_cursor_utf8(0);
+        }
         self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, tpl.role);
@@ -1192,6 +654,7 @@ impl AddBotModalState {
             .replace_text_in_range(None, preset.default_instructions);
         self.instructions_composer.set_cursor_utf8(0);
         self.execution_mode = BotExecutionMode::from_wire(Some(preset.execution_mode));
+        self.lock_safe_tier = false;
         self.error_message = None;
     }
 
@@ -2154,8 +1617,7 @@ impl AddBotModal {
                                 PickerSelection::Template(tpl_id) => {
                                     if let Some(tpl) = BOT_TEMPLATES.iter().find(|t| t.id == tpl_id)
                                     {
-                                        self.state.apply_template(tpl);
-                                        self.focus_handle.focus(window);
+                                        self.select_template(tpl, window, cx);
                                     }
                                 }
                             }
@@ -2814,6 +2276,22 @@ impl AddBotModal {
         self.switch_field(AddBotField::Name, window, cx);
     }
 
+    fn select_template(
+        &mut self,
+        tpl: &BotTemplateItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.submitting {
+            return;
+        }
+        self.state.apply_template(tpl);
+        self.form_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.instructions_layout = None;
+        self.instructions_scroll = None;
+        self.switch_field(AddBotField::Name, window, cx);
+    }
+
     fn render_edit_instructions(
         &self,
         caret_visible: bool,
@@ -2929,6 +2407,12 @@ impl AddBotModal {
                     .flex_wrap()
                     .gap_2()
                     .child(self.render_quick_preset(0, &BOT_QUICK_PRESETS[0], palette, cx))
+                    .child(self.render_quick_preset(
+                        UI_DESIGN_PRESET_INDEX,
+                        &BOT_QUICK_PRESETS[UI_DESIGN_PRESET_INDEX],
+                        palette,
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("add-bot-curated-packs-btn")
@@ -4013,9 +3497,7 @@ impl AddBotModal {
                                         .text_color(use_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.state.apply_template(&tpl_clone);
-                                            this.focus_handle.focus(window);
-                                            cx.notify();
+                                            this.select_template(&tpl_clone, window, cx);
                                         }))
                                         .child("이 템플릿 쓰기"),
                                 ),
@@ -5881,7 +5363,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 8);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 9);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -6238,5 +5720,253 @@ mod tests {
         let tpl_second = state.build_request().expect("second template bot");
         assert_eq!(tpl_second.display_name, format!("{} 2", pr_tpl.title));
         assert_eq!(tpl_second.slug, "pr-review-2");
+    }
+
+    #[test]
+    fn curated_templates_and_presets_cover_all_six_categories_with_unique_ids_and_clean_copy() {
+        use std::collections::HashSet;
+
+        assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
+        assert_eq!(BOT_TEMPLATES.len(), 25);
+
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 25] = [
+            ("PR 리뷰", PickerCategory::Coding, None),
+            ("버그 조사", PickerCategory::Coding, None),
+            ("의존성 업데이트", PickerCategory::Coding, None),
+            ("검토 안 된 에이전트 작업", PickerCategory::Coding, None),
+            ("워크스페이스 정리", PickerCategory::Coding, None),
+            ("보안 점검", PickerCategory::Coding, None),
+            ("릴리즈 준비 상태", PickerCategory::ReleasesCi, None),
+            ("릴리즈 노트", PickerCategory::ReleasesCi, None),
+            ("CI 실패", PickerCategory::ReleasesCi, Some(true)),
+            ("배포 모니터링", PickerCategory::ReleasesCi, Some(true)),
+            ("지원 분류", PickerCategory::SupportTriage, None),
+            ("피드백 요약", PickerCategory::SupportTriage, None),
+            ("버그 리포트 접수", PickerCategory::SupportTriage, None),
+            ("GitHub 이슈 분류", PickerCategory::SupportTriage, None),
+            ("프로젝트 브리핑", PickerCategory::PlanningDocs, None),
+            ("문서 관리", PickerCategory::PlanningDocs, None),
+            ("스펙 초안 작성", PickerCategory::PlanningDocs, None),
+            ("백로그 정리", PickerCategory::PlanningDocs, None),
+            ("UI 디자인", PickerCategory::PlanningDocs, Some(false)),
+            ("장애 기록", PickerCategory::Ops, None),
+            ("온콜 인수인계", PickerCategory::Ops, Some(true)),
+            ("답장할 항목", PickerCategory::Personal, None),
+            ("데일리 스탠드업 노트", PickerCategory::Personal, None),
+            ("이메일 요약", PickerCategory::Personal, None),
+            ("미팅 준비", PickerCategory::Personal, None),
+        ];
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_titles = HashSet::new();
+        let mut seen_slugs = HashSet::new();
+
+        for tpl in BOT_TEMPLATES {
+            assert!(
+                seen_ids.insert(tpl.id),
+                "duplicate template id: {}",
+                tpl.id
+            );
+            assert!(
+                seen_titles.insert(tpl.title),
+                "duplicate template title: {}",
+                tpl.title
+            );
+            let slug = next_available_slug(tpl.id, &[]);
+            assert!(
+                is_valid_server_slug(&slug),
+                "invalid template slug {slug} for {}",
+                tpl.id
+            );
+            assert!(
+                seen_slugs.insert(slug.clone()),
+                "duplicate derived slug {slug} for {}",
+                tpl.id
+            );
+        }
+
+        for (title, category, expected_setup) in expected_curated {
+            let tpl = BOT_TEMPLATES
+                .iter()
+                .find(|t| t.title == title)
+                .unwrap_or_else(|| panic!("missing expected template: {title}"));
+            assert_eq!(tpl.category, category, "wrong category for {title}");
+            if let Some(needs_setup) = expected_setup {
+                assert_eq!(
+                    tpl.needs_setup, needs_setup,
+                    "unexpected needs_setup for {title}"
+                );
+            }
+        }
+
+        assert!(
+            BOT_QUICK_PRESETS
+                .iter()
+                .any(|p| p.slug_base == DEEP_DRILL_SLUG && p.display_name == "딥 드릴")
+        );
+        assert!(
+            BOT_QUICK_PRESETS
+                .iter()
+                .any(|p| p.slug_base == UI_DESIGN_SLUG && p.display_name == "UI 디자인")
+        );
+        let mut preset_slugs = HashSet::new();
+        for preset in BOT_QUICK_PRESETS {
+            assert!(
+                preset_slugs.insert(preset.slug_base),
+                "duplicate preset slug_base: {}",
+                preset.slug_base
+            );
+            assert!(
+                is_valid_server_slug(preset.slug_base),
+                "invalid preset slug_base: {}",
+                preset.slug_base
+            );
+        }
+
+        let forbidden_terms: Vec<String> = [
+            ("or", "ca"),
+            ("open", "bot"),
+            ("code", "den"),
+            ("eg", "o"),
+            ("open", "design"),
+            ("open-", "design"),
+        ]
+        .into_iter()
+        .map(|(head, tail)| format!("{head}{tail}"))
+        .collect();
+        let assert_clean = |field: &str, text: &str| {
+            let lower = text.to_lowercase();
+            for term in &forbidden_terms {
+                assert!(
+                    !lower.contains(term.as_str()),
+                    "forbidden external reference '{term}' found in {field}: {text}"
+                );
+            }
+        };
+
+        for category in PickerCategory::ALL {
+            assert_clean("category.label", category.label());
+            if let Some(hint) = category.role_hint() {
+                assert_clean("role_hint.primary", hint.primary);
+                assert_clean("role_hint.secondary", hint.secondary);
+                assert_clean("role_hint.curated_cta", hint.curated_cta);
+            }
+        }
+        for preset in BOT_QUICK_PRESETS {
+            assert_clean("preset.slug_base", preset.slug_base);
+            assert_clean("preset.display_name", preset.display_name);
+            assert_clean("preset.role", preset.role);
+            assert_clean("preset.default_instructions", preset.default_instructions);
+        }
+        for tpl in BOT_TEMPLATES {
+            assert_clean("tpl.id", tpl.id);
+            for alias in tpl.aliases {
+                assert_clean("tpl.alias", alias);
+            }
+            assert_clean("tpl.title", tpl.title);
+            assert_clean("tpl.role", tpl.role);
+            assert_clean("tpl.summary", tpl.summary);
+            assert_clean("tpl.default_instructions", tpl.default_instructions);
+            assert_clean("tpl.sample_message", tpl.sample_message);
+            assert_clean("tpl.sample_note", tpl.sample_note);
+            for item in tpl.bundle_items {
+                assert_clean("bundle.title", item.title);
+                assert_clean("bundle.detail", item.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn ui_design_bot_preset_and_template_populate_instructions_and_auto_number_duplicates() {
+        let mut state = AddBotModalState::default();
+        state.apply_preset(UI_DESIGN_PRESET_INDEX);
+        let preset_req = state.build_request().expect("ui design preset request");
+        assert_eq!(preset_req.display_name, "UI 디자인");
+        assert_eq!(preset_req.slug, UI_DESIGN_SLUG);
+        assert_eq!(preset_req.origin_template_id.as_deref(), Some(UI_DESIGN_SLUG));
+        assert_eq!(preset_req.execution_mode.as_deref(), Some("single_pass"));
+        assert!(is_valid_server_slug(&preset_req.slug));
+
+        let instructions = preset_req
+            .instructions_md
+            .as_deref()
+            .expect("ui design default instructions");
+        for required_phrase in [
+            "DESIGN.md",
+            "8차원 디자인 브리프",
+            "Anti-AI-Slop",
+            "WCAG 2.2 AA",
+            "44px",
+            "48dp",
+            "Dark",
+            "Light",
+            "AgentFlow",
+            "brief-preview.html",
+        ] {
+            assert!(
+                instructions.contains(required_phrase),
+                "UI design instructions missing '{required_phrase}'"
+            );
+        }
+
+        state.set_existing_bots(vec![picker_bot("b-ui-1", "ui-design", "UI 디자인", "active")]);
+        state.apply_preset(UI_DESIGN_PRESET_INDEX);
+        assert_eq!(state.name_composer.text(), "UI 디자인 2");
+        let second_preset_req = state.build_request().expect("second ui design preset");
+        assert_eq!(second_preset_req.display_name, "UI 디자인 2");
+        assert_eq!(second_preset_req.slug, "ui-design-2");
+        assert!(is_valid_server_slug(&second_preset_req.slug));
+
+        let ui_tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == UI_DESIGN_SLUG)
+            .expect("ui-design template");
+        assert_eq!(
+            state.matching_existing_bot(ui_tpl).map(|b| b.bot_id.as_str()),
+            Some("b-ui-1")
+        );
+
+        state.set_existing_bots(vec![
+            picker_bot("b-ui-1", "ui-design", "UI 디자인", "active"),
+            picker_bot("b-ui-2", "ui-design-2", "UI 디자인 2", "active"),
+        ]);
+        state.apply_template(ui_tpl);
+        assert_eq!(state.name_composer.text(), "UI 디자인 3");
+        assert_eq!(
+            state.instructions_composer.text(),
+            UI_DESIGN_DEFAULT_INSTRUCTIONS
+        );
+        let third_tpl_req = state.build_request().expect("third ui design template");
+        assert_eq!(third_tpl_req.display_name, "UI 디자인 3");
+        assert_eq!(third_tpl_req.slug, "ui-design-3");
+        assert_eq!(
+            third_tpl_req.instructions_md.as_deref(),
+            Some(UI_DESIGN_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(third_tpl_req.autonomy_level, 0);
+
+        for new_tpl_id in [
+            "unreviewed_agent_work",
+            "deploy_monitoring",
+            "support_triage",
+            "docs_upkeep",
+            "oncall_handover",
+            "reply_queue",
+            "daily_standup",
+            "email_digest",
+            "meeting_prep",
+        ] {
+            let tpl = BOT_TEMPLATES
+                .iter()
+                .find(|t| t.id == new_tpl_id)
+                .unwrap_or_else(|| panic!("missing new template {new_tpl_id}"));
+            let base_slug = next_available_slug(tpl.id, &[]);
+            state.set_existing_bots(vec![picker_bot("b-existing", &base_slug, tpl.title, "active")]);
+            state.apply_template(tpl);
+            let req = state.build_request().expect("duplicate new template request");
+            assert_eq!(req.display_name, format!("{} 2", tpl.title));
+            assert_eq!(req.slug, format!("{base_slug}-2"));
+            assert!(is_valid_server_slug(&req.slug));
+        }
     }
 }
