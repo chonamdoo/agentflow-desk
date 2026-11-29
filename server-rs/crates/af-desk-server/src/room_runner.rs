@@ -16,38 +16,18 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agy_account::resolve_user_home_dir;
-use crate::bot_chat_runner::{resolve_bot_provider, resolve_mentioned_bot};
+use crate::bot_chat_runner::{
+    build_bot_pass_invocation, resolve_bot_provider, resolve_mentioned_bot, tool_profile_for_bot,
+};
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, ProviderCli,
-    build_cli_turn_invocation, resolve_agy_env_for_session,
+    CliInvocation, CliProgressSignal, CliTurnError, ProviderCli, ToolProfile,
+    resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Execute directly in one read-only analysis and collaboration turn without spawning external tools or requesting Desktop GUI permissions.";
-const CODEX_ROOM_ISOLATION_ARGS: &[&str] = &[
-    "--sandbox",
-    "read-only",
-    "--ephemeral",
-    "--ignore-user-config",
-    "--ignore-rules",
-    "--disable",
-    "hooks",
-    "-c",
-    "approval_policy=\"never\"",
-    "-c",
-    "skills.bundled.enabled=false",
-    "--",
-];
-const CLAUDE_ROOM_ISOLATION_ARGS: &[&str] = &[
-    "--tools",
-    "",
-    "--setting-sources",
-    "",
-    "--no-session-persistence",
-];
-const AGY_ROOM_ISOLATION_ARGS: &[&str] = &["--mode", "plan", "--sandbox"];
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_CHARS: usize = 16_384;
@@ -379,37 +359,17 @@ fn build_room_cli_invocation(
     agy_env: Option<&BTreeMap<String, String>>,
     role_prompt: &str,
     transcript_context: Option<&str>,
+    tool_profile: ToolProfile,
 ) -> CliInvocation {
-    let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+    build_bot_pass_invocation(
         provider,
         prompt,
-        resume_token: None,
         model,
-        effort: None,
         agy_env,
-        role_prompt: Some(role_prompt),
-        handoff_context: transcript_context,
-    });
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => {
-            invocation.args.splice(
-                invocation.args.len() - 1..invocation.args.len() - 1,
-                CODEX_ROOM_ISOLATION_ARGS
-                    .iter()
-                    .map(|arg| (*arg).to_owned()),
-            );
-        }
-        "claude" | "claude-code" => invocation.args.extend(
-            CLAUDE_ROOM_ISOLATION_ARGS
-                .iter()
-                .map(|arg| (*arg).to_owned()),
-        ),
-        "agy" | "antigravity" => invocation
-            .args
-            .extend(AGY_ROOM_ISOLATION_ARGS.iter().map(|arg| (*arg).to_owned())),
-        _ => {}
-    }
-    invocation
+        role_prompt,
+        transcript_context,
+        tool_profile,
+    )
 }
 
 fn format_shared_room_transcript(
@@ -526,14 +486,14 @@ async fn check_room_run_allowed(
     room_id: &str,
     expected_chain_id: Option<&str>,
     bot_id: &str,
-    estop_updated_at: i64,
+    estop_epoch: i64,
 ) -> Result<(), StopTrigger> {
     let room_id = room_id.to_string();
     let expected_chain_id = expected_chain_id.map(ToString::to_string);
     let bot_id = bot_id.to_string();
     let res = run_db(&runtime.db, move |db| {
-        let (estop, updated_at) = db.get_estop()?;
-        if estop || updated_at != estop_updated_at {
+        let (estop, _, current_estop_epoch) = db.get_estop_state()?;
+        if estop || current_estop_epoch != estop_epoch {
             return Ok(Some(StopTrigger::Estop));
         }
         let bot = db.get_bot(&bot_id)?;
@@ -568,12 +528,12 @@ async fn wait_for_room_stop(
     room_id: &str,
     expected_chain_id: Option<&str>,
     bot_id: &str,
-    estop_updated_at: i64,
+    estop_epoch: i64,
 ) -> StopTrigger {
     loop {
         tokio::time::sleep(STOP_POLL_INTERVAL).await;
         if let Err(trigger) =
-            check_room_run_allowed(runtime, room_id, expected_chain_id, bot_id, estop_updated_at)
+            check_room_run_allowed(runtime, room_id, expected_chain_id, bot_id, estop_epoch)
                 .await
         {
             return trigger;
@@ -647,7 +607,7 @@ async fn execute_single_room_bot_cli(
     targeted_single: bool,
     hop_number: usize,
     effective_max_hops: usize,
-    estop_updated_at: i64,
+    estop_epoch: i64,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
@@ -656,7 +616,7 @@ async fn execute_single_room_bot_cli(
         &snapshot.room_id,
         snapshot.active_chain_id.as_deref(),
         &bot_id,
-        estop_updated_at,
+        estop_epoch,
     )
     .await
     {
@@ -724,6 +684,7 @@ async fn execute_single_room_bot_cli(
         targeted_single,
         remaining_hops,
     );
+    let tool_profile = tool_profile_for_bot(bot);
     let transcript_context =
         format_shared_room_transcript(&snapshot.messages, bots_by_id, exclude_message_id);
     let invocation = build_room_cli_invocation(
@@ -733,6 +694,7 @@ async fn execute_single_room_bot_cli(
         agy_env.as_ref(),
         &role_prompt,
         transcript_context.as_deref(),
+        tool_profile,
     );
 
     emit_room_progress(
@@ -772,7 +734,7 @@ async fn execute_single_room_bot_cli(
             &snapshot.room_id,
             snapshot.active_chain_id.as_deref(),
             &bot_id,
-            estop_updated_at,
+            estop_epoch,
         ) => TurnExecutionResult::Stopped(trigger),
         output = cli_fut => {
             match output {
@@ -874,13 +836,13 @@ async fn execute_room_chain(
 ) {
     let room_id = req.room_id.clone();
     let initial_check = run_db(&runtime.db, move |db| {
-        let (estop, estop_updated_at) = db.get_estop()?;
+        let (estop, _, estop_epoch) = db.get_estop_state()?;
         let snapshot = db.load_p4_room_execution_snapshot(&room_id)?;
-        Ok((estop, estop_updated_at, snapshot))
+        Ok((estop, estop_epoch, snapshot))
     })
     .await;
 
-    let (estop_active, estop_updated_at, initial_snapshot) = match initial_check {
+    let (estop_active, estop_epoch, initial_snapshot) = match initial_check {
         Ok(tuple) => tuple,
         Err(_) => return,
     };
@@ -1025,7 +987,7 @@ async fn execute_room_chain(
             targeted_single,
             hop_number,
             effective_max_hops,
-            estop_updated_at,
+            estop_epoch,
             cancel_rx,
         )
         .await
