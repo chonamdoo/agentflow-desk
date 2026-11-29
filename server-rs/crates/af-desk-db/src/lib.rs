@@ -7,9 +7,11 @@ pub mod migrate;
 pub mod models;
 pub mod project_config;
 pub mod projection;
+pub mod qa_nodes_leases;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod rooms;
 pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
@@ -22,6 +24,7 @@ pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
+pub use write::CreateQaRequestOutcome;
 pub use rusqlite;
 pub use settings::{
     KNOWN_PROVIDER_IDS, SettingsData, is_known_provider_id, is_provider_disabled,

@@ -142,6 +142,7 @@ fn init_connection(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(
     let dir = find_migrations_dir(migrations_dir)?;
     reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
     apply_drizzle_migrations(conn, &dir)?;
+    ensure_qa_and_room_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
@@ -155,6 +156,7 @@ fn init_connection(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
+    crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     Ok(())
 }
 
@@ -333,4 +335,248 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    cols: &mut HashSet<String>,
+    table: &str,
+    column: &str,
+    ddl_type: &str,
+) -> Result<(), DbError> {
+    if cols.contains(column) {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {ddl_type};",
+        table.replace('"', ""),
+        column.replace('"', "")
+    ))?;
+    cols.insert(column.to_string());
+    Ok(())
+}
+
+fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qa_nodes (
+            node_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            platforms_json TEXT NOT NULL,
+            project_ids_json TEXT NOT NULL DEFAULT '[]',
+            state TEXT NOT NULL DEFAULT 'active',
+            last_seen_at TEXT,
+            last_seen_mono_ms INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (state IN ('active', 'revoked')),
+            CHECK (json_valid(platforms_json)),
+            CHECK (json_valid(project_ids_json))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS qa_nodes_session_id_uniq ON qa_nodes (session_id);
+        CREATE TABLE IF NOT EXISTS qa_job_leases (
+            lease_id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            attempt INTEGER NOT NULL,
+            node_id TEXT NOT NULL,
+            granted_at TEXT NOT NULL,
+            expires_mono_ms INTEGER NOT NULL,
+            last_heartbeat_at TEXT NOT NULL,
+            released_at TEXT,
+            state TEXT NOT NULL,
+            CHECK (platform IN ('android', 'ios')),
+            CHECK (attempt >= 1),
+            CHECK (state IN ('active', 'released', 'expired', 'completed'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_qa_job_leases_attempt ON qa_job_leases (request_id, platform, attempt);
+        CREATE INDEX IF NOT EXISTS idx_qa_job_leases_state_exp ON qa_job_leases (state, expires_mono_ms);",
+    )?;
+
+    let mut node_cols = table_columns(conn, "qa_nodes")?;
+    add_column_if_missing(conn, &mut node_cols, "qa_nodes", "last_seen_mono_ms", "INTEGER")?;
+
+    if has_table(conn, "qa_requests")? {
+        let mut req_cols = table_columns(conn, "qa_requests")?;
+        add_column_if_missing(
+            conn,
+            &mut req_cols,
+            "qa_requests",
+            "participants_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut req_cols,
+            "qa_requests",
+            "requested_by_bot_id",
+            "TEXT",
+        )?;
+        add_column_if_missing(conn, &mut req_cols, "qa_requests", "bot_note", "TEXT")?;
+        add_column_if_missing(conn, &mut req_cols, "qa_requests", "discarded_at", "TEXT")?;
+        add_column_if_missing(conn, &mut req_cols, "qa_requests", "room_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_qa_requests_room ON qa_requests (room_id);",
+        )?;
+    }
+
+    if has_table(conn, "qa_attempts")? {
+        let mut att_cols = table_columns(conn, "qa_attempts")?;
+        add_column_if_missing(conn, &mut att_cols, "qa_attempts", "reason_code", "TEXT")?;
+        add_column_if_missing(conn, &mut att_cols, "qa_attempts", "checkout_sha", "TEXT")?;
+        add_column_if_missing(
+            conn,
+            &mut att_cols,
+            "qa_attempts",
+            "binding_chain_json",
+            "TEXT",
+        )?;
+    }
+
+    ensure_p4_rooms_schema(conn)?;
+    Ok(())
+}
+
+fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {
+    if !has_table(conn, "p4_rooms")? {
+        return Ok(());
+    }
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'p4_rooms' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let needs_check_upgrade = existing_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("'COMPLETED'") || !sql.contains("'ARCHIVED'"));
+
+    if needs_check_upgrade {
+        let existing_cols = table_columns(conn, "p4_rooms")?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS p4_rooms_migrated;
+                CREATE TABLE p4_rooms_migrated (
+                    room_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    coordinator_bot_id TEXT,
+                    state TEXT NOT NULL,
+                    turn_owner TEXT,
+                    turn_seq INTEGER NOT NULL,
+                    turn_deadline INTEGER,
+                    policy_epoch INTEGER NOT NULL,
+                    max_hops INTEGER NOT NULL,
+                    chain_token_budget INTEGER NOT NULL,
+                    active_chain_id TEXT,
+                    active_turn_body TEXT,
+                    active_turn_envelope_xml TEXT,
+                    pending_bot_id TEXT,
+                    pending_from_bot_id TEXT,
+                    pending_delivery_body TEXT,
+                    pending_delivery_envelope_xml TEXT,
+                    pending_is_lease_retry INTEGER NOT NULL,
+                    pending_pipeline_targets_json TEXT NOT NULL,
+                    pending_pipeline_index INTEGER NOT NULL,
+                    standup_next_index INTEGER NOT NULL,
+                    lease_retry_bot_id TEXT,
+                    lease_retry_count INTEGER NOT NULL,
+                    interrupt_requested INTEGER NOT NULL,
+                    ingress_queue_json TEXT NOT NULL,
+                    recent_route_timestamps_json TEXT NOT NULL,
+                    hops INTEGER NOT NULL DEFAULT 0,
+                    archived_at INTEGER,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    preset_id TEXT,
+                    CONSTRAINT \"p4_rooms_mode_chk\" CHECK(\"mode\" IN ('pipeline','coordinator','standup')),
+                    CONSTRAINT \"p4_rooms_state_chk\" CHECK(\"state\" IN ('IDLE','ROUTING','TURN_ACTIVE','AWAITING_OWNER','HALTED_LOOP','HALTED_BUDGET','ESTOPPED','COMPLETED','ARCHIVED'))
+                );",
+            )?;
+            let target_cols = [
+                "room_id",
+                "name",
+                "mode",
+                "coordinator_bot_id",
+                "state",
+                "turn_owner",
+                "turn_seq",
+                "turn_deadline",
+                "policy_epoch",
+                "max_hops",
+                "chain_token_budget",
+                "active_chain_id",
+                "active_turn_body",
+                "active_turn_envelope_xml",
+                "pending_bot_id",
+                "pending_from_bot_id",
+                "pending_delivery_body",
+                "pending_delivery_envelope_xml",
+                "pending_is_lease_retry",
+                "pending_pipeline_targets_json",
+                "pending_pipeline_index",
+                "standup_next_index",
+                "lease_retry_bot_id",
+                "lease_retry_count",
+                "interrupt_requested",
+                "ingress_queue_json",
+                "recent_route_timestamps_json",
+                "hops",
+                "archived_at",
+                "created_at",
+                "updated_at",
+                "preset_id",
+            ];
+            let common: Vec<&str> = target_cols
+                .into_iter()
+                .filter(|col| existing_cols.contains(*col))
+                .collect();
+            if !common.is_empty() {
+                let col_list = common.join(", ");
+                conn.execute_batch(&format!(
+                    "INSERT INTO p4_rooms_migrated ({col_list}) SELECT {col_list} FROM p4_rooms;"
+                ))?;
+            }
+            conn.execute_batch(
+                "DROP TABLE p4_rooms;
+                 ALTER TABLE p4_rooms_migrated RENAME TO p4_rooms;",
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    } else {
+        let mut room_cols = table_columns(conn, "p4_rooms")?;
+        add_column_if_missing(
+            conn,
+            &mut room_cols,
+            "p4_rooms",
+            "hops",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(conn, &mut room_cols, "p4_rooms", "archived_at", "INTEGER")?;
+        add_column_if_missing(
+            conn,
+            &mut room_cols,
+            "p4_rooms",
+            "created_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            conn,
+            &mut room_cols,
+            "p4_rooms",
+            "updated_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(conn, &mut room_cols, "p4_rooms", "preset_id", "TEXT")?;
+    }
+    Ok(())
 }
