@@ -15,10 +15,13 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::model_discovery::{
     ModelDiscoveryCache, ProvidersUpdatedEvent, parse_agy_models_output,
 };
+use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::schedule::{RoutineSchedulerState, run_scheduler_tick_sync};
 use af_desk_server::server::{RunningServer, spawn_server};
-use af_desk_server::session_runner::{extract_cli_error, resolve_workflow_step_invocation};
+use af_desk_server::session_runner::{
+    SpawnTurnParams, extract_cli_error, resolve_workflow_step_invocation, spawn_session_turn,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -1189,11 +1192,15 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     assert_eq!(cst, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().expect("session id");
 
+    let first_prompt = format!(
+        "old opening {}\nkeep this context {{\"token\":\"synthetic-handoff-secret\"}}",
+        "가".repeat(8_200)
+    );
     let (m1, _) = http_req(
         port,
         Method::POST,
         &format!("/api/sessions/{sid}/messages"),
-        Some(json!({ "text": "turn one on claude" })),
+        Some(json!({ "text": first_prompt })),
     )
     .await;
     assert_eq!(m1, StatusCode::OK);
@@ -1241,8 +1248,18 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     assert_eq!(m2, StatusCode::OK);
     wait_for_turn_completed(port, sid, 2).await;
 
+    let (m3, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "turn three resumes" })),
+    )
+    .await;
+    assert_eq!(m3, StatusCode::OK);
+    wait_for_turn_completed(port, sid, 3).await;
+
     let turns = read_recorded_turns(&log_file);
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 3);
     assert!(turns[0].1.iter().any(|a| a == "claude-sonnet-4-6"));
     assert_eq!(turns[1].1[0], "exec");
     assert_ne!(turns[1].1[1], "resume");
@@ -1258,11 +1275,128 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
             .windows(2)
             .any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=high")
     );
+    let (handoff, current_prompt) = turns[1]
+        .1
+        .last()
+        .unwrap()
+        .split_once("\n\n[User Message]\n")
+        .expect("switched provider receives handoff");
+    assert!(handoff.starts_with("[Previous Conversation Handoff]\n"));
+    assert!(handoff.contains("keep this context"));
+    assert!(handoff.contains("provider-ok"));
+    assert!(handoff.contains("[REDACTED"));
+    assert!(!handoff.contains("synthetic-handoff-secret"));
+    assert!(!handoff.contains("old opening"));
+    assert!(handoff.chars().count() <= 8_000);
+    assert_eq!(current_prompt, "turn two on codex");
+    assert_eq!(&turns[2].1[..3], ["exec", "resume", "codex-resume-tok-1"]);
+    assert_eq!(turns[2].1.last().unwrap(), "turn three resumes");
+
+    let (_, after_resume) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+    let before_items = before_patch["items"].as_array().unwrap();
+    let after_items = after_resume["items"].as_array().unwrap();
+    assert_eq!(&after_items[..before_items.len()], before_items);
+    let saved_prompts: Vec<_> = after_items
+        .iter()
+        .filter_map(|record| record["item"]["input"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        saved_prompts,
+        [first_prompt.as_str(), "turn two on codex", "turn three resumes"]
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
+
+#[tokio::test]
+async fn rate_limit_broadcast_and_retry_through_sqlite_and_fake_cli() {
+    let root = unique_temp_dir("limit-handoff-pipeline");
+    let fake_cli = root.join("fake-turn.sh");
+    write_executable(
+        &fake_cli,
+        r#"#!/bin/sh
+if [ "$1" != exec ]; then
+  printf '%s\n' '{"is_error":true,"result":"usage limit reached","resetsAt":"2026-11-30T00:00:00Z"}'
+  exit 1
+fi
+for prompt in "$@"; do :; done
+[ "$2" != resume ] || exit 1
+case "$prompt" in
+  *synthetic-pipeline-secret*) exit 1 ;;
+  *'[Previous Conversation Handoff]'*'retained question'*'Assistant: prior answer'*'[User Message]'*'continue now') ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"new-native-token"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"retried answer"}}'
+"#,
+    );
+    let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
+    let state = Arc::new(Batch3State::default());
+    *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
+    let realtime = Arc::new(Batch4State::default());
+    let (session, _) = db.create_session(&json!({"provider":"claude", "role":"agent"})).unwrap();
+    let sid = session.id;
+    let prior = db.append_session_turn_message(&sid, "message", &json!({
+        "text": "retained question {\"token\":\"synthetic-pipeline-secret\"}"
+    })).unwrap();
+    db.complete_session_turn(
+        &sid,
+        prior["threadId"].as_str().unwrap(),
+        prior["turnId"].as_str().unwrap(),
+        "prior answer",
+        Some("old-native-token"),
+    ).unwrap();
+    let prior_items = serde_json::to_value(db.list_items(&sid).unwrap()).unwrap();
+    let launch_turn = |text: &str| {
+        let turn = db.append_session_turn_message(&sid, "message", &json!({"text":text})).unwrap();
+        spawn_session_turn(SpawnTurnParams {
+            db: db.clone(),
+            state: state.clone(),
+            realtime: realtime.clone(),
+            data_dir: root.clone(),
+            session: db.get_session(&sid).unwrap(),
+            thread_id: turn["threadId"].as_str().unwrap().into(),
+            turn_id: turn["turnId"].as_str().unwrap().into(),
+            prompt: text.into(),
+            is_queued_recovery: false,
+        });
+    };
+    sync_db_events_and_notify(&db, &realtime).await;
+    let mut events = realtime.subscribe();
+    launch_turn("continue now");
+    let notice = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.event_type == "provider.limit_reached" {
+                break event;
+            }
+        }
+    }).await.expect("rate limit broadcast");
+    assert_eq!(notice.session_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(notice.payload["resetsAt"], "2026-11-30T00:00:00Z");
+    assert_eq!(notice.payload["lastPrompt"], "continue now");
+    let events_after_failure = db.list_events_after(notice.seq - 1, 1).unwrap();
+    assert_eq!(events_after_failure[0].payload, notice.payload);
+
+    let (switched, _) = db.update_session(&sid, &json!({"provider":"codex"})).unwrap();
+    assert_eq!(switched.resume_token, None);
+    launch_turn(notice.payload["lastPrompt"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            assert_ne!(event.event_type, "agent.turn.failed", "{:?}", event.payload);
+            if event.event_type == "agent.turn.completed" {
+                break;
+            }
+        }
+    }).await.expect("retried turn completion");
+    let items = db.list_items(&sid).unwrap();
+    assert_eq!(serde_json::to_value(&items[..2]).unwrap(), prior_items);
+    assert_eq!(items.last().unwrap().item["text"], "retried answer");
+    assert_eq!(db.get_session(&sid).unwrap().resume_token.as_deref(), Some("new-native-token"));
+}
 
 #[tokio::test]
 async fn regression_6_archive_last_session_remove_project_reset_home_compositions_and_inbox_ws() {
@@ -1798,6 +1932,11 @@ printf '%s\n' '{"ok":true,"digest":"abcdef0123456789abcdef0123456789abcdef012345
         &fake_cli,
         r#"#!/bin/sh
 if [ "$1" = "exec" ]; then
+  for prompt in "$@"; do :; done
+  case "$prompt" in
+    *'[Previous Conversation Handoff]'*'Assistant: earlier answer'*'[User Message]'*'trigger weekly limit codex') ;;
+    *) printf '%s\n' 'missing context or retry prompt' >&2; exit 1 ;;
+  esac
   printf '%s\n' '{"type":"thread.started","thread_id":"codex-wf-1"}'
   printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex-step-ok"}}'
   exit 0
@@ -1809,9 +1948,20 @@ for arg in "$@"; do
   fi
 done
 if [ "$IS_CLAUDE" -eq 1 ]; then
+  if [ "$2" = "earlier question" ]; then
+    printf '%s\n' '{"result":"earlier answer","session_id":"previous-native-session"}'
+    exit 0
+  fi
   printf '%s\n' '{"is_error":true,"result":"You'\''ve hit your weekly limit · resets Monday 00:00 UTC"}'
+  if [ "$2" = "trigger weekly limit codex" ]; then
+    exit 0
+  fi
   exit 1
 fi
+case "$2" in
+  *'[Previous Conversation Handoff]'*'Assistant: earlier answer'*'[User Message]'*'trigger weekly limit agy') ;;
+  *) printf '%s\n' 'missing context or retry prompt' >&2; exit 1 ;;
+esac
 printf '%s\n' '{"result":"agy-step-ok","conversation_id":"agy-wf-1"}'
 "#,
     );
@@ -2035,63 +2185,88 @@ printf '%s\n' '{"result":"agy-step-ok","conversation_id":"agy-wf-1"}'
     assert_eq!(err_code, "usage_limit_reached");
     assert!(err_msg.contains("사용 한도"));
 
-    let (_, claude_sess) = http_req(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "projectId": project_id,
-            "role": "agent",
-            "provider": "claude",
-            "model": "opus",
-            "effort": "high",
-            "purpose": "claude weekly limit check"
-        })),
-    )
-    .await;
-    let claude_sid = claude_sess["sessionId"].as_str().expect("claude sid");
-    let (cmst, _) = http_req(
-        port,
-        Method::POST,
-        &format!("/api/sessions/{claude_sid}/messages"),
-        Some(json!({ "text": "trigger weekly limit" })),
-    )
-    .await;
-    assert_eq!(cmst, StatusCode::OK);
-
-    wait_for_ws_events(&mut ws, &mut ws_events, Duration::from_secs(10), |evs| {
-        evs.iter().any(|ev| {
-            ev["type"].as_str() == Some("agent.turn.failed")
-                && ev["sessionId"].as_str() == Some(claude_sid)
-                && ev["payload"]["error"]["code"].as_str() == Some("usage_limit_reached")
-        })
-    })
-    .await;
-
     for (prov, model) in [("agy", "gemini-4-neon-high"), ("codex", "gpt-6.2-astra")] {
-        let (_, sess) = http_req(
+        let (created_status, sess) = http_req(
             port,
             Method::POST,
             "/api/sessions",
             Some(json!({
                 "projectId": project_id,
                 "role": "agent",
-                "provider": prov,
-                "model": model,
-                "purpose": format!("{prov} step succeeds while claude limited")
+                "provider": "claude",
+                "model": "opus",
+                "effort": "high",
+                "purpose": format!("continue on {prov} after rate limit")
             })),
         )
         .await;
+        assert_eq!(created_status, StatusCode::CREATED);
         let sid = sess["sessionId"].as_str().expect("sid");
-        let (mst, _) = http_req(
+        let session_path = format!("/api/sessions/{sid}");
+        let messages_path = format!("{session_path}/messages");
+        let (message_status, _) = http_req(
             port,
             Method::POST,
-            &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": format!("execute {prov} step") })),
+            &messages_path,
+            Some(json!({ "text": "earlier question" })),
         )
         .await;
-        assert_eq!(mst, StatusCode::OK);
+        assert_eq!(message_status, StatusCode::OK);
         wait_for_turn_completed(port, sid, 1).await;
+
+        let retry_prompt = format!("trigger weekly limit {prov}");
+        let (limited_status, _) = http_req(
+            port,
+            Method::POST,
+            &messages_path,
+            Some(json!({ "text": retry_prompt })),
+        )
+        .await;
+        assert_eq!(limited_status, StatusCode::OK);
+        wait_for_ws_events(&mut ws, &mut ws_events, Duration::from_secs(10), |events| {
+            events.iter().any(|event| {
+                event["type"] == "provider.limit_reached" && event["sessionId"] == sid
+            })
+        })
+        .await;
+        let failure = ws_events.iter().find(|event| {
+            event["type"] == "agent.turn.failed" && event["sessionId"] == sid
+        }).expect("turn failure event");
+        assert_eq!(failure["payload"]["error"]["code"], "usage_limit_reached");
+        let limit = ws_events.iter().find(|event| {
+            event["type"] == "provider.limit_reached" && event["sessionId"] == sid
+        }).expect("provider limit event");
+        assert!(failure["seq"].as_i64().unwrap() < limit["seq"].as_i64().unwrap());
+        let payload = &limit["payload"];
+        assert_eq!(payload["sessionId"], sid);
+        assert_eq!(payload["projectId"], project_id);
+        assert_eq!(payload["provider"], "claude");
+        assert_eq!(payload["model"], "opus");
+        assert_eq!(payload["role"], "agent");
+        assert_eq!(payload["resetsAt"], "Monday 00:00 UTC");
+        assert_eq!(payload["lastPrompt"], retry_prompt);
+        assert!(payload["message"].as_str().unwrap().contains("weekly limit"));
+
+        let (patch_status, patched) = http_req(
+            port,
+            Method::PATCH,
+            &session_path,
+            Some(json!({ "provider": prov, "model": model })),
+        )
+        .await;
+        assert_eq!(patch_status, StatusCode::OK);
+        assert_eq!(patched["provider"], prov);
+        assert_eq!(patched["resumeToken"], Value::Null);
+
+        let (retry_status, _) = http_req(
+            port,
+            Method::POST,
+            &messages_path,
+            Some(json!({ "text": payload["lastPrompt"] })),
+        )
+        .await;
+        assert_eq!(retry_status, StatusCode::OK);
+        wait_for_turn_completed(port, sid, 2).await;
     }
 
     srv.shutdown().await;

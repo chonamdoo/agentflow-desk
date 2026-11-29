@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::{DeskDb, SessionRecord};
-use serde_json::Value;
+use af_desk_db::{DbError, DeskDb, SessionRecord};
+use af_redact::redact_sensitive_text_untruncated;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -20,6 +21,9 @@ use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
+const MAX_HANDOFF_TURNS: usize = 12;
+const MAX_HANDOFF_CHARS: usize = 8_000;
+const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
 
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +280,7 @@ pub struct CliTurnInvocationInput<'a> {
     pub effort: Option<&'a str>,
     pub agy_env: Option<&'a BTreeMap<String, String>>,
     pub role_prompt: Option<&'a str>,
+    pub handoff_context: Option<&'a str>,
 }
 
 fn format_registered_projects(projects: &[(String, String)]) -> String {
@@ -299,6 +304,9 @@ fn format_registered_projects(projects: &[(String, String)]) -> String {
     }
 }
 
+const AGENTFLOW_NAMING_INSTRUCTION: &str =
+    "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
+
 fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     let resolved_name = project_name
         .map(sanitize_inline_field)
@@ -313,10 +321,11 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     format!(
         "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
          Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
-         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and `af` workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
+         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and AgentFlow workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
-         Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+         Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
 
@@ -331,7 +340,8 @@ fn build_orchestrator_role_prompt(clean_cwd: &str, projects: &[(String, String)]
         "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
-         Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+         Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
 
@@ -345,15 +355,97 @@ pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
     }
 }
 
-fn format_role_prefixed_prompt(
-    prompt: &str,
-    clean_resume: Option<&str>,
-    clean_role_prompt: Option<&str>,
-) -> String {
-    match (clean_resume, clean_role_prompt) {
-        (None, Some(rp)) => format!("[Role & Workspace Context]\n{rp}\n\n[User Message]\n{prompt}"),
-        _ => prompt.to_string(),
+fn conversation_message(item: &Value) -> Option<(&'static str, &str)> {
+    let (speaker, text) = match item.get("kind")?.as_str()? {
+        "user_message" => ("User", item.pointer("/input/text").or_else(|| item.get("text"))?),
+        "assistant_message" => ("Assistant", item.get("text")?),
+        _ => return None,
+    };
+    let text = text.as_str()?.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
+    (!text.is_empty()).then_some((speaker, text))
+}
+
+fn handoff_line(speaker: &str, text: &str, remaining: usize) -> Option<String> {
+    let label = format!("{speaker}: ");
+    let available = remaining.checked_sub(label.len() + 1)?;
+    if available < 2 {
+        return None;
     }
+    let redacted = redact_sensitive_text_untruncated(&text.replace('\0', ""));
+    let char_count = redacted.chars().count();
+    if char_count <= available {
+        return Some(format!("{label}{redacted}"));
+    }
+    let skip = char_count - available + 1;
+    let (offset, _) = redacted.char_indices().nth(skip)?;
+    Some(format!("{label}…{}", &redacted[offset..]))
+}
+
+fn prior_conversation_messages<'a>(
+    items: &'a [Value],
+    exclude_turn_id: &'a str,
+) -> impl Iterator<Item = (i64, &'a str, &'static str, &'a str)> {
+    let current_position = items
+        .iter()
+        .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
+        .filter_map(|record| record["position"].as_i64())
+        .min();
+    items.iter().filter_map(move |record| {
+        let turn_id = record["turnId"].as_str()?;
+        let position = record["position"].as_i64()?;
+        if turn_id == exclude_turn_id || current_position.is_some_and(|current| position >= current) {
+            return None;
+        }
+        let (speaker, text) = conversation_message(&record["item"])?;
+        Some((position, turn_id, speaker, text))
+    })
+}
+
+fn build_conversation_handoff_context(items: &[Value], exclude_turn_id: &str) -> Option<String> {
+    let mut prior_messages: Vec<_> = prior_conversation_messages(items, exclude_turn_id).collect();
+    prior_messages.sort_unstable_by_key(|message| message.0);
+
+    let mut remaining = MAX_HANDOFF_CHARS - HANDOFF_HEADER.len();
+    let mut turns = HashSet::new();
+    let mut lines = Vec::new();
+    for (_, turn_id, speaker, text) in prior_messages.into_iter().rev() {
+        if turns.len() == MAX_HANDOFF_TURNS && !turns.contains(turn_id) {
+            continue;
+        }
+        turns.insert(turn_id);
+        let Some(line) = handoff_line(speaker, text, remaining) else {
+            break;
+        };
+        remaining -= line.chars().count() + 1;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(format!("{HANDOFF_HEADER}\n{}", lines.join("\n")))
+}
+
+fn format_cli_prompt(
+    prompt: &str,
+    role_prompt: Option<&str>,
+    handoff_context: Option<&str>,
+) -> String {
+    let mut formatted = String::new();
+    if let Some(role_prompt) = role_prompt {
+        formatted.push_str("[Role & Workspace Context]\n");
+        formatted.push_str(role_prompt);
+        formatted.push_str("\n\n");
+    }
+    if let Some(handoff_context) = handoff_context {
+        formatted.push_str(handoff_context);
+        formatted.push_str("\n\n");
+    }
+    if !formatted.is_empty() {
+        formatted.push_str("[User Message]\n");
+    }
+    formatted.push_str(prompt);
+    formatted
 }
 
 fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool {
@@ -382,6 +474,7 @@ pub fn build_cli_invocation(
         effort,
         agy_env,
         role_prompt: None,
+        handoff_context: None,
     })
 }
 
@@ -396,11 +489,16 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     let clean_effort = input.effort.map(str::trim).filter(|s| !s.is_empty());
     let clean_role_prompt = input.role_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let handoff_context = input
+        .handoff_context
+        .map(str::trim)
+        .filter(|context| input.resume_token.is_none() && !context.is_empty());
+    let prefixed_role_prompt = clean_role_prompt.filter(|_| clean_resume.is_none());
 
     match input.provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
             args.push("-p".to_string());
-            args.push(input.prompt.to_string());
+            args.push(format_cli_prompt(input.prompt, None, handoff_context));
             args.push("--output-format".to_string());
             args.push("json".to_string());
             if let Some(rp) = clean_role_prompt {
@@ -439,18 +537,18 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
                     args.push(format!("model_reasoning_effort={norm_effort}"));
                 }
             }
-            args.push(format_role_prefixed_prompt(
+            args.push(format_cli_prompt(
                 input.prompt,
-                clean_resume,
-                clean_role_prompt,
+                prefixed_role_prompt,
+                handoff_context,
             ));
         }
         "agy" | "antigravity" => {
             args.push("-p".to_string());
-            args.push(format_role_prefixed_prompt(
+            args.push(format_cli_prompt(
                 input.prompt,
-                clean_resume,
-                clean_role_prompt,
+                prefixed_role_prompt,
+                handoff_context,
             ));
             args.push("--output-format".to_string());
             args.push("json".to_string());
@@ -476,7 +574,7 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
         }
         _ => {
             args.push("-p".to_string());
-            args.push(input.prompt.to_string());
+            args.push(format_cli_prompt(input.prompt, None, handoff_context));
             if let Some(m) = clean_model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -1083,6 +1181,38 @@ fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
     )
 }
 
+fn reset_hint(text: &str) -> Option<String> {
+    let hint = text.lines().next()?.trim();
+    if hint.is_empty() || hint.chars().count() > 120 {
+        return None;
+    }
+    Some(redact_sensitive_text_untruncated(hint))
+}
+
+fn structured_reset_hint(error: &Value) -> Option<String> {
+    [error, &error["error"]]
+        .into_iter()
+        .flat_map(|value| [value.get("resetsAt"), value.get("resets_at")])
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(reset_hint)
+}
+
+struct CliTurnError {
+    code: &'static str,
+    message: String,
+    resets_at: Option<String>,
+}
+
+impl CliTurnError {
+    fn with_reset_hint(mut self, resets_at: Option<String>) -> Self {
+        if self.code == "usage_limit_reached" {
+            self.resets_at = resets_at.or(self.resets_at);
+        }
+        self
+    }
+}
+
 fn classify_error_from_parts(
     provider: &str,
     human_reason: Option<String>,
@@ -1090,7 +1220,7 @@ fn classify_error_from_parts(
     status_code: Option<i64>,
     tags: &[String],
     fallback_code: &'static str,
-) -> (&'static str, String) {
+) -> CliTurnError {
     let is_rate_limit = status_code == Some(429)
         || tags.iter().any(|t| {
             t == "usage_limit_reached"
@@ -1107,10 +1237,11 @@ fn classify_error_from_parts(
         let reason = human_reason
             .unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
         let msg = format_usage_limit_message(provider, &reason);
-        return (
-            "usage_limit_reached",
-            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-        );
+        return CliTurnError {
+            code: "usage_limit_reached",
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: reason.split_once(" · resets ").and_then(|(_, hint)| reset_hint(hint)),
+        };
     }
 
     let is_auth = matches!(status_code, Some(401 | 403))
@@ -1131,19 +1262,21 @@ fn classify_error_from_parts(
         let reason = human_reason
             .unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
         let msg = format_auth_required_message(provider, &reason);
-        return (
-            "auth_required",
-            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-        );
+        return CliTurnError {
+            code: "auth_required",
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: None,
+        };
     }
 
     let label = provider_display_label(provider);
     let reason = human_reason
         .unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
-    (
-        fallback_code,
-        truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
-    )
+    CliTurnError {
+        code: fallback_code,
+        message: truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        resets_at: None,
+    }
 }
 
 /// Extracts a concise error code and sanitized human-readable message from provider CLI output.
@@ -1153,6 +1286,16 @@ pub fn extract_cli_error(
     stderr: &str,
     exit_code: Option<i32>,
 ) -> (&'static str, String) {
+    let error = classify_cli_turn_error(provider, stdout, stderr, exit_code);
+    (error.code, error.message)
+}
+
+fn classify_cli_turn_error(
+    provider: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> CliTurnError {
     let structured = find_structured_error_object(stdout)
         .map(|obj| (obj, stderr.trim()))
         .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
@@ -1180,6 +1323,9 @@ pub fn extract_cli_error(
             tags.extend(collect_error_tags(nested));
         }
 
+        let resets_at = structured_reset_hint(&err_obj).or_else(|| {
+            embedded.as_ref().and_then(|(_, nested)| structured_reset_hint(nested))
+        });
         return classify_error_from_parts(
             provider,
             human_reason,
@@ -1187,7 +1333,8 @@ pub fn extract_cli_error(
             status_code,
             &tags,
             "cli_error",
-        );
+        )
+        .with_reset_hint(resets_at);
     }
 
     let plain = if !stderr.trim().is_empty() {
@@ -1212,7 +1359,8 @@ pub fn extract_cli_error(
             status_code,
             &tags,
             "cli_exit_nonzero",
-        );
+        )
+        .with_reset_hint(structured_reset_hint(&nested));
     }
 
     classify_error_from_parts(
@@ -1350,24 +1498,83 @@ async fn resolve_role_prompt_for_session(
     }
 }
 
+async fn resolve_handoff_context_for_session(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    if session.resume_token.is_some() {
+        return Ok(None);
+    }
+    let session_id = session.id.clone();
+    let exclude_turn_id = turn_id.to_string();
+    run_db(db, move |d| {
+        let items: Vec<_> = d
+            .list_items(&session_id)?
+            .into_iter()
+            .filter(|record| {
+                record.turn_id == exclude_turn_id || conversation_message(&record.item).is_some()
+            })
+            .map(|record| {
+                json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
+            })
+            .collect();
+        if prior_conversation_messages(&items, &exclude_turn_id).next().is_none() {
+            return Ok(None);
+        }
+        Ok(build_conversation_handoff_context(&items, &exclude_turn_id))
+    })
+    .await
+}
+
+struct SessionTurn<'a> {
+    session: &'a SessionRecord,
+    thread_id: &'a str,
+    turn_id: &'a str,
+    prompt: &'a str,
+}
+
+impl SessionTurn<'_> {
+    fn limit_reached_payload(&self, message: &str, resets_at: Option<&str>) -> Value {
+        json!({
+            "sessionId": self.session.id,
+            "projectId": self.session.project_id,
+            "provider": self.session.provider,
+            "model": self.session.model,
+            "role": self.session.role,
+            "message": redact_sensitive_text_untruncated(message),
+            "resetsAt": resets_at,
+            "lastPrompt": self.prompt,
+        })
+    }
+}
+
 async fn fail_turn_and_notify(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
-    session_id: &str,
-    thread_id: &str,
-    turn_id: &str,
+    turn: &SessionTurn<'_>,
     code: &str,
     message: &str,
+    resets_at: Option<&str>,
 ) {
-    let sid = session_id.to_string();
-    let tid = thread_id.to_string();
-    let trid = turn_id.to_string();
+    let sid = turn.session.id.clone();
+    let tid = turn.thread_id.to_string();
+    let trid = turn.turn_id.to_string();
     let code_owned = code.to_string();
     let msg_owned = truncate_utf8_chars(message.trim(), MAX_ERROR_MESSAGE_CHARS).to_string();
-    let _ = run_db(db, move |d| {
-        d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned)
+    let limit_payload = (code == "usage_limit_reached")
+        .then(|| turn.limit_reached_payload(&msg_owned, resets_at));
+    if let Err(err) = run_db(db, move |d| {
+        let failed = d.fail_session_turn(&sid, &tid, &trid, &code_owned, &msg_owned)?;
+        if failed["ok"] == true && let Some(payload) = limit_payload {
+            d.append_event(Some(&sid), "provider.limit_reached", &payload)?;
+        }
+        Ok(())
     })
-    .await;
+    .await
+    {
+        eprintln!("Failed to record session turn failure: {err}");
+    }
     sync_db_events_and_notify(db, realtime).await;
 }
 
@@ -1399,6 +1606,12 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             prompt,
             is_queued_recovery,
         } = params;
+        let turn = SessionTurn {
+            session: &session,
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            prompt: &prompt,
+        };
 
         if is_queued_recovery {
             let sid = session.id.clone();
@@ -1430,14 +1643,13 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             fail_turn_and_notify(
                 &db,
                 &realtime,
-                &session.id,
-                &thread_id,
-                &turn_id,
+                &turn,
                 "binary_not_found",
                 &format!(
                     "Provider CLI '{}' was not found in PATH or standard installation paths",
                     session.provider
                 ),
+                None,
             )
             .await;
             return;
@@ -1468,6 +1680,19 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             .filter(|s| !s.is_empty())
             .unwrap_or(session.cwd.as_str());
         let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
+        let handoff_context = match resolve_handoff_context_for_session(&db, &session, &turn_id).await {
+            Ok(context) => context,
+            Err(err) => {
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(
+                    &db, &realtime, &turn, "turn_context_failed", &err.to_string(), None,
+                )
+                .await;
+                return;
+            }
+        };
 
         let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &session.provider,
@@ -1477,6 +1702,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             effort: session.effort.as_deref(),
             agy_env: agy_env.as_ref(),
             role_prompt: role_prompt.as_deref(),
+            handoff_context: handoff_context.as_deref(),
         });
 
         let mut cmd = Command::new(&binary);
@@ -1510,11 +1736,10 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 fail_turn_and_notify(
                     &db,
                     &realtime,
-                    &session.id,
-                    &thread_id,
-                    &turn_id,
+                    &turn,
                     "cli_spawn_failed",
                     &format!("Failed to start {}: {err}", binary.display()),
+                    None,
                 )
                 .await;
                 return;
@@ -1559,11 +1784,10 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 fail_turn_and_notify(
                     &db,
                     &realtime,
-                    &session.id,
-                    &thread_id,
-                    &turn_id,
+                    &turn,
                     "turn_timeout",
                     &format!("Turn timed out after {}s", timeout.as_secs()),
+                    None,
                 )
                 .await;
             }
@@ -1574,26 +1798,9 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                     return;
                 }
                 match wait_res {
-                    Ok(status) if status.success() => {
-                        if is_cli_error_output(&session.provider, &stdout_str) {
-                            let (code, detail) = extract_cli_error(
-                                &session.provider,
-                                &stdout_str,
-                                &stderr_str,
-                                status.code(),
-                            );
-                            fail_turn_and_notify(
-                                &db,
-                                &realtime,
-                                &session.id,
-                                &thread_id,
-                                &turn_id,
-                                code,
-                                &detail,
-                            )
-                            .await;
-                            return;
-                        }
+                    Ok(status)
+                        if status.success() && !is_cli_error_output(&session.provider, &stdout_str) =>
+                    {
                         let parsed = parse_cli_output(&session.provider, &stdout_str);
                         let sid = session.id.clone();
                         let tid = thread_id.clone();
@@ -1608,11 +1815,10 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                             fail_turn_and_notify(
                                 &db,
                                 &realtime,
-                                &session.id,
-                                &thread_id,
-                                &turn_id,
+                                &turn,
                                 "turn_commit_failed",
                                 &err.to_string(),
+                                None,
                             )
                             .await;
                             return;
@@ -1620,7 +1826,7 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         sync_db_events_and_notify(&db, &realtime).await;
                     }
                     Ok(status) => {
-                        let (code, detail) = extract_cli_error(
+                        let error = classify_cli_turn_error(
                             &session.provider,
                             &stdout_str,
                             &stderr_str,
@@ -1629,11 +1835,10 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         fail_turn_and_notify(
                             &db,
                             &realtime,
-                            &session.id,
-                            &thread_id,
-                            &turn_id,
-                            code,
-                            &detail,
+                            &turn,
+                            error.code,
+                            &error.message,
+                            error.resets_at.as_deref(),
                         )
                         .await;
                     }
@@ -1641,11 +1846,10 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         fail_turn_and_notify(
                             &db,
                             &realtime,
-                            &session.id,
-                            &thread_id,
-                            &turn_id,
+                            &turn,
                             "cli_wait_failed",
                             &format!("Failed waiting on provider CLI: {err}"),
+                            None,
                         )
                         .await;
                     }
@@ -1661,9 +1865,100 @@ mod tests {
 
     use super::{
         CliTurnInvocationInput, RolePromptContext, agy_model_has_embedded_effort,
-        build_cli_invocation, build_cli_turn_invocation, build_role_system_prompt,
-        resolve_workflow_step_invocation, session_needs_role_prompt,
+        build_cli_invocation, build_cli_turn_invocation, build_conversation_handoff_context,
+        build_role_system_prompt, classify_cli_turn_error, resolve_workflow_step_invocation,
+        session_needs_role_prompt,
     };
+
+    #[test]
+    fn handoff_uses_the_last_twelve_nonempty_turns_in_session_order() {
+        let mut items = Vec::new();
+        for turn in (0..14).rev() {
+            items.push(json!({"turnId": turn.to_string(), "position": 2 * turn,
+                "item": {"kind": "user_message", "input": {"text": format!("question-{turn:02}")}}}));
+            items.push(json!({"turnId": turn.to_string(), "position": 2 * turn + 1,
+                "item": {"kind": "assistant_message", "text": format!("answer-{turn:02}")}}));
+        }
+        items.extend([
+            json!({"turnId": "blank", "position": 28, "item": {"kind": "user_message", "input": {"text": "  "}}}),
+            json!({"turnId": "tool", "position": 29, "item": {"kind": "tool_call", "text": "ignore"}}),
+            json!({"turnId": "later", "position": 30, "item": {"kind": "user_message", "input": {"text": "future"}}}),
+        ]);
+
+        let handoff = build_conversation_handoff_context(&items, "13").unwrap();
+        let expected: Vec<_> = (1..13)
+            .map(|turn| format!("User: question-{turn:02}\nAssistant: answer-{turn:02}"))
+            .collect();
+        assert_eq!(handoff, format!("[Previous Conversation Handoff]\n{}", expected.join("\n")));
+        assert_eq!(build_conversation_handoff_context(&items[28..30], "13"), None);
+    }
+
+    #[test]
+    fn handoff_redacts_both_speakers_before_limiting_unicode_text() {
+        let items = [
+            json!({"turnId": "prior", "position": 1, "item": {"kind": "user_message", "input": {
+                "text": format!("old {} re\0cent {{\"token\":\"synthetic-user-secret\"}}", "가".repeat(8_000))
+            }}}),
+            json!({"turnId": "prior", "position": 2, "item": {"kind": "assistant_message",
+                "text": "answer {\"token\":\"synthetic-assistant-secret\"}"}}),
+        ];
+        let handoff = build_conversation_handoff_context(&items, "current").unwrap();
+        assert_eq!(handoff.chars().count(), 8_000);
+        assert!(handoff.contains("\nUser: …가"));
+        assert!(handoff.contains("recent"));
+        assert!(!handoff.contains('\0'));
+        assert!(handoff.contains("\nAssistant: answer"));
+        assert!(!handoff.contains("synthetic-user-secret"));
+        assert!(!handoff.contains("synthetic-assistant-secret"));
+    }
+
+    #[test]
+    fn handoff_is_injected_only_when_native_resume_is_absent() {
+        let handoff = "[Previous Conversation Handoff]\nUser: prior";
+        for provider in ["claude", "codex", "agy"] {
+            let input = CliTurnInvocationInput {
+                provider,
+                prompt: "current",
+                resume_token: None,
+                model: None,
+                effort: None,
+                agy_env: None,
+                role_prompt: Some("role instructions"),
+                handoff_context: Some(handoff),
+            };
+            let fresh = build_cli_turn_invocation(&input);
+            let prompt = fresh.args.iter().find(|arg| arg.contains(handoff)).unwrap();
+            assert!(prompt.ends_with("\n\n[User Message]\ncurrent"));
+            if provider == "claude" {
+                assert!(fresh.args.windows(2).any(|args| args == ["--append-system-prompt", "role instructions"]));
+            } else {
+                assert!(prompt.starts_with("[Role & Workspace Context]\nrole instructions\n\n"));
+            }
+
+            for token in ["native-conversation", ""] {
+                let resumed = build_cli_turn_invocation(&CliTurnInvocationInput {
+                    resume_token: Some(token),
+                    ..input
+                });
+                assert!(resumed.args.iter().all(|arg| !arg.contains(handoff)));
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limit_reset_uses_structured_metadata_when_available() {
+        let error = classify_cli_turn_error(
+            "codex",
+            r#"{"error":{"status":429,"message":"rate limit","resets_at":"2026-11-30T00:00:00Z"}}"#,
+            "",
+            Some(0),
+        );
+        assert_eq!(error.code, "usage_limit_reached");
+        assert_eq!(error.resets_at.as_deref(), Some("2026-11-30T00:00:00Z"));
+        let unknown = classify_cli_turn_error("agy", "", "quota exceeded", Some(1));
+        assert_eq!(unknown.code, "usage_limit_reached");
+        assert_eq!(unknown.resets_at, None);
+    }
 
     #[test]
     fn agy_embedded_effort_detection_and_invocation_omission() {
@@ -1889,6 +2184,7 @@ mod tests {
         })
         .expect("pm prompt");
         assert!(pm.contains("AgentFlow"));
+        assert!(pm.contains("AgentFlow workflows"));
         assert!(pm.contains("Project Manager (PM)"));
         assert!(pm.contains("ai_bot_trading"));
         assert!(pm.contains("/Users/dev/ai_bot_trading"));
@@ -1931,6 +2227,12 @@ mod tests {
         assert!(!orch.contains('\n'));
         for token in forbidden {
             assert!(!orch.to_ascii_lowercase().contains(token));
+        }
+        for prompt in [&pm, &orch] {
+            assert!(!prompt.contains("`af`"));
+            assert!(prompt.ends_with(
+                r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
+            ));
         }
 
         let orch_empty = build_role_system_prompt(&RolePromptContext {
@@ -2000,6 +2302,7 @@ mod tests {
             effort: None,
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             claude_fresh.args,
@@ -2021,6 +2324,7 @@ mod tests {
             effort: Some("high"),
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             claude_resume.args,
@@ -2048,6 +2352,7 @@ mod tests {
             effort: None,
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             codex_fresh.args,
@@ -2069,6 +2374,7 @@ mod tests {
             effort: None,
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             codex_resume.args,
@@ -2092,6 +2398,7 @@ mod tests {
             effort: Some("medium"),
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             agy_fresh.args,
@@ -2113,6 +2420,7 @@ mod tests {
             effort: None,
             agy_env: None,
             role_prompt: Some(&rp),
+            handoff_context: None,
         });
         assert_eq!(
             agy_resume.args,
@@ -2134,6 +2442,7 @@ mod tests {
             effort: None,
             agy_env: None,
             role_prompt: Some("   "),
+            handoff_context: None,
         });
         assert!(!claude_blank_role
             .args

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use desk_protocol::realtime::ProviderLimitReachedNotice;
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
     AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
@@ -28,7 +29,7 @@ use desk_protocol::{
     RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomDetail, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SendExecuteRequest,
     SendRoomMessageRequest,
-    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
     UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
     UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
     WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
@@ -273,6 +274,7 @@ pub enum BackendMsg {
         provider: String,
         model: Option<String>,
         effort: Option<String>,
+        idle: bool,
     },
     SessionModelPatchFailed {
         session_id: String,
@@ -340,6 +342,7 @@ pub enum BackendMsg {
     UsageRefreshFinished,
     FactorySettingsLoaded(Result<FactorySettings, String>),
     ProviderFailoverToast(ProviderFailoverEvent),
+    ProviderLimitReached(ProviderLimitReachedNotice),
     ProviderAccountCreated(Result<(), String>),
     ProviderAccountActionResult(Result<(), String>),
     AccountLoginCommandLoaded(Result<AccountLoginCommandResponse, String>),
@@ -1307,10 +1310,8 @@ impl BackendController {
         &self,
         session_id: String,
         patch_gen: u64,
-        provider: Option<String>,
-        model: Option<String>,
-        effort: Option<String>,
-        account_id: Option<Option<String>>,
+        request: UpdateSessionRequest,
+        expected_idle_provider: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionModelPatchFailed {
@@ -1323,20 +1324,14 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let req = UpdateSessionRequest {
-                provider,
-                model: Some(model),
-                effort: Some(effort),
-                account_id,
-            };
-            let updated = match client.update_session(&session_id, &req).await {
+            let updated = match patch_session_model(&client, &session_id, &request, expected_idle_provider.as_deref()).await {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = tx
                         .send(BackendMsg::SessionModelPatchFailed {
                             session_id,
                             patch_gen,
-                            message: err.to_string(),
+                            message: err,
                         })
                         .await;
                     return;
@@ -1350,6 +1345,7 @@ impl BackendController {
                     provider: updated.provider,
                     model: updated.model,
                     effort: updated.effort,
+                    idle: updated.status == SessionStatus::Idle,
                 })
                 .await;
         });
@@ -3895,6 +3891,30 @@ async fn execute_add_project(
 
 static PENDING_MODEL_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+async fn patch_session_model(
+    client: &DeskClient,
+    session_id: &str,
+    request: &UpdateSessionRequest,
+    expected_idle_provider: Option<&str>,
+) -> Result<desk_protocol::Session, String> {
+    if let Some(expected) = expected_idle_provider {
+        let current = client
+            .get_session_snapshot(session_id, Some(1))
+            .await
+            .map_err(|err| err.to_string())?
+            .session;
+        if current.status != SessionStatus::Idle || current.archived_at.is_some() {
+            return Err("이 대화가 모델을 전환할 수 있는 상태가 아닙니다.".into());
+        }
+        if !crate::normalize_session_provider_id(&current.provider)
+            .eq_ignore_ascii_case(crate::normalize_session_provider_id(expected))
+        {
+            return Err("이미 이 대화의 프로바이더가 변경됐습니다.".into());
+        }
+    }
+    client.update_session(session_id, request).await.map_err(|err| err.to_string())
+}
+
 async fn refresh_snapshot_and_emit(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
@@ -3964,6 +3984,7 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
         RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
         RealtimeNotice::ProviderFailover(event) => Some(BackendMsg::ProviderFailoverToast(event)),
+        RealtimeNotice::ProviderLimitReached(notice) => Some(BackendMsg::ProviderLimitReached(notice)),
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
             Some(BackendMsg::ProvidersUpdated { reason })
         }
