@@ -1,10 +1,13 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.WorkflowRunStatus
@@ -103,7 +106,9 @@ class BotOperationsRepositoryImpl @Inject constructor(
         val namesByWorkflowId = defsRes?.body()?.workflows.orEmpty()
             .associate { it.workflowId to it.name.ifBlank { it.workflowId } }
 
-        val runsRes = runCatching { api.getWorkflowRuns(botId = botId, limit = 20) }.getOrNull()
+        val runsRes = runCatching {
+            api.getWorkflowRuns(botId = botId, limit = BoundedPaging.clampLimit(20))
+        }.getOrNull()
         val runs = runsRes?.body()?.workflows.orEmpty().map { runDto ->
             val status = WorkflowRunStatus.fromWire(runDto.status)
             val pendingHandoff = if (status.requiresOwnerAction) {
@@ -121,12 +126,21 @@ class BotOperationsRepositoryImpl @Inject constructor(
             )
         }.toImmutableList()
 
+        val integrations = runCatching {
+            loadBotIntegrations(botId).getOrNull()
+        }.getOrNull().orEmpty().toImmutableList()
+        val automations = runCatching {
+            loadBotAutomations(botId).getOrNull()
+        }.getOrNull().orEmpty().toImmutableList()
+
         BotDetailSummary(
             bot = bot,
             browserCapability = browserCap,
             routines = routines,
             workflows = runs,
             estopActive = detailBody.estopActive,
+            integrations = integrations,
+            automations = automations,
         )
     }
 
@@ -235,12 +249,46 @@ class BotOperationsRepositoryImpl @Inject constructor(
         body.connectors.map(DeskMappers::mapConnectorHealth)
     }
 
+    override suspend fun loadBotIntegrations(botId: String): Result<List<BotIntegrationSummary>> = runCatching {
+        hostRepository.requireConnectedHost()
+        val response = api.getBotIntegrations(botId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "봇 연동 목록을 불러오지 못했습니다"),
+            )
+        }
+        DeskMappers.mapBotIntegrations(body)
+    }
+
+    override suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> = runCatching {
+        hostRepository.requireConnectedHost()
+        val cleanBotId = botId.trim()
+        val response = api.getAutomations(
+            botId = cleanBotId.takeIf { it.isNotEmpty() },
+            limit = BoundedPaging.clampLimit(null),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapMutationError(response.code(), err?.code, err?.message, "봇 자동화 목록을 불러오지 못했습니다"),
+            )
+        }
+        DeskMappers.mapAutomationsPayload(body, filterBotId = cleanBotId)
+    }
+
     private fun mapMutationError(
         httpCode: Int,
         code: String?,
         serverMessage: String?,
         fallback: String,
-    ): String = when (code) {
+    ): String = mapInvalidDateTimeError(code, serverMessage) ?: when (code) {
         "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
             "거부 — 보기만 권한에서는 변경할 수 없습니다 ($code)"
         "desktop_owner_required" ->

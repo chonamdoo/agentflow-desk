@@ -3,9 +3,11 @@ package com.agentflow.mobile.domain.repository
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -21,6 +23,7 @@ import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
@@ -30,9 +33,12 @@ import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaNode
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.core.model.ResumableSession
+import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -85,6 +91,10 @@ interface BotChatRepository {
         enabled: Boolean,
     ): Result<com.agentflow.mobile.core.model.McpInstallSummary> =
         Result.failure(UnsupportedOperationException("MCP toggle is not configured"))
+    suspend fun loadMcpPreview(
+        projectId: String? = null,
+        botId: String? = null,
+    ): Result<List<McpPreviewServer>> = Result.success(emptyList())
 }
 
 /** What the host wants signed: a single-use challenge (60 s) bound to this device and a subject (ticket or E-Stop epoch). */
@@ -187,6 +197,7 @@ interface QaRepository {
         attempt: Int,
         artifact: QaArtifact,
     ): Result<EvidenceImage>
+    suspend fun listNodes(): Result<List<QaNode>> = Result.success(emptyList())
 }
 
 interface QaResumeStore {
@@ -212,4 +223,13 @@ interface BotOperationsRepository {
     ): Result<WorkflowRunSummary>
     suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>
     suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>>
+    suspend fun loadBotIntegrations(botId: String): Result<List<BotIntegrationSummary>> =
+        Result.success(emptyList())
+    suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> =
+        Result.success(emptyList())
+}
+
+interface SessionRecoveryRepository {
+    suspend fun loadResumableSessions(): Result<List<ResumableSession>>
+    suspend fun resumeSession(sessionId: String): Result<ResumeRecoveryResult>
 }

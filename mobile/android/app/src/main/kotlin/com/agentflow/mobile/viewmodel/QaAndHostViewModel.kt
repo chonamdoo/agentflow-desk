@@ -6,10 +6,12 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.BoundedPaging
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaJobState
+import com.agentflow.mobile.core.model.QaNode
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
@@ -29,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 enum class QaListFilter(val labelKo: String) {
@@ -49,6 +53,7 @@ data class QaAndHostUiState(
     val isMutating: Boolean = false,
     val resumeAnchor: QaResumeAnchor? = null,
     val artifactImages: Map<String, EvidenceViewModel.ImageState> = emptyMap(),
+    val nodes: List<QaNode> = emptyList(),
 ) {
     val pendingApprovalCount: Int
         get() = (requests as? Loadable.Loaded)?.value?.count {
@@ -57,6 +62,9 @@ data class QaAndHostUiState(
 
     val qaNodeOnline: Boolean?
         get() {
+            if (nodes.isNotEmpty()) {
+                return nodes.any { it.online }
+            }
             val list = (requests as? Loadable.Loaded)?.value.orEmpty()
             return when {
                 list.any { it.nodeOnline == false } -> false
@@ -94,6 +102,7 @@ class QaAndHostViewModel @Inject constructor(
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
+    private val artifactLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
 
     init {
         viewModelScope.launch {
@@ -102,6 +111,7 @@ class QaAndHostViewModel @Inject constructor(
                 mutableState.value = mutableState.value.copy(activeScope = scope)
                 if (profile != null) {
                     refreshHostStatus()
+                    loadNodes()
                     loadRequests()
                     val anchor = resumeStore.current.value ?: mutableState.value.resumeAnchor
                     if (anchor != null) {
@@ -112,6 +122,7 @@ class QaAndHostViewModel @Inject constructor(
                         hostStatus = null,
                         requests = Loadable.Idle,
                         detail = Loadable.Idle,
+                        nodes = emptyList(),
                     )
                 }
             }
@@ -149,8 +160,19 @@ class QaAndHostViewModel @Inject constructor(
         mutableState.value = mutableState.value.copy(filter = filter)
     }
 
+    fun loadNodes() {
+        if (hostRepository.activeProfile.value == null) return
+        viewModelScope.launch {
+            qaRepository.listNodes()
+                .onSuccess { list ->
+                    mutableState.value = mutableState.value.copy(nodes = list)
+                }
+        }
+    }
+
     fun loadRequests(projectId: String? = null, afRun: String? = null) {
         if (hostRepository.activeProfile.value == null) return
+        loadNodes()
         mutableState.value = mutableState.value.copy(requests = Loadable.Loading)
         viewModelScope.launch {
             qaRepository.listRequests(projectId = projectId, afRun = afRun)
@@ -287,7 +309,9 @@ class QaAndHostViewModel @Inject constructor(
         if (mutableState.value.artifactImages[key] != null) return
         setArtifactImage(key, EvidenceViewModel.ImageState.Loading)
         viewModelScope.launch {
-            val next = qaRepository.downloadArtifact(requestId, platform, attempt, artifact).fold(
+            val next = artifactLoadSemaphore.withPermit {
+                qaRepository.downloadArtifact(requestId, platform, attempt, artifact)
+            }.fold(
                 onSuccess = { image ->
                     if (!image.matchesRecorded) {
                         EvidenceViewModel.ImageState.Failed("받은 파일의 sha256이 기록된 값과 달라 표시하지 않습니다")

@@ -8,9 +8,11 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
+import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
@@ -29,8 +31,11 @@ import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.IntegrationAuthKind
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.core.model.McpPreviewServer
+import com.agentflow.mobile.core.model.McpPreviewStatus
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.PrimaryUiLabels
@@ -40,11 +45,15 @@ import com.agentflow.mobile.core.model.QaAttemptCause
 import com.agentflow.mobile.core.model.QaBindingChain
 import com.agentflow.mobile.core.model.QaJobResult
 import com.agentflow.mobile.core.model.QaJobState
+import com.agentflow.mobile.core.model.QaNode
+import com.agentflow.mobile.core.model.QaNodeSimulator
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
 import com.agentflow.mobile.core.model.QaTestResult
 import com.agentflow.mobile.core.model.QaVerdict
+import com.agentflow.mobile.core.model.ResumableSession
+import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
 import com.agentflow.mobile.core.model.TemplateTriggerSummary
@@ -56,9 +65,12 @@ import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
+import com.agentflow.mobile.core.network.dto.AutomationDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.BotIntegrationDto
+import com.agentflow.mobile.core.network.dto.BotIntegrationsResponseDto
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
 import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
@@ -69,14 +81,19 @@ import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
+import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
 import com.agentflow.mobile.core.network.dto.OutboundSendPreviewDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.QaBindingChainDto
 import com.agentflow.mobile.core.network.dto.QaJobArtifactDto
 import com.agentflow.mobile.core.network.dto.QaJobResultDto
+import com.agentflow.mobile.core.network.dto.QaNodeDto
+import com.agentflow.mobile.core.network.dto.QaNodeSimulatorDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.ResumableSessionDto
+import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -89,8 +106,11 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 
 object DeskMappers {
@@ -667,4 +687,126 @@ object DeskMappers {
 
     private fun shortSlashDate(isoDate: String): String =
         runCatching { LocalDate.parse(isoDate).let { "${it.monthValue}/${it.dayOfMonth}" } }.getOrDefault(isoDate)
+
+    private val automationJson = Json { ignoreUnknownKeys = true }
+
+    fun mapResumableSession(dto: ResumableSessionDto): ResumableSession = ResumableSession(
+        id = dto.id,
+        projectId = dto.projectId?.takeIf { it.isNotBlank() },
+        title = dto.title.ifBlank { dto.projectId ?: dto.id },
+        role = dto.role.orEmpty(),
+        status = dto.status,
+        provider = dto.provider?.takeIf { it.isNotBlank() },
+        accountId = dto.accountId?.takeIf { it.isNotBlank() },
+        updatedAt = dto.updatedAt?.contentOrNull?.takeIf { it.isNotBlank() },
+        reason = dto.reason?.takeIf { it.isNotBlank() },
+    )
+
+    fun mapResumeRecovery(dto: ResumeRecoveryResponseDto, fallbackSessionId: String): ResumeRecoveryResult =
+        ResumeRecoveryResult(
+            ok = dto.ok,
+            sessionId = dto.sessionId.ifBlank { fallbackSessionId },
+            alreadyQueued = dto.alreadyQueued,
+            turnId = dto.turnId?.takeIf { it.isNotBlank() },
+        )
+
+    fun mapMcpPreviewServer(dto: McpPreviewServerDto): McpPreviewServer = McpPreviewServer(
+        id = dto.id,
+        name = dto.name.ifBlank { dto.id },
+        transport = dto.transport,
+        status = McpPreviewStatus.fromWire(dto.status),
+        scope = dto.scope,
+    )
+
+    fun mapBotIntegrations(dto: BotIntegrationsResponseDto): List<BotIntegrationSummary> {
+        val combined = buildList {
+            addAll(dto.integrations)
+            addAll(dto.connectors)
+            addAll(dto.mcpServers)
+        }
+        val seenIds = mutableSetOf<String>()
+        return combined.mapNotNull { item ->
+            val resolvedId = item.id.ifBlank { item.installId.orEmpty() }
+            if (resolvedId.isBlank() || !seenIds.add(resolvedId)) return@mapNotNull null
+            mapBotIntegrationItem(item, resolvedId)
+        }
+    }
+
+    private fun mapBotIntegrationItem(item: BotIntegrationDto, resolvedId: String): BotIntegrationSummary {
+        val displayName = firstNonBlank(item.titleKo, item.label, item.name, resolvedId)
+        val rawKind = item.kind.ifBlank { item.source.orEmpty() }
+        val isMcp = rawKind.equals("mcp", ignoreCase = true) ||
+            item.source.equals("mcp", ignoreCase = true) ||
+            !item.installId.isNullOrBlank() ||
+            item.authKind.equals("header_or_key", ignoreCase = true)
+        val rawState = when {
+            item.state.isNotBlank() -> item.state
+            item.enabled == true -> "connected"
+            item.enabled == false -> "disconnected"
+            else -> "disconnected"
+        }
+        val transportLabel = firstNonBlank(item.transport, item.transportMode, if (isMcp) "mcp" else "oauth")
+        return BotIntegrationSummary(
+            id = resolvedId,
+            displayName = displayName,
+            kind = rawKind.ifBlank { if (isMcp) "mcp" else "connector" },
+            authKind = IntegrationAuthKind.fromWire(item.authKind),
+            transportLabel = transportLabel,
+            state = ExternalConnectorState.fromWire(rawState),
+            isMcp = isMcp,
+        )
+    }
+
+    fun mapAutomationsPayload(element: JsonElement?, filterBotId: String? = null): List<BotAutomationSummary> {
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["automations"] as? JsonArray) ?: JsonArray(emptyList())
+            else -> JsonArray(emptyList())
+        }
+        val normalizedBotId = filterBotId?.trim()?.takeIf { it.isNotEmpty() }
+        return array.mapNotNull { entry ->
+            val dto = runCatching { automationJson.decodeFromJsonElement<AutomationDto>(entry) }.getOrNull()
+                ?: return@mapNotNull null
+            if (dto.id.isBlank()) return@mapNotNull null
+            val targetObj = dto.target as? JsonObject
+            val actionObj = dto.action as? JsonObject
+            val resolvedBotId = dto.botId?.takeIf { it.isNotBlank() }
+                ?: targetObj?.get("botId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: actionObj?.get("botId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            if (normalizedBotId != null && resolvedBotId != null && resolvedBotId != normalizedBotId) {
+                return@mapNotNull null
+            }
+            val triggerObj = dto.trigger as? JsonObject
+            val triggerSummary = listOfNotNull(
+                triggerObj?.get("cron")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                triggerObj?.get("kind")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                triggerObj?.get("type")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            ).firstOrNull().orEmpty()
+            BotAutomationSummary(
+                id = dto.id,
+                name = dto.name.ifBlank { dto.id },
+                description = dto.description?.takeIf { it.isNotBlank() },
+                enabled = dto.enabled,
+                source = dto.source,
+                triggerSummary = triggerSummary,
+                botId = resolvedBotId,
+            )
+        }
+    }
+
+    fun mapQaNodeSimulator(dto: QaNodeSimulatorDto): QaNodeSimulator = QaNodeSimulator(
+        name = dto.name.ifBlank { dto.udidOrAvd },
+        platform = dto.platform,
+        udidOrAvd = dto.udidOrAvd,
+        state = dto.state,
+    )
+
+    fun mapQaNode(dto: QaNodeDto): QaNode = QaNode(
+        nodeId = dto.nodeId,
+        label = dto.label.ifBlank { dto.nodeId },
+        platforms = dto.platforms,
+        online = dto.online,
+        state = dto.state,
+        simulators = dto.simulators.map(::mapQaNodeSimulator),
+    )
 }

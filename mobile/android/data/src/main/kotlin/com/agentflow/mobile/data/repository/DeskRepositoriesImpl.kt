@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.TextFidelity
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
@@ -169,7 +170,10 @@ class ApprovalRepositoryImpl @Inject constructor(
                     }
                 challengeId = challenge.biometricChallengeId
             }
-            val reason = decision.rejectionReason?.trim()?.takeIf { action == "deny" && it.isNotEmpty() }?.take(MAX_REASON_CHARS)
+            val reason = decision.rejectionReason
+                ?.trim()
+                ?.takeIf { action == "deny" && it.isNotEmpty() }
+                ?.let { TextFidelity.truncateCodepoints(it, MAX_REASON_CHARS) }
 
             val dispatchResponse = apiService.dispatchBotTicket(
                 SignedTicketDispatchRequestDto(

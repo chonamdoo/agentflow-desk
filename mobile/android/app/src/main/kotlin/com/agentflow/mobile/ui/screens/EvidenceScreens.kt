@@ -50,6 +50,7 @@ import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDiffLine
 import com.agentflow.mobile.core.model.StatusTone
@@ -62,6 +63,10 @@ import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
 
 private const val MAX_RENDERED_LINES = 400
 
@@ -75,6 +80,10 @@ fun EvidenceListScreen(
     onOpenPairing: () -> Unit = {},
     onOpen: (EvidenceTarget) -> Unit,
     modifier: Modifier = Modifier,
+    resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
+    resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
+    canResumeSessions: Boolean = true,
+    onResumeSession: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val byProject = targets.groupBy { it.projectId }
@@ -116,6 +125,17 @@ fun EvidenceListScreen(
                 )
             }
             return@ScreenList
+        }
+        if (resumableSessions.isNotEmpty()) {
+            items(resumableSessions.size, key = { "ev-resume-" + resumableSessions[it].id }) { index ->
+                val session = resumableSessions[index]
+                RestartRecoveryCard(
+                    session = session,
+                    isResuming = session.id in resumingSessionIds,
+                    canResume = canResumeSessions,
+                    onResume = { onResumeSession(session.id) },
+                )
+            }
         }
         if (targets.isEmpty()) {
             item {

@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class HealthResponseDto(
@@ -810,6 +811,7 @@ data class McpInstallDto(
     val targetBotIds: List<String> = emptyList(),
     val lastTestOk: Boolean? = null,
     val lastToolCount: Int? = null,
+    val authKind: String = "none",
 )
 
 @Serializable
@@ -1053,4 +1055,111 @@ data class BotTemplatesResponseDto(
     val asOf: Long = 0L,
     val categories: List<BotTemplateCategoryDto> = emptyList(),
     val templates: List<BotTemplateListingDto> = emptyList(),
+)
+
+@Serializable
+data class ResumableSessionDto(
+    val id: String = "",
+    val projectId: String? = null,
+    val title: String = "",
+    val role: String? = null,
+    val status: String = "",
+    val provider: String? = null,
+    val accountId: String? = null,
+    val updatedAt: JsonPrimitive? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class ResumableSessionsResponseDto(
+    val sessions: List<ResumableSessionDto> = emptyList(),
+)
+
+@Serializable
+data class ResumeRecoveryResponseDto(
+    val ok: Boolean = false,
+    val sessionId: String = "",
+    val alreadyQueued: Boolean = false,
+    val turnId: String? = null,
+)
+
+@Serializable
+data class McpPreviewServerDto(
+    val id: String = "",
+    val name: String = "",
+    val transport: String = "stdio",
+    val status: String = "connect_on_send",
+    val scope: String = "",
+)
+
+@Serializable
+data class McpPreviewResponseDto(
+    val servers: List<McpPreviewServerDto> = emptyList(),
+)
+
+@Serializable
+data class BotIntegrationDto(
+    val id: String = "",
+    val installId: String? = null,
+    val kind: String = "",
+    val name: String = "",
+    val label: String = "",
+    val titleKo: String? = null,
+    val transport: String? = null,
+    val transportMode: String? = null,
+    val authKind: String = "none",
+    val state: String = "connected",
+    val enabled: Boolean? = null,
+    val hasCredentials: Boolean = false,
+    val source: String? = null,
+)
+
+@Serializable
+data class BotIntegrationsResponseDto(
+    val botId: String = "",
+    val integrations: List<BotIntegrationDto> = emptyList(),
+    val connectors: List<BotIntegrationDto> = emptyList(),
+    val mcpServers: List<BotIntegrationDto> = emptyList(),
+)
+
+@Serializable
+data class AutomationDto(
+    val id: String = "",
+    val name: String = "",
+    val description: String? = null,
+    val enabled: Boolean = false,
+    val source: String = "database",
+    val trigger: JsonElement? = null,
+    val action: JsonElement? = null,
+    val target: JsonElement? = null,
+    val botId: String? = null,
+)
+
+@Serializable
+data class QaNodeSimulatorDto(
+    val name: String = "",
+    val platform: String = "",
+    val udidOrAvd: String = "",
+    val state: String = "",
+)
+
+@Serializable
+data class QaNodeDto(
+    val nodeId: String = "",
+    val sessionId: String = "",
+    val label: String = "",
+    val platforms: List<String> = emptyList(),
+    val projectIds: List<String> = emptyList(),
+    val state: String = "offline",
+    val online: Boolean = false,
+    val lastSeenAt: String? = null,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+    val simulators: List<QaNodeSimulatorDto> = emptyList(),
+)
+
+@Serializable
+data class QaNodesResponseDto(
+    val nodes: List<QaNodeDto> = emptyList(),
+    val anyOnline: Boolean = false,
 )

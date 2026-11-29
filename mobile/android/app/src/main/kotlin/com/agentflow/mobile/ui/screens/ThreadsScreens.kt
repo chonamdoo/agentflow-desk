@@ -6,9 +6,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
@@ -104,11 +108,13 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserActivityState
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
+import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
@@ -118,14 +124,17 @@ import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.McpInstallSummary
+import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.QaActionPolicy
 import com.agentflow.mobile.core.model.QaOverallStatus
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.TextFidelity
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
@@ -142,6 +151,7 @@ import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -183,6 +193,10 @@ fun ThreadsScreen(
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCatalog: () -> Unit = {},
+    resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
+    resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
+    canResumeSessions: Boolean = true,
+    onResumeSession: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
@@ -246,6 +260,20 @@ fun ThreadsScreen(
                     }
                     Icon(DsIcons.Chevron, contentDescription = "카탈로그 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 }
+            }
+        }
+        if (resumableSessions.isNotEmpty()) {
+            items(
+                items = resumableSessions,
+                key = { "resume-" + it.id },
+                contentType = { "resume-recovery" },
+            ) { session ->
+                RestartRecoveryCard(
+                    session = session,
+                    isResuming = session.id in resumingSessionIds,
+                    canResume = canResumeSessions,
+                    onResume = { onResumeSession(session.id) },
+                )
             }
         }
         item(key = "section-bots", contentType = "section") { SectionLabel("봇") }
@@ -357,6 +385,9 @@ fun BotThreadScreen(
     onDiscardQa: (QaRequest) -> Unit = {},
     onRerunQaPlatform: (String, QaPlatform) -> Unit = { _, _ -> },
     onOpenQaDetail: (QaRequest) -> Unit = {},
+    resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
+    resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
+    onResumeSession: (String) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
@@ -498,6 +529,11 @@ fun BotThreadScreen(
             onDiscardQa = onDiscardQa,
             onRerunQaPlatform = onRerunQaPlatform,
             onOpenQaDetail = onOpenQaDetail,
+            integrations = live.integrations,
+            automations = live.automations,
+            resumableSessions = resumableSessions,
+            resumingSessionIds = resumingSessionIds,
+            onResumeSession = onResumeSession,
             onBack = onBack,
             modifier = Modifier.weight(1f),
         )
@@ -510,6 +546,9 @@ fun BotThreadScreen(
             )
         }
         if (bot != null) {
+            if (timelineRows.isEmpty() && live.mcpPreviewServers.isNotEmpty()) {
+                McpPreSendPreviewTray(servers = live.mcpPreviewServers)
+            }
             BotChatComposerSlot(
                 composerStateFlow = composerStateFlow,
                 placeholder = "${bot.displayName}에게 말하기",
@@ -619,6 +658,11 @@ private fun BotThreadMessageList(
     onDiscardQa: (QaRequest) -> Unit,
     onRerunQaPlatform: (String, QaPlatform) -> Unit,
     onOpenQaDetail: (QaRequest) -> Unit,
+    integrations: ImmutableList<BotIntegrationSummary> = persistentListOf(),
+    automations: ImmutableList<BotAutomationSummary> = persistentListOf(),
+    resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
+    resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
+    onResumeSession: (String) -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -645,6 +689,20 @@ private fun BotThreadMessageList(
                 isTogglingBotState = isTogglingBotState,
                 onToggleBotPaused = onToggleBotPaused,
             )
+        }
+        if (resumableSessions.isNotEmpty()) {
+            items(
+                items = resumableSessions,
+                key = { "thread-resume-" + it.id },
+                contentType = { "resume-recovery" },
+            ) { session ->
+                RestartRecoveryCard(
+                    session = session,
+                    isResuming = session.id in resumingSessionIds,
+                    canResume = MobileScope.isMobileOwner(scope),
+                    onResume = { onResumeSession(session.id) },
+                )
+            }
         }
         if (browserCapability.readEnabled) {
             item(key = "browser-cap", contentType = "browser-cap") {
@@ -917,6 +975,26 @@ private fun BotThreadMessageList(
                 }
             }
         }
+        if (integrations.isNotEmpty()) {
+            item(key = "integrations-section", contentType = "section") { SectionLabel("연결된 통합 및 MCP") }
+            items(
+                items = integrations,
+                key = { "int-" + it.id },
+                contentType = { "integration-row" },
+            ) { integration ->
+                BotIntegrationRowCard(integration = integration)
+            }
+        }
+        if (automations.isNotEmpty()) {
+            item(key = "automations-section", contentType = "section") { SectionLabel("봇 자동화") }
+            items(
+                items = automations,
+                key = { "auto-" + it.id },
+                contentType = { "automation-row" },
+            ) { automation ->
+                BotAutomationRowCard(automation = automation)
+            }
+        }
         item(key = "diagnostics", contentType = "diagnostics") {
             val entries = remember(bot.botId, bot.slug, bot.policyEpoch, bot.activeRunId) {
                 buildList {
@@ -1158,7 +1236,13 @@ internal fun buildBotWorkingCardModel(
                 else -> WorkingStepState.RUNNING
             }
             val label = formatToolCallStepLabel(call.toolCallName, stepState)
-            val detail = call.argsBuffer.trim().ifBlank { call.resultContent?.trim().orEmpty() }
+            val detail = call.argsBuffer
+                .takeIf { it.isNotBlank() }
+                ?.let(TextFidelity::preserveTranscriptBlock)
+                ?: call.resultContent
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(TextFidelity::preserveTranscriptBlock)
+                    .orEmpty()
             add(
                 WorkingStep(
                     id = "tool-${call.toolCallId}",
@@ -1219,7 +1303,7 @@ internal fun buildBotWorkingCardModel(
     val fullCommand = stream.toolCalls
         .lastOrNull { it.argsBuffer.isNotBlank() }
         ?.argsBuffer
-        ?.trim()
+        ?.let(TextFidelity::preserveTranscriptBlock)
     val note = when (status) {
         WorkingStatus.LATE -> WorkingCopy.lateNote((silentMs / 1000L).coerceAtLeast(WORKING_LATE_THRESHOLD_MS / 1000L))
         WorkingStatus.FAILED -> WorkingNote(
@@ -1759,6 +1843,148 @@ private fun BotThreadInlineQaCard(
                 body = "봇은 결과를 다시 적지 않고 가리킵니다. 옮겨 적는 순간 틀릴 수 있습니다.",
                 tone = NoticeTone.INFO,
                 emphasized = false,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun RestartRecoveryCard(
+    session: ResumableSession,
+    isResuming: Boolean,
+    canResume: Boolean,
+    onResume: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(contentPadding = 12) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusPill("중단 복구", StatusTone.NEEDS)
+            Text(
+                text = session.displayTitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (canResume) {
+                SecondaryActionButton(
+                    label = if (isResuming) "재개 중…" else "이어서 실행",
+                    onClick = onResume,
+                    enabled = !isResuming,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun McpPreSendPreviewTray(
+    servers: ImmutableList<McpPreviewServer>,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.s1)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "전송 전 MCP 상태",
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg3,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            servers.forEach { server ->
+                StatusPill(
+                    text = "${server.name} · ${server.status.labelKo}",
+                    tone = server.status.tone,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotIntegrationRowCard(
+    integration: BotIntegrationSummary,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(contentPadding = 12) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = integration.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${integration.transportLabel} · ${integration.authKind.labelKo}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            StatusPill(integration.state.labelKo, integration.state.tone)
+        }
+    }
+}
+
+@Composable
+private fun BotAutomationRowCard(
+    automation: BotAutomationSummary,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(contentPadding = 12) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = automation.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subtitle = automation.triggerSummary.ifBlank { automation.description.orEmpty() }
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            StatusPill(
+                text = if (automation.enabled) "켜짐" else "멈춤",
+                tone = if (automation.enabled) StatusTone.DONE else StatusTone.IDLE,
             )
         }
     }
