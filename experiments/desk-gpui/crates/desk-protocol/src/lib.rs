@@ -179,7 +179,7 @@ pub use qa::{
     QaTestOutcome, QaVerdict,
 };
 pub use realtime::{
-    RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions, RoomProgressEvent,
     classify_realtime_event_notices,
 };
 pub use resilience::{
@@ -189,7 +189,7 @@ pub use resilience::{
 };
 pub use rooms::{
     AdvanceRoomRequest, CreateRoomRequest, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
-    RoomSummary, SendRoomMessageRequest,
+    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

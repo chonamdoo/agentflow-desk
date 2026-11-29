@@ -246,6 +246,145 @@ pub fn render_custom_avatar_image(
     wrap
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompositeAvatarSlot {
+    pub x: f32,
+    pub y: f32,
+    pub diameter: f32,
+}
+
+pub fn composite_group_avatar_slots(
+    member_count: usize,
+    size_px: f32,
+) -> Vec<CompositeAvatarSlot> {
+    let clamped = size_px.max(12.0);
+    match member_count {
+        0 => Vec::new(),
+        1 => vec![CompositeAvatarSlot {
+            x: 0.0,
+            y: 0.0,
+            diameter: clamped,
+        }],
+        2 => {
+            let d = (clamped * 0.68).max(8.0).min(clamped);
+            let tail = (clamped - d).max(0.0);
+            vec![
+                CompositeAvatarSlot {
+                    x: 0.0,
+                    y: 0.0,
+                    diameter: d,
+                },
+                CompositeAvatarSlot {
+                    x: tail,
+                    y: tail,
+                    diameter: d,
+                },
+            ]
+        }
+        _ => {
+            let d = (clamped * 0.56).max(7.0).min(clamped);
+            let mid_x = ((clamped - d) * 0.5).max(0.0);
+            let tail = (clamped - d).max(0.0);
+            vec![
+                CompositeAvatarSlot {
+                    x: mid_x,
+                    y: 0.0,
+                    diameter: d,
+                },
+                CompositeAvatarSlot {
+                    x: 0.0,
+                    y: tail,
+                    diameter: d,
+                },
+                CompositeAvatarSlot {
+                    x: tail,
+                    y: tail,
+                    diameter: d,
+                },
+            ]
+        }
+    }
+}
+
+pub fn render_composite_group_avatar(
+    avatars: &[ResolvedBotAvatar],
+    palette: &ThemePalette,
+    status_pip_hex: Option<u32>,
+    size_px: f32,
+    ground_hex: u32,
+) -> Div {
+    let clamped = size_px.max(12.0);
+    if avatars.is_empty() {
+        return render_resolved_bot_avatar(
+            &ResolvedBotAvatar::Preset(0),
+            palette,
+            status_pip_hex,
+            clamped,
+            ground_hex,
+        );
+    }
+    if avatars.len() == 1 {
+        return render_resolved_bot_avatar(
+            &avatars[0],
+            palette,
+            status_pip_hex,
+            clamped,
+            ground_hex,
+        );
+    }
+
+    let slots = composite_group_avatar_slots(avatars.len(), clamped);
+    let ring_pad = if clamped <= 20.0 { 1.0 } else { 1.5 };
+    let mut wrap = div().relative().size(px(clamped)).flex_shrink_0();
+
+    for (idx, (avatar, slot)) in avatars.iter().zip(slots.iter()).enumerate() {
+        let inner_size = (slot.diameter - ring_pad * 2.0).max(6.0);
+        let mut cell = div()
+            .absolute()
+            .left(px(slot.x))
+            .top(px(slot.y))
+            .size(px(slot.diameter))
+            .rounded_full()
+            .bg(rgb(ground_hex))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(render_resolved_bot_avatar(
+                avatar,
+                palette,
+                None,
+                inner_size,
+                ground_hex,
+            ));
+        if idx > 0 {
+            cell = cell.border_1().border_color(rgb(ground_hex));
+        }
+        wrap = wrap.child(cell);
+    }
+
+    if let Some(pip_hex) = status_pip_hex {
+        let pip_size = (clamped * 0.30).clamp(5.5, 10.0);
+        let notch_size = pip_size + (clamped * 0.10).clamp(2.0, 3.5);
+        let offset = (notch_size - pip_size) * 0.5;
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .right(px(-1.0))
+                .bottom(px(-1.0))
+                .size(px(notch_size))
+                .rounded_full()
+                .bg(rgb(ground_hex))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(offset))
+                .child(div().size(px(pip_size)).rounded_full().bg(rgb(pip_hex))),
+        );
+    }
+
+    wrap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +447,46 @@ mod tests {
         assert!(import_custom_avatar_file_into(&bad_ext, &store).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn composite_group_avatar_slots_cover_two_and_three_bots_cleanly() {
+        assert!(composite_group_avatar_slots(0, 18.0).is_empty());
+        let one = composite_group_avatar_slots(1, 18.0);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].diameter, 18.0);
+
+        let two = composite_group_avatar_slots(2, 20.0);
+        assert_eq!(two.len(), 2);
+        assert!(two[0].x < two[1].x && two[0].y < two[1].y);
+        assert!(two[1].x + two[1].diameter <= 20.05);
+        assert!(two[1].y + two[1].diameter <= 20.05);
+
+        let three = composite_group_avatar_slots(5, 24.0);
+        assert_eq!(three.len(), 3);
+        assert!(three[0].y < three[1].y && three[0].y < three[2].y);
+        assert!(three[1].x < three[2].x);
+
+        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let _two = render_composite_group_avatar(
+                &[ResolvedBotAvatar::Preset(0), ResolvedBotAvatar::Preset(1)],
+                palette,
+                Some(palette.running),
+                18.0,
+                palette.sunk,
+            );
+            let _three = render_composite_group_avatar(
+                &[
+                    ResolvedBotAvatar::Preset(0),
+                    ResolvedBotAvatar::Preset(2),
+                    ResolvedBotAvatar::Preset(4),
+                ],
+                palette,
+                None,
+                26.0,
+                palette.s1,
+            );
+        }
     }
 }

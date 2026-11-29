@@ -12,8 +12,9 @@ use desk_protocol::{
     BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, ExternalConnectorStatus,
     GenUiBlock, HostMode, McpPreviewServer, QaJobState, QaPlatform, QaRequest, QaRequestState,
     QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
-    RecoveryPolicy, RoomDetail, RoomMessage, RoomMode, RoomSummary, SessionLiveness,
-    UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMode, RoomProgressEvent,
+    RoomSummary, SessionLiveness, UntrustedWebSnippet, UpdateRoomRequest,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
     WorkflowRunStepsResponse, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
     project_bot_liveness, read_firing,
 };
@@ -27,7 +28,9 @@ use gpui::{
 };
 
 use crate::backend::BotChatSettings;
-use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar};
+use crate::bot_avatars::{
+    ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar, resolve_bot_avatar,
+};
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
     add_composer_attachments, build_composer_text_runs, clamp_composer_scroll,
@@ -70,10 +73,11 @@ use crate::thread_pane::{
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
     BotMentionCandidate, MentionSegment, UserMessageBubbleStyle, apply_at_mention,
-    extract_at_mention_query, filter_mention_candidates, parse_bot_call_events,
-    parse_mention_segments, render_bot_call_row, render_bot_execution_selector,
-    render_bot_mention_popup, render_mcp_preview_tray, render_user_message_bubble,
-    render_user_message_with_mentions, truncate_utf8_chars,
+    extract_at_mention_query, filter_mention_candidates, format_bot_model_badge,
+    parse_bot_call_events, parse_mention_segments, render_bot_call_row,
+    render_bot_execution_selector, render_bot_mention_popup, render_bot_model_badge,
+    render_mcp_preview_tray, render_user_message_bubble, render_user_message_with_mentions,
+    truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -294,6 +298,21 @@ pub struct BotBrowserViewState {
     pub active_wall: Option<BotBrowserWallEvent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomLiveSpeakerState {
+    pub bot_id: String,
+    pub display_name: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub hop: Option<u32>,
+    pub phase: String,
+    pub label: String,
+    pub started_at_ms: u64,
+    pub last_activity_ms: u64,
+    pub finished: bool,
+    pub failed: bool,
+}
+
 #[derive(Clone)]
 pub struct BotsPaneCallbacks {
     pub on_run_prompt: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -338,6 +357,7 @@ pub struct BotsPaneCallbacks {
     pub on_send_room_message: Arc<dyn Fn(String, String, Option<i64>) + Send + Sync>,
     pub on_advance_room: Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
     pub on_halt_room: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_update_room: Arc<dyn Fn(String, UpdateRoomRequest) + Send + Sync>,
     pub on_archive_room: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_image_preview: OpenImagePreviewHandler,
     pub on_open_loopback_url: OpenLoopbackUrlHandler,
@@ -1222,7 +1242,11 @@ pub struct BotsPane {
     qa_requests: Vec<QaRequest>,
     rooms: Vec<RoomSummary>,
     room_details: HashMap<String, RoomDetail>,
+    room_progress_by_room: HashMap<String, HashMap<String, RoomLiveSpeakerState>>,
     active_room_id: Option<String>,
+    room_members_editor_open: bool,
+    room_members_editor_room_id: Option<String>,
+    room_members_draft_ids: Vec<String>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
@@ -1337,7 +1361,11 @@ impl BotsPane {
             qa_requests: Vec::new(),
             rooms: Vec::new(),
             room_details: HashMap::new(),
+            room_progress_by_room: HashMap::new(),
             active_room_id: None,
+            room_members_editor_open: false,
+            room_members_editor_room_id: None,
+            room_members_draft_ids: Vec::new(),
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_card_ids: Vec::new(),
@@ -1453,11 +1481,12 @@ impl BotsPane {
         if self.mention_dismissed_start == Some(range.start) {
             return None;
         }
-        let filtered: Vec<BotMentionCandidate> =
-            filter_mention_candidates(&self.mention_candidates, &query)
-                .into_iter()
-                .cloned()
-                .collect();
+        let active_room = self.active_room_and_messages().map(|(room, _)| room);
+        let scoped = scope_mention_candidates_for_room(&self.mention_candidates, active_room.as_ref());
+        let filtered: Vec<BotMentionCandidate> = filter_mention_candidates(&scoped, &query)
+            .into_iter()
+            .cloned()
+            .collect();
         if filtered.is_empty() {
             return None;
         }
@@ -1959,11 +1988,20 @@ impl BotsPane {
         } else {
             self.rooms.push(detail.room.clone());
         }
+        if room_state_is_settled(&detail.room.state) {
+            self.room_progress_by_room.remove(&rid);
+        }
         self.room_details.insert(rid, detail);
+        self.sync_liveness_poll_timer(cx);
         cx.notify();
     }
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
+        if self.active_room_id != room_id {
+            self.room_members_editor_open = false;
+            self.room_members_editor_room_id = None;
+            self.room_members_draft_ids.clear();
+        }
         self.active_room_id = room_id;
         self.context_menu = None;
         self.model_picker_open = false;
@@ -1974,6 +2012,313 @@ impl BotsPane {
 
     pub fn active_room_id(&self) -> Option<&str> {
         self.active_room_id.as_deref()
+    }
+
+    pub fn room_summary_by_id(&self, room_id: &str) -> Option<&RoomSummary> {
+        self.room_details
+            .get(room_id)
+            .map(|d| &d.room)
+            .or_else(|| self.rooms.iter().find(|r| r.room_id == room_id))
+    }
+
+    pub fn seed_bot_model_preferences(
+        &mut self,
+        prefs: Vec<(String, Option<BotProviderPreference>, Option<BotProviderBinding>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for (bot_id, pref, binding) in prefs {
+            let resolved_harness = pref
+                .as_ref()
+                .and_then(|p| p.harness.as_deref())
+                .or_else(|| binding.as_ref().and_then(|b| b.harness.as_deref()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let resolved_model = pref
+                .as_ref()
+                .and_then(|p| p.model.as_deref())
+                .or_else(|| binding.as_ref().and_then(|b| b.model.as_deref()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(provider) = resolved_harness {
+                let sel = ModelSelection {
+                    provider,
+                    model: resolved_model,
+                    effort: None,
+                };
+                if self.bot_model_pref_by_bot.get(&bot_id) != Some(&sel) {
+                    self.bot_model_pref_by_bot.insert(bot_id, sel);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn bot_model_badge(&self, bot_id: &str) -> Option<String> {
+        let sel = self
+            .optimistic_bot_models
+            .get(bot_id)
+            .or_else(|| self.bot_model_pref_by_bot.get(bot_id))?;
+        format_bot_model_badge(Some(&sel.provider), sel.model.as_deref())
+    }
+
+    pub fn apply_room_progress_event(&mut self, ev: RoomProgressEvent, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        let phase_lower = ev.phase.trim().to_ascii_lowercase();
+        let is_done = phase_lower == "done";
+        let is_failed = phase_lower == "failed";
+        if let Some(provider) = ev.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !self.bot_model_pref_by_bot.contains_key(&ev.bot_id)
+        {
+            self.bot_model_pref_by_bot.insert(
+                ev.bot_id.clone(),
+                ModelSelection {
+                    provider: provider.to_string(),
+                    model: ev.model.clone(),
+                    effort: None,
+                },
+            );
+        }
+
+        let speakers = self
+            .room_progress_by_room
+            .entry(ev.room_id.clone())
+            .or_default();
+        if is_done || is_failed {
+            if let Some(entry) = speakers.get_mut(&ev.bot_id) {
+                entry.last_activity_ms = now;
+                entry.phase = ev.phase.clone();
+                if !ev.label.trim().is_empty() {
+                    entry.label = ev.label.clone();
+                }
+                entry.finished = true;
+                entry.failed = is_failed;
+            }
+        } else {
+            speakers
+                .entry(ev.bot_id.clone())
+                .and_modify(|entry| {
+                    if entry.finished {
+                        entry.started_at_ms = now;
+                        entry.finished = false;
+                        entry.failed = false;
+                    }
+                    entry.last_activity_ms = now;
+                    entry.phase = ev.phase.clone();
+                    if !ev.label.trim().is_empty() {
+                        entry.label = ev.label.clone();
+                    }
+                    if ev.provider.is_some() {
+                        entry.provider = ev.provider.clone();
+                    }
+                    if ev.model.is_some() {
+                        entry.model = ev.model.clone();
+                    }
+                    if ev.hop.is_some() {
+                        entry.hop = ev.hop;
+                    }
+                })
+                .or_insert_with(|| RoomLiveSpeakerState {
+                    bot_id: ev.bot_id.clone(),
+                    display_name: ev.display_name.clone(),
+                    provider: ev.provider.clone(),
+                    model: ev.model.clone(),
+                    hop: ev.hop,
+                    phase: ev.phase.clone(),
+                    label: ev.label.clone(),
+                    started_at_ms: now,
+                    last_activity_ms: now,
+                    finished: false,
+                    failed: false,
+                });
+
+            if let Some(room) = self.rooms.iter_mut().find(|r| r.room_id == ev.room_id) {
+                room.turn_owner = Some(ev.bot_id.clone());
+                if let Some(hop) = ev.hop {
+                    room.hop_count = room.hop_count.max(hop);
+                }
+            }
+            if let Some(detail) = self.room_details.get_mut(&ev.room_id) {
+                detail.room.turn_owner = Some(ev.bot_id.clone());
+                if let Some(hop) = ev.hop {
+                    detail.room.hop_count = detail.room.hop_count.max(hop);
+                }
+            }
+        }
+        self.sync_liveness_poll_timer(cx);
+        cx.notify();
+    }
+
+    pub fn apply_room_message_event(
+        &mut self,
+        room_id: String,
+        chain_id: Option<String>,
+        state: Option<String>,
+        turn_seq: Option<i64>,
+        message: Option<RoomMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(room) = self.rooms.iter_mut().find(|r| r.room_id == room_id) {
+            if let Some(st) = &state {
+                room.state = st.clone();
+            }
+            if let Some(ts) = turn_seq {
+                room.turn_seq = ts;
+            }
+            if let Some(cid) = &chain_id {
+                room.active_chain_id = Some(cid.clone());
+            }
+        }
+        if let Some(msg) = message {
+            if let Some(bot_id) = msg.sender_bot_id.as_deref()
+                && !msg.is_user_sender()
+            {
+                if let Some(speakers) = self.room_progress_by_room.get_mut(&room_id)
+                    && let Some(entry) = speakers.get_mut(bot_id)
+                {
+                    entry.finished = true;
+                    entry.failed = msg.status.as_deref() == Some("failed");
+                }
+                if let Some(provider) = msg.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !self.bot_model_pref_by_bot.contains_key(bot_id)
+                {
+                    self.bot_model_pref_by_bot.insert(
+                        bot_id.to_string(),
+                        ModelSelection {
+                            provider: provider.to_string(),
+                            model: msg.model.clone(),
+                            effort: None,
+                        },
+                    );
+                }
+            }
+
+            if let Some(detail) = self.room_details.get_mut(&room_id) {
+                if let Some(st) = &state {
+                    detail.room.state = st.clone();
+                }
+                if let Some(ts) = turn_seq {
+                    detail.room.turn_seq = ts;
+                }
+                if let Some(cid) = &chain_id {
+                    detail.room.active_chain_id = Some(cid.clone());
+                }
+                if let Some(hop) = msg.hop {
+                    detail.room.hop_count = detail.room.hop_count.max(hop);
+                }
+                upsert_room_message(&mut detail.messages, msg);
+            }
+            if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                self.pending_scroll_to_bottom = true;
+                self.scroll_chat_to_bottom();
+            }
+        }
+        if state.as_deref().is_some_and(room_state_is_settled) {
+            self.room_progress_by_room.remove(&room_id);
+        }
+        self.sync_liveness_poll_timer(cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_room_updated_event(
+        &mut self,
+        room_id: String,
+        event_type: String,
+        name: Option<String>,
+        mode: Option<String>,
+        state: Option<String>,
+        turn_owner: Option<String>,
+        turn_seq: Option<i64>,
+        hop_count: Option<u32>,
+        max_hops: Option<u32>,
+        active_chain_id: Option<String>,
+        halt_reason: Option<String>,
+        members: Option<Vec<RoomMemberRef>>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_archived = event_type == "room.archived"
+            || state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("ARCHIVED"));
+        if is_archived {
+            self.rooms.retain(|r| r.room_id != room_id);
+            self.room_details.remove(&room_id);
+            self.room_progress_by_room.remove(&room_id);
+            if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                self.active_room_id = None;
+            }
+            self.sync_liveness_poll_timer(cx);
+            cx.notify();
+            return;
+        }
+
+        let patch_summary = |room: &mut RoomSummary| {
+            if let Some(n) = &name {
+                room.name = n.clone();
+            }
+            if let Some(m) = &mode {
+                room.mode = m.clone();
+            }
+            if let Some(st) = &state {
+                room.state = st.clone();
+            }
+            if turn_owner.is_some() {
+                room.turn_owner = turn_owner.clone();
+            } else if state.as_deref().is_some_and(room_state_is_settled) {
+                room.turn_owner = None;
+            }
+            if let Some(ts) = turn_seq {
+                room.turn_seq = ts;
+            }
+            if let Some(hc) = hop_count {
+                room.hop_count = hc;
+            }
+            if let Some(mh) = max_hops {
+                room.max_hops = mh;
+            }
+            if active_chain_id.is_some() {
+                room.active_chain_id = active_chain_id.clone();
+            }
+            if halt_reason.is_some() {
+                room.halt_reason = halt_reason.clone();
+            }
+            if let Some(mems) = &members {
+                room.members = mems.clone();
+            }
+        };
+
+        if let Some(room) = self.rooms.iter_mut().find(|r| r.room_id == room_id) {
+            patch_summary(room);
+        }
+        if let Some(detail) = self.room_details.get_mut(&room_id) {
+            patch_summary(&mut detail.room);
+        }
+        if state.as_deref().is_some_and(room_state_is_settled) {
+            self.room_progress_by_room.remove(&room_id);
+        }
+        self.sync_liveness_poll_timer(cx);
+        cx.notify();
+    }
+
+    fn toggle_room_members_editor(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
+        if self.room_members_editor_open
+            && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str())
+        {
+            self.room_members_editor_open = false;
+            self.room_members_editor_room_id = None;
+            self.room_members_draft_ids.clear();
+        } else {
+            self.room_members_editor_open = true;
+            self.room_members_editor_room_id = Some(room.room_id.clone());
+            self.room_members_draft_ids = room.member_bot_ids();
+        }
+        cx.notify();
     }
 
     fn active_room_and_messages(&self) -> Option<(RoomSummary, Vec<RoomMessage>)> {
@@ -2054,6 +2399,7 @@ impl BotsPane {
                     state: bot.state.clone(),
                     autonomy_level: bot.autonomy_level,
                     exec_host_id: None,
+                    provider_badge: self.bot_model_badge(&bot.bot_id),
                     active_runs,
                     last_message,
                 }
@@ -2742,8 +3088,15 @@ impl BotsPane {
         self.sync_liveness_poll_timer(cx);
     }
 
+    fn has_active_room_speakers(&self) -> bool {
+        self.room_progress_by_room
+            .values()
+            .any(|speakers| speakers.values().any(|s| !s.finished))
+    }
+
     fn sync_liveness_poll_timer(&mut self, cx: &mut Context<Self>) {
-        let any_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active);
+        let any_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active)
+            || self.has_active_room_speakers();
         if !any_active {
             if self.liveness_poll_task.is_some() {
                 self.liveness_poll_gen = self.liveness_poll_gen.wrapping_add(1);
@@ -2822,7 +3175,8 @@ impl BotsPane {
         for bot_id in resync_ids {
             (self.callbacks.on_resync_bot)(bot_id);
         }
-        let still_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active);
+        let still_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active)
+            || self.has_active_room_speakers();
         if !still_active {
             self.liveness_poll_task = None;
         }
@@ -6177,6 +6531,136 @@ impl BotsPane {
         card.child(actions_row)
     }
 
+    fn build_active_room_working_card(
+        &self,
+        room: &RoomSummary,
+        palette: &'static ThemePalette,
+    ) -> Option<WorkingRoomData> {
+        let now = self.now_ms();
+        let speakers = self.room_progress_by_room.get(&room.room_id);
+        let has_live_speaker =
+            speakers.is_some_and(|map| map.values().any(|speaker| !speaker.finished));
+        let room_running = room_state_is_running(&room.state);
+        if !has_live_speaker && !room_running {
+            return None;
+        }
+
+        let member_ids = room.member_bot_ids();
+        let mut entries = Vec::new();
+        for bot_id in &member_ids {
+            let speaker = speakers.and_then(|m| m.get(bot_id));
+            let is_turn_owner = room.turn_owner.as_deref() == Some(bot_id.as_str());
+            let should_include = speaker.is_some() || is_turn_owner;
+            if !should_include {
+                continue;
+            }
+            let bot_view = self.bots.iter().find(|b| &b.bot_id == bot_id);
+            let avatar = resolve_bot_avatar(
+                bot_view.and_then(|b| b.avatar_seed.as_deref()),
+                bot_id,
+                palette.agents.len(),
+            );
+            let base_name = bot_view
+                .map(|b| display_bot_title(b).to_string())
+                .or_else(|| {
+                    speaker
+                        .and_then(|s| s.display_name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| bot_id.clone());
+            let badge = speaker
+                .and_then(|s| format_bot_model_badge(s.provider.as_deref(), s.model.as_deref()))
+                .or_else(|| self.bot_model_badge(bot_id));
+            let display_name = match badge {
+                Some(b) => format!("{base_name} · {b}"),
+                None => base_name,
+            };
+
+            let (visual_state, stage, elapsed_ms, phase_label, waiting_in_room, note) =
+                if let Some(s) = speaker {
+                    if s.failed {
+                        (
+                            WorkingVisualState::Failed,
+                            WorkingStage::Waiting,
+                            s.last_activity_ms.saturating_sub(s.started_at_ms),
+                            Some(s.label.clone()),
+                            false,
+                            Some(default_failed_note(None)),
+                        )
+                    } else if s.finished {
+                        (
+                            WorkingVisualState::Done,
+                            WorkingStage::Done,
+                            s.last_activity_ms.saturating_sub(s.started_at_ms),
+                            Some(s.label.clone()),
+                            true,
+                            None,
+                        )
+                    } else {
+                        let elapsed = now.saturating_sub(s.started_at_ms);
+                        let is_late = elapsed >= WORKING_LATE_THRESHOLD_MS;
+                        (
+                            if is_late {
+                                WorkingVisualState::Late
+                            } else {
+                                WorkingVisualState::Active
+                            },
+                            WorkingStage::Writing,
+                            elapsed,
+                            (!s.label.trim().is_empty()).then(|| s.label.clone()),
+                            false,
+                            is_late.then(|| default_late_note(elapsed / 1000)),
+                        )
+                    }
+                } else {
+                    (
+                        WorkingVisualState::Active,
+                        WorkingStage::Thinking,
+                        0,
+                        Some("응답 순서 진행 중…".to_string()),
+                        false,
+                        None,
+                    )
+                };
+
+            entries.push(WorkingRoomEntry {
+                card: WorkingCardData {
+                    id: format!("room-{}-{}", room.room_id, bot_id),
+                    header: WorkingHeaderKind::Bot(WorkingBotIdentity {
+                        name: display_name,
+                        avatar,
+                    }),
+                    stage,
+                    visual_state,
+                    elapsed_ms,
+                    phase_label,
+                    done_summary: None,
+                    steps: Vec::new(),
+                    streaming_prose: None,
+                    note,
+                    details: WorkingDetails::default(),
+                    details_expanded: false,
+                    waiting_in_room,
+                },
+                callbacks: WorkingCardCallbacks::default(),
+            });
+        }
+
+        if entries.is_empty() {
+            return None;
+        }
+        let on_halt = self.callbacks.on_halt_room.clone();
+        let halt_room_id = room.room_id.clone();
+        Some(WorkingRoomData {
+            id: room.room_id.clone(),
+            room_name: format!("그룹 대화 · {}", room.name),
+            entries,
+            on_stop_all: Some(Arc::new(move |_| {
+                on_halt(halt_room_id.clone());
+            })),
+        })
+    }
+
     fn render_room_workspace(
         &self,
         room: &RoomSummary,
@@ -6187,6 +6671,13 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let terminal = room_is_terminal(room);
+        let state_upper = room.state.trim().to_ascii_uppercase();
+        let is_completed = state_upper == "COMPLETED";
+        let is_running = room_state_is_running(&room.state)
+            || self
+                .room_progress_by_room
+                .get(&room.room_id)
+                .is_some_and(|m| m.values().any(|s| !s.finished));
         let gate_blocked =
             self.estop_active || self.host_mode != HostMode::Normal || self.busy;
         let disabled = self.is_input_disabled();
@@ -6196,11 +6687,40 @@ impl BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let room_qas = qa_requests_for_room(&self.qa_requests, room);
 
+        let room_member_avatars: Vec<ResolvedBotAvatar> = member_ids
+            .iter()
+            .take(3)
+            .map(|bot_id| {
+                let seed = self
+                    .bots
+                    .iter()
+                    .find(|b| &b.bot_id == bot_id)
+                    .and_then(|b| b.avatar_seed.as_deref());
+                resolve_bot_avatar(seed, bot_id, palette.agents.len())
+            })
+            .collect();
+        let header_pip_hex = if is_running {
+            Some(palette.running)
+        } else if room.is_halted_loop() || state_upper == "HALTED_BUDGET" || state_upper == "ESTOPPED" {
+            Some(palette.failed)
+        } else if state_upper == "AWAITING_OWNER" {
+            Some(palette.needs)
+        } else {
+            None
+        };
+
         let mut header_badges = div()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(6.0))
+            .gap(px(8.0))
+            .child(render_composite_group_avatar(
+                &room_member_avatars,
+                palette,
+                header_pip_hex,
+                26.0,
+                palette.s1,
+            ))
             .child(
                 div()
                     .text_size(px(15.0))
@@ -6215,6 +6735,8 @@ impl BotsPane {
                 progress_label,
                 if terminal {
                     StatusTone::Refusal
+                } else if is_completed {
+                    StatusTone::Done
                 } else {
                     StatusTone::Running
                 },
@@ -6226,6 +6748,13 @@ impl BotsPane {
                 "⊘",
                 "HALTED_LOOP · 반복 멈춤",
                 StatusTone::Failed,
+            ));
+        } else if is_completed {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "✓",
+                "완료 · 후속 질문 가능",
+                StatusTone::Done,
             ));
         } else if terminal {
             header_badges = header_badges.child(status_pill(
@@ -6250,8 +6779,10 @@ impl BotsPane {
             ));
         }
 
+        let editor_open = self.room_members_editor_open
+            && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str());
         let mut controls = div().flex().items_center().flex_wrap().gap(px(6.0));
-        if !terminal {
+        if !terminal && !is_completed && !is_running {
             let on_advance = self.callbacks.on_advance_room.clone();
             let room_id = room.room_id.clone();
             let turn_seq = Some(room.turn_seq);
@@ -6275,7 +6806,8 @@ impl BotsPane {
                     })
                     .child("다음 턴 진행"),
             );
-
+        }
+        if is_running || (!terminal && !is_completed) {
             let on_halt = self.callbacks.on_halt_room.clone();
             let halt_room_id = room.room_id.clone();
             let can_halt = self.connected;
@@ -6298,6 +6830,36 @@ impl BotsPane {
                         }
                     })
                     .child("대화 멈추기"),
+            );
+        }
+        if state_upper != "ARCHIVED" {
+            let room_for_toggle = room.clone();
+            controls = controls.child(
+                div()
+                    .id("room-edit-members-btn")
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(radius::MD))
+                    .bg(if editor_open {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(if editor_open {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .text_color(rgb(palette.fg2))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_room_members_editor(&room_for_toggle, cx);
+                    }))
+                    .child(format!("멤버 ({})", member_ids.len())),
             );
         }
         let on_archive = self.callbacks.on_archive_room.clone();
@@ -6327,56 +6889,80 @@ impl BotsPane {
 
         let mut member_pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.0));
         for (idx, bot_id) in member_ids.iter().enumerate() {
-            let is_turn_owner = room.turn_owner.as_deref() == Some(bot_id.as_str());
-            let title = self
-                .bots
-                .iter()
-                .find(|b| &b.bot_id == bot_id)
-                .map(display_bot_title)
-                .unwrap_or(bot_id.as_str());
-            member_pills = member_pills.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(radius::PILL))
-                    .bg(if is_turn_owner {
-                        palette.tint_bg(palette.ember)
-                    } else {
-                        rgb(palette.s1)
-                    })
-                    .border_1()
-                    .border_color(if is_turn_owner {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .text_size(px(11.5))
-                    .font_weight(if is_turn_owner {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_turn_owner {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .child(format!("{}. {}", idx + 1, title))
-                    .when(is_turn_owner, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(rgb(palette.ember))
-                                .child("차례"),
-                        )
-                    }),
+            let is_speaking = self
+                .room_progress_by_room
+                .get(&room.room_id)
+                .and_then(|m| m.get(bot_id))
+                .is_some_and(|s| !s.finished);
+            let is_turn_owner = is_speaking || room.turn_owner.as_deref() == Some(bot_id.as_str());
+            let bot_view = self.bots.iter().find(|b| &b.bot_id == bot_id);
+            let title = bot_view.map(display_bot_title).unwrap_or(bot_id.as_str());
+            let avatar = resolve_bot_avatar(
+                bot_view.and_then(|b| b.avatar_seed.as_deref()),
+                bot_id,
+                palette.agents.len(),
             );
+            let model_badge = self.bot_model_badge(bot_id);
+            let pill_ground = palette.s1;
+            let mut pill = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(radius::PILL))
+                .bg(if is_turn_owner {
+                    palette.tint_bg(palette.ember)
+                } else {
+                    rgb(palette.s1)
+                })
+                .border_1()
+                .border_color(if is_turn_owner {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .child(render_resolved_bot_avatar(
+                    &avatar,
+                    palette,
+                    is_speaking.then_some(palette.running),
+                    16.0,
+                    pill_ground,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(if is_turn_owner {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_turn_owner {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(format!("{}. {}", idx + 1, title)),
+                );
+            if let Some(badge) = model_badge {
+                pill = pill.child(render_bot_model_badge(&badge, palette));
+            }
+            if is_turn_owner {
+                pill = pill.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(if is_speaking {
+                            palette.running
+                        } else {
+                            palette.ember
+                        }))
+                        .child(if is_speaking { "응답 중" } else { "차례" }),
+                );
+            }
+            member_pills = member_pills.child(pill);
         }
 
-        let header = div()
+        let mut header = div()
             .flex_shrink_0()
             .w_full()
             .px(px(20.0))
@@ -6398,27 +6984,202 @@ impl BotsPane {
                     .child(header_badges)
                     .child(controls),
             )
-            .child(member_pills)
-            .when_some(
-                room.halt_reason
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                |d, reason| {
-                    d.child(
+            .child(member_pills);
+
+        if editor_open {
+            let mut draft_chips = div().w_full().flex().items_center().flex_wrap().gap(px(6.0));
+            for (ix, bot) in self.bots.iter().enumerate() {
+                let bot_id = bot.bot_id.clone();
+                let pos = self.room_members_draft_ids.iter().position(|id| id == &bot_id);
+                let selected = pos.is_some();
+                let chip_bg = if selected { palette.s3 } else { palette.s2 };
+                let avatar = resolve_bot_avatar(
+                    bot.avatar_seed.as_deref(),
+                    &bot.bot_id,
+                    palette.agents.len(),
+                );
+                let label = match pos {
+                    Some(p) => format!("{}. {}", p + 1, display_bot_title(bot)),
+                    None => format!("+ {}", display_bot_title(bot)),
+                };
+                let mut chip = div()
+                    .id(("room-member-edit-toggle", ix))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(chip_bg))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
+                        cx.notify();
+                    }))
+                    .child(render_resolved_bot_avatar(
+                        &avatar,
+                        palette,
+                        None,
+                        15.0,
+                        chip_bg,
+                    ))
+                    .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(radius::SM))
-                            .bg(danger_bg)
-                            .border_1()
-                            .border_color(danger_border)
                             .text_size(px(11.5))
-                            .text_color(danger_fg)
-                            .child(format!("중단 사유: {reason}")),
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(label),
+                    );
+                if let Some(badge) = self.bot_model_badge(&bot.bot_id) {
+                    chip = chip.child(render_bot_model_badge(&badge, palette));
+                }
+                draft_chips = draft_chips.child(chip);
+            }
+
+            let can_save_members = self.connected
+                && !gate_blocked
+                && !is_running
+                && !self.room_members_draft_ids.is_empty();
+            let (save_bg, save_fg) = primary_action_style(palette, can_save_members);
+            let save_room_id = room.room_id.clone();
+
+            header = header.child(
+                div()
+                    .id("room-members-editor")
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("참여 봇 편집 (누른 순서대로 발언)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if is_running {
+                                        palette.needs
+                                    } else {
+                                        palette.fg3
+                                    }))
+                                    .child(if is_running {
+                                        "진행 중인 턴이 끝난 뒤 저장할 수 있습니다"
+                                    } else {
+                                        "최소 1개 이상 선택"
+                                    }),
+                            ),
                     )
-                },
+                    .child(draft_chips)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("room-member-edit-cancel")
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.room_members_editor_open = false;
+                                        this.room_members_editor_room_id = None;
+                                        this.room_members_draft_ids.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("취소"),
+                            )
+                            .child(
+                                div()
+                                    .id("room-member-edit-save")
+                                    .px(px(11.0))
+                                    .py(px(4.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(save_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(save_fg)
+                                    .when(can_save_members, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                if let Some(req) = build_update_room_members_request(
+                                                    &this.room_members_draft_ids,
+                                                ) {
+                                                    (this.callbacks.on_update_room)(
+                                                        save_room_id.clone(),
+                                                        req,
+                                                    );
+                                                    this.room_members_editor_open = false;
+                                                    this.room_members_editor_room_id = None;
+                                                    this.room_members_draft_ids.clear();
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .child("멤버 저장"),
+                            ),
+                    ),
             );
+        }
+
+        header = header.when_some(
+            room.halt_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            |d, reason| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::SM))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(11.5))
+                        .text_color(danger_fg)
+                        .child(format!("중단 사유: {reason}")),
+                )
+            },
+        );
 
         let mut feed_inner = div()
             .w_full()
@@ -6444,36 +7205,71 @@ impl BotsPane {
             );
         }
 
+        let scoped_mentions = scope_mention_candidates_for_room(&self.mention_candidates, Some(room));
+        let scoped_mention_names: Vec<&str> =
+            scoped_mentions.iter().map(|c| c.mention_name()).collect();
+
         for (ix, msg) in messages.iter().enumerate() {
-            let is_user = msg.sender_role.trim().eq_ignore_ascii_case("user");
+            let is_user = msg.is_user_sender();
+            let sender_bot = msg
+                .sender_bot_id
+                .as_deref()
+                .and_then(|bot_id| self.bots.iter().find(|b| b.bot_id == bot_id));
             let sender_label = if is_user {
                 "나".to_string()
             } else if let Some(bot_id) = msg.sender_bot_id.as_deref() {
-                self.bots
-                    .iter()
-                    .find(|b| b.bot_id == bot_id)
+                sender_bot
                     .map(|b| display_bot_title(b).to_string())
                     .unwrap_or_else(|| bot_id.to_string())
             } else {
                 "봇".to_string()
             };
 
+            let card_bg = if is_user { palette.s2 } else { palette.s1 };
             let mut meta_row = div()
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_user {
-                            rgb(palette.ember)
-                        } else {
-                            rgb(palette.fg)
-                        })
-                        .child(sender_label),
+                .gap(px(6.0));
+            if !is_user {
+                let bot_key = msg.sender_bot_id.as_deref().unwrap_or("bot");
+                let avatar = resolve_bot_avatar(
+                    sender_bot.and_then(|b| b.avatar_seed.as_deref()),
+                    bot_key,
+                    palette.agents.len(),
                 );
+                meta_row = meta_row.child(render_resolved_bot_avatar(
+                    &avatar,
+                    palette,
+                    None,
+                    18.0,
+                    card_bg,
+                ));
+            }
+            meta_row = meta_row.child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_user {
+                        rgb(palette.ember)
+                    } else {
+                        rgb(palette.fg)
+                    })
+                    .child(sender_label),
+            );
+            if !is_user {
+                let model_badge =
+                    format_bot_model_badge(msg.provider.as_deref(), msg.model.as_deref()).or_else(
+                        || {
+                            msg.sender_bot_id
+                                .as_deref()
+                                .and_then(|id| self.bot_model_badge(id))
+                        },
+                    );
+                if let Some(badge) = model_badge {
+                    meta_row = meta_row.child(render_bot_model_badge(&badge, palette));
+                }
+            }
             if let Some(hop) = msg.hop {
                 meta_row = meta_row.child(status_pill(
                     palette,
@@ -6496,6 +7292,31 @@ impl BotsPane {
                     StatusTone::Running,
                 ));
             }
+            if msg.status.as_deref() == Some("failed") {
+                meta_row = meta_row.child(status_pill(
+                    palette,
+                    "!",
+                    "실행 실패",
+                    StatusTone::Failed,
+                ));
+            }
+
+            let has_mentions = is_user
+                && parse_mention_segments(&msg.content, &scoped_mention_names)
+                    .iter()
+                    .any(|seg| matches!(seg, MentionSegment::Mention(_)));
+            let body_elem = if has_mentions {
+                render_user_message_with_mentions(&msg.content, &scoped_mentions, palette)
+                    .into_any_element()
+            } else {
+                render_inline_markdown(
+                    &msg.content,
+                    palette,
+                    rgb(palette.fg),
+                    rgb(palette.s2),
+                )
+                .into_any_element()
+            };
 
             let room_media = extract_chat_media_references(&msg.content);
             let mut room_card = div()
@@ -6506,31 +7327,43 @@ impl BotsPane {
                 .px(px(16.0))
                 .py(px(12.0))
                 .rounded(px(radius::LG))
-                .bg(if is_user {
-                    rgb(palette.s2)
-                } else {
-                    rgb(palette.s1)
-                })
+                .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(meta_row)
-                .child(
+                .child(meta_row);
+
+            if let Some(summary) = msg
+                .handoff_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                room_card = room_card.child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .line_height(px(19.0))
-                        .text_color(rgb(palette.fg))
-                        .child(render_inline_markdown(
-                            &msg.content,
-                            palette,
-                            rgb(palette.fg),
-                            rgb(palette.s2),
-                        )),
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("요약 · {summary}")),
                 );
+            }
+
+            room_card = room_card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(rgb(palette.fg))
+                    .child(body_elem),
+            );
             if !room_media.images.is_empty() {
                 room_card = room_card.child(render_chat_image_gallery(
                     "bots-room-img-card",
@@ -6550,6 +7383,10 @@ impl BotsPane {
                 ));
             }
             feed_inner = feed_inner.child(room_card);
+        }
+
+        if let Some(working_room) = self.build_active_room_working_card(room, palette) {
+            feed_inner = feed_inner.child(render_working_room(&working_room, palette));
         }
 
         for (ix, req) in room_qas.iter().enumerate() {
@@ -6629,7 +7466,7 @@ impl BotsPane {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg3))
-                            .child("단일 에이전트 봇 대화와 별개로 상한 내 턴 교대가 관리됩니다"),
+                            .child("@봇이름 으로 1명만 지정 · 멘션 없이 보내면 순서대로 협업"),
                     )
                     .child(
                         div()
@@ -11431,12 +12268,85 @@ pub fn qa_requests_for_room<'a>(
         .collect()
 }
 
-/// Returns `true` when a group room is halted, completed, or archived and accepts no more turns.
+fn room_state_is_running(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_uppercase().as_str(),
+        "ROUTING" | "TURN_ACTIVE" | "ACTIVE"
+    )
+}
+
+fn room_state_is_settled(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_uppercase().as_str(),
+        "IDLE"
+            | "COMPLETED"
+            | "HALTED"
+            | "HALTED_LOOP"
+            | "HALTED_BUDGET"
+            | "ESTOPPED"
+            | "ARCHIVED"
+            | "AWAITING_OWNER"
+    )
+}
+
+fn upsert_room_message(messages: &mut Vec<RoomMessage>, next: RoomMessage) {
+    if !next.message_id.trim().is_empty()
+        && let Some(slot) = messages
+            .iter_mut()
+            .find(|existing| existing.message_id == next.message_id)
+    {
+        *slot = next;
+        return;
+    }
+    messages.push(next);
+}
+
+pub fn scope_mention_candidates_for_room(
+    all_candidates: &[BotMentionCandidate],
+    active_room: Option<&RoomSummary>,
+) -> Vec<BotMentionCandidate> {
+    let Some(room) = active_room else {
+        return all_candidates.to_vec();
+    };
+    let member_ids = room.member_bot_ids();
+    let mut scoped = Vec::new();
+    for member_id in &member_ids {
+        if let Some(cand) = all_candidates.iter().find(|c| &c.bot_id == member_id) {
+            scoped.push(cand.clone());
+        }
+    }
+    scoped
+}
+
+pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
+    if let Some(pos) = member_ids.iter().position(|id| id == bot_id) {
+        member_ids.remove(pos);
+    } else {
+        member_ids.push(bot_id.to_string());
+    }
+}
+
+pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
+    let cleaned: Vec<String> = member_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(UpdateRoomRequest {
+        member_bot_ids: Some(cleaned),
+        ..Default::default()
+    })
+}
+
+/// Returns `true` when a group room is halted or archived and locks the composer permanently.
 pub fn room_is_terminal(room: &RoomSummary) -> bool {
     let state = room.state.trim().to_ascii_uppercase();
     matches!(
         state.as_str(),
-        "HALTED_LOOP" | "HALTED" | "COMPLETED" | "ARCHIVED"
+        "HALTED_LOOP" | "HALTED" | "HALTED_BUDGET" | "ESTOPPED" | "ARCHIVED"
     )
 }
 
@@ -11449,7 +12359,7 @@ pub fn room_progress_label(room: &RoomSummary) -> String {
             let done = (room.standup_next_index as usize).min(total);
             format!("{done}/{total}명 차례")
         }
-        RoomMode::Coordinator | RoomMode::Unknown => {
+        RoomMode::Coordinator | RoomMode::Unknown(_) => {
             format!("{}턴", room.turn_seq.max(0))
         }
     }
@@ -11477,9 +12387,12 @@ fn room_composer_placeholder(
         return "반복 멈춤(HALTED_LOOP) 상태라 새 입력이 잠겨 있습니다.".to_string();
     }
     if room_is_terminal(room) {
-        return "종료되거나 보관된 그룹 대화입니다.".to_string();
+        return "중단되거나 보관된 그룹 대화입니다.".to_string();
     }
-    format!("{}에 메시지 보내기…", room.name)
+    if room.state.trim().eq_ignore_ascii_case("COMPLETED") {
+        return format!("{}에 후속 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name);
+    }
+    format!("{}에 메시지 보내기… (@봇이름 으로 1명 지정 가능)", room.name)
 }
 
 #[cfg(test)]
@@ -12868,5 +13781,91 @@ mod tests {
         assert!(remove_bot_from_roster(&mut bots, &mut selected, "bot-primary"));
         assert_eq!(selected, None);
         assert!(bots.is_empty());
+    }
+
+    #[test]
+    fn room_mention_scoping_completed_unlock_and_member_edit_request() {
+        use desk_protocol::RoomMemberRef;
+
+        let all_candidates = vec![
+            BotMentionCandidate {
+                bot_id: "bot-a".to_string(),
+                display_name: "구현봇".to_string(),
+                slug: "coder".to_string(),
+                role: "코딩".to_string(),
+                avatar_key: None,
+            },
+            BotMentionCandidate {
+                bot_id: "bot-b".to_string(),
+                display_name: "리뷰봇".to_string(),
+                slug: "reviewer".to_string(),
+                role: "리뷰".to_string(),
+                avatar_key: None,
+            },
+            BotMentionCandidate {
+                bot_id: "bot-c".to_string(),
+                display_name: "외부봇".to_string(),
+                slug: "outsider".to_string(),
+                role: "기타".to_string(),
+                avatar_key: None,
+            },
+        ];
+
+        let mut completed_room = RoomSummary {
+            room_id: "room-1".to_string(),
+            name: "크로스 체크".to_string(),
+            mode: "pipeline".to_string(),
+            state: "COMPLETED".to_string(),
+            members: vec![
+                RoomMemberRef::Id("bot-b".to_string()),
+                RoomMemberRef::Id("bot-a".to_string()),
+            ],
+            ..Default::default()
+        };
+
+        let scoped = scope_mention_candidates_for_room(&all_candidates, Some(&completed_room));
+        let scoped_ids: Vec<&str> = scoped.iter().map(|c| c.bot_id.as_str()).collect();
+        assert_eq!(scoped_ids, vec!["bot-b", "bot-a"]);
+        assert_eq!(
+            scope_mention_candidates_for_room(&all_candidates, None).len(),
+            3
+        );
+
+        assert!(!room_is_terminal(&completed_room));
+        let ok_placeholder =
+            room_composer_placeholder(true, HostMode::Normal, false, &completed_room);
+        assert!(ok_placeholder.contains("후속 메시지"));
+
+        let estop_placeholder =
+            room_composer_placeholder(true, HostMode::Normal, true, &completed_room);
+        assert!(estop_placeholder.contains("전체 봇 멈춤"));
+        let disconnected_placeholder =
+            room_composer_placeholder(false, HostMode::Normal, false, &completed_room);
+        assert!(disconnected_placeholder.contains("연결이 끊겨"));
+        let boot_hold_placeholder =
+            room_composer_placeholder(true, HostMode::BootHold, false, &completed_room);
+        assert!(boot_hold_placeholder.contains("boot-hold"));
+        let quarantine_placeholder =
+            room_composer_placeholder(true, HostMode::Quarantine, false, &completed_room);
+        assert!(quarantine_placeholder.contains("격리"));
+
+        for locked_state in ["HALTED_LOOP", "HALTED", "HALTED_BUDGET", "ESTOPPED", "ARCHIVED"] {
+            completed_room.state = locked_state.to_string();
+            assert!(
+                room_is_terminal(&completed_room),
+                "{locked_state} must remain terminal"
+            );
+        }
+
+        let mut draft = vec!["bot-a".to_string(), "bot-b".to_string()];
+        toggle_room_member_id(&mut draft, "bot-b");
+        toggle_room_member_id(&mut draft, "bot-c");
+        assert_eq!(draft, vec!["bot-a", "bot-c"]);
+        let req = build_update_room_members_request(&draft).expect("non-empty update req");
+        assert_eq!(
+            req.member_bot_ids.as_deref(),
+            Some(&["bot-a".to_string(), "bot-c".to_string()][..])
+        );
+        assert_eq!(build_update_room_members_request(&[]), None);
     }
 }

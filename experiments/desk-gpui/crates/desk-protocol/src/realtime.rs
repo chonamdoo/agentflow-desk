@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bots::{BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent};
@@ -16,6 +16,7 @@ use crate::error::DeskError;
 use crate::provider_accounts::{ProviderFailoverEvent, parse_provider_failover_event};
 use crate::qa::{QaPlatform, QaVerdict};
 use crate::resilience::jittered_backoff_for_attempt;
+use crate::rooms::{RoomMemberRef, RoomMessage};
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
 use crate::types::{
     HostMode, RawEventEnvelope, ResyncReason, Snapshot, WsClientMessage, WsServerMessage,
@@ -77,6 +78,33 @@ pub struct BotChatProgress {
     pub phase: BotChatPhase,
     pub label: Option<String>,
     pub heartbeat: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomProgressEvent {
+    pub room_id: String,
+    #[serde(default)]
+    pub chain_id: Option<String>,
+    pub bot_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub hop: Option<u32>,
+    #[serde(default)]
+    pub max_hops: Option<u32>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub heartbeat: bool,
+    #[serde(default)]
+    pub has_output: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +220,28 @@ pub enum RealtimeNotice {
         bot_id: Option<String>,
         event_type: String,
     },
+    RoomMessage {
+        room_id: String,
+        chain_id: Option<String>,
+        state: Option<String>,
+        turn_seq: Option<i64>,
+        message: Option<RoomMessage>,
+    },
+    RoomUpdated {
+        room_id: String,
+        event_type: String,
+        name: Option<String>,
+        mode: Option<String>,
+        state: Option<String>,
+        turn_owner: Option<String>,
+        turn_seq: Option<i64>,
+        hop_count: Option<u32>,
+        max_hops: Option<u32>,
+        active_chain_id: Option<String>,
+        halt_reason: Option<String>,
+        members: Option<Vec<RoomMemberRef>>,
+    },
+    RoomProgress(RoomProgressEvent),
     HeartbeatAck,
     HeartbeatMissed,
     ConnectionChanged(ConnectionState),
@@ -610,6 +660,8 @@ impl RealtimeLoop {
                 } else if let Some(notice) = parse_bot_chat_progress_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_bot_chat_ws_event(&event) {
+                    let _ = self.notice_tx.send(notice);
+                } else if let Some(notice) = parse_room_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
                 }
             }
@@ -1073,7 +1125,102 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 .into_iter()
                 .collect()
         }
+        ty if ty.starts_with("room.") => parse_room_event(ty, payload).into_iter().collect(),
         _ => classify_bot_envelope_notices(raw),
+    }
+}
+
+fn parse_room_ws_event(event: &Value) -> Option<RealtimeNotice> {
+    let event_type = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("room."))?;
+    let payload = event.get("payload").unwrap_or(event);
+    parse_room_event(event_type, payload)
+}
+
+fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice> {
+    match event_type {
+        "room.progress" => serde_json::from_value::<RoomProgressEvent>(payload.clone())
+            .ok()
+            .filter(|ev| !ev.room_id.trim().is_empty() && !ev.bot_id.trim().is_empty())
+            .map(RealtimeNotice::RoomProgress),
+        "room.message" => {
+            let parsed_message = payload
+                .get("message")
+                .and_then(|m| serde_json::from_value::<RoomMessage>(m.clone()).ok())
+                .or_else(|| {
+                    (payload.get("messageId").is_some() || payload.get("msgId").is_some())
+                        .then(|| serde_json::from_value::<RoomMessage>(payload.clone()).ok())
+                        .flatten()
+                });
+            let room_id = extract_non_empty_str(payload, &["roomId", "room_id"]).or_else(|| {
+                parsed_message
+                    .as_ref()
+                    .map(|m| m.room_id.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })?;
+            Some(RealtimeNotice::RoomMessage {
+                room_id,
+                chain_id: extract_non_empty_str(payload, &["chainId", "chain_id"]),
+                state: extract_non_empty_str(payload, &["state"]),
+                turn_seq: payload
+                    .get("turnSeq")
+                    .or_else(|| payload.get("turn_seq"))
+                    .and_then(Value::as_i64),
+                message: parsed_message,
+            })
+        }
+        "room.updated" | "room.completed" | "room.halted" | "room.halted_loop"
+        | "room.created" | "room.archived" => {
+            let room_id = extract_non_empty_str(payload, &["roomId", "room_id"])?;
+            let state = extract_non_empty_str(payload, &["state"]).or_else(|| match event_type {
+                "room.completed" => Some("COMPLETED".to_string()),
+                "room.halted_loop" => Some("HALTED_LOOP".to_string()),
+                "room.halted" => Some("HALTED".to_string()),
+                "room.archived" => Some("ARCHIVED".to_string()),
+                _ => None,
+            });
+            let hop_count = payload
+                .get("hopCount")
+                .or_else(|| payload.get("hops"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let max_hops = payload
+                .get("maxHops")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let turn_seq = payload
+                .get("turnSeq")
+                .or_else(|| payload.get("turn_seq"))
+                .and_then(Value::as_i64);
+            let members = payload
+                .get("members")
+                .and_then(|v| serde_json::from_value::<Vec<RoomMemberRef>>(v.clone()).ok());
+            Some(RealtimeNotice::RoomUpdated {
+                room_id,
+                event_type: event_type.to_string(),
+                name: extract_non_empty_str(payload, &["name", "title"]),
+                mode: extract_non_empty_str(payload, &["mode"]),
+                state,
+                turn_owner: extract_non_empty_str(payload, &["turnOwner", "turn_owner"]),
+                turn_seq,
+                hop_count,
+                max_hops,
+                active_chain_id: extract_non_empty_str(
+                    payload,
+                    &["activeChainId", "active_chain_id", "chainId"],
+                ),
+                halt_reason: extract_non_empty_str(
+                    payload,
+                    &["haltReason", "haltedReason", "reason"],
+                ),
+                members,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1386,5 +1533,101 @@ mod tests {
                 }),
             }]
         );
+    }
+
+    #[test]
+    fn classifies_room_message_updated_and_progress_events() {
+        let msg_env = RawEventEnvelope {
+            seq: 201,
+            session_id: None,
+            event_type: "room.message".into(),
+            payload: serde_json::json!({
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "state": "TURN_ACTIVE",
+                "turnSeq": 3,
+                "message": {
+                    "messageId": "rm-1",
+                    "roomId": "room-1",
+                    "senderRole": "assistant",
+                    "senderBotId": "bot-claude",
+                    "content": "리뷰 완료",
+                    "provider": "claude",
+                    "model": "claude-opus-4-6",
+                    "hop": 2,
+                    "status": "done"
+                }
+            }),
+            ts: String::new(),
+        };
+        let notices = classify_realtime_event_notices(&msg_env);
+        assert_eq!(notices.len(), 1);
+        assert!(matches!(
+            &notices[0],
+            RealtimeNotice::RoomMessage {
+                room_id,
+                turn_seq: Some(3),
+                message: Some(m),
+                ..
+            } if room_id == "room-1"
+                && m.message_id == "rm-1"
+                && m.provider.as_deref() == Some("claude")
+                && m.model.as_deref() == Some("claude-opus-4-6")
+        ));
+
+        let upd_env = RawEventEnvelope {
+            seq: 202,
+            session_id: None,
+            event_type: "room.completed".into(),
+            payload: serde_json::json!({
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "turnSeq": 4,
+                "hopCount": 2,
+                "members": ["bot-codex", "bot-claude"]
+            }),
+            ts: String::new(),
+        };
+        let upd_notices = classify_realtime_event_notices(&upd_env);
+        assert!(matches!(
+            upd_notices.as_slice(),
+            [RealtimeNotice::RoomUpdated {
+                room_id,
+                state: Some(st),
+                hop_count: Some(2),
+                members: Some(mems),
+                ..
+            }] if room_id == "room-1" && st == "COMPLETED" && mems.len() == 2
+        ));
+
+        let prog_env = RawEventEnvelope {
+            seq: 203,
+            session_id: None,
+            event_type: "room.progress".into(),
+            payload: serde_json::json!({
+                "roomId": "room-1",
+                "chainId": "chain-1",
+                "botId": "bot-codex",
+                "displayName": "구현봇",
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "hop": 1,
+                "maxHops": 6,
+                "phase": "running",
+                "label": "구현봇 · 응답 생성 중…",
+                "heartbeat": true,
+                "hasOutput": false
+            }),
+            ts: String::new(),
+        };
+        let prog_notices = classify_realtime_event_notices(&prog_env);
+        assert!(matches!(
+            prog_notices.as_slice(),
+            [RealtimeNotice::RoomProgress(ev)]
+                if ev.room_id == "room-1"
+                    && ev.bot_id == "bot-codex"
+                    && ev.provider.as_deref() == Some("codex")
+                    && ev.heartbeat
+        ));
     }
 }

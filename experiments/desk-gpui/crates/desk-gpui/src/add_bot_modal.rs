@@ -31,6 +31,7 @@ use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
     type_scale,
 };
+use crate::ui_components::render_bot_model_badge;
 
 mod templates;
 pub use templates::*;
@@ -51,7 +52,7 @@ pub enum AddBotModalMode {
     CreateRoom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomPresetStarter {
     pub title: &'static str,
     pub mode: RoomMode,
@@ -192,6 +193,7 @@ pub struct PickerBotEntry {
     pub state: String,
     pub autonomy_level: u8,
     pub exec_host_id: Option<String>,
+    pub provider_badge: Option<String>,
     pub active_runs: Vec<PickerBotRunEntry>,
     pub last_message: Option<PickerBotMessageEntry>,
 }
@@ -713,7 +715,7 @@ impl AddBotModalState {
         let Some(preset) = ROOM_PRESET_STARTERS.get(idx) else {
             return;
         };
-        self.room_mode = preset.mode;
+        self.room_mode = preset.mode.clone();
         self.room_name_composer.clear();
         self.room_name_composer
             .replace_text_in_range(None, preset.title);
@@ -742,20 +744,22 @@ impl AddBotModalState {
         if self.room_member_ids.is_empty() {
             return Err("참여할 봇을 최소 1개 이상 선택해 주세요.".to_string());
         }
-        let mode = match self.room_mode {
-            RoomMode::Standup => RoomMode::Standup,
-            _ => RoomMode::Pipeline,
-        };
+        let mode = self.room_mode.clone();
         let starter = self.room_starter_composer.text().trim();
         let starter_prompt = (!starter.is_empty()).then(|| starter.to_string());
         let coordinator_bot_id = self.room_member_ids.first().cloned();
+        let max_hops = match &mode {
+            RoomMode::Pipeline => Some(6),
+            RoomMode::Coordinator => Some(4),
+            _ => None,
+        };
         Ok(CreateRoomRequest {
             room_id: None,
             name,
             mode: mode.as_str().to_string(),
             coordinator_bot_id,
             member_bot_ids: self.room_member_ids.clone(),
-            max_hops: (mode == RoomMode::Pipeline).then_some(6),
+            max_hops,
             starter_prompt,
         })
     }
@@ -4882,15 +4886,22 @@ impl AddBotModal {
                 RoomMode::Standup,
                 "참여 봇이 순서대로 한 번씩 현황을 공유하고 자동 완료됩니다.",
             ),
+            (
+                RoomMode::Coordinator,
+                "@봇 멘션으로 대상을 지정하거나 첫 번째 봇이 위임을 조율합니다.",
+            ),
         ]
         .into_iter()
         .enumerate()
         {
             let active = self.state.room_mode == mode;
+            let mode_label = mode.display_label();
+            let next_mode = mode.clone();
             mode_row = mode_row.child(
                 div()
                     .id(("add-room-mode", ix))
                     .flex_1()
+                    .min_w_0()
                     .p_2p5()
                     .rounded(px(radius::LG))
                     .bg(if active {
@@ -4910,7 +4921,7 @@ impl AddBotModal {
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.room_mode = mode;
+                        this.state.room_mode = next_mode.clone();
                         cx.notify();
                     }))
                     .child(
@@ -4922,7 +4933,7 @@ impl AddBotModal {
                             } else {
                                 rgb(palette.fg2)
                             })
-                            .child(mode.display_label()),
+                            .child(mode_label),
                     )
                     .child(
                         div()
@@ -4960,43 +4971,70 @@ impl AddBotModal {
                     Some(pos) => format!("{}. {}", pos + 1, bot.name),
                     None => bot.name.clone(),
                 };
-                members_box = members_box.child(
-                    div()
-                        .id(("add-room-member", ix))
-                        .px_2p5()
-                        .py_1()
-                        .rounded(px(radius::PILL))
-                        .bg(if selected {
-                            rgb(palette.s3)
-                        } else {
-                            rgb(palette.s2)
-                        })
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(if selected {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_xs()
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if selected {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg3)
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.toggle_room_member(&bot_id);
-                            cx.notify();
-                        }))
-                        .child(label),
+                let chip_bg_hex = if selected { palette.s3 } else { palette.s2 };
+                let avatar = resolve_bot_avatar(
+                    bot.avatar_seed.as_deref(),
+                    &bot.bot_id,
+                    palette.agents.len(),
                 );
+                let mut chip = div()
+                    .id(("add-room-member", ix))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(chip_bg_hex))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_room_member(&bot_id);
+                        cx.notify();
+                    }))
+                    .child(render_resolved_bot_avatar(
+                        &avatar,
+                        palette,
+                        None,
+                        16.0,
+                        chip_bg_hex,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(label),
+                    );
+                if let Some(badge) = bot.provider_badge.as_deref() {
+                    chip = chip.child(render_bot_model_badge(badge, palette));
+                }
+                members_box = members_box.child(chip);
             }
+        }
+        if self.state.room_member_ids.len() == 1 {
+            members_box = members_box.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.needs))
+                    .child("멀티 봇 협업은 서로 다른 봇 2개 이상 선택을 권장합니다."),
+            );
         }
 
         let mut form_body = div()
@@ -5459,6 +5497,7 @@ mod tests {
             state: "active".to_string(),
             autonomy_level: 0,
             exec_host_id: Some("local".to_string()),
+            provider_badge: Some("Codex · gpt-5.4".to_string()),
             active_runs: vec![PickerBotRunEntry {
                 title: "PR #42 확인".to_string(),
                 state_label: "진행 중".to_string(),
@@ -5601,6 +5640,7 @@ mod tests {
                 state: "active".to_string(),
                 autonomy_level: 0,
                 exec_host_id: None,
+                provider_badge: Some("Codex · gpt-5.4".to_string()),
                 active_runs: vec![],
                 last_message: None,
             },
@@ -5614,6 +5654,7 @@ mod tests {
                 state: "active".to_string(),
                 autonomy_level: 0,
                 exec_host_id: None,
+                provider_badge: Some("Claude · claude-opus-4-6".to_string()),
                 active_runs: vec![],
                 last_message: None,
             },
@@ -5642,6 +5683,11 @@ mod tests {
         assert_eq!(req_standup.mode, "standup");
         assert_eq!(req_standup.max_hops, None);
         assert_eq!(req_standup.member_bot_ids, vec!["bot-b", "bot-a"]);
+
+        state.room_mode = RoomMode::Coordinator;
+        let req_coord = state.build_room_request().expect("coordinator room");
+        assert_eq!(req_coord.mode, "coordinator");
+        assert_eq!(req_coord.max_hops, Some(4));
     }
 
     fn picker_bot(bot_id: &str, slug: &str, name: &str, state: &str) -> PickerBotEntry {
@@ -5655,6 +5701,7 @@ mod tests {
             state: state.to_string(),
             autonomy_level: 0,
             exec_host_id: Some("local".to_string()),
+            provider_badge: None,
             active_runs: Vec::new(),
             last_message: None,
         }

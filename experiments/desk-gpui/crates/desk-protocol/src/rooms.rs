@@ -1,5 +1,5 @@
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
@@ -9,45 +9,64 @@ use crate::error::DeskError;
 use crate::qa::QaRequest;
 
 /// Bounded execution mode for a multi-bot group room (`ADR-0005`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RoomMode {
     #[default]
     Pipeline,
     Standup,
     Coordinator,
-    #[serde(other)]
-    Unknown,
+    Unknown(String),
 }
 
 impl RoomMode {
-    /// Wire mode string sent to the Desk server.
-    pub const fn as_str(self) -> &'static str {
+    /// Wire mode string sent to the Desk server without coercing unknown values.
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Pipeline => "pipeline",
             Self::Standup => "standup",
-            Self::Coordinator | Self::Unknown => "coordinator",
+            Self::Coordinator => "coordinator",
+            Self::Unknown(raw) => raw.as_str(),
         }
     }
 
-    /// Parses a wire mode string into [`RoomMode`].
+    /// Parses a wire mode string into [`RoomMode`], preserving unknown mode strings verbatim.
     pub fn from_wire(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
             "pipeline" => Self::Pipeline,
             "standup" => Self::Standup,
             "coordinator" => Self::Coordinator,
-            _ => Self::Unknown,
+            _ => Self::Unknown(trimmed.to_string()),
         }
     }
 
     /// Canonical Korean + protocol mode label for UI pickers and headers.
-    pub const fn display_label(self) -> &'static str {
+    pub fn display_label(&self) -> &'static str {
         match self {
             Self::Pipeline => "이어달리기 · pipeline",
             Self::Standup => "현황 모으기 · standup",
             Self::Coordinator => "조정 · coordinator",
-            Self::Unknown => "그룹 대화",
+            Self::Unknown(_) => "그룹 대화",
         }
+    }
+}
+
+impl Serialize for RoomMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RoomMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire(&raw))
     }
 }
 
@@ -78,28 +97,51 @@ impl RoomMemberRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomMessage {
-    #[serde(default, alias = "id", deserialize_with = "null_as_default")]
+    #[serde(default, alias = "id", alias = "msgId", deserialize_with = "null_as_default")]
     pub message_id: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub room_id: String,
-    #[serde(default, alias = "botId", alias = "senderId")]
+    #[serde(default, alias = "botId", alias = "senderId", alias = "authorRef")]
     pub sender_bot_id: Option<String>,
-    #[serde(default, alias = "role", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        alias = "role",
+        alias = "originClass",
+        deserialize_with = "null_as_default"
+    )]
     pub sender_role: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, alias = "bodyText", deserialize_with = "null_as_default")]
     pub content: String,
     #[serde(default, alias = "hopIndex")]
     pub hop: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "seqOrder")]
     pub turn_seq: Option<i64>,
     #[serde(default)]
     pub handoff_to: Option<String>,
+    #[serde(default)]
+    pub handoff_summary: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub in_room_handoff: bool,
     #[serde(default)]
     pub qa_request_id: Option<String>,
     #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
     pub created_at: Option<Value>,
+}
+
+impl RoomMessage {
+    /// Returns `true` when this message was sent by the user/owner.
+    pub fn is_user_sender(&self) -> bool {
+        matches!(
+            self.sender_role.trim().to_ascii_lowercase().as_str(),
+            "user" | "owner"
+        )
+    }
 }
 
 /// Bounded multi-bot room summary and runtime state.
@@ -129,6 +171,8 @@ pub struct RoomSummary {
     pub policy_epoch: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub taint: u32,
+    #[serde(default)]
+    pub starter_prompt: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub members: Vec<RoomMemberRef>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -139,7 +183,9 @@ pub struct RoomSummary {
     pub active_chain_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub interrupt_requested: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub in_room_handoff: bool,
+    #[serde(default, alias = "haltedReason")]
     pub halt_reason: Option<String>,
 }
 
@@ -220,6 +266,22 @@ pub struct AdvanceRoomRequest {
     pub handoff_to_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+}
+
+/// Request payload for `PATCH /api/rooms/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRoomRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_bot_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_bot_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +473,37 @@ impl DeskClient {
         Ok(env.into_detail())
     }
 
+    /// Calls `PATCH /api/rooms/:roomId`.
+    pub async fn update_room(
+        &self,
+        room_id: &str,
+        req: &UpdateRoomRequest,
+    ) -> Result<RoomDetail, DeskError> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            DeskError::InvalidConfig(format!("invalid update_room payload: {err}"))
+        })?;
+        let env: RoomDetailOrEnvelope = self
+            .send_room_request(Method::PATCH, Some(room_id), &[], None, Some(&body))
+            .await?;
+        Ok(env.into_detail())
+    }
+
+    /// Calls `POST /api/rooms/:roomId/stop`.
+    pub async fn stop_room(
+        &self,
+        room_id: &str,
+        reason: Option<&str>,
+    ) -> Result<RoomDetail, DeskError> {
+        let body = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => serde_json::json!({ "reason": r }),
+            None => serde_json::json!({}),
+        };
+        let env: RoomDetailOrEnvelope = self
+            .send_room_request(Method::POST, Some(room_id), &["stop"], None, Some(&body))
+            .await?;
+        Ok(env.into_detail())
+    }
+
     /// Calls `POST /api/rooms/:roomId/halt`.
     pub async fn halt_room(
         &self,
@@ -461,7 +554,11 @@ mod tests {
                 "content": "QA 확인 부탁합니다.",
                 "hop": 1,
                 "handoffTo": "bot-coder",
-                "inRoomHandoff": true
+                "handoffSummary": "코드 변경 확인 요청",
+                "inRoomHandoff": true,
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "status": "done"
             }]
         }"#;
         let detail_flat: RoomDetailOrEnvelope =
@@ -473,6 +570,13 @@ mod tests {
         assert_eq!(d.room.member_bot_ids(), vec!["bot-chief", "bot-coder"]);
         assert_eq!(d.messages.len(), 1);
         assert_eq!(d.messages[0].handoff_to.as_deref(), Some("bot-coder"));
+        assert_eq!(
+            d.messages[0].handoff_summary.as_deref(),
+            Some("코드 변경 확인 요청")
+        );
+        assert_eq!(d.messages[0].provider.as_deref(), Some("codex"));
+        assert_eq!(d.messages[0].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(d.messages[0].status.as_deref(), Some("done"));
 
         let raw_wrapped = r#"{
             "room": {
@@ -491,5 +595,47 @@ mod tests {
         assert_eq!(w.room.mode_kind(), RoomMode::Standup);
         assert_eq!(w.room.member_bot_ids(), vec!["bot-a", "bot-b"]);
         assert_eq!(w.room.standup_next_index, 1);
+    }
+
+    #[test]
+    fn unknown_room_mode_is_preserved_without_coercion() {
+        let parsed = RoomMode::from_wire("debate_ring");
+        assert_eq!(parsed, RoomMode::Unknown("debate_ring".to_string()));
+        assert_eq!(parsed.as_str(), "debate_ring");
+
+        let json_val = serde_json::to_value(&parsed).expect("serialize unknown mode");
+        assert_eq!(json_val, serde_json::json!("debate_ring"));
+        let roundtrip: RoomMode =
+            serde_json::from_value(json_val).expect("deserialize unknown mode");
+        assert_eq!(roundtrip, parsed);
+    }
+
+    #[test]
+    fn room_message_and_summary_accept_canonical_and_legacy_wire_aliases() {
+        let raw = r#"{
+            "roomId": "room-legacy",
+            "name": "호환성",
+            "mode": "coordinator",
+            "state": "HALTED_LOOP",
+            "haltedReason": "duplicate edge",
+            "starterPrompt": "초기 안건",
+            "members": ["bot-1"],
+            "messages": [{
+                "msgId": "m-legacy-1",
+                "roomId": "room-legacy",
+                "originClass": "owner",
+                "authorRef": "owner",
+                "bodyText": "안녕하세요",
+                "seqOrder": 2
+            }]
+        }"#;
+        let detail: RoomDetailOrEnvelope = serde_json::from_str(raw).expect("parse legacy aliases");
+        let d = detail.into_detail();
+        assert_eq!(d.room.halt_reason.as_deref(), Some("duplicate edge"));
+        assert_eq!(d.room.starter_prompt.as_deref(), Some("초기 안건"));
+        assert_eq!(d.messages[0].message_id, "m-legacy-1");
+        assert_eq!(d.messages[0].content, "안녕하세요");
+        assert_eq!(d.messages[0].turn_seq, Some(2));
+        assert!(d.messages[0].is_user_sender());
     }
 }

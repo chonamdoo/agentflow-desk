@@ -98,6 +98,10 @@ pub struct BotSummary {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub provider_preference: Option<BotProviderPreference>,
+    #[serde(default)]
+    pub provider_binding: Option<BotProviderBinding>,
 }
 
 impl BotSummary {

@@ -27,8 +27,8 @@ use desk_protocol::{
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectRemoveBlocker, ProviderAccountsListResponse,
     ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest, RateLimitsResponse,
     RealtimeClient, RealtimeHandle, RealtimeNotice, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomDetail, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SendExecuteRequest,
-    SendRoomMessageRequest,
+    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary, RuntimeResponse,
+    ScheduleCalendarResponse, SendExecuteRequest, SendRoomMessageRequest, UpdateRoomRequest,
     SessionSnapshot, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
     UnifiedConnectorsResponse, UpdateProviderAccountRequest, UpdateSessionRequest,
     UpsertBotBindingRequest, UpsertConnectorRequest, WalkthroughGraph, WhenBusy,
@@ -218,6 +218,7 @@ pub enum BackendMsg {
         blocker: ProjectRemoveBlocker,
     },
     OpenAddBotModal,
+    OpenCreateRoomModal,
     CloseAddBotModal,
     OpenBotInstructions {
         bot_id: String,
@@ -277,6 +278,29 @@ pub enum BackendMsg {
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
     RoomArchived(Result<String, String>),
+    RoomMessageEvent {
+        room_id: String,
+        chain_id: Option<String>,
+        state: Option<String>,
+        turn_seq: Option<i64>,
+        message: Option<RoomMessage>,
+    },
+    RoomUpdatedEvent {
+        room_id: String,
+        event_type: String,
+        name: Option<String>,
+        mode: Option<String>,
+        state: Option<String>,
+        turn_owner: Option<String>,
+        turn_seq: Option<i64>,
+        hop_count: Option<u32>,
+        max_hops: Option<u32>,
+        active_chain_id: Option<String>,
+        halt_reason: Option<String>,
+        members: Option<Vec<RoomMemberRef>>,
+    },
+    RoomProgressEvent(RoomProgressEvent),
+    BotModelPreferencesLoaded(Vec<(String, Option<BotProviderPreference>, Option<BotProviderBinding>)>),
     BotsLoaded {
         estop: bool,
         bots: Vec<BotSummary>,
@@ -3523,17 +3547,41 @@ impl BackendController {
         });
     }
 
-    pub fn halt_room(&self, room_id: String) {
+    pub fn stop_room(&self, room_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.stop_room(&room_id, None).await {
+                Ok(detail) => Ok(detail),
+                Err(DeskError::HttpStatus { status: 404, .. }) => client
+                    .halt_room(&room_id, None)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+            if let Ok(rooms) = client.list_rooms(None).await {
+                let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+            }
+        });
+    }
+
+    pub fn update_room(&self, room_id: String, req: UpdateRoomRequest) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .halt_room(&room_id, None)
+                .update_room(&room_id, &req)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+            if let Ok(rooms) = client.list_rooms(None).await {
+                let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
+            }
         });
     }
 
@@ -3605,6 +3653,16 @@ async fn fetch_and_emit_bots(
         chosen
     };
 
+    let extra_bot_ids: Vec<String> = bots
+        .iter()
+        .filter(|b| {
+            Some(b.bot_id.as_str()) != target_bot_id.as_deref()
+                && b.provider_preference.is_none()
+                && b.provider_binding.is_none()
+        })
+        .map(|b| b.bot_id.clone())
+        .collect();
+
     let _ = tx
         .send(BackendMsg::BotsLoaded {
             estop: status.estop,
@@ -3612,6 +3670,32 @@ async fn fetch_and_emit_bots(
             requested_at,
         })
         .await;
+
+    if !extra_bot_ids.is_empty() {
+        let client_prefs = client.clone();
+        let tx_prefs = tx.clone();
+        tokio::spawn(async move {
+            let mut join_set = tokio::task::JoinSet::new();
+            for bid in extra_bot_ids {
+                let c = client_prefs.clone();
+                join_set.spawn(async move {
+                    let detail = c.get_bot_detail(&bid).await.ok()?;
+                    Some((bid, detail.provider_preference, detail.provider_binding))
+                });
+            }
+            let mut prefs = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Some(entry)) = res {
+                    prefs.push(entry);
+                }
+            }
+            if !prefs.is_empty() {
+                let _ = tx_prefs
+                    .send(BackendMsg::BotModelPreferencesLoaded(prefs))
+                    .await;
+            }
+        });
+    }
 
     if let Ok(cards) = client.list_bot_approvals().await {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
@@ -4221,6 +4305,47 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
         RealtimeNotice::BotApprovalsUpdated { bot_id, .. } => {
             Some(BackendMsg::BotApprovalsChanged { bot_id })
         }
+        RealtimeNotice::RoomMessage {
+            room_id,
+            chain_id,
+            state,
+            turn_seq,
+            message,
+        } => Some(BackendMsg::RoomMessageEvent {
+            room_id,
+            chain_id,
+            state,
+            turn_seq,
+            message,
+        }),
+        RealtimeNotice::RoomUpdated {
+            room_id,
+            event_type,
+            name,
+            mode,
+            state,
+            turn_owner,
+            turn_seq,
+            hop_count,
+            max_hops,
+            active_chain_id,
+            halt_reason,
+            members,
+        } => Some(BackendMsg::RoomUpdatedEvent {
+            room_id,
+            event_type,
+            name,
+            mode,
+            state,
+            turn_owner,
+            turn_seq,
+            hop_count,
+            max_hops,
+            active_chain_id,
+            halt_reason,
+            members,
+        }),
+        RealtimeNotice::RoomProgress(ev) => Some(BackendMsg::RoomProgressEvent(ev)),
         RealtimeNotice::QaResult {
             project_id, af_run, ..
         } => Some(BackendMsg::QaResultUpdated { project_id, af_run }),
@@ -6009,5 +6134,67 @@ Idle: 2
         assert_eq!(parse_utc_offset_minutes("+0900\n"), Some(540));
         assert_eq!(parse_utc_offset_minutes("-0500"), Some(-300));
         assert_eq!(parse_utc_offset_minutes("Z"), Some(0));
+    }
+
+    #[test]
+    fn maps_room_realtime_notices_to_backend_messages() {
+        let msg_notice = RealtimeNotice::RoomMessage {
+            room_id: "r-1".to_string(),
+            chain_id: Some("c-1".to_string()),
+            state: Some("TURN_ACTIVE".to_string()),
+            turn_seq: Some(2),
+            message: Some(RoomMessage {
+                message_id: "m-1".to_string(),
+                room_id: "r-1".to_string(),
+                sender_bot_id: Some("bot-a".to_string()),
+                sender_role: "assistant".to_string(),
+                content: "응답".to_string(),
+                ..Default::default()
+            }),
+        };
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(msg_notice),
+            Some(BackendMsg::RoomMessageEvent { room_id, turn_seq: Some(2), message: Some(_), .. })
+                if room_id == "r-1"
+        ));
+
+        let upd_notice = RealtimeNotice::RoomUpdated {
+            room_id: "r-1".to_string(),
+            event_type: "room.completed".to_string(),
+            name: None,
+            mode: None,
+            state: Some("COMPLETED".to_string()),
+            turn_owner: None,
+            turn_seq: Some(3),
+            hop_count: Some(2),
+            max_hops: Some(6),
+            active_chain_id: Some("c-1".to_string()),
+            halt_reason: None,
+            members: None,
+        };
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(upd_notice),
+            Some(BackendMsg::RoomUpdatedEvent { room_id, state: Some(s), .. })
+                if room_id == "r-1" && s == "COMPLETED"
+        ));
+
+        let prog_notice = RealtimeNotice::RoomProgress(RoomProgressEvent {
+            room_id: "r-1".to_string(),
+            chain_id: Some("c-1".to_string()),
+            bot_id: "bot-a".to_string(),
+            display_name: Some("구현봇".to_string()),
+            provider: Some("codex".to_string()),
+            model: Some("gpt-5.4".to_string()),
+            hop: Some(1),
+            max_hops: Some(6),
+            phase: "running".to_string(),
+            label: "응답 생성 중…".to_string(),
+            heartbeat: true,
+            has_output: false,
+        });
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(prog_notice),
+            Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
+        ));
     }
 }

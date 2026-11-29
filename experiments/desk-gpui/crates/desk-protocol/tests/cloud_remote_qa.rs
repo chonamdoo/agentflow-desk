@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use desk_protocol::{
     AbortTarget, AdvanceRoomRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient,
     DeskConfig, DeskError, DeviceExchangeRequest, HostMode, QaPlatform, QaRequestState, QaVerdict,
-    SendRoomMessageRequest, SessionGate, SessionScope,
+    SendRoomMessageRequest, SessionGate, SessionScope, UpdateRoomRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -251,6 +251,14 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
                 "POST /api/rooms/room-1/halt ",
                 r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"HALTED_LOOP","turnSeq":3,"hopCount":2,"maxHops":6,"members":["b1","b2"]},"messages":[]}"#,
             ),
+            (
+                "POST /api/rooms/room-1/stop ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"HALTED","turnSeq":3,"hopCount":2,"maxHops":6,"members":["b1","b2"]},"messages":[]}"#,
+            ),
+            (
+                "PATCH /api/rooms/room-1 ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"IDLE","turnSeq":3,"hopCount":2,"maxHops":6,"members":["b1","b2","b3"]},"messages":[]}"#,
+            ),
             ("POST /api/rooms/room-1/archive ", r#"{"ok":true}"#),
         ];
         for (expected_prefix, resp_body) in responses {
@@ -319,6 +327,22 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
         .await
         .expect("halt_room");
     assert!(halted.room.is_halted_loop());
+    let stopped = room_client
+        .stop_room("room-1", Some("user stop"))
+        .await
+        .expect("stop_room");
+    assert_eq!(stopped.room.state, "HALTED");
+    let updated = room_client
+        .update_room(
+            "room-1",
+            &UpdateRoomRequest {
+                member_bot_ids: Some(vec!["b1".to_string(), "b2".to_string(), "b3".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update_room");
+    assert_eq!(updated.room.member_bot_ids(), vec!["b1", "b2", "b3"]);
     room_client
         .archive_room("room-1")
         .await
