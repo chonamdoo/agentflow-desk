@@ -14,6 +14,7 @@ pub mod routes_batch2;
 pub mod routes_batch3;
 pub mod routes_batch4;
 pub mod routes_wave0;
+pub mod schedule;
 pub mod server;
 pub mod session_runner;
 pub mod shadow_log;
