@@ -22,7 +22,7 @@ pub enum ProfileIsolation {
     IsolatedDir,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountAuthState {
     Ready,
@@ -31,21 +31,26 @@ pub enum AccountAuthState {
     MissingKey,
     Expiring,
     Error,
+    #[default]
+    #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostCompatibility {
+    #[default]
     LocalAndCloud,
     LocalOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostDeploymentKind {
     CloudVm,
     LocalMac,
+    #[default]
+    #[serde(other)]
     LocalOther,
 }
 
@@ -107,13 +112,14 @@ pub struct RateLimitsResponse {
     pub billing: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountQuotaSnapshot {
     #[serde(default)]
     pub windows: Vec<RateLimitWindow>,
     #[serde(default)]
     pub worst_remaining_percent: Option<f64>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub resets_at: Option<String>,
@@ -123,16 +129,19 @@ pub struct AccountQuotaSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccountStatus {
     pub account_id: String,
+    #[serde(default)]
     pub auth_state: AccountAuthState,
     #[serde(default)]
     pub account_email: Option<String>,
     #[serde(default)]
     pub login_expires_at: Option<String>,
+    #[serde(default)]
     pub quota_snapshot: AccountQuotaSnapshot,
     #[serde(default)]
     pub cooldown_until: Option<String>,
     #[serde(default)]
     pub last_checked_at: Option<String>,
+    #[serde(default)]
     pub host_compatibility: HostCompatibility,
     #[serde(default)]
     pub error_message: Option<String>,
@@ -145,11 +154,12 @@ pub struct ProviderAccountWithStatus {
     pub status: ProviderAccountStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccountsListResponse {
     #[serde(default)]
     pub accounts: Vec<ProviderAccountWithStatus>,
+    #[serde(default)]
     pub host_kind: HostDeploymentKind,
     #[serde(default)]
     pub is_b_off: bool,

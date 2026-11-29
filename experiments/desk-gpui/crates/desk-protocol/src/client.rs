@@ -732,6 +732,20 @@ impl DeskClient {
         Ok(envelope.session.map(|s| s.id))
     }
 
+    /// Calls `POST /api/orchestration/orchestrator/start-fresh` to archive and reset the Home orchestrator session.
+    pub async fn start_fresh_orchestrator(&self) -> Result<Option<String>, DeskError> {
+        let url = self
+            .config
+            .http_url("api/orchestration/orchestrator/start-fresh")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let envelope: RoleSessionIdEnvelope = decode_json_response(response).await?;
+        Ok(envelope.session.map(|s| s.id))
+    }
+
     /// Calls `POST /api/orchestration/projects/:projectId/pm` to ensure the project's PM session.
     pub async fn ensure_project_pm(&self, project_id: &str) -> Result<(), DeskError> {
         let clean_id = validate_orchestration_project_id(project_id)?;

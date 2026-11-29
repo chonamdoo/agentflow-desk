@@ -177,7 +177,10 @@ pub use qa::{
     QaNodeRecord, QaNodeSimulator, QaNodesResponse, QaPlatform, QaRequest, QaRequestState,
     QaTestOutcome, QaVerdict,
 };
-pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
+pub use realtime::{
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions,
+    classify_realtime_event_notices,
+};
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
     RequestFingerprints, TimeoutConfig, jittered_backoff_for_attempt, parse_retry_after,
