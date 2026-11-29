@@ -61,7 +61,11 @@ public struct QaState: Sendable, Equatable {
     }
 
     public func canApprove(_ request: QaRequest) -> Bool {
-        canMutate && request.state == .draft
+        canMutate && request.state == .draft && !request.isDiscarded
+    }
+
+    public func canDiscard(_ request: QaRequest) -> Bool {
+        canMutate && request.state == .draft && !request.isDiscarded
     }
 
     public func canCancel(_ attempt: QaAttempt) -> Bool {
@@ -70,7 +74,7 @@ public struct QaState: Sendable, Equatable {
     }
 
     public func canRerun(_ request: QaRequest) -> Bool {
-        canMutate && request.state != .draft
+        canMutate && request.state != .draft && !request.isDiscarded
     }
 
     public var selectedRequest: QaRequest? {
@@ -79,11 +83,11 @@ public struct QaState: Sendable, Equatable {
     }
 
     public var awaitingApprovalCount: Int {
-        requests.filter { $0.state == .draft }.count
+        requests.filter { $0.state == .draft && !$0.isDiscarded }.count
     }
 
     public var unfinishedCount: Int {
-        requests.filter { $0.state != .closed && $0.overallVerdict != .pass }.count
+        requests.filter { $0.state != .closed && !$0.isDiscarded && $0.overallVerdict != .pass }.count
     }
 
     public func count(for filter: QaListFilter) -> Int {
@@ -97,8 +101,23 @@ public struct QaState: Sendable, Equatable {
     public var visibleRequests: [QaRequest] {
         switch filter {
         case .all: return requests
-        case .awaitingApproval: return requests.filter { $0.state == .draft }
-        case .unfinished: return requests.filter { $0.state != .closed && $0.overallVerdict != .pass }
+        case .awaitingApproval: return requests.filter { $0.state == .draft && !$0.isDiscarded }
+        case .unfinished: return requests.filter { $0.state != .closed && !$0.isDiscarded && $0.overallVerdict != .pass }
+        }
+    }
+
+    public func requests(forBotId botId: String, runId: String?) -> [QaRequest] {
+        requests.filter { request in
+            if request.requestedByBotId == botId {
+                return true
+            }
+            if let participants = request.participants, participants.contains(botId) {
+                return true
+            }
+            if let runId, !runId.isEmpty, request.afRun == runId {
+                return true
+            }
+            return false
         }
     }
 
@@ -126,6 +145,7 @@ public enum QaIntent: Sendable, Equatable {
     case selectAttempt(platform: QaPlatform, attempt: Int)
     case handlePushPayload(QaPushNotificationPayload)
     case approve(QaRequest)
+    case discard(QaRequest)
     case cancel(requestId: String, platform: QaPlatform, attempt: Int)
     case rerun(requestId: String, platform: QaPlatform)
     case attemptUpdated(QaAttempt)
@@ -139,6 +159,7 @@ public enum QaEffect: Sendable, Equatable {
     case fetchQaRequests(projectId: String?, afRun: String?)
     case fetchQaRequest(requestId: String)
     case approveQaRequest(requestId: String, expectedPayloadSha256: String)
+    case discardQaRequest(requestId: String)
     case cancelQaAttempt(requestId: String, platform: QaPlatform, attempt: Int)
     case rerunQaPlatform(requestId: String, platform: QaPlatform)
 }
@@ -202,6 +223,9 @@ public struct QaReducer: MviReducer {
         case .requestsLoaded(let requests):
             next.isLoading = false
             next.requests = requests
+            if let online = requests.compactMap(\.nodeOnline).last {
+                next.nodeOnline = online
+            }
             next.errorMessage = nil
             next.refusalCode = nil
             return ReduceResult(state: next)
@@ -211,6 +235,9 @@ public struct QaReducer: MviReducer {
             next.isSubmitting = false
             next.errorMessage = nil
             next.refusalCode = nil
+            if let online = request.nodeOnline {
+                next.nodeOnline = online
+            }
             if let idx = next.requests.firstIndex(where: { $0.requestId == request.requestId }) {
                 next.requests[idx] = request
             } else {
@@ -277,11 +304,9 @@ public struct QaReducer: MviReducer {
 
         case .approve(let request):
             guard next.canMutate else {
-                next.refusalCode = "mobile_scope_denied"
-                next.errorMessage = UserFacingCopy.refusalMessageKo(code: "mobile_scope_denied", fallback: "")
-                return ReduceResult(state: next)
+                return refuseReadonly(&next)
             }
-            guard !next.isSubmitting, request.state == .draft else {
+            guard !next.isSubmitting, request.state == .draft, !request.isDiscarded else {
                 return ReduceResult(state: next)
             }
             next.isSubmitting = true
@@ -292,11 +317,24 @@ public struct QaReducer: MviReducer {
                 effects: [.approveQaRequest(requestId: request.requestId, expectedPayloadSha256: request.payloadSha256)]
             )
 
+        case .discard(let request):
+            guard next.canMutate else {
+                return refuseReadonly(&next)
+            }
+            guard !next.isSubmitting, request.state == .draft, !request.isDiscarded else {
+                return ReduceResult(state: next)
+            }
+            next.isSubmitting = true
+            next.errorMessage = nil
+            next.refusalCode = nil
+            return ReduceResult(
+                state: next,
+                effects: [.discardQaRequest(requestId: request.requestId)]
+            )
+
         case .cancel(let requestId, let platform, let attempt):
             guard next.canMutate else {
-                next.refusalCode = "mobile_scope_denied"
-                next.errorMessage = UserFacingCopy.refusalMessageKo(code: "mobile_scope_denied", fallback: "")
-                return ReduceResult(state: next)
+                return refuseReadonly(&next)
             }
             guard !next.isSubmitting else { return ReduceResult(state: next) }
             next.isSubmitting = true
@@ -309,9 +347,7 @@ public struct QaReducer: MviReducer {
 
         case .rerun(let requestId, let platform):
             guard next.canMutate else {
-                next.refusalCode = "mobile_scope_denied"
-                next.errorMessage = UserFacingCopy.refusalMessageKo(code: "mobile_scope_denied", fallback: "")
-                return ReduceResult(state: next)
+                return refuseReadonly(&next)
             }
             guard !next.isSubmitting else { return ReduceResult(state: next) }
             next.isSubmitting = true
@@ -350,5 +386,11 @@ public struct QaReducer: MviReducer {
             next.refusalCode = nil
             return ReduceResult(state: next)
         }
+    }
+
+    private func refuseReadonly(_ state: inout QaState) -> ReduceResult<QaState, QaEffect> {
+        state.refusalCode = "mobile_scope_denied"
+        state.errorMessage = UserFacingCopy.refusalMessageKo(code: "mobile_scope_denied", fallback: "")
+        return ReduceResult(state: state)
     }
 }

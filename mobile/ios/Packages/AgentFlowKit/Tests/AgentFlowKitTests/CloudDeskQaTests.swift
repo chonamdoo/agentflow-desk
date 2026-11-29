@@ -536,4 +536,186 @@ final class CloudDeskQaTests: XCTestCase {
             XCTAssertEqual(error, .networkFailure("증거 해시가 기록과 달라 표시하지 않습니다."))
         }
     }
+
+    func testQaAdditiveDtoFieldsAndDiscardEndpointDecodeCleanly() async throws {
+        let (qaRepo, hostRepo) = try await makeLiveRepos(scope: .standard)
+
+        MockQaURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let path = url.path
+            let makeResp: (Int) throws -> HTTPURLResponse = { status in
+                try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
+            }
+
+            switch (request.httpMethod, path) {
+            case ("GET", "/api/host/status"):
+                let json = #"{"mode":"normal","headlessHost":true,"canResume":false,"instanceId":"inst-live","desktopConnected":false,"qaNodeOnline":true,"activeRunCount":3}"#
+                return (try makeResp(200), Data(json.utf8))
+            case ("GET", "/api/qa/requests"):
+                let json = """
+                {"requests":[{"requestId":"req-bot-1","projectId":"proj-1","afRun":"run_91c4","cardKey":"card:142","afRequestId":"afr-9","commitSha":"7c1e4d9abc","suiteId":"af-mobile-smoke","suiteVersion":"v4","requiredPlatforms":["android","ios"],"payloadSha256":"\(self.validSha)","state":"approved","approvedBy":"mobile_owner","approvedAt":"2026-11-26T00:00:00.000Z","participants":["bot-coder","bot-qa"],"requestedByBotId":"bot-coder","botNote":"두 플랫폼에서 첫 화면 문구만 확인하면 됩니다.","discardedAt":null,"nodeOnline":false,"attempts":[{"requestId":"req-bot-1","platform":"android","attempt":1,"state":"reported","cause":"initial","cancelRequestedAt":null,"reasonCode":"binding_mismatch","bindingChain":{"approvedSha":"7c1e4d9","checkoutSha":"7c1e4d9","builtSha":"90fe12a8c013","installedSha":"4b17ce0920aa","runId":"dq-7f31-1","matched":false},"result":{"status":"BLOCKED","code":"binding_mismatch","builtCommitSha":"7c1e4d9","artifactSha256":"90fe12a8c013","installedSha256":"4b17ce0920aa","appQaRunId":"dq-7f31-1","deviceId":"pixel7_api34_afqa","deviceName":"Pixel 7 AVD","osVersion":"Android 14","requiredTestIds":["smoke.launch"],"tests":[],"failedStep":"install","resultSha256":"\(self.validSha2)","isAfRunDone":false},"artifacts":[],"isAfRunDone":false}],"isAfRunDone":false}]}
+                """
+                return (try makeResp(200), Data(json.utf8))
+            case ("POST", "/api/qa/requests/req-draft-1/discard"):
+                let json = """
+                {"requestId":"req-draft-1","projectId":"proj-1","afRun":"run_91c4","cardKey":"card:143","afRequestId":null,"commitSha":"7c1e4d9","suiteId":"af-mobile-smoke","suiteVersion":"v4","requiredPlatforms":["ios"],"payloadSha256":"\(self.validSha)","state":"closed","approvedBy":null,"approvedAt":null,"participants":["bot-coder"],"requestedByBotId":"bot-coder","botNote":"초안","discardedAt":"2026-11-29T01:00:00Z","nodeOnline":true,"attempts":[],"isAfRunDone":false}
+                """
+                return (try makeResp(200), Data(json.utf8))
+            default:
+                XCTFail("Unexpected request: \(request.httpMethod ?? "?") \(path)")
+                throw URLError(.badURL)
+            }
+        }
+
+        let hostStatus = try await hostRepo.fetchHostStatus()
+        XCTAssertEqual(hostStatus.mode, .normal)
+        XCTAssertEqual(hostStatus.desktopConnected, false)
+        XCTAssertEqual(hostStatus.qaNodeOnline, true)
+        XCTAssertEqual(hostStatus.activeRunCount, 3)
+
+        let requests = try await qaRepo.fetchQaRequests(projectId: nil, afRun: nil)
+        XCTAssertEqual(requests.count, 1)
+        let req = requests[0]
+        XCTAssertEqual(req.participants, ["bot-coder", "bot-qa"])
+        XCTAssertEqual(req.requestedByBotId, "bot-coder")
+        XCTAssertEqual(req.botNote, "두 플랫폼에서 첫 화면 문구만 확인하면 됩니다.")
+        XCTAssertNil(req.discardedAt)
+        XCTAssertFalse(req.isDiscarded)
+        XCTAssertEqual(req.nodeOnline, false)
+
+        let attempt = try XCTUnwrap(req.attempts.first)
+        XCTAssertEqual(attempt.reasonCode, "binding_mismatch")
+        XCTAssertEqual(attempt.bindingChain?.approvedSha, "7c1e4d9")
+        XCTAssertEqual(attempt.bindingChain?.checkoutSha, "7c1e4d9")
+        XCTAssertEqual(attempt.bindingChain?.builtSha, "90fe12a8c013")
+        XCTAssertEqual(attempt.bindingChain?.installedSha, "4b17ce0920aa")
+        XCTAssertEqual(attempt.bindingChain?.runId, "dq-7f31-1")
+        XCTAssertEqual(attempt.bindingChain?.matched, false)
+
+        let links = try XCTUnwrap(attempt.bindingChain?.links(reasonCode: attempt.reasonCode))
+        XCTAssertEqual(links.count, 6)
+        XCTAssertEqual(links.map(\.titleKo), ["승인", "체크아웃", "빌드", "설치", "실행", "대조"])
+        XCTAssertEqual(links[3].status, .mismatched)
+        XCTAssertEqual(links[5].status, .mismatched)
+
+        let discarded = try await qaRepo.discardQaRequest(requestId: "req-draft-1")
+        XCTAssertEqual(discarded.state, .closed)
+        XCTAssertEqual(discarded.discardedAt, "2026-11-29T01:00:00Z")
+        XCTAssertTrue(discarded.isDiscarded)
+    }
+
+    func testQaAllEightBlockedReasonCodesHaveCanonicalKoreanCopy() {
+        let expectedCodes = [
+            "device_unavailable",
+            "build_failed",
+            "install_failed",
+            "binding_mismatch",
+            "required_missing",
+            "no_report",
+            "interrupted",
+            "infra_error"
+        ]
+        XCTAssertEqual(QaBlockedReason.allCases.map(\.rawValue), expectedCodes)
+        for code in expectedCodes {
+            let described = QaBlockedReason.describe(code: code)
+            XCTAssertNotNil(described, "Missing copy for \(code)")
+            XCTAssertFalse(described?.titleKo.isEmpty ?? true)
+            XCTAssertFalse(described?.descriptionKo.isEmpty ?? true)
+        }
+        XCTAssertTrue(QaOverallStatus.unknown.isOpenVerdict)
+        XCTAssertEqual(QaOverallStatus.unknown.labelKo, "실행 미확인")
+    }
+
+    func testQaDiscardStateTransitionAndReadonlyGating() {
+        let reducer = QaReducer()
+        let draft = makeRequest(requestId: "req-d", state: .draft)
+
+        let readonlyState = QaState(requests: [draft], sessionScope: .readonly)
+        XCTAssertFalse(readonlyState.canDiscard(draft))
+        let denied = reducer.reduce(state: readonlyState, intent: .discard(draft))
+        XCTAssertTrue(denied.effects.isEmpty)
+        XCTAssertEqual(denied.state.refusalCode, "mobile_scope_denied")
+
+        let standardState = QaState(requests: [draft], sessionScope: .standard)
+        XCTAssertTrue(standardState.canDiscard(draft))
+        XCTAssertEqual(standardState.awaitingApprovalCount, 1)
+
+        let discarding = reducer.reduce(state: standardState, intent: .discard(draft))
+        XCTAssertTrue(discarding.state.isSubmitting)
+        XCTAssertEqual(discarding.effects, [.discardQaRequest(requestId: "req-d")])
+
+        let closedDraft = QaRequest(
+            requestId: "req-d",
+            projectId: draft.projectId,
+            afRun: draft.afRun,
+            cardKey: draft.cardKey,
+            commitSha: draft.commitSha,
+            suiteId: draft.suiteId,
+            suiteVersion: draft.suiteVersion,
+            requiredPlatforms: draft.requiredPlatforms,
+            payloadSha256: draft.payloadSha256,
+            state: .closed,
+            discardedAt: "2026-11-29T01:05:00Z",
+            nodeOnline: false
+        )
+        let afterDiscard = reducer.reduce(state: discarding.state, intent: .requestLoaded(closedDraft)).state
+        XCTAssertFalse(afterDiscard.isSubmitting)
+        XCTAssertFalse(afterDiscard.canDiscard(closedDraft))
+        XCTAssertFalse(afterDiscard.canApprove(closedDraft))
+        XCTAssertEqual(afterDiscard.awaitingApprovalCount, 0)
+        XCTAssertEqual(afterDiscard.unfinishedCount, 0)
+        XCTAssertFalse(afterDiscard.nodeOnline)
+    }
+
+    @MainActor
+    func testRemoteAliveStateAndViewsConstructCleanly() {
+        let hostReducer = HostModeReducer()
+        let disconnectedStatus = HostStatus(
+            mode: .normal,
+            headlessHost: true,
+            canResume: false,
+            instanceId: "inst-alive",
+            desktopConnected: false,
+            qaNodeOnline: true,
+            activeRunCount: 2
+        )
+        let aliveState = hostReducer.reduce(
+            state: HostModeState(sessionScope: .standard),
+            intent: .statusLoaded(disconnectedStatus)
+        ).state
+        XCTAssertTrue(aliveState.showsRemoteAlive)
+        XCTAssertTrue(aliveState.isDesktopDisconnected)
+        XCTAssertFalse(aliveState.showsBootHoldBanner)
+        XCTAssertFalse(aliveState.showsQuarantineNotice)
+
+        let reconnected = hostReducer.reduce(state: aliveState, intent: .setDesktopDisconnected(false)).state
+        XCTAssertFalse(reconnected.showsRemoteAlive)
+
+        let quarantined = hostReducer.reduce(
+            state: aliveState,
+            intent: .statusLoaded(HostStatus(mode: .quarantine, headlessHost: true, canResume: false, instanceId: "inst-q"))
+        ).state
+        XCTAssertFalse(quarantined.showsRemoteAlive)
+        XCTAssertTrue(quarantined.showsQuarantineNotice)
+
+        let draft = makeRequest(requestId: "req-bot", state: .draft)
+        let failAttempt = makeAttempt(platform: .android, attempt: 1, state: .reported, verdict: .fail, failedStep: "pairing.reconnect")
+        let failedReq = makeRequest(requestId: "req-bot-res", state: .approved, attempts: [failAttempt])
+        XCTAssertEqual(BotThreadQaCardView.appSourceBadgeText, "AgentFlow가 만든 카드")
+
+        _ = BotThreadQaCardView(request: draft, canMutate: true)
+        _ = BotThreadQaCardView(request: failedReq, canMutate: false)
+        _ = RemoteAliveCardView(qaNodeOnline: true, pendingApprovals: [])
+        _ = QaBindingChainRowView(
+            chain: QaBindingChain(
+                approvedSha: "7c1e4d9",
+                checkoutSha: "7c1e4d9",
+                builtSha: "90fe12a8c013",
+                installedSha: "90fe12a8c013",
+                runId: "dq-1",
+                matched: true
+            )
+        )
+        _ = QaNodeOfflineBanner()
+    }
 }

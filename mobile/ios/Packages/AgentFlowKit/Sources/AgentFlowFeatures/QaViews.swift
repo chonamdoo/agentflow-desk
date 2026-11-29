@@ -104,25 +104,7 @@ public struct QaRequestListView: View {
                 }
 
                 if !state.nodeOnline {
-                    HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                        Image(systemName: "wifi.slash")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(palette.fg3)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("QA 노드 오프라인")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.fg2)
-                            Text("요청은 접수됩니다. 노드가 돌아와야 실행됩니다.")
-                                .font(AgentFlowFont.xxxs)
-                                .foregroundStyle(palette.fg4)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(AgentFlowSpace.u3)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                            .strokeBorder(palette.fg.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    )
+                    QaNodeOfflineBanner()
                 }
 
                 if let error = state.errorMessage {
@@ -147,41 +129,57 @@ public struct QaRequestListView: View {
                     )
                 } else {
                     ForEach(state.visibleRequests) { request in
-                        Button {
-                            if request.state == .draft {
-                                approvalSheetRequest = request
-                            } else {
-                                onOpenRequest(request)
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(request.cardKey)
-                                            .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                        Text("\(request.shortCommitSha) · \(request.requiredPlatforms.map(\.rawValue).joined(separator: ", "))")
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            Button {
+                                if request.state == .draft && !request.isDiscarded {
+                                    approvalSheetRequest = request
+                                } else {
+                                    onOpenRequest(request)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(request.cardKey)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                            Text("\(request.shortCommitSha) · \(request.requiredPlatforms.map(\.rawValue).joined(separator: ", "))")
+                                                .font(AgentFlowFont.monoXxs)
+                                                .foregroundStyle(palette.fg4)
+                                        }
+                                        Spacer(minLength: 0)
+                                        if request.isDiscarded {
+                                            KindTag("버려짐")
+                                        } else if request.state == .draft {
+                                            KindTag("승인 대기")
+                                        }
+                                    }
+                                    HStack(spacing: 8) {
+                                        QaVerdictBadge(status: request.overallVerdict)
+                                        Text(request.suiteId)
                                             .font(AgentFlowFont.monoXxs)
-                                            .foregroundStyle(palette.fg4)
+                                            .foregroundStyle(palette.fg3)
+                                        if let participants = request.participants, !participants.isEmpty {
+                                            KindTag("참여 \(participants.count)")
+                                        }
+                                        Spacer(minLength: 0)
                                     }
-                                    Spacer(minLength: 0)
-                                    if request.state == .draft {
-                                        KindTag("승인 대기")
-                                    }
-                                }
-                                HStack(spacing: 8) {
-                                    QaVerdictBadge(status: request.overallVerdict)
-                                    Text(request.suiteId)
-                                        .font(AgentFlowFont.monoXxs)
-                                        .foregroundStyle(palette.fg3)
-                                    Spacer(minLength: 0)
                                 }
                             }
-                            .padding(AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .agentFlowCard()
+                            .buttonStyle(TactileCardButtonStyle())
+
+                            if state.canDiscard(request) {
+                                Button("초안 버리기") {
+                                    qa.send(.discard(request))
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(state.isSubmitting)
+                                .accessibilityIdentifier("qa-discard-\(request.requestId)")
+                            }
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
                     }
                 }
 
@@ -258,15 +256,16 @@ public struct QaApprovalSheetView: View {
                             title: "모바일 QA 승인",
                             runId: latest.afRun,
                             sha256: latest.shortPayloadSha,
-                            facts: [
-                                AuthorityFact(label: "실행", value: "\(latest.afRun) · \(latest.cardKey)"),
-                                AuthorityFact(label: "커밋", value: latest.shortCommitSha),
-                                AuthorityFact(label: "Suite", value: "\(latest.suiteId) \(latest.suiteVersion)"),
-                                AuthorityFact(label: "플랫폼", value: latest.requiredPlatforms.map(\.displayName).joined(separator: " · ")),
-                                AuthorityFact(label: "요청 해시", value: latest.shortPayloadSha)
-                            ]
+                            facts: latest.approvalFacts().map { AuthorityFact(label: $0.label, value: $0.value) }
                         )
                     )
+
+                    if let botNote = latest.botNote, !botNote.isEmpty {
+                        BotProseCard(
+                            agentName: latest.requestedByBotId ?? "봇",
+                            text: botNote
+                        )
+                    }
 
                     if state.canApprove(latest) {
                         VStack(spacing: AgentFlowSpace.u2) {
@@ -276,6 +275,15 @@ public struct QaApprovalSheetView: View {
                             .buttonStyle(AchromaticPrimaryButtonStyle())
                             .disabled(state.isSubmitting)
                             .accessibilityIdentifier("qa-approve-button")
+
+                            if state.canDiscard(latest) {
+                                Button("초안 버리기") {
+                                    qa.send(.discard(latest))
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(state.isSubmitting)
+                                .accessibilityIdentifier("qa-sheet-discard-button")
+                            }
 
                             Button("닫기", action: onClose)
                                 .buttonStyle(SurfaceSecondaryButtonStyle())
@@ -287,7 +295,14 @@ public struct QaApprovalSheetView: View {
                         QaDenyNotice(
                             icon: "eye",
                             title: "보기 전용 프로필에서는 승인할 수 없습니다",
-                            detail: "읽기 전용 프로필(mobile:readonly)에서는 승인·취소·다시 실행 버튼이 표시되지 않으며 서버도 403으로 거절합니다."
+                            detail: "읽기 전용 프로필(mobile:readonly)에서는 승인·버리기·취소·다시 실행 버튼이 표시되지 않으며 서버도 403으로 거절합니다."
+                        )
+                    } else if latest.isDiscarded {
+                        InlineNotice(
+                            tone: .idle,
+                            icon: "trash",
+                            title: "버려진 초안입니다",
+                            detail: "이 초안은 닫혀서 더 이상 승인하거나 실행할 수 없습니다."
                         )
                     } else if latest.state != .draft {
                         Button("결과 보기") {
@@ -319,6 +334,8 @@ public struct QaApprovalSheetView: View {
             .onChange(of: latest.state) { _, newState in
                 if newState == .approved {
                     onApprovedOpenDetail(latest)
+                } else if latest.isDiscarded {
+                    onClose()
                 }
             }
         }
@@ -367,9 +384,19 @@ public struct QaResultDetailView: View {
                 if state.isLoading && request == nil {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if let request {
+                    if !state.nodeOnline || request.nodeOnline == false {
+                        QaNodeOfflineBanner()
+                    }
+
                     Text("\(request.afRun) · \(request.shortCommitSha) · \(request.suiteId) \(request.suiteVersion)")
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg4)
+
+                    if let participants = request.participants, !participants.isEmpty {
+                        Text("참여 봇 · \(participants.joined(separator: ", "))")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
 
                     overallCard(request, palette: palette)
 
@@ -378,6 +405,12 @@ public struct QaResultDetailView: View {
                     }
 
                     realDeviceManualSection(request: request, palette: palette)
+
+                    QaDenyNotice(
+                        icon: "shield.lefthalf.filled",
+                        title: "통과해도 병합·완료는 승인되지 않습니다",
+                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 병합을 자동 승인하지 않습니다."
+                    )
 
                     QaDenyNotice(
                         icon: "lock.doc",
@@ -487,8 +520,31 @@ public struct QaResultDetailView: View {
                         )
                     }
 
+                    if let blocked = displayed.blockedReasonDescription {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(blocked.titleKo)
+                                .font(AgentFlowFont.xxs.weight(.bold))
+                                .foregroundStyle(palette.refusal)
+                            Text(blocked.descriptionKo)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.refusal.opacity(0.11)))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.refusal.opacity(0.32), lineWidth: 1))
+                    }
+
+                    if let chain = displayed.resolvedBindingChain(approvedCommitSha: request.commitSha) {
+                        QaBindingChainRowView(
+                            chain: chain,
+                            reasonCode: displayed.effectiveReasonCode
+                        )
+                    }
+
                     if let result = displayed.result {
-                        KeyValueCard(rows: resultRows(result))
+                        KeyValueCard(rows: resultRows(result, reasonCode: displayed.effectiveReasonCode))
                     }
 
                     let isolatedArtifacts = request.artifacts(for: platform, attempt: displayed.attempt)
@@ -553,18 +609,27 @@ public struct QaResultDetailView: View {
         }
     }
 
-    private func resultRows(_ result: QaJobResult) -> [(String, String)] {
+    private func resultRows(_ result: QaJobResult, reasonCode: String? = nil) -> [(String, String)] {
         let passCount = result.tests.filter { $0.status == .pass }.count
+        let bindingText: String
+        if result.isBinaryBindingMatched {
+            bindingText = "\(result.artifactSha256.map { String($0.prefix(12)) } ?? "") = 일치함"
+        } else if let art = result.artifactSha256, let inst = result.installedSha256 {
+            bindingText = "\(String(art.prefix(12))) ≠ \(String(inst.prefix(12)))"
+        } else {
+            bindingText = "대조 안 됨"
+        }
         var rows: [(String, String)] = [
             ("필수 테스트", "\(passCount) / \(result.requiredTestIds.count)"),
             ("빌드 커밋", String(result.builtCommitSha.prefix(7))),
-            ("산출물 · 설치본", result.isBinaryBindingMatched ? "일치함" : "대조 안 됨")
+            ("산출물 · 설치본", bindingText)
         ]
         if let step = result.failedStep, !step.isEmpty {
             rows.append(("막힌 단계", step))
         }
-        if let code = result.code, !code.isEmpty {
-            rows.append(("사유 코드", code))
+        if let code = reasonCode ?? result.code, !code.isEmpty {
+            let label = QaBlockedReason.describe(code: code)?.titleKo ?? code
+            rows.append(("사유 코드", "\(label) (\(code))"))
         }
         return rows
     }
@@ -598,6 +663,109 @@ public struct QaResultDetailView: View {
                 }
             }
             .agentFlowCard()
+        }
+    }
+}
+
+/// Dashed notice shown when the Mac QA node is offline.
+public struct QaNodeOfflineBanner: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.fg3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("QA 노드 오프라인")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg2)
+                Text("요청은 접수됩니다. 노드가 돌아와야 실행됩니다.")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg4)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(AgentFlowSpace.u3)
+        .overlay(
+            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                .strokeBorder(palette.fg.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        )
+    }
+}
+
+/// 6-link binary binding chain row (`1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조`).
+public struct QaBindingChainRowView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let chain: QaBindingChain
+    private let reasonCode: String?
+
+    public init(chain: QaBindingChain, reasonCode: String? = nil) {
+        self.chain = chain
+        self.reasonCode = reasonCode
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let links = chain.links(reasonCode: reasonCode)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let isBindingMismatch = !chain.matched
+            && (reasonCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == QaBlockedReason.bindingMismatch.rawValue
+                || links.contains { $0.status == .mismatched && $0.index <= 4 })
+        let headerTitle = chain.matched
+            ? "결속 사슬 여섯 고리 · 모두 일치"
+            : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치 (binding_mismatch)" : "결속 사슬 여섯 고리 · 대조 안 됨")
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: 6) {
+                Image(systemName: chain.matched ? "link.badge.plus" : "exclamationmark.triangle")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(chain.matched ? palette.done : palette.failed)
+                Text(headerTitle)
+                    .font(AgentFlowFont.xxs.weight(.bold))
+                    .foregroundStyle(chain.matched ? palette.fg2 : palette.failed)
+                Spacer(minLength: 0)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(links.enumerated()), id: \.element.id) { index, link in
+                        let tint = linkColor(for: link.status, palette: palette)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(link.index) \(link.titleKo)")
+                                .font(AgentFlowFont.xxxs.weight(.bold))
+                                .foregroundStyle(tint)
+                            Text(link.displayValue)
+                                .font(AgentFlowFont.monoXxs)
+                                .foregroundStyle(link.status == .missing ? palette.fg4 : palette.fg2)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(tint.opacity(0.11)))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+
+                        if index < links.count - 1 {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.fg4)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.s2))
+        .overlay(shape.strokeBorder(chain.matched ? palette.line2 : palette.failed.opacity(0.38), lineWidth: 1))
+    }
+
+    private func linkColor(for status: QaBindingChain.LinkStatus, palette: AgentFlowPalette) -> Color {
+        switch status {
+        case .matched: return palette.done
+        case .mismatched: return palette.failed
+        case .missing: return palette.idle
         }
     }
 }

@@ -92,20 +92,175 @@ public struct HostModeBannerView: View {
             .overlay(alignment: .bottom) {
                 Rectangle().fill(palette.failed.opacity(0.34)).frame(height: 1)
             }
+        } else if state.showsRemoteAlive {
+            Button(action: onOpenDetail) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.done)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("데스크톱만 끊겼습니다 · 폰·QA 노드 연결됨")
+                            .font(AgentFlowFont.xxs.weight(.bold))
+                            .foregroundStyle(palette.fg)
+                        Text("VM과 돌던 작업은 계속됩니다. 승인도 지금 됩니다.")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .background(palette.done.opacity(0.09))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(palette.done.opacity(0.30)).frame(height: 1)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("host-remote-alive-banner")
         }
     }
 }
 
-/// Full Cloud Desk `boot-hold` resume screen (`m-remote-resume`).
+/// Remote status card when only the Mac desktop tunnel is disconnected (`m-remote-alive`).
+public struct RemoteAliveCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let qaNodeOnline: Bool
+    private let pendingApprovals: [ApprovalRequest]
+    private let onOpenApproval: ((String) -> Void)?
+
+    public init(
+        qaNodeOnline: Bool = true,
+        pendingApprovals: [ApprovalRequest] = [],
+        onOpenApproval: ((String) -> Void)? = nil
+    ) {
+        self.qaNodeOnline = qaNodeOnline
+        self.pendingApprovals = pendingApprovals
+        self.onOpenApproval = onOpenApproval
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let rows: [(title: String, status: String, active: Bool)] = [
+            ("VM과 돌던 작업", "영향 없음", true),
+            ("폰", "연결됨", true),
+            ("QA 노드", qaNodeOnline ? "연결됨" : "오프라인", qaNodeOnline),
+            ("Mac 데스크톱", "끊김", false)
+        ]
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.fg3)
+                    Text("데스크톱만 끊겼습니다")
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                    KindTag("연결됨")
+                }
+
+                Text("터널이 끊겨 Mac 화면은 닿지 않습니다. 폰은 다른 길로 붙어 있어서 계속 보이고 승인도 됩니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Circle()
+                                .fill(row.active ? palette.done : palette.fg4)
+                                .frame(width: 7, height: 7)
+                            Text(row.title)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: 0)
+                            Text(row.status)
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(row.active ? palette.done : palette.fg4)
+                        }
+                        .padding(.vertical, 8)
+                        if index < rows.count - 1 {
+                            Rectangle().fill(palette.line).frame(height: 1)
+                        }
+                    }
+                }
+            }
+            .padding(15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .agentFlowCard()
+
+            SectionHeading(text: "지금 나를 기다리는 것")
+            if pendingApprovals.isEmpty {
+                EmptyStateCard(
+                    title: "대기 중인 승인이 없습니다",
+                    detail: "새 승인 요청이 도착하면 터널이 끊겨 있어도 폰에서 바로 확인할 수 있습니다."
+                )
+            } else {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(pendingApprovals) { approval in
+                        Button {
+                            onOpenApproval?(approval.id)
+                        } label: {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(palette.needs)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(approval.title)
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    Text(approval.botName)
+                                        .font(AgentFlowFont.xxxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agentFlowCard()
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                    }
+                }
+            }
+
+            InlineNotice(
+                tone: .failed,
+                icon: "lock",
+                title: "폰으로 터널을 고칠 수는 없습니다",
+                detail: "데스크톱 붙기는 그 기계에서 다시 해야 합니다. 폰은 보고 승인하는 길이에요."
+            )
+        }
+    }
+}
+
+/// Full Cloud Desk `boot-hold` resume screen (`m-remote-resume`) and `m-remote-alive`.
 public struct HostModeResumeDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let hostMode: HostModeStore
     private let hostLabel: String
+    private let qaNodeOnline: Bool
+    private let pendingApprovals: [ApprovalRequest]
+    private let onOpenApproval: ((String) -> Void)?
     private let onDismiss: () -> Void
 
-    public init(hostMode: HostModeStore, hostLabel: String, onDismiss: @escaping () -> Void) {
+    public init(
+        hostMode: HostModeStore,
+        hostLabel: String,
+        qaNodeOnline: Bool = true,
+        pendingApprovals: [ApprovalRequest] = [],
+        onOpenApproval: ((String) -> Void)? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
         self.hostMode = hostMode
         self.hostLabel = hostLabel
+        self.qaNodeOnline = qaNodeOnline
+        self.pendingApprovals = pendingApprovals
+        self.onOpenApproval = onOpenApproval
         self.onDismiss = onDismiss
     }
 
@@ -135,82 +290,92 @@ public struct HostModeResumeDetailView: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text(state.status?.mode.labelKo ?? "재개 대기")
-                        .font(AgentFlowFont.xxxs.weight(.bold))
-                        .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
-                    Text("재부팅 뒤 멈춰 있습니다")
-                        .font(AgentFlowFont.title)
-                        .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
-                    Text("조회와 승인은 지금도 됩니다. 저절로 움직이는 것만 멈춰 있어요 — 루틴, 봇 복구, 대기 작업 배정.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg2)
-                }
-                .padding(15)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .agentFlowCard(
-                    cornerRadius: AgentFlowRadius.xl,
-                    elevation: .lift1,
-                    borderColor: palette.needs.opacity(0.44),
-                    tintColor: palette.needs.opacity(0.09)
-                )
-
-                SectionHeading(text: "재개하면 돌아오는 것")
-                VStack(spacing: 0) {
-                    ForEach(Array(Self.resumeItems.enumerated()), id: \.offset) { index, item in
-                        HStack(spacing: AgentFlowSpace.u3) {
-                            Image(systemName: "play.circle")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(palette.needs)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                                Text(item.detail).font(AgentFlowFont.xxxs).foregroundStyle(palette.fg4)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: 48)
-                        if index < Self.resumeItems.count - 1 {
-                            Rectangle().fill(palette.line).frame(height: 1)
-                        }
-                    }
-                }
-                .agentFlowCard()
-
-                if state.canShowResumeButton {
-                    VStack(spacing: AgentFlowSpace.u2) {
-                        Button(state.isResuming ? "재개 요청 중…" : "재개") {
-                            hostMode.send(.resume)
-                        }
-                        .buttonStyle(AchromaticPrimaryButtonStyle())
-                        .disabled(state.isResuming)
-
-                        Button("그대로 두기", action: onDismiss)
-                            .buttonStyle(SurfaceSecondaryButtonStyle())
-                    }
-                    Text("재개하면 서버가 다시 뜹니다. 데스크톱은 붙기를 처음부터 다시 하고, 이 폰 세션은 그대로 남습니다.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                } else if state.sessionScope == .readonly {
-                    InlineNotice(
-                        tone: .refusal,
-                        icon: "eye",
-                        title: "보기 전용 프로필에서는 재개할 수 없습니다",
-                        detail: "소유자 권한(mobile:standard)으로 연결된 기기나 데스크톱에서만 재개할 수 있습니다."
+                if state.showsRemoteAlive {
+                    RemoteAliveCardView(
+                        qaNodeOnline: state.status?.qaNodeOnline ?? qaNodeOnline,
+                        pendingApprovals: pendingApprovals,
+                        onOpenApproval: onOpenApproval
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("오류가 아닙니다")
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg2)
-                    Text("재부팅하면 늘 여기로 옵니다. 복원한 디스크가 스스로 어제 일을 이어 하는 걸 막는 장치예요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
+                if state.status?.mode == .bootHold || !state.showsRemoteAlive {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text(state.status?.mode.labelKo ?? "재개 대기")
+                            .font(AgentFlowFont.xxxs.weight(.bold))
+                            .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
+                        Text("재부팅 뒤 멈춰 있습니다")
+                            .font(AgentFlowFont.title)
+                            .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
+                        Text("조회와 승인은 지금도 됩니다. 저절로 움직이는 것만 멈춰 있어요 — 루틴, 봇 복구, 대기 작업 배정.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                    }
+                    .padding(15)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard(
+                        cornerRadius: AgentFlowRadius.xl,
+                        elevation: .lift1,
+                        borderColor: palette.needs.opacity(0.44),
+                        tintColor: palette.needs.opacity(0.09)
+                    )
+
+                    SectionHeading(text: "재개하면 돌아오는 것")
+                    VStack(spacing: 0) {
+                        ForEach(Array(Self.resumeItems.enumerated()), id: \.offset) { index, item in
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                Image(systemName: "play.circle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(palette.needs)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                                    Text(item.detail).font(AgentFlowFont.xxxs).foregroundStyle(palette.fg4)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(minHeight: 48)
+                            if index < Self.resumeItems.count - 1 {
+                                Rectangle().fill(palette.line).frame(height: 1)
+                            }
+                        }
+                    }
+                    .agentFlowCard()
+
+                    if state.canShowResumeButton {
+                        VStack(spacing: AgentFlowSpace.u2) {
+                            Button(state.isResuming ? "재개 요청 중…" : "재개") {
+                                hostMode.send(.resume)
+                            }
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
+                            .disabled(state.isResuming)
+
+                            Button("그대로 두기", action: onDismiss)
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                        }
+                        Text("재개하면 서버가 다시 뜹니다. 데스크톱은 붙기를 처음부터 다시 하고, 이 폰 세션은 그대로 남습니다.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    } else if state.sessionScope == .readonly {
+                        InlineNotice(
+                            tone: .refusal,
+                            icon: "eye",
+                            title: "보기 전용 프로필에서는 재개할 수 없습니다",
+                            detail: "소유자 권한(mobile:standard)으로 연결된 기기나 데스크톱에서만 재개할 수 있습니다."
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("오류가 아닙니다")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg2)
+                        Text("재부팅하면 늘 여기로 옵니다. 복원한 디스크가 스스로 어제 일을 이어 하는 걸 막는 장치예요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
                 }
-                .padding(AgentFlowSpace.u3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .agentFlowCard()
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)

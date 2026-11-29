@@ -6,6 +6,9 @@ public struct HostStatusResponseDTO: Decodable, Sendable {
     public let headlessHost: Bool
     public let canResume: Bool
     public let instanceId: String
+    public let desktopConnected: Bool?
+    public let qaNodeOnline: Bool?
+    public let activeRunCount: Int?
 }
 
 public struct HostResumeResponseDTO: Decodable, Sendable {
@@ -46,6 +49,15 @@ public struct QaJobResultDTO: Decodable, Sendable {
     public let isAfRunDone: Bool
 }
 
+public struct QaBindingChainDTO: Decodable, Sendable {
+    public let approvedSha: String?
+    public let checkoutSha: String?
+    public let builtSha: String?
+    public let installedSha: String?
+    public let runId: String?
+    public let matched: Bool?
+}
+
 public struct QaAttemptDTO: Decodable, Sendable {
     public let requestId: String
     public let platform: String
@@ -55,6 +67,8 @@ public struct QaAttemptDTO: Decodable, Sendable {
     public let cancelRequestedAt: FlexibleTimestamp?
     public let result: QaJobResultDTO?
     public let artifacts: [QaArtifactDTO]?
+    public let reasonCode: String?
+    public let bindingChain: QaBindingChainDTO?
     public let isAfRunDone: Bool
 }
 
@@ -73,6 +87,11 @@ public struct QaRequestDTO: Decodable, Sendable {
     public let approvedBy: String?
     public let approvedAt: FlexibleTimestamp?
     public let attempts: [QaAttemptDTO]?
+    public let participants: [String]?
+    public let requestedByBotId: String?
+    public let botNote: String?
+    public let discardedAt: String?
+    public let nodeOnline: Bool?
     public let isAfRunDone: Bool
 }
 
@@ -97,7 +116,10 @@ enum QaDtoMapper {
             mode: mode,
             headlessHost: dto.headlessHost,
             canResume: dto.canResume,
-            instanceId: dto.instanceId
+            instanceId: dto.instanceId,
+            desktopConnected: dto.desktopConnected,
+            qaNodeOnline: dto.qaNodeOnline,
+            activeRunCount: dto.activeRunCount
         )
     }
 
@@ -136,7 +158,12 @@ enum QaDtoMapper {
             state: state,
             approvedBy: dto.approvedBy,
             approvedAt: dto.approvedAt?.date,
-            attempts: attempts
+            attempts: attempts,
+            participants: dto.participants,
+            requestedByBotId: dto.requestedByBotId,
+            botNote: dto.botNote,
+            discardedAt: dto.discardedAt,
+            nodeOnline: dto.nodeOnline
         )
     }
 
@@ -161,6 +188,16 @@ enum QaDtoMapper {
                 bytes: $0.bytes
             )
         }
+        let chain = dto.bindingChain.map {
+            QaBindingChain(
+                approvedSha: $0.approvedSha,
+                checkoutSha: $0.checkoutSha,
+                builtSha: $0.builtSha,
+                installedSha: $0.installedSha,
+                runId: $0.runId,
+                matched: $0.matched ?? false
+            )
+        }
         return QaAttempt(
             requestId: dto.requestId,
             platform: platform,
@@ -169,7 +206,9 @@ enum QaDtoMapper {
             cause: cause,
             cancelRequestedAt: dto.cancelRequestedAt?.date,
             result: mappedResult,
-            artifacts: artifacts
+            artifacts: artifacts,
+            reasonCode: dto.reasonCode,
+            bindingChain: chain
         )
     }
 

@@ -104,6 +104,18 @@ public final class LiveQaRepository: QaRepository, Sendable {
         return try QaDtoMapper.mapRequest(dto)
     }
 
+    public func discardQaRequest(requestId: String) async throws -> QaRequest {
+        let (profile, token) = try await activeContext()
+        let encodedRequest = try encodedSegment(requestId, field: "requestId")
+        let dto: QaRequestDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/qa/requests/\(encodedRequest)/discard",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return try QaDtoMapper.mapRequest(dto)
+    }
+
     public func cancelQaAttempt(requestId: String, platform: QaPlatform, attempt: Int) async throws -> QaAttempt {
         guard attempt > 0 else {
             throw DomainError.invalidInput("잘못된 attempt 값입니다.")

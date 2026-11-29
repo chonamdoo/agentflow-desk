@@ -449,6 +449,10 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#151920")
         XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#1e2129")
         XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#ffaa3d")
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.dark.ember), srgb(AgentFlowPalette.dark.emberInk)),
+            4.5
+        )
         XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#fbad35")
         XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#3cb2f9")
         XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#43cc87")

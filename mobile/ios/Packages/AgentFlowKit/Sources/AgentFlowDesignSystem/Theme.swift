@@ -89,7 +89,7 @@ public struct AgentFlowPalette: Sendable {
         hl2: Color.white.opacity(0.10),
         line: Color.white.opacity(0.06),
         line2: Color.white.opacity(0.11),
-        ember: Color(red: 1.0000, green: 0.6667, blue: 0.2390),
+        ember: Color(red: 1.0000, green: 0.6667, blue: 0.2392),
         emberInk: Color(red: 0.1490, green: 0.0671, blue: 0.0066),
         tileBg: Color(red: 0.0431, green: 0.0510, blue: 0.0706),
         tileFg: Color(red: 0.9608, green: 0.6627, blue: 0.2353),

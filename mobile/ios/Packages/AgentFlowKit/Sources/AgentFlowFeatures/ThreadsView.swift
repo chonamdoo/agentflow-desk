@@ -170,6 +170,14 @@ public struct BotLiveRunView: View {
     private let handoffsByRunId: [String: [WorkflowHandoffSummary]]
     private let workflowBusyRunIds: Set<String>
     private let workflowError: String?
+    private let qaRequests: [QaRequest]
+    private let qaNodeOnline: Bool
+    private let qaSubmitting: Bool
+    private let qaError: String?
+    private let onApproveQa: ((QaRequest) -> Void)?
+    private let onDiscardQa: ((QaRequest) -> Void)?
+    private let onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)?
+    private let onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)?
     private let onToggleMcp: ((String, Bool) -> Void)?
     private let onToggleBotState: ((Bool) -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
@@ -218,6 +226,14 @@ public struct BotLiveRunView: View {
         handoffsByRunId: [String: [WorkflowHandoffSummary]] = [:],
         workflowBusyRunIds: Set<String> = [],
         workflowError: String? = nil,
+        qaRequests: [QaRequest] = [],
+        qaNodeOnline: Bool = true,
+        qaSubmitting: Bool = false,
+        qaError: String? = nil,
+        onApproveQa: ((QaRequest) -> Void)? = nil,
+        onDiscardQa: ((QaRequest) -> Void)? = nil,
+        onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)? = nil,
+        onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)? = nil,
         onToggleMcp: ((String, Bool) -> Void)? = nil,
         onToggleBotState: ((Bool) -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
@@ -256,6 +272,14 @@ public struct BotLiveRunView: View {
         self.handoffsByRunId = handoffsByRunId
         self.workflowBusyRunIds = workflowBusyRunIds
         self.workflowError = workflowError
+        self.qaRequests = qaRequests
+        self.qaNodeOnline = qaNodeOnline
+        self.qaSubmitting = qaSubmitting
+        self.qaError = qaError
+        self.onApproveQa = onApproveQa
+        self.onDiscardQa = onDiscardQa
+        self.onRerunQaPlatform = onRerunQaPlatform
+        self.onOpenQaDetail = onOpenQaDetail
         self.onToggleMcp = onToggleMcp
         self.onToggleBotState = onToggleBotState
         self.onToggleRoutine = onToggleRoutine
@@ -395,6 +419,27 @@ public struct BotLiveRunView: View {
                         } else if let failure = failedSubmissions[block.id] {
                             RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
                         }
+                    }
+                }
+
+                if !qaRequests.isEmpty || qaError != nil {
+                    SectionHeading(text: "모바일 QA")
+                    if let qaError {
+                        RefusalNoticeBanner(title: "모바일 QA 요청을 처리하지 못했습니다", detail: qaError)
+                    }
+                    if !qaNodeOnline {
+                        QaNodeOfflineBanner()
+                    }
+                    ForEach(qaRequests) { qaRequest in
+                        BotThreadQaCardView(
+                            request: qaRequest,
+                            canMutate: sessionScope == .standard,
+                            isSubmitting: qaSubmitting,
+                            onApprove: { onApproveQa?(qaRequest) },
+                            onDiscard: { onDiscardQa?(qaRequest) },
+                            onRerunPlatform: { platform in onRerunQaPlatform?(qaRequest, platform) },
+                            onOpenDetail: { platform in onOpenQaDetail?(qaRequest, platform) }
+                        )
                     }
                 }
 
@@ -1123,5 +1168,238 @@ public enum WorkingCardMapper {
         case (.command, .running), (.command, .skipped): return "\(name) 실행 중"
         default: return name
         }
+    }
+}
+
+/// App-authored inline QA draft or result card inside a bot thread (`m-qabot` & `m-qabotres`).
+public struct BotThreadQaCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let request: QaRequest
+    private let canMutate: Bool
+    private let isSubmitting: Bool
+    private let onApprove: (() -> Void)?
+    private let onDiscard: (() -> Void)?
+    private let onRerunPlatform: ((QaPlatform) -> Void)?
+    private let onOpenDetail: ((QaPlatform?) -> Void)?
+
+    public init(
+        request: QaRequest,
+        canMutate: Bool,
+        isSubmitting: Bool = false,
+        onApprove: (() -> Void)? = nil,
+        onDiscard: (() -> Void)? = nil,
+        onRerunPlatform: ((QaPlatform) -> Void)? = nil,
+        onOpenDetail: ((QaPlatform?) -> Void)? = nil
+    ) {
+        self.request = request
+        self.canMutate = canMutate
+        self.isSubmitting = isSubmitting
+        self.onApprove = onApprove
+        self.onDiscard = onDiscard
+        self.onRerunPlatform = onRerunPlatform
+        self.onOpenDetail = onOpenDetail
+    }
+
+    public static let appSourceBadgeText = "AgentFlow가 만든 카드"
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 0) {
+            if request.state != .draft, let approvedBy = request.approvedBy, !approvedBy.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fg3)
+                    Text("\(approvedBy) 승인함 · \(request.shortPayloadSha)")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                    Spacer(minLength: 0)
+                }
+                .padding(.bottom, 6)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.fg2)
+                    Text(Self.appSourceBadgeText)
+                        .font(AgentFlowFont.xxxs.weight(.bold))
+                        .foregroundStyle(palette.fg2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, 9)
+                .background(palette.s2)
+
+                Rectangle().fill(palette.line).frame(height: 1)
+
+                if request.state == .draft {
+                    draftBody(palette: palette)
+                } else {
+                    resultBody(palette: palette)
+                }
+            }
+            .clipShape(shape)
+            .background(shape.fill(palette.s1))
+            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
+            .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+        }
+    }
+
+    private var draftFacts: [AuthorityFact] {
+        request.approvalFacts(participantsLabel: "참여 봇").map { AuthorityFact(label: $0.label, value: $0.value) }
+    }
+
+    @ViewBuilder
+    private func draftBody(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("모바일 QA 요청 · 초안")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                KindTag(request.isDiscarded ? "버려짐" : "승인 대기")
+            }
+
+            AuthoritySummaryCard(
+                summary: AuthoritySummary(
+                    title: "승인하면 이 해시가 고정됩니다",
+                    runId: request.afRun,
+                    sha256: request.shortPayloadSha,
+                    facts: draftFacts
+                )
+            )
+
+            if canMutate && !request.isDiscarded {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    if let onApprove {
+                        Button(isSubmitting ? "승인 요청 중…" : "승인하고 실행", action: onApprove)
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
+                            .disabled(isSubmitting)
+                            .accessibilityIdentifier("bot-qa-approve-\(request.requestId)")
+                    }
+                    if let onDiscard {
+                        Button("초안 버리기", action: onDiscard)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .disabled(isSubmitting)
+                            .accessibilityIdentifier("bot-qa-discard-\(request.requestId)")
+                    }
+                }
+            } else if !canMutate && !request.isDiscarded {
+                Text("읽기 전용 프로필에서는 승인·버리기 버튼이 표시되지 않습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            Text("봇이 고른 것은 플랫폼뿐입니다. 커밋과 suite는 앱이 채웠습니다.")
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg4)
+        }
+        .padding(AgentFlowSpace.u3)
+    }
+
+    @ViewBuilder
+    private func resultBody(palette: AgentFlowPalette) -> some View {
+        let verdict = request.overallVerdict
+        let latestAttempts = request.requiredPlatforms.compactMap { request.latestAttempt(for: $0) }
+        let blockedStep = latestAttempts.compactMap { $0.result?.failedStep }.first(where: { !$0.isEmpty })
+        let blockedCode = latestAttempts.compactMap(\.effectiveReasonCode).first(where: { !$0.isEmpty })
+        let blockedLabel = QaBlockedReason.describe(code: blockedCode)?.titleKo
+        let rerunPlatforms = request.requiredPlatforms.filter { platform in
+            let status = request.latestAttempt(for: platform)?.effectiveStatus
+            return status == .fail || status == .blocked
+        }
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                QaVerdictBadge(status: verdict)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(request.isDiscarded ? "모바일 QA 초안 버려짐" : "모바일 QA \(verdict.labelKo)")
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                    Text("\(request.requestId) · \(request.shortCommitSha) · \(request.suiteId)")
+                        .font(AgentFlowFont.monoXxs)
+                        .foregroundStyle(palette.fg4)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let participants = request.participants, !participants.isEmpty {
+                Text("참여 봇 · \(participants.joined(separator: ", "))")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            VStack(spacing: 6) {
+                ForEach(request.requiredPlatforms, id: \.self) { platform in
+                    let attempt = request.latestAttempt(for: platform)
+                    let total = attempt?.result?.requiredTestIds.count ?? 0
+                    let passed = attempt?.result?.tests.filter { $0.status == .pass }.count ?? 0
+                    let countLabel = attempt?.effectiveStatus == .unknown || attempt?.effectiveStatus == .queued
+                        ? "— / \(total)"
+                        : "\(passed) / \(total)"
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Image(systemName: platform.symbolName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.fg3)
+                        Text(platform.displayName)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Text(platform.deviceCatalogLabel)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg4)
+                        Spacer(minLength: 0)
+                        Text(countLabel)
+                            .font(AgentFlowFont.monoXxs)
+                            .foregroundStyle(palette.fg3)
+                        QaVerdictBadge(status: attempt?.effectiveStatus ?? .queued)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                }
+            }
+
+            if let blockedStep {
+                Text("막힌 단계 — \(blockedStep)")
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            if let blockedLabel, let blockedCode {
+                Text("사유 — \(blockedLabel) (\(blockedCode))")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.refusal)
+            }
+
+            if !request.isDiscarded {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    if let onOpenDetail {
+                        Button("QA 결과 열기") {
+                            onOpenDetail(request.requiredPlatforms.first)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .accessibilityIdentifier("bot-qa-open-detail-\(request.requestId)")
+                    }
+                    if canMutate, let onRerunPlatform {
+                        ForEach(rerunPlatforms, id: \.self) { platform in
+                            Button("\(platform.displayName) 다시 실행") {
+                                onRerunPlatform(platform)
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .disabled(isSubmitting)
+                            .accessibilityIdentifier("bot-qa-rerun-\(request.requestId)-\(platform.rawValue)")
+                        }
+                    }
+                }
+            }
+
+            Text("통과해도 병합·완료는 승인되지 않습니다")
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg4)
+        }
+        .padding(AgentFlowSpace.u3)
     }
 }
