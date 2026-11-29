@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use af_desk_db::write::{new_uuid, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
 use af_desk_db::{
     KNOWN_PROVIDER_IDS, is_known_provider_id, is_provider_disabled, normalize_provider_id,
     read_disabled_providers, read_settings_json,
@@ -32,12 +32,11 @@ pub async fn handle(
             Method::GET => {
                 let res = run_db(ctx.db, |db| db.list_provider_accounts()).await;
                 Some(match res {
-                    Ok(list) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "accounts": list }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(list) => {
+                        let secrets = read_secrets_map(ctx.data_dir);
+                        let payload = build_provider_accounts_list_response(list, &secrets);
+                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -49,7 +48,14 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
                     Ok(acc) => {
-                        json_response_opts(StatusCode::CREATED, &acc, ctx.csp_host, ctx.skip_csp)
+                        let secrets = read_secrets_map(ctx.data_dir);
+                        let wrapped = wrap_provider_account_with_status(acc, &secrets);
+                        json_response_opts(
+                            StatusCode::CREATED,
+                            &wrapped,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
                     }
                     Err(err) => db_error_response(err, &b1),
                 })
@@ -76,12 +82,11 @@ pub async fn handle(
             .unwrap_or_default();
         let res = run_db(ctx.db, move |db| db.reorder_provider_accounts(&ids)).await;
         return Some(match res {
-            Ok(list) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "accounts": list }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(list) => {
+                let secrets = read_secrets_map(ctx.data_dir);
+                let payload = build_provider_accounts_list_response(list, &secrets);
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -150,16 +155,16 @@ pub async fn handle(
         let res = run_db(ctx.db, |db| db.list_provider_accounts()).await;
         return Some(match res {
             Ok(list) => {
+                let secrets = read_secrets_map(ctx.data_dir);
                 let results: Vec<Value> = list
-                    .into_iter()
+                    .iter()
                     .map(|acc| json!({ "id": acc["id"], "ok": true }))
                     .collect();
-                json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "results": results }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
+                let mut payload = build_provider_accounts_list_response(list, &secrets);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("results".to_string(), Value::Array(results));
+                }
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -179,7 +184,9 @@ pub async fn handle(
                         run_db(ctx.db, move |db| db.update_provider_account(&id, &body)).await;
                     return Some(match res {
                         Ok(acc) => {
-                            json_response_opts(StatusCode::OK, &acc, ctx.csp_host, ctx.skip_csp)
+                            let secrets = read_secrets_map(ctx.data_dir);
+                            let wrapped = wrap_provider_account_with_status(acc, &secrets);
+                            json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
                     });
@@ -199,12 +206,14 @@ pub async fn handle(
                 (&Method::POST, Some("probe")) => {
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
-                        Ok(acc) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "id": acc["id"], "ok": true }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
+                        Ok(acc) => {
+                            let secrets = read_secrets_map(ctx.data_dir);
+                            let mut wrapped = wrap_provider_account_with_status(acc, &secrets);
+                            if let Some(obj) = wrapped.as_object_mut() {
+                                obj.insert("ok".to_string(), Value::Bool(true));
+                            }
+                            json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
+                        }
                         Err(err) => db_error_response(err, &b1),
                     });
                 }
@@ -564,6 +573,107 @@ pub async fn handle(
     }
 
     None
+}
+
+/// Detects the current host deployment kind matching `desk-protocol` `HostDeploymentKind`.
+pub(crate) fn detect_current_host_kind() -> &'static str {
+    if let Ok(raw) = std::env::var("AFDESK_HOST_KIND") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cloud_vm" => return "cloud_vm",
+            "local_mac" => return "local_mac",
+            "local_other" => return "local_other",
+            _ => {}
+        }
+    }
+    if cfg!(target_os = "macos") {
+        "local_mac"
+    } else {
+        "local_other"
+    }
+}
+
+fn infer_account_auth_state(account: &Value, secrets_map: &BTreeMap<String, String>) -> &'static str {
+    let enabled = account
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let auth_mode = account
+        .get("authMode")
+        .and_then(Value::as_str)
+        .unwrap_or("subscription_cli");
+    if auth_mode == "api_key" {
+        let secret_key = account
+            .get("vaultSecretRef")
+            .and_then(Value::as_str)
+            .map(|s| s.strip_prefix("vault:").unwrap_or(s));
+        let has_key = secret_key.is_some_and(|k| secrets_map.contains_key(k));
+        return if has_key { "ready" } else { "missing_key" };
+    }
+    if !enabled {
+        return "not_connected";
+    }
+    "ready"
+}
+
+fn infer_account_host_compatibility(account: &Value) -> &'static str {
+    let kind = account
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(kind, "ollama" | "lmstudio") {
+        "local_only"
+    } else {
+        "local_and_cloud"
+    }
+}
+
+fn wrap_provider_account_with_status(
+    account: Value,
+    secrets_map: &BTreeMap<String, String>,
+) -> Value {
+    let account_id = account
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let auth_state = infer_account_auth_state(&account, secrets_map);
+    let host_compat = infer_account_host_compatibility(&account);
+    let checked_at = now_iso();
+    json!({
+        "id": account_id,
+        "account": account,
+        "status": {
+            "accountId": account_id,
+            "authState": auth_state,
+            "accountEmail": Value::Null,
+            "loginExpiresAt": Value::Null,
+            "quotaSnapshot": {
+                "windows": [],
+                "worstRemainingPercent": Value::Null,
+                "status": "unknown",
+                "resetsAt": Value::Null,
+            },
+            "cooldownUntil": Value::Null,
+            "lastCheckedAt": checked_at,
+            "hostCompatibility": host_compat,
+            "errorMessage": Value::Null,
+        }
+    })
+}
+
+fn build_provider_accounts_list_response(
+    accounts: Vec<Value>,
+    secrets_map: &BTreeMap<String, String>,
+) -> Value {
+    let wrapped: Vec<Value> = accounts
+        .into_iter()
+        .map(|acc| wrap_provider_account_with_status(acc, secrets_map))
+        .collect();
+    json!({
+        "accounts": wrapped,
+        "hostKind": detect_current_host_kind(),
+        "isBOff": false,
+    })
 }
 
 fn normalize_account_provider_kind(raw: &str) -> &str {

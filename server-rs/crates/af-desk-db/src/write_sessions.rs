@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
-use crate::read::get_session_on_conn;
+use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
@@ -467,6 +467,22 @@ pub(crate) fn create_session_on_conn(
     Ok((created, seq))
 }
 
+fn append_session_archived_on_conn(
+    tx: &Connection,
+    session: &SessionRecord,
+) -> Result<i64, DbError> {
+    append_event_on_conn(
+        tx,
+        Some(&session.id),
+        "session.archived",
+        &json!({
+            "sessionId": session.id,
+            "projectId": session.project_id,
+            "session": session,
+        }),
+    )
+}
+
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
         self.with_conn(|conn| with_write_tx(conn, |tx| create_session_on_conn(tx, input)))
@@ -604,12 +620,16 @@ impl DeskDb {
                     params![sid, archived_val, ended_val, status, now],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
-                append_event_on_conn(
+                let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
                     &json!({ "session": updated, "archived": archived }),
-                )
+                )?;
+                if archived {
+                    return append_session_archived_on_conn(tx, &updated);
+                }
+                Ok(seq)
             })
         })?;
         Ok((self.get_session(id)?, seq))
@@ -1404,11 +1424,12 @@ impl DeskDb {
                     )?;
                     if changed > 0 {
                         count += changed;
+                        let item = get_inbox_item_on_conn(tx, item_id).ok();
                         append_event_on_conn(
                             tx,
                             None,
                             "inbox.updated",
-                            &json!({ "id": item_id, "status": target_status }),
+                            &json!({ "id": item_id, "status": target_status, "item": item }),
                         )?;
                     }
                 }
@@ -1433,7 +1454,19 @@ impl DeskDb {
                         message: format!("Inbox item {iid} not found"),
                     });
                 }
-                append_event_on_conn(tx, None, "inbox.retried", &json!({ "id": iid }))?;
+                let item = get_inbox_item_on_conn(tx, &iid).ok();
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "inbox.retried",
+                    &json!({ "id": iid, "item": item }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "inbox.updated",
+                    &json!({ "id": iid, "status": "open", "item": item }),
+                )?;
                 Ok(())
             })
         })?;
@@ -1502,6 +1535,7 @@ impl DeskDb {
                         "session.updated",
                         &json!({ "session": updated, "archived": true }),
                     )?;
+                    append_session_archived_on_conn(tx, &updated)?;
                 }
                 create_session_on_conn(tx, &payload)
             })

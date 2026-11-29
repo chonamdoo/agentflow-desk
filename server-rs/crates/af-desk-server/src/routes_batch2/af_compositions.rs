@@ -1506,7 +1506,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
         return comp_error(status, code, &msg, ctx);
     }
 
-    let (_, real_root) = match resolve_project_root(project_raw, ctx).await {
+    let (pid, real_root) = match resolve_project_root(project_raw, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1694,6 +1694,17 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
 
     let new_sha256 = sha256_lower_hex(yaml.as_bytes());
     let rel_path = format!(".agent-flow/compositions/{id}.yaml");
+    emit_composition_updated_event(
+        ctx,
+        &CompositionUpdatedEvent {
+            action: "saved",
+            project_id: &pid,
+            composition_id: id,
+            rel_path: &rel_path,
+            sha256: Some(&new_sha256),
+        },
+    )
+    .await;
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -1729,7 +1740,7 @@ async fn handle_delete(
             ctx,
         );
     }
-    let (_, real_root) = match resolve_project_root(project_id, ctx).await {
+    let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1798,6 +1809,17 @@ async fn handle_delete(
     }
 
     let rel_path = format!(".agent-flow/compositions/{id}.yaml");
+    emit_composition_updated_event(
+        ctx,
+        &CompositionUpdatedEvent {
+            action: "deleted",
+            project_id: &pid,
+            composition_id: id,
+            rel_path: &rel_path,
+            sha256: None,
+        },
+    )
+    .await;
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -1808,6 +1830,31 @@ async fn handle_delete(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+struct CompositionUpdatedEvent<'a> {
+    action: &'a str,
+    project_id: &'a str,
+    composition_id: &'a str,
+    rel_path: &'a str,
+    sha256: Option<&'a str>,
+}
+
+async fn emit_composition_updated_event(
+    ctx: &Batch2Context<'_>,
+    event: &CompositionUpdatedEvent<'_>,
+) {
+    let payload = json!({
+        "action": event.action,
+        "projectId": event.project_id,
+        "compositionId": event.composition_id,
+        "relPath": event.rel_path,
+        "sha256": event.sha256,
+    });
+    let _ = run_db(ctx.db, move |db| {
+        db.append_event(None, "af.compositions.updated", &payload)
+    })
+    .await;
 }
 
 fn handle_resolve_models(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {

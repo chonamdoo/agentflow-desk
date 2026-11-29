@@ -390,12 +390,9 @@ impl DeskDb {
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 )?;
-                let _ = append_event_on_conn(
-                    tx,
-                    None,
-                    "project.archived",
-                    &json!({ "projectId": pid, "archivedAt": now }),
-                )?;
+                let payload = json!({ "projectId": pid, "archivedAt": now });
+                let _ = append_event_on_conn(tx, None, "project.archived", &payload)?;
+                let _ = append_event_on_conn(tx, None, "project.removed", &payload)?;
                 Ok(())
             })
         })
@@ -411,6 +408,13 @@ impl DeskDb {
                 tx.execute(
                     "UPDATE projects SET is_git_repo = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(is_git), now, pid],
+                )?;
+                let updated = get_project_on_conn(tx, &pid)?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.updated",
+                    &json!({ "project": updated }),
                 )?;
                 Ok(())
             })
@@ -467,6 +471,15 @@ impl DeskDb {
                     tx,
                     data_dir,
                     &json!({ "providers": { "disabled": disabled } }),
+                )?;
+                let _ = append_providers_updated_on_conn(
+                    tx,
+                    &ProvidersUpdatedDbEvent {
+                        provider: &canonical,
+                        reason: "provider_toggled",
+                        enabled: Some(enabled),
+                        account_id: None,
+                    },
                 )?;
                 Ok(updated["providers"]["disabled"].clone())
             })
@@ -639,6 +652,15 @@ impl DeskDb {
                         now,
                     ],
                 )?;
+                let _ = append_providers_updated_on_conn(
+                    tx,
+                    &ProvidersUpdatedDbEvent {
+                        provider: &provider_kind,
+                        reason: "account_changed",
+                        enabled: None,
+                        account_id: Some(&aid),
+                    },
+                )?;
                 Ok(())
             })
         })?;
@@ -646,7 +668,12 @@ impl DeskDb {
     }
 
     pub fn update_provider_account(&self, id: &str, patch: &Value) -> Result<Value, DbError> {
-        let _ = self.get_provider_account(id)?;
+        let existing = self.get_provider_account(id)?;
+        let provider_kind = existing
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .to_string();
         let now = now_iso();
         let aid = id.to_string();
         let patch_clone = patch.clone();
@@ -682,6 +709,15 @@ impl DeskDb {
                         params![v.as_str(), now, aid],
                     )?;
                 }
+                let _ = append_providers_updated_on_conn(
+                    tx,
+                    &ProvidersUpdatedDbEvent {
+                        provider: &provider_kind,
+                        reason: "account_changed",
+                        enabled: None,
+                        account_id: Some(&aid),
+                    },
+                )?;
                 Ok(())
             })
         })?;
@@ -699,6 +735,15 @@ impl DeskDb {
                         params![idx as i64, now, aid],
                     )?;
                 }
+                let _ = append_providers_updated_on_conn(
+                    tx,
+                    &ProvidersUpdatedDbEvent {
+                        provider: "all",
+                        reason: "account_changed",
+                        enabled: None,
+                        account_id: None,
+                    },
+                )?;
                 Ok(())
             })
         })?;
@@ -706,11 +751,25 @@ impl DeskDb {
     }
 
     pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
-        let _ = self.get_provider_account(id)?;
+        let existing = self.get_provider_account(id)?;
+        let provider_kind = existing
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .to_string();
         let aid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
+                let _ = append_providers_updated_on_conn(
+                    tx,
+                    &ProvidersUpdatedDbEvent {
+                        provider: &provider_kind,
+                        reason: "account_changed",
+                        enabled: None,
+                        account_id: Some(&aid),
+                    },
+                )?;
                 Ok(())
             })
         })
@@ -1115,6 +1174,21 @@ impl DeskDb {
                         params![now, aid, pid],
                     )?;
                 }
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "schedule.updated",
+                    &json!({
+                        "action": "automation_schedule_updated",
+                        "automationId": aid,
+                        "projectId": pid,
+                        "paused": paused,
+                        "botId": Value::Null,
+                        "routineId": Value::Null,
+                        "runId": Value::Null,
+                        "estop": Value::Null,
+                    }),
+                )?;
                 Ok(())
             })
         })
@@ -1177,6 +1251,12 @@ impl DeskDb {
                 tx.execute(
                     "UPDATE automation_runs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2",
                     params![now, rid],
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "automation.run.cancelled",
+                    &json!({ "runId": rid }),
                 )?;
                 Ok(())
             })
@@ -1876,7 +1956,13 @@ fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value
 }
 
 fn row_to_mcp_install_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let spec: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
+    let raw_spec: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
+    let spec = if raw_spec.get("type").and_then(Value::as_str).is_some() {
+        raw_spec
+    } else {
+        json!({ "type": "stdio", "command": "", "args": [] })
+    };
+    let vault_refs: Value = serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or(json!({}));
     let target_providers: Value =
         serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(json!([]));
     let target_bots: Value = serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or(json!([]));
@@ -1894,6 +1980,7 @@ fn row_to_mcp_install_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "pinnedVersion": r.get::<_, String>(9)?,
         "enabled": r.get::<_, i64>(10)? != 0,
         "specWithoutSecrets": spec,
+        "vaultRefs": vault_refs,
         "targetProviders": target_providers,
         "targetBotIds": target_bots,
         "toolManifestSha256": r.get::<_, Option<String>>(16)?,
@@ -2511,6 +2598,35 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "createdAt": r.get::<_, String>(14)?,
         "updatedAt": r.get::<_, String>(15)?,
     }))
+}
+
+struct ProvidersUpdatedDbEvent<'a> {
+    provider: &'a str,
+    reason: &'a str,
+    enabled: Option<bool>,
+    account_id: Option<&'a str>,
+}
+
+fn append_providers_updated_on_conn(
+    tx: &rusqlite::Connection,
+    ev: &ProvidersUpdatedDbEvent<'_>,
+) -> Result<i64, DbError> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "provider".to_string(),
+        Value::String(ev.provider.to_string()),
+    );
+    payload.insert("status".to_string(), Value::String("updated".to_string()));
+    payload.insert("modelCount".to_string(), Value::Null);
+    payload.insert("fetchedAt".to_string(), Value::Null);
+    payload.insert("reason".to_string(), Value::String(ev.reason.to_string()));
+    if let Some(en) = ev.enabled {
+        payload.insert("enabled".to_string(), Value::Bool(en));
+    }
+    if let Some(aid) = ev.account_id {
+        payload.insert("accountId".to_string(), Value::String(aid.to_string()));
+    }
+    append_event_on_conn(tx, None, "providers.updated", &Value::Object(payload))
 }
 
 fn apply_settings_patch_on_conn(

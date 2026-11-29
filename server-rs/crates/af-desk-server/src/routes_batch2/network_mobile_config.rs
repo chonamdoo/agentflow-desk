@@ -551,23 +551,21 @@ async fn handle_mcp_marketplace(
     let b1 = ctx.as_batch1();
 
     if path == "/mcp-marketplace/catalog" && *method == Method::GET {
+        let payload = build_mcp_marketplace_catalog_response();
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({
-                "catalog": [
-                    {
-                        "catalogId": "filesystem",
-                        "name": "filesystem",
-                        "titleKo": "파일시스템",
-                        "publisher": "modelcontextprotocol",
-                        "trustTier": "verified_official",
-                        "category": "dev_code",
-                        "transport": "stdio",
-                        "riskTier": "read_only",
-                        "pinnedVersion": "1.0.0"
-                    }
-                ]
-            }),
+            &payload,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
+    if path == "/mcp-marketplace/refresh-remote" && *method == Method::POST {
+        let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
+        let payload = build_mcp_marketplace_catalog_response();
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -593,18 +591,19 @@ async fn handle_mcp_marketplace(
         };
         let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&body)).await;
         return Some(match res {
-            Ok(install) => {
-                json_response_opts(StatusCode::CREATED, &install, ctx.csp_host, ctx.skip_csp)
-            }
+            Ok(install) => json_response_opts(
+                StatusCode::CREATED,
+                &json!({ "install": install }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
             Err(err) => db_error_response(err, &b1),
         });
     }
 
     if matches!(
         path,
-        "/mcp-marketplace/preview"
-            | "/mcp-marketplace/preview-test"
-            | "/mcp-marketplace/refresh-remote"
+        "/mcp-marketplace/preview" | "/mcp-marketplace/preview-test"
     ) && *method == Method::POST
     {
         let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
@@ -623,12 +622,40 @@ async fn handle_mcp_marketplace(
             let iid = id.to_string();
             let res = run_db(ctx.db, move |db| db.get_mcp_install(&iid)).await;
             return Some(match res {
-                Ok(_) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "tools": [] }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(install) => {
+                    let srv_name = install
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp-server")
+                        .to_string();
+                    let srv_ver = install
+                        .get("pinnedVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("1.0.0")
+                        .to_string();
+                    let srv_title = install.get("titleKo").cloned().unwrap_or(Value::Null);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "install": install,
+                            "result": {
+                                "ok": true,
+                                "durationMs": 0,
+                                "server": {
+                                    "name": srv_name,
+                                    "version": srv_ver,
+                                    "title": srv_title,
+                                },
+                                "protocolVersion": "2025-03-26",
+                                "toolCount": 0,
+                                "morePages": false,
+                                "tools": [],
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -642,9 +669,12 @@ async fn handle_mcp_marketplace(
                     };
                     let res = run_db(ctx.db, move |db| db.update_mcp_install(&iid, &body)).await;
                     Some(match res {
-                        Ok(updated) => {
-                            json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp)
-                        }
+                        Ok(updated) => json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "install": updated }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
                         Err(err) => db_error_response(err, &b1),
                     })
                 }
@@ -953,4 +983,246 @@ fn read_network_json(data_dir: &Path, port: u16) -> Value {
         "hasPassword": false,
         "devices": [],
     })
+}
+
+fn detect_mcp_marketplace_host_kind() -> &'static str {
+    if crate::routes_batch2::providers_secrets::detect_current_host_kind() == "cloud_vm" {
+        "cloud_vm"
+    } else {
+        "local_mac"
+    }
+}
+
+fn build_mcp_marketplace_catalog_response() -> Value {
+    json!({
+        "entries": builtin_mcp_marketplace_catalog(),
+        "source": "builtin",
+        "currentHostKind": detect_mcp_marketplace_host_kind(),
+        "remoteUpdatedAt": Value::Null,
+    })
+}
+
+fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "filesystem",
+            "name": "filesystem",
+            "titleKo": "파일시스템",
+            "summaryKo": "지정한 로컬 작업 폴더의 파일을 안전하게 읽고 검색합니다.",
+            "publisher": "Model Context Protocol",
+            "trustTier": "verified_official",
+            "category": "dev_code",
+            "transport": "stdio",
+            "hostCompat": "local_mac",
+            "riskTier": "read_only",
+            "defaultActionClasses": ["read_local"],
+            "pinnedPackage": {
+                "registry": "npm",
+                "name": "@modelcontextprotocol/server-filesystem",
+                "exactVersion": "2025.3.28",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "{{rootDir}}"],
+                "env": Value::Null
+            },
+            "urlTemplate": Value::Null,
+            "requiredSecrets": [],
+            "configFields": [
+                {
+                    "key": "rootDir",
+                    "labelKo": "허용 폴더 경로",
+                    "placeholder": "/Users/me/workspace",
+                    "defaultValue": Value::Null,
+                    "required": true,
+                    "kind": "path"
+                }
+            ],
+            "expectedToolsPreview": ["read_file", "list_directory", "search_files"],
+            "tags": ["files", "local", "official"]
+        }),
+        json!({
+            "id": "github",
+            "name": "github",
+            "titleKo": "GitHub",
+            "summaryKo": "GitHub 저장소, 이슈, Pull Request와 코드 검색을 연결합니다.",
+            "publisher": "GitHub",
+            "trustTier": "verified_official",
+            "category": "dev_code",
+            "transport": "streamable-http",
+            "hostCompat": "both",
+            "riskTier": "mutating_requires_approval",
+            "defaultActionClasses": ["read_remote_verified", "write_external"],
+            "pinnedPackage": {
+                "registry": "remote",
+                "name": "github-mcp",
+                "exactVersion": "1.0.0",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": Value::Null,
+            "urlTemplate": "https://api.githubcopilot.com/mcp/",
+            "requiredSecrets": [
+                {
+                    "envOrHeader": "Authorization",
+                    "labelKo": "GitHub Personal Access Token",
+                    "kind": "header",
+                    "headerName": "Authorization",
+                    "required": true,
+                    "helpUrl": "https://github.com/settings/tokens"
+                }
+            ],
+            "configFields": [],
+            "expectedToolsPreview": ["list_issues", "get_pull_request", "search_code"],
+            "tags": ["git", "pr", "issues", "official"]
+        }),
+        json!({
+            "id": "notion",
+            "name": "notion",
+            "titleKo": "Notion",
+            "summaryKo": "Notion 페이지와 데이터베이스를 검색하고 문서를 정리합니다.",
+            "publisher": "Notion",
+            "trustTier": "verified_official",
+            "category": "docs_knowledge",
+            "transport": "streamable-http",
+            "hostCompat": "both",
+            "riskTier": "mutating_requires_approval",
+            "defaultActionClasses": ["read_remote_verified", "write_external"],
+            "pinnedPackage": {
+                "registry": "remote",
+                "name": "notion-mcp",
+                "exactVersion": "1.0.0",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": Value::Null,
+            "urlTemplate": "https://mcp.notion.com/mcp",
+            "requiredSecrets": [
+                {
+                    "envOrHeader": "Authorization",
+                    "labelKo": "Notion Integration Token",
+                    "kind": "header",
+                    "headerName": "Authorization",
+                    "required": true,
+                    "helpUrl": "https://www.notion.so/my-integrations"
+                }
+            ],
+            "configFields": [],
+            "expectedToolsPreview": ["search_pages", "get_page", "query_database"],
+            "tags": ["docs", "wiki", "official"]
+        }),
+        json!({
+            "id": "slack",
+            "name": "slack",
+            "titleKo": "Slack",
+            "summaryKo": "Slack 채널 메시지를 조회하고 팀 알림을 안전하게 보냅니다.",
+            "publisher": "Slack",
+            "trustTier": "verified_partner",
+            "category": "collab_messenger",
+            "transport": "stdio",
+            "hostCompat": "both",
+            "riskTier": "mutating_requires_approval",
+            "defaultActionClasses": ["read_remote_verified", "send_message"],
+            "pinnedPackage": {
+                "registry": "npm",
+                "name": "@modelcontextprotocol/server-slack",
+                "exactVersion": "2025.4.25",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-slack@2025.4.25"],
+                "env": Value::Null
+            },
+            "urlTemplate": Value::Null,
+            "requiredSecrets": [
+                {
+                    "envOrHeader": "SLACK_BOT_TOKEN",
+                    "labelKo": "Slack Bot User OAuth Token",
+                    "kind": "env",
+                    "headerName": Value::Null,
+                    "required": true,
+                    "helpUrl": "https://api.slack.com/apps"
+                }
+            ],
+            "configFields": [
+                {
+                    "key": "teamId",
+                    "labelKo": "Slack Team ID",
+                    "placeholder": "T01234567",
+                    "defaultValue": Value::Null,
+                    "required": true,
+                    "kind": "text"
+                }
+            ],
+            "expectedToolsPreview": ["list_channels", "get_channel_history", "post_message"],
+            "tags": ["chat", "messenger", "alerts"]
+        }),
+        json!({
+            "id": "postgres",
+            "name": "postgres",
+            "titleKo": "PostgreSQL",
+            "summaryKo": "PostgreSQL 스키마 조회 및 읽기 전용 SQL 질의를 실행합니다.",
+            "publisher": "Model Context Protocol",
+            "trustTier": "verified_official",
+            "category": "data_db",
+            "transport": "stdio",
+            "hostCompat": "both",
+            "riskTier": "read_only",
+            "defaultActionClasses": ["read_remote_verified"],
+            "pinnedPackage": {
+                "registry": "npm",
+                "name": "@modelcontextprotocol/server-postgres",
+                "exactVersion": "2025.1.14",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-postgres@2025.1.14", "{{connectionUrl}}"],
+                "env": Value::Null
+            },
+            "urlTemplate": Value::Null,
+            "requiredSecrets": [
+                {
+                    "envOrHeader": "DATABASE_URL",
+                    "labelKo": "PostgreSQL 연결 문자열",
+                    "kind": "env",
+                    "headerName": Value::Null,
+                    "required": true,
+                    "helpUrl": Value::Null
+                }
+            ],
+            "configFields": [],
+            "expectedToolsPreview": ["query", "list_tables", "describe_table"],
+            "tags": ["sql", "database", "readonly"]
+        }),
+        json!({
+            "id": "playwright",
+            "name": "playwright",
+            "titleKo": "Playwright 브라우저 QA",
+            "summaryKo": "실제 브라우저에서 화면을 탐색하고 UI 회귀를 검증합니다.",
+            "publisher": "Microsoft",
+            "trustTier": "verified_official",
+            "category": "browser_qa",
+            "transport": "stdio",
+            "hostCompat": "both",
+            "riskTier": "mutating_requires_approval",
+            "defaultActionClasses": ["browser_read", "browser_interact"],
+            "pinnedPackage": {
+                "registry": "npm",
+                "name": "@playwright/mcp",
+                "exactVersion": "0.0.28",
+                "integritySha256": Value::Null
+            },
+            "commandTemplate": {
+                "command": "npx",
+                "args": ["-y", "@playwright/mcp@0.0.28"],
+                "env": Value::Null
+            },
+            "urlTemplate": Value::Null,
+            "requiredSecrets": [],
+            "configFields": [],
+            "expectedToolsPreview": ["browser_navigate", "browser_snapshot", "browser_click"],
+            "tags": ["browser", "qa", "e2e", "official"]
+        }),
+    ]
 }

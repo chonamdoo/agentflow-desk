@@ -37,7 +37,7 @@ use crate::http1::{
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
-use crate::model_discovery::ModelDiscoveryCache;
+use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
 use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
@@ -130,6 +130,14 @@ impl ServerState {
         let batch4_state = Arc::new(Batch4State::default());
         let model_discovery = Arc::new(ModelDiscoveryCache::new(data_dir.as_deref()));
         if config.legacy_upstream.is_none()
+            && let Some(notify_db) = &db
+        {
+            model_discovery.set_on_updated(Some(build_providers_updated_notifier(
+                Arc::clone(notify_db),
+                Arc::clone(&batch4_state),
+            )));
+        }
+        if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
             write_server_json_atomic(dir, bound_port, &config.version)?;
@@ -220,6 +228,30 @@ impl ServerState {
             lock.release();
         }
     }
+}
+
+fn build_providers_updated_notifier(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+) -> ProvidersUpdatedNotifier {
+    Arc::new(move |ev| {
+        let db = Arc::clone(&db);
+        let realtime = Arc::clone(&realtime);
+        Box::pin(async move {
+            let payload = serde_json::json!({
+                "provider": ev.provider,
+                "status": ev.status,
+                "modelCount": ev.model_count,
+                "fetchedAt": ev.fetched_at,
+                "reason": ev.reason,
+            });
+            let _ = crate::routes_batch1::run_db(&db, move |d| {
+                d.append_event(None, "providers.updated", &payload)
+            })
+            .await;
+            sync_db_events_and_notify(&db, &realtime).await;
+        })
+    })
 }
 
 fn write_server_json_atomic(dir: &Path, port: u16, version: &str) -> std::io::Result<()> {

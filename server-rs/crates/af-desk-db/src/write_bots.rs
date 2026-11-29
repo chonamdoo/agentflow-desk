@@ -182,6 +182,34 @@ pub fn append_bot_run_event_on_conn(
     Ok((seq, sha256))
 }
 
+struct ScheduleUpdatedEvent<'a> {
+    action: &'a str,
+    bot_id: Option<&'a str>,
+    routine_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+    paused: Option<bool>,
+    estop: Option<bool>,
+}
+
+fn append_schedule_updated_on_conn(
+    tx: &Connection,
+    ev: &ScheduleUpdatedEvent<'_>,
+) -> Result<i64, DbError> {
+    append_event_on_conn(
+        tx,
+        None,
+        "schedule.updated",
+        &json!({
+            "action": ev.action,
+            "botId": ev.bot_id,
+            "routineId": ev.routine_id,
+            "runId": ev.run_id,
+            "paused": ev.paused,
+            "estop": ev.estop,
+        }),
+    )
+}
+
 fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let val: Option<String> = conn
         .query_row(
@@ -880,6 +908,17 @@ impl DeskDb {
                     "bots.estop.updated",
                     &json!({ "estop": enabled, "active": enabled }),
                 )?;
+                let _ = append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "estop",
+                        bot_id: None,
+                        routine_id: None,
+                        run_id: None,
+                        paused: None,
+                        estop: Some(enabled),
+                    },
+                )?;
                 Ok(json!({ "ok": true, "estop": enabled, "active": enabled, "updatedAt": now, "seq": seq }))
             })
         })
@@ -1169,6 +1208,19 @@ impl DeskDb {
                     "bot.updated",
                     &json!({ "botId": bid, "state": state }),
                 )?;
+                if state == "archived" {
+                    append_schedule_updated_on_conn(
+                        tx,
+                        &ScheduleUpdatedEvent {
+                            action: "bot_archived",
+                            bot_id: Some(&bid),
+                            routine_id: None,
+                            run_id: None,
+                            paused: None,
+                            estop: None,
+                        },
+                    )?;
+                }
                 Ok(())
             })
         })?;
@@ -1282,6 +1334,19 @@ impl DeskDb {
                     Some(now),
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
+                if routine_id.is_some() {
+                    append_schedule_updated_on_conn(
+                        tx,
+                        &ScheduleUpdatedEvent {
+                            action: "routine_run_started",
+                            bot_id: Some(&bid),
+                            routine_id: routine_id.as_deref(),
+                            run_id: Some(&run_id),
+                            paused: None,
+                            estop: None,
+                        },
+                    )?;
+                }
                 Ok(json!({
                     "runId": run_id,
                     "botId": bid,
@@ -3292,6 +3357,17 @@ impl DeskDb {
                     "bot.routine.created",
                     &json!({ "botId": bid, "routineId": routine_id }),
                 )?;
+                append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "routine_created",
+                        bot_id: Some(&bid),
+                        routine_id: Some(&routine_id),
+                        run_id: None,
+                        paused: Some(paused),
+                        estop: None,
+                    },
+                )?;
                 Ok(())
             })
         })?;
@@ -3388,6 +3464,17 @@ impl DeskDb {
                     "bot.routine.updated",
                     &json!({ "botId": bid, "routineId": resolved, "paused": new_disabled }),
                 )?;
+                append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "routine_updated",
+                        bot_id: Some(&bid),
+                        routine_id: Some(&resolved),
+                        run_id: None,
+                        paused: Some(new_disabled),
+                        estop: None,
+                    },
+                )?;
                 Ok(resolved)
             })
         })?;
@@ -3443,6 +3530,17 @@ impl DeskDb {
                     None,
                     "bot.routine.deleted",
                     &json!({ "botId": bid, "routineId": resolved_id }),
+                )?;
+                append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "routine_deleted",
+                        bot_id: Some(&bid),
+                        routine_id: Some(&resolved_id),
+                        run_id: None,
+                        paused: None,
+                        estop: None,
+                    },
                 )?;
                 Ok(json!({ "ok": true, "routineId": resolved_id }))
             })
