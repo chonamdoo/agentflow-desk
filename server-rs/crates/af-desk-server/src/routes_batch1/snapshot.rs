@@ -38,6 +38,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     Vec::new()
                 };
                 let (orchestrator, pms) = db.role_session_refs()?;
+                let providers = crate::session_runner::build_local_provider_catalog(&data_dir);
                 let runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
                 let runner_status = match home_runner {
@@ -45,7 +46,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "state": r.state,
                         "runnerId": r.runner_id,
                         "version": r.version,
-                        "providers": [],
+                        "providers": providers,
                         "lastError": r.last_error,
                         "responsive": r.state == "connected",
                     }),
@@ -53,7 +54,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "state": "disconnected",
                         "runnerId": null,
                         "version": null,
-                        "providers": [],
+                        "providers": providers,
                         "lastError": null,
                         "responsive": null,
                     }),

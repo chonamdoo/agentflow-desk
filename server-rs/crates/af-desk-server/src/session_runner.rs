@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_desk_db::{DeskDb, SessionRecord};
-use serde_json::Value;
+use af_desk_db::{DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers};
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -162,6 +162,36 @@ pub fn build_enriched_path_with_system_dirs(
     }
 }
 
+fn resolve_provider_binary_in_dirs(
+    provider: &str,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+    system_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let bin_name = canonical_provider_bin_name(provider)?;
+    let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
+    for dir in std::env::split_paths(&enriched) {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_installed_provider_binary(
+    provider: &str,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_provider_binary_in_dirs(
+        provider,
+        home_dir,
+        env_path,
+        &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+    )
+}
+
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
 pub fn resolve_provider_binary(
     provider: &str,
@@ -189,15 +219,219 @@ pub fn resolve_provider_binary_with_system_dirs(
             return Some(PathBuf::from(trimmed));
         }
     }
-    let bin_name = canonical_provider_bin_name(provider)?;
-    let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
-    for dir in std::env::split_paths(&enriched) {
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+    resolve_provider_binary_in_dirs(provider, home_dir, env_path, system_dirs)
+}
+
+const CATALOG_PROVIDER_CANDIDATES: &[&str] =
+    &["claude", "codex", "agy", "opencode", "cursor", "gemini"];
+const FALLBACK_CATALOG_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
+
+fn catalog_model(
+    id: &str,
+    label: &str,
+    efforts: &[&str],
+    default_effort: &str,
+    is_default: bool,
+) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "efforts": efforts,
+        "defaultEffort": default_effort,
+        "isDefault": is_default,
+    })
+}
+
+/// Returns the static model catalog entries for a known provider ID or alias.
+pub fn models_for_provider(provider_id: &str) -> Vec<Value> {
+    match canonical_provider_bin_name(provider_id) {
+        Some("claude") => vec![
+            catalog_model(
+                "default",
+                "Claude 기본",
+                &["low", "medium", "high", "max"],
+                "medium",
+                true,
+            ),
+            catalog_model(
+                "sonnet",
+                "Claude Sonnet",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "opus",
+                "Claude Opus",
+                &["low", "medium", "high", "max"],
+                "high",
+                false,
+            ),
+            catalog_model(
+                "haiku",
+                "Claude Haiku",
+                &["low", "medium"],
+                "low",
+                false,
+            ),
+        ],
+        Some("codex") => vec![
+            catalog_model(
+                "default",
+                "Codex 기본",
+                &["low", "medium", "high", "xhigh"],
+                "medium",
+                true,
+            ),
+            catalog_model(
+                "gpt-5.4",
+                "GPT-5.4",
+                &["low", "medium", "high", "xhigh"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "gpt-5.4-mini",
+                "GPT-5.4 Mini",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "gpt-5.3-codex",
+                "GPT-5.3 Codex",
+                &["low", "medium", "high", "xhigh"],
+                "medium",
+                false,
+            ),
+        ],
+        Some("agy") => vec![
+            catalog_model(
+                "default",
+                "Antigravity 기본",
+                &["low", "medium", "high", "xhigh"],
+                "medium",
+                true,
+            ),
+            catalog_model(
+                "gemini-4-neon-high",
+                "Gemini 4 Neon (High)",
+                &["low", "medium", "high", "xhigh"],
+                "high",
+                false,
+            ),
+            catalog_model(
+                "gemini-4-carbon-medium",
+                "Gemini 4 Carbon (Medium)",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "gemini-3.8-flash-medium",
+                "Gemini 3.8 Flash (Medium)",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "claude-opus-5-5-medium",
+                "Claude Opus 5.5 (Medium)",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+            catalog_model(
+                "claude-sonnet-5-5-medium",
+                "Claude Sonnet 5.5 (Medium)",
+                &["low", "medium", "high"],
+                "medium",
+                false,
+            ),
+        ],
+        Some("opencode") => vec![json!({
+            "id": "default",
+            "label": "OpenCode 기본",
+            "isDefault": true,
+        })],
+        Some("cursor") => vec![json!({
+            "id": "default",
+            "label": "Cursor 기본",
+            "isDefault": true,
+        })],
+        Some("gemini") => vec![json!({
+            "id": "default",
+            "label": "Gemini 기본",
+            "isDefault": true,
+        })],
+        _ => Vec::new(),
+    }
+}
+
+fn provider_catalog_entry(id: &str) -> Option<Value> {
+    let (display_name, reasoning_effort) = match id {
+        "claude" => ("Claude", true),
+        "codex" => ("Codex", true),
+        "agy" => ("Antigravity", true),
+        "opencode" => ("OpenCode", false),
+        "cursor" => ("Cursor", false),
+        "gemini" => ("Gemini", false),
+        _ => return None,
+    };
+    Some(json!({
+        "id": id,
+        "displayName": display_name,
+        "capabilities": { "reasoningEffort": reasoning_effort },
+        "models": models_for_provider(id),
+    }))
+}
+
+fn build_local_provider_catalog_with_probe<F>(data_dir: &Path, mut probe: F) -> Vec<Value>
+where
+    F: FnMut(&str) -> bool,
+{
+    let disabled = read_disabled_providers(data_dir);
+    let mut installed_any = false;
+    let mut installed_enabled: Vec<&str> = Vec::new();
+    for &id in CATALOG_PROVIDER_CANDIDATES {
+        if probe(id) {
+            installed_any = true;
+            if !is_provider_disabled(id, &disabled) {
+                installed_enabled.push(id);
+            }
         }
     }
-    None
+    let selected: Vec<&str> = if installed_any {
+        installed_enabled
+    } else {
+        FALLBACK_CATALOG_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|id| !is_provider_disabled(id, &disabled))
+            .collect()
+    };
+    selected
+        .into_iter()
+        .filter_map(provider_catalog_entry)
+        .collect()
+}
+
+/// Builds the local provider & model catalog using explicit home and `PATH` inputs without external subprocesses.
+pub fn build_local_provider_catalog_with_env(
+    data_dir: &Path,
+    home_dir: Option<&Path>,
+    env_path: Option<&str>,
+) -> Vec<Value> {
+    build_local_provider_catalog_with_probe(data_dir, |id| {
+        probe_installed_provider_binary(id, home_dir, env_path).is_some()
+    })
+}
+
+/// Builds the local provider & model catalog for `GET /api/snapshot` using pure filesystem detection.
+pub fn build_local_provider_catalog(data_dir: &Path) -> Vec<Value> {
+    let home_dir = resolve_user_home_dir(data_dir);
+    let env_path = std::env::var("PATH").ok();
+    build_local_provider_catalog_with_env(data_dir, Some(&home_dir), env_path.as_deref())
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn.
@@ -212,7 +446,9 @@ pub fn build_cli_invocation(
     let mut args = Vec::new();
     let mut env = BTreeMap::new();
     let clean_resume = resume_token.map(str::trim).filter(|s| !s.is_empty());
-    let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
+    let clean_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     let clean_effort = effort.map(str::trim).filter(|s| !s.is_empty());
 
     match provider.trim().to_ascii_lowercase().as_str() {
@@ -244,6 +480,16 @@ pub fn build_cli_invocation(
             if let Some(m) = clean_model {
                 args.push("-m".to_string());
                 args.push(m.to_string());
+            }
+            if let Some(e) = clean_effort {
+                let norm_effort = e.to_ascii_lowercase();
+                if matches!(
+                    norm_effort.as_str(),
+                    "minimal" | "low" | "medium" | "high" | "xhigh"
+                ) {
+                    args.push("-c".to_string());
+                    args.push(format!("model_reasoning_effort={norm_effort}"));
+                }
             }
             args.push(prompt.to_string());
         }
@@ -1222,4 +1468,142 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use super::{
+        build_cli_invocation, build_local_provider_catalog_with_env,
+        build_local_provider_catalog_with_probe, models_for_provider,
+        resolve_provider_binary_in_dirs,
+    };
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("af-session-runner-{label}-{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, "#!/bin/sh\nexit 0\n").expect("write exec");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+
+    #[test]
+    fn build_local_provider_catalog_with_env_respects_disabled_and_installed_binaries() {
+        let root = temp_dir("catalog");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let extra_bin = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        write_exec(&home_dir.join(".local/bin/claude"));
+        write_exec(&extra_bin.join("codex"));
+        write_exec(&extra_bin.join("agy"));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            json!({ "providers": { "disabled": ["claude"] } }).to_string(),
+        )
+        .expect("write settings");
+
+        let catalog = build_local_provider_catalog_with_env(
+            &data_dir,
+            Some(&home_dir),
+            Some(&extra_bin.display().to_string()),
+        );
+        let ids: Vec<&str> = catalog
+            .iter()
+            .filter_map(|p| p.get("id").and_then(|v| v.as_str()))
+            .collect();
+        assert!(!ids.contains(&"claude"));
+        assert!(ids.contains(&"codex"));
+        assert!(ids.contains(&"agy"));
+
+        let empty_home = root.join("empty-home");
+        fs::create_dir_all(&empty_home).expect("empty home");
+        let fallback_catalog = build_local_provider_catalog_with_probe(&data_dir, |id| {
+            resolve_provider_binary_in_dirs(id, Some(&empty_home), Some(""), &[]).is_some()
+        });
+        let fallback_ids: Vec<&str> = fallback_catalog
+            .iter()
+            .filter_map(|p| p.get("id").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(fallback_ids, vec!["codex", "agy"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn models_for_provider_and_cli_invocation_handle_default_model_and_codex_effort() {
+        assert_eq!(models_for_provider("claude").len(), 4);
+        assert_eq!(models_for_provider("codex").len(), 4);
+        assert_eq!(models_for_provider("agy").len(), 6);
+        assert_eq!(models_for_provider("antigravity").len(), 6);
+        assert!(models_for_provider("unknown").is_empty());
+
+        let claude_default =
+            build_cli_invocation("claude", "hello", None, Some("Default"), Some("high"), None);
+        assert!(!claude_default.args.iter().any(|a| a == "--model"));
+        assert_eq!(
+            claude_default.args,
+            vec!["-p", "hello", "--output-format", "json", "--effort", "high"]
+        );
+
+        let agy_default =
+            build_cli_invocation("agy", "hello", None, Some("default"), None, None);
+        assert!(!agy_default.args.iter().any(|a| a == "--model"));
+
+        let codex_default_effort =
+            build_cli_invocation("codex", "fix", None, Some("default"), Some("HIGH"), None);
+        assert_eq!(
+            codex_default_effort.args,
+            vec![
+                "exec",
+                "--json",
+                "-c",
+                "model_reasoning_effort=high",
+                "fix",
+            ]
+        );
+
+        let codex_explicit = build_cli_invocation(
+            "codex",
+            "ship it",
+            Some("th-1"),
+            Some("gpt-5.4"),
+            Some("xhigh"),
+            None,
+        );
+        assert_eq!(
+            codex_explicit.args,
+            vec![
+                "exec",
+                "resume",
+                "th-1",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                "ship it",
+            ]
+        );
+    }
 }

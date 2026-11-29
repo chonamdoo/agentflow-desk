@@ -329,9 +329,10 @@ pub async fn handle(
                 });
             }
             (&Method::POST, Some("refresh-models")) => {
+                let models = crate::session_runner::models_for_provider(&id);
                 return Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "id": id, "models": [] }),
+                    &json!({ "id": id, "models": models }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));

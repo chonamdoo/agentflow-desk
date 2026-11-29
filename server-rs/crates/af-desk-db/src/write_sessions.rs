@@ -363,15 +363,21 @@ pub(crate) fn create_session_on_conn(
     let provider = input
         .get("provider")
         .and_then(Value::as_str)
-        .unwrap_or("codex")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_session_provider_id(s).unwrap_or_else(|| s.to_string()))
+        .unwrap_or_else(|| "codex".to_string());
     let model = input
         .get("model")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let effort = input
         .get("effort")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let autonomy = input
         .get("autonomy")
@@ -398,7 +404,10 @@ pub(crate) fn create_session_on_conn(
         .map(ToString::to_string);
     let account_id = input
         .get("accountId")
+        .or_else(|| input.get("account_id"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let issue_json = json_text(input.get("issue"));
 
@@ -2200,5 +2209,50 @@ impl DeskDb {
                 Ok(record)
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use crate::DeskDb;
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn create_session_persists_provider_model_effort_and_account_id() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+
+        for (raw_provider, expected_provider, model, effort, account_id) in [
+            ("claude", "claude", "opus", "high", "acc-claude-1"),
+            ("codex", "codex", "gpt-5.4", "xhigh", "acc-codex-1"),
+            ("agy", "agy", "gemini-4-neon-high", "high", "acc-agy-1"),
+            ("antigravity", "agy", "claude-opus-5-5-medium", "medium", "acc-agy-2"),
+        ] {
+            let (created, _) = db
+                .create_session(&json!({
+                    "provider": raw_provider,
+                    "model": model,
+                    "effort": effort,
+                    "accountId": account_id,
+                    "cwd": "/tmp"
+                }))
+                .expect("create session");
+            assert_eq!(created.provider, expected_provider);
+            assert_eq!(created.model.as_deref(), Some(model));
+            assert_eq!(created.effort.as_deref(), Some(effort));
+            assert_eq!(created.account_id.as_deref(), Some(account_id));
+
+            let loaded = db.get_session(&created.id).expect("get session");
+            assert_eq!(loaded.provider, expected_provider);
+            assert_eq!(loaded.model.as_deref(), Some(model));
+            assert_eq!(loaded.effort.as_deref(), Some(effort));
+            assert_eq!(loaded.account_id.as_deref(), Some(account_id));
+        }
     }
 }
