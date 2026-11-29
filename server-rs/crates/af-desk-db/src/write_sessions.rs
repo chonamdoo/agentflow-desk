@@ -92,6 +92,15 @@ fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
+const SESSION_OPEN_INBOX_EXISTS_SQL: &str = "\
+    EXISTS ( \
+        SELECT 1 FROM inbox_items \
+        WHERE inbox_items.session_id = sessions.id \
+          AND (inbox_items.status = 'open' \
+               OR (inbox_items.resolved_at IS NULL \
+                   AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
+    )";
+
 const SESSION_NO_OPEN_WORK_SQL: &str = "\
     archived_at IS NULL \
     AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
@@ -104,10 +113,18 @@ const SESSION_NO_OPEN_WORK_SQL: &str = "\
                    AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
     )";
 
-/// Repairs non-archived sessions stuck in `"waiting"` without turns, items, or open inbox items.
+/// Repairs non-archived sessions stuck in `"waiting"` without active turns or open inbox items.
 pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
     let sql = format!(
-        "UPDATE sessions SET status = 'idle' WHERE status = 'waiting' AND {SESSION_NO_OPEN_WORK_SQL}"
+        "UPDATE sessions SET status = 'idle' \
+         WHERE status = 'waiting' \
+           AND archived_at IS NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM turns \
+               WHERE turns.session_id = sessions.id \
+                 AND turns.status IN ('running', 'starting', 'queued') \
+           ) \
+           AND NOT {SESSION_OPEN_INBOX_EXISTS_SQL}"
     );
     conn.execute(&sql, [])
 }

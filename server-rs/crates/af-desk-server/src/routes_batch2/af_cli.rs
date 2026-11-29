@@ -470,7 +470,7 @@ pub async fn handle(
             AfCallKind::Write
         };
         let human = body.get("human").and_then(Value::as_bool).unwrap_or(false);
-        let res = invoke_af_with_options(AfInvokeOptions {
+        let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
             argv: &argv,
@@ -481,6 +481,52 @@ pub async fn handle(
             state_root_override: None,
         })
         .await;
+        if op == "project-remove"
+            && let Ok(ref out) = res
+            && is_project_remove_pending_cleanup_busy(out)
+        {
+            let reconcile_argv = vec!["reconcile".to_string()];
+            let _ = invoke_af_with_options(AfInvokeOptions {
+                home_dir: ctx.data_dir,
+                cwd: &cwd,
+                argv: &reconcile_argv,
+                kind,
+                human,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+            })
+            .await;
+            res = invoke_af_with_options(AfInvokeOptions {
+                home_dir: ctx.data_dir,
+                cwd: &cwd,
+                argv: &argv,
+                kind,
+                human,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+            })
+            .await;
+        }
+        if op == "project-remove"
+            && let Ok(ref out) = res
+            && !out.timed_out
+            && out.code == Some(0)
+            && let Some(remove_target) =
+                non_empty_body_str(&body, &["id", "project"]).map(ToString::to_string)
+        {
+            let _ = run_db(ctx.db, move |db| {
+                if db.archive_project(&remove_target).is_err()
+                    && let Ok(projects) = db.list_projects(false)
+                    && let Some(matched) = projects.into_iter().find(|p| p.path == remove_target)
+                {
+                    let _ = db.archive_project(&matched.id);
+                }
+                Ok(())
+            })
+            .await;
+        }
         if op == "project-add"
             && let Ok(ref out) = res
             && !out.timed_out
@@ -515,6 +561,16 @@ pub async fn handle(
     }
 
     None
+}
+
+fn is_project_remove_pending_cleanup_busy(out: &AfInvokeResult) -> bool {
+    if out.timed_out || out.code.is_none_or(|c| c == 0) {
+        return false;
+    }
+    let lower = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+    lower.contains("project_busy")
+        && lower.contains("pending cleanup")
+        && !lower.contains("unfinished run")
 }
 
 fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {

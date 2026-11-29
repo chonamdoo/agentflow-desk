@@ -271,7 +271,7 @@ pub fn is_session_halted(status: &str) -> bool {
 pub fn can_interrupt_session(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "active" | "working" | "running" | "busy" | "starting" | "waiting" | "queued"
+        "active" | "working" | "running" | "busy" | "starting" | "queued"
     )
 }
 
@@ -827,7 +827,8 @@ impl ThreadPane {
         }
     }
 
-    fn reset_working_tracking(&mut self) {
+    /// Clears active working timer state and cancels any pending elapsed tick task.
+    pub fn reset_working_tracking(&mut self) {
         self.working_started_at = None;
         self.working_last_activity_at = None;
         self.working_final_elapsed_ms = None;
@@ -4547,15 +4548,17 @@ mod tests {
             assert!(!can_stop_session(halted));
         }
 
-        for running in ["active", "working", "running", "busy", "waiting", "queued"] {
+        for running in ["active", "working", "running", "busy", "starting", "queued"] {
             assert!(!is_session_halted(running));
             assert!(can_interrupt_session(running));
             assert!(can_stop_session(running));
         }
 
-        assert!(!is_session_halted("idle"));
-        assert!(!can_interrupt_session("idle"));
-        assert!(can_stop_session("idle"));
+        for idle_or_waiting in ["idle", "waiting"] {
+            assert!(!is_session_halted(idle_or_waiting));
+            assert!(!can_interrupt_session(idle_or_waiting));
+            assert!(can_stop_session(idle_or_waiting));
+        }
     }
 
     #[test]

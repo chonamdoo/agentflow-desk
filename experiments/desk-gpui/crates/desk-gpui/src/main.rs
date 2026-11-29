@@ -264,10 +264,18 @@ fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDia
             let start = PREFIX.len();
             let end = start + target.len();
             DeleteConfirmDialogCopy {
-                title: "대화 삭제",
+                title: if *is_pm_role {
+                    "대화 기록 비우기"
+                } else {
+                    "대화 삭제"
+                },
                 body: format!("{PREFIX}{target}{suffix}"),
                 highlight_range: start..end,
-                confirm_label: "삭제",
+                confirm_label: if *is_pm_role {
+                    "대화 비우기"
+                } else {
+                    "삭제"
+                },
             }
         }
     }
@@ -4398,6 +4406,8 @@ impl DeskApp {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.pending_approvals.clear();
                             pane.folded_approvals.clear();
+                            pane.sending = false;
+                            pane.reset_working_tracking();
                             cx.notify();
                         });
                         if let Some(new_sid) = new_session_id {
@@ -8851,6 +8861,14 @@ fn resolve_orchestrator_session_id(snap: &desk_protocol::Snapshot) -> Option<Str
         .map(|s| s.id.clone())
 }
 
+fn is_terminal_sidebar_card(task: &ProjectTaskItem) -> bool {
+    task.is_card_state
+        && matches!(
+            task.status_key.trim().to_ascii_uppercase().as_str(),
+            "CANCELLED" | "MERGED" | "ABORTED" | "DONE" | "COMPLETED"
+        )
+}
+
 fn build_sidebar_project_items(
     projects: &[ProjectOverview],
     active_draft_project_id: Option<&str>,
@@ -8876,6 +8894,9 @@ fn build_sidebar_project_items(
             let mut seen_ids = std::collections::HashSet::new();
             let mut non_draft: Vec<&ProjectTaskItem> = Vec::new();
             for t in &p.tasks {
+                if is_terminal_sidebar_card(t) {
+                    continue;
+                }
                 if let Some(sid) = &t.session_id
                     && !seen_sessions.insert(sid.as_str())
                 {
@@ -9233,14 +9254,75 @@ mod tests {
         let ids: Vec<&str> = items[0].tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["draft:p-alpha", "card-needs", "s-running", "s-idle", "card-merged"]
+            vec!["draft:p-alpha", "card-needs", "s-running", "s-idle"]
         );
+        assert!(projects[0].tasks.iter().any(|t| t.id == "card-merged"));
         assert!(items[0].tasks[0].is_draft);
         assert_eq!(items[0].tasks[0].title, "새 작업");
         assert_eq!(items[0].tasks[1].session_id.as_deref(), Some("s-needs"));
         assert!(!items[0].tasks[0].is_pm_role);
         assert!(items[0].tasks[3].is_pm_role);
         assert!(!items[0].tasks[2].is_pm_role);
+    }
+
+    #[test]
+    fn filters_terminal_af_cards_from_sidebar_while_preserving_project_history() {
+        let make_card = |id: &str, title: &str, status_key: &str| ProjectTaskItem {
+            id: id.to_string(),
+            session_id: None,
+            project_id: "p-alpha".to_string(),
+            project_name: "Alpha".to_string(),
+            title: title.to_string(),
+            origin: "터미널 CLI".to_string(),
+            status_key: status_key.to_string(),
+            is_card_state: true,
+            is_pm_role: false,
+            branch_or_worktree: None,
+            af_run: None,
+            af_request_id: None,
+        };
+        let projects = vec![ProjectOverview {
+            id: "p-alpha".to_string(),
+            name: "Alpha".to_string(),
+            branch: Some("main".to_string()),
+            is_af_managed: true,
+            held: false,
+            working_count: 1,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            primary_session_id: Some("s-pm".to_string()),
+            has_pm_session: true,
+            tasks: vec![
+                make_card("card-cancelled", "Gmail watch + Cloud Pub/Sub", "CANCELLED"),
+                make_card("card-cancelled-lower", "Lowercase cancel", "cancelled"),
+                make_card("card-merged", "Merged card", "MERGED"),
+                make_card("card-aborted", "Aborted card", "ABORTED"),
+                make_card("card-done", "Done card", "DONE"),
+                make_card("card-completed", "Completed card", "completed"),
+                make_card("card-working", "Active card", "WORKING"),
+                ProjectTaskItem {
+                    id: "s-pm".to_string(),
+                    session_id: Some("s-pm".to_string()),
+                    project_id: "p-alpha".to_string(),
+                    project_name: "Alpha".to_string(),
+                    title: "PM 대화".to_string(),
+                    origin: "앱 대화".to_string(),
+                    status_key: "idle".to_string(),
+                    is_card_state: false,
+                    is_pm_role: true,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+            ],
+        }];
+
+        let sidebar = build_sidebar_project_items(&projects, None);
+        assert_eq!(sidebar.len(), 1);
+        let sidebar_ids: Vec<&str> = sidebar[0].tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(sidebar_ids, vec!["card-working", "s-pm"]);
+        assert_eq!(projects[0].tasks.len(), 8);
+        assert!(projects[0].tasks.iter().any(|t| t.id == "card-cancelled"));
     }
 
     #[test]
@@ -9437,8 +9519,8 @@ mod tests {
             is_pm_role: true,
         };
         let pm_copy = build_delete_confirm_copy(&pm_confirm);
-        assert_eq!(pm_copy.title, "대화 삭제");
-        assert_eq!(pm_copy.confirm_label, "삭제");
+        assert_eq!(pm_copy.title, "대화 기록 비우기");
+        assert_eq!(pm_copy.confirm_label, "대화 비우기");
         assert_eq!(
             pm_copy.body,
             "이 작업은 모바일 앱 대화 대화 기록을 비우고 새 대화를 시작합니다. 파일은 디스크에 그대로 남아 있습니다."

@@ -3421,10 +3421,8 @@ fn format_project_delete_error(err: &DeskError) -> String {
             "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
         }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("project_busy") || lower.contains("active run") {
-                return "진행 중인 작업이 있어 프로젝트를 삭제할 수 없습니다. 진행 중인 작업을 먼저 중단하거나 완료해 주세요."
-                    .to_string();
+            if let Some(msg) = desk_protocol::project_busy_error_message_ko(message) {
+                return msg.to_string();
             }
             format!("프로젝트를 삭제하지 못했습니다 (HTTP {status}).")
         }
