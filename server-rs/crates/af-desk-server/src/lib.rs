@@ -9,6 +9,7 @@ pub mod http1;
 pub mod lock;
 pub mod model_discovery;
 pub mod proxy;
+mod qa_browser;
 pub mod routes_batch1;
 pub mod routes_batch2;
 pub mod routes_batch3;

@@ -42,7 +42,9 @@ use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
     forward_request_outcome, forward_websocket_upgrade, is_websocket_upgrade, not_found_response,
 };
+use crate::qa_browser::QaBrowserManager;
 use crate::routes_batch1::{Batch1Context, try_handle_batch1};
+use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
 use crate::routes_batch4::{
@@ -78,6 +80,7 @@ pub struct ServerState {
     pub batch3_state: Arc<Batch3State>,
     pub batch4_state: Arc<Batch4State>,
     pub model_discovery: Arc<ModelDiscoveryCache>,
+    qa_browser: Option<Arc<QaBrowserManager>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
@@ -125,6 +128,14 @@ impl ServerState {
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
         let (shutdown_tx, _) = watch::channel(false);
         let (resume_deadline_tx, _) = watch::channel(None);
+        let qa_browser = if upstream.is_none() {
+            Some(QaBrowserManager::start(
+                data_dir.as_deref().unwrap_or(&config.lock_home),
+                shutdown_tx.subscribe(),
+            )?)
+        } else {
+            None
+        };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
         let batch4_state = Arc::new(Batch4State::default());
@@ -208,6 +219,7 @@ impl ServerState {
             batch3_state,
             batch4_state,
             model_discovery,
+            qa_browser,
             shutdown_tx,
             resume_deadline_tx,
         })
@@ -338,6 +350,12 @@ impl RunningServer {
     pub fn set_test_provider_bin(&self, bin: Option<PathBuf>) {
         if let Ok(mut guard) = self.state.batch3_state.test_provider_bin.lock() {
             *guard = bin;
+        }
+    }
+
+    pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
+        if let Some(manager) = &self.state.qa_browser {
+            manager.set_test_binary(bin).await;
         }
     }
 
@@ -521,6 +539,9 @@ where
     if drain_res.is_err() {
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
+    }
+    if let Some(manager) = &state.qa_browser {
+        manager.shutdown().await;
     }
     state.release_lock();
     Ok(())
@@ -1895,6 +1916,26 @@ async fn dispatch_authenticated(
                 skip_csp,
             },
         )
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
+    if !proxy_only
+        && let Some(manager) = &state.qa_browser
+        && let Some(resp) = handle_local_qa(
+            &parts.method,
+            &decoded_path,
+            QaContext {
+                manager,
+                body: &body_bytes,
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
+        )
+        .await
     {
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
