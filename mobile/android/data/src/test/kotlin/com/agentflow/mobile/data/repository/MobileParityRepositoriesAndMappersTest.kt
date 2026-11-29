@@ -156,7 +156,7 @@ class MobileParityRepositoriesAndMappersTest {
                     {
                       "roomId": "$roomId",
                       "name": "리뷰 룸",
-                      "mode": "roundtable",
+                      "mode": "coordinator",
                       "state": "COMPLETED",
                       "turnSeq": 3,
                       "hopCount": 2,
@@ -176,7 +176,7 @@ class MobileParityRepositoriesAndMappersTest {
                     {
                       "roomId": "$roomId",
                       "name": "${request.name ?: "리뷰 룸"}",
-                      "mode": "roundtable",
+                      "mode": "${request.mode ?: "coordinator"}",
                       "state": "IDLE",
                       "members": ["bot-a", "bot-b", "bot-c"]
                     }
@@ -193,7 +193,7 @@ class MobileParityRepositoriesAndMappersTest {
                       "room": {
                         "roomId": "$roomId",
                         "name": "리뷰 룸",
-                        "mode": "roundtable",
+                        "mode": "coordinator",
                         "state": "TURN_ACTIVE",
                         "turnSeq": 4,
                         "members": ["bot-a", "bot-b"]
@@ -221,7 +221,7 @@ class MobileParityRepositoriesAndMappersTest {
                     {
                       "roomId": "$roomId",
                       "name": "리뷰 룸",
-                      "mode": "roundtable",
+                      "mode": "coordinator",
                       "state": "HALTED",
                       "haltReason": "owner_stopped",
                       "members": ["bot-a", "bot-b"]
@@ -239,8 +239,13 @@ class MobileParityRepositoriesAndMappersTest {
         val tooFew = repo.createRoom(name = "혼자 방", botIds = listOf("bot-a"))
         assertTrue(tooFew.isFailure)
 
+        val defaultCreated = repo.createRoom(name = "기본 모드 방", botIds = listOf("bot-a", "bot-b")).getOrThrow()
+        assertEquals("coordinator", createdReq?.mode)
+        assertEquals("room-new", defaultCreated.roomId)
+
         val created = repo.createRoom(name = "디자인 리뷰", botIds = listOf("bot-a", "bot-b"), mode = "pipeline").getOrThrow()
         assertEquals("room-new", created.roomId)
+        assertEquals("pipeline", createdReq?.mode)
         assertEquals(listOf("bot-a", "bot-b"), createdReq?.botIds)
 
         val fetched = repo.getRoom("room-new").getOrThrow()

@@ -81,7 +81,7 @@ class RoomThreadViewModel @Inject constructor(
     fun createRoom(
         name: String,
         botIds: List<String>,
-        mode: String = "roundtable",
+        mode: String = "coordinator",
         maxHops: Int? = null,
         coordinatorBotId: String? = null,
         starterPrompt: String? = null,

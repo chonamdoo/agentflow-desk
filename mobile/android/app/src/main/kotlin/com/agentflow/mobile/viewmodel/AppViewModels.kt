@@ -549,8 +549,7 @@ class BotLiveViewModel @Inject constructor(
                 BotLiveUiIntent.TerminalMessageRecorded(event.messageId)
             }
             is DeskRealtimeEvent.AgentTurnProgress -> {
-                val activeRun = mutableState.value.streamState.activeRunId ?: mutableState.value.bot?.activeRunId
-                if (activeRun != null && event.turnId.isNotEmpty() && event.turnId != activeRun) return
+                if (!mutableState.value.streamState.isRunning) return
                 BotLiveUiIntent.ProgressEventReceived(
                     AgUiEvent.TurnProgress(
                         sessionId = event.sessionId,

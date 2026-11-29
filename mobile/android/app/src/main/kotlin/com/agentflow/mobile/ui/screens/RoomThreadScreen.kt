@@ -99,10 +99,9 @@ import com.agentflow.mobile.ui.components.ScreenList
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.coroutines.delay
 
-private val ROOM_MODE_OPTIONS: List<Pair<String, String>> = listOf(
-    "roundtable" to "자유 토론",
-    "pipeline" to "순차 협업",
+internal val CANONICAL_ROOM_MODE_OPTIONS: List<Pair<String, String>> = listOf(
     "coordinator" to "진행자 중심",
+    "pipeline" to "순차 협업",
     "standup" to "스탠드업",
 )
 
@@ -749,7 +748,7 @@ fun CreateRoomSheet(
 ) {
     val tokens = AgentFlowTokens.colors
     var roomName by remember { mutableStateOf("") }
-    var selectedMode by remember { mutableStateOf("roundtable") }
+    var selectedMode by remember { mutableStateOf("coordinator") }
     var selectedBotIds by remember(installedBots) {
         mutableStateOf(installedBots.take(2).map { it.botId }.toSet())
     }
@@ -799,12 +798,15 @@ private fun RoomMembersEditSheet(
     installedBots: ImmutableList<BotSummary>,
     isSaving: Boolean,
     onDismiss: () -> Unit,
-    onSave: (name: String?, botIds: List<String>, mode: String) -> Unit,
+    onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     var roomName by remember(room.roomId, room.name) { mutableStateOf(room.name) }
+    val initialCanonicalMode = remember(room.roomId, room.mode) {
+        CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first
+    }
     var selectedMode by remember(room.roomId, room.mode) {
-        mutableStateOf(room.mode.ifBlank { "roundtable" })
+        mutableStateOf(initialCanonicalMode ?: "")
     }
     var selectedBotIds by remember(room.roomId, room.members) {
         mutableStateOf(room.members.toSet())
@@ -837,7 +839,10 @@ private fun RoomMembersEditSheet(
             canSubmit = canSubmit,
             onSubmit = {
                 val ordered = installedBots.map { it.botId }.filter { it in selectedBotIds }
-                onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, selectedMode)
+                val modeToSend = selectedMode.takeIf { mode ->
+                    CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }
+                }
+                onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
             },
         )
     }
@@ -906,7 +911,7 @@ private fun RoomEditorSheetBody(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ROOM_MODE_OPTIONS.forEach { (modeKey, modeLabel) ->
+            CANONICAL_ROOM_MODE_OPTIONS.forEach { (modeKey, modeLabel) ->
                 FilterPill(
                     label = modeLabel,
                     selected = selectedMode == modeKey,

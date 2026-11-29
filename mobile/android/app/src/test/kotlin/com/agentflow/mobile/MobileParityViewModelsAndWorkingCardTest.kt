@@ -45,6 +45,7 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.ui.screens.CANONICAL_ROOM_MODE_OPTIONS
 import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
 import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
@@ -151,13 +152,11 @@ class MobileParityViewModelsAndWorkingCardTest {
 
     @Test
     fun botLiveViewModelAppliesWsHeartbeatsAndRejectsLateHeartbeatsAfterCompletion() = runTest(mainDispatcher) {
+        val streamSignals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
         val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         val bot = sampleBot()
         val streamRepo = object : BotStreamRepository {
-            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = flowOf(
-                AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE),
-                AgUiStreamSignal.EventReceived(AgUiEvent.RunStarted("t1", "turn-1", timestamp = 1_000L)),
-            )
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = streamSignals
         }
         val vm = BotLiveViewModel(
             observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
@@ -171,6 +170,25 @@ class MobileParityViewModelsAndWorkingCardTest {
         )
         vm.attach(bot)
         runCurrent()
+
+        streamSignals.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        streamSignals.emit(AgUiStreamSignal.EventReceived(AgUiEvent.RunStarted("t1", "run-agui-1", timestamp = 1_000L)))
+        runCurrent()
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.AgentTurnProgress(
+                sessionId = "sess-1",
+                turnId = "server-turn-99",
+                label = "서버 턴 실행 중 (30초)",
+                phase = "tool",
+                heartbeat = true,
+                hasOutput = false,
+                timestampEpochMs = 31_000L,
+            ),
+        )
+        runCurrent()
+        assertEquals(31_000L, vm.state.value.streamState.lastEventTimestamp)
+        assertEquals("서버 턴 실행 중 (30초)", vm.state.value.streamState.liveProgressLabel)
 
         realtimeFlow.emit(
             DeskRealtimeEvent.BotChatProgress(
@@ -214,6 +232,35 @@ class MobileParityViewModelsAndWorkingCardTest {
         runCurrent()
         assertEquals(45_000L, vm.state.value.streamState.lastEventTimestamp)
         assertEquals("문서 근거를 교차 검증하는 중", vm.state.value.streamState.liveProgressLabel)
+
+        streamSignals.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.RunFinished(
+                    threadId = "t1",
+                    runId = "run-agui-1",
+                    outcome = com.agentflow.mobile.core.agui.AgUiRunOutcome.SUCCESS,
+                    timestamp = 90_000L,
+                ),
+            ),
+        )
+        runCurrent()
+        assertFalse(vm.state.value.streamState.isRunning)
+        assertNull(vm.state.value.streamState.liveProgressLabel)
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.AgentTurnProgress(
+                sessionId = "sess-1",
+                turnId = "server-turn-distinct-late",
+                label = "종료 후 다른 turnId 하트비트",
+                phase = "writing",
+                heartbeat = true,
+                hasOutput = true,
+                timestampEpochMs = 120_000L,
+            ),
+        )
+        runCurrent()
+        assertEquals(90_000L, vm.state.value.streamState.lastEventTimestamp)
+        assertNull(vm.state.value.streamState.liveProgressLabel)
     }
 
     @Test
@@ -227,7 +274,7 @@ class MobileParityViewModelsAndWorkingCardTest {
         val initialRoom = RoomSummary(
             roomId = "room-1",
             name = "릴리스 회의",
-            mode = "roundtable",
+            mode = "coordinator",
             memberCount = 2,
             turnSeq = 2,
             maxHops = 4,
@@ -521,6 +568,10 @@ class MobileParityViewModelsAndWorkingCardTest {
         assertTrue(BotExecutionMode.fromWire("rewrite_and_execute").isTwoStageDeepExecution)
         assertFalse(BotExecutionMode.fromWire("single_pass").isTwoStageDeepExecution)
         assertFalse(BotExecutionMode.fromWire(null).isTwoStageDeepExecution)
+        assertEquals(
+            listOf("coordinator", "pipeline", "standup"),
+            CANONICAL_ROOM_MODE_OPTIONS.map { it.first },
+        )
     }
 
     private object FakeGenUiRepo : GenUiRepository {

@@ -84,7 +84,7 @@ class RoomRepositoryImpl @Inject constructor(
         val cleanMembers = botIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇을 선택해야 합니다" }
         val cleanName = name.trim().ifBlank { "새 그룹 대화" }
-        val cleanMode = mode.trim().ifBlank { "roundtable" }
+        val cleanMode = mode.trim().ifBlank { "coordinator" }
         val response = api.createRoom(
             CreateRoomRequestDto(
                 name = cleanName,

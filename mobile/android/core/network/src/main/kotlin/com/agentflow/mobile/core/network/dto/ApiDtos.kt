@@ -440,7 +440,7 @@ data class RoomsResponseDto(
 @Serializable
 data class CreateRoomRequestDto(
     val name: String,
-    val mode: String = "roundtable",
+    val mode: String = "coordinator",
     val botIds: List<String>,
     val memberBotIds: List<String> = botIds,
     val members: List<String> = botIds,

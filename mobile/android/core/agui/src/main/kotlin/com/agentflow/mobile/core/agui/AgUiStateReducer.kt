@@ -453,12 +453,9 @@ object AgUiStateReducer {
         state: AgUiStreamState,
         event: AgUiEvent.TurnProgress,
     ): AgUiStreamState {
+        if (!state.isRunning) return state
         val turnId = event.turnId.trim()
         if (turnId.isNotEmpty() && turnId in state.terminalRunIds) return state
-        val finishedTurn = !state.isRunning && (state.lastOutcome != null || state.lastError != null)
-        if (finishedTurn && (turnId.isEmpty() || state.activeRunId == null || state.activeRunId == turnId)) {
-            return state
-        }
         val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
         val cleanPhase = event.phase.trim().takeIf { it.isNotEmpty() }
         return state.copy(
@@ -472,12 +469,10 @@ object AgUiStateReducer {
         state: AgUiStreamState,
         event: AgUiEvent.BotChatProgress,
     ): AgUiStreamState {
+        if (!state.isRunning) return state
         val messageId = event.messageId.trim()
         if (messageId.isNotEmpty() && messageId in state.terminalMessageIds) return state
         if (messageId.isNotEmpty() && state.messages.any { it.messageId == messageId && it.completed }) {
-            return state
-        }
-        if (!state.isRunning && (state.lastOutcome != null || state.lastError != null)) {
             return state
         }
         val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
@@ -493,11 +488,9 @@ object AgUiStateReducer {
         state: AgUiStreamState,
         event: AgUiEvent.RoomProgress,
     ): AgUiStreamState {
+        if (!state.isRunning) return state
         val chainId = event.chainId?.trim().orEmpty()
         if (chainId.isNotEmpty() && chainId in state.terminalRunIds) return state
-        if (!state.isRunning && (state.lastOutcome != null || state.lastError != null)) {
-            return state
-        }
         val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
         val cleanPhase = event.phase.trim().takeIf { it.isNotEmpty() }
         return state.copy(
