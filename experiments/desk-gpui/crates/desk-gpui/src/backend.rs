@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -1241,8 +1241,10 @@ impl BackendController {
     pub fn update_session_model(
         &self,
         session_id: String,
+        provider: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        account_id: Option<Option<String>>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -1251,8 +1253,10 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let req = UpdateSessionRequest {
+                provider,
                 model: Some(model),
                 effort: Some(effort),
+                account_id,
             };
             if let Err(err) = client.update_session(&session_id, &req).await {
                 let _ = tx
@@ -4032,32 +4036,125 @@ fn collapse_excess_blank_lines(raw: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-fn format_iso_hhmm(raw: &str) -> Option<String> {
+fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let (sign, rest) = match trimmed.as_bytes().first().copied()? {
+        b'+' => (1, &trimmed[1..]),
+        b'-' => (-1, &trimmed[1..]),
+        _ => return None,
+    };
+    let (hh_str, mm_str) = match rest.len() {
+        2 if rest.bytes().all(|b| b.is_ascii_digit()) => (rest, "00"),
+        4 if rest.bytes().all(|b| b.is_ascii_digit()) => (&rest[0..2], &rest[2..4]),
+        5 if rest.as_bytes()[2] == b':'
+            && rest[0..2].bytes().all(|b| b.is_ascii_digit())
+            && rest[3..5].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (&rest[0..2], &rest[3..5])
+        }
+        _ => return None,
+    };
+    let hh: i32 = hh_str.parse().ok()?;
+    let mm: i32 = mm_str.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+fn local_utc_offset_minutes() -> i32 {
+    static LOCAL_UTC_OFFSET_MINUTES: OnceLock<i32> = OnceLock::new();
+    *LOCAL_UTC_OFFSET_MINUTES.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            if let Ok(output) = std::process::Command::new("date").arg("+%z").output()
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Some(minutes) = parse_utc_offset_minutes(text)
+            {
+                return minutes;
+            }
+        }
+        0
+    })
+}
+
+pub(crate) fn format_iso_hhmm_with_offset(
+    raw: &str,
+    target_offset_minutes: i32,
+) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let time_part = trimmed
-        .split_once('T')
-        .or_else(|| trimmed.split_once(' '))
-        .map(|(_, t)| t)
+        .split_once(['T', 't', ' '])
+        .map(|(_, t)| t.trim())
         .unwrap_or(trimmed);
-    let candidate = time_part.get(..5)?;
-    let bytes = candidate.as_bytes();
-    if bytes.len() == 5
-        && bytes[0].is_ascii_digit()
-        && bytes[1].is_ascii_digit()
-        && bytes[2] == b':'
-        && bytes[3].is_ascii_digit()
-        && bytes[4].is_ascii_digit()
+    let hm = time_part.get(..5)?;
+    let bytes = hm.as_bytes();
+    if bytes[2] != b':'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
     {
-        let hour: u8 = candidate[0..2].parse().ok()?;
-        let min: u8 = candidate[3..5].parse().ok()?;
-        if hour <= 23 && min <= 59 {
-            return Some(candidate.to_string());
-        }
+        return None;
     }
-    None
+    let hour: i32 = hm[0..2].parse().ok()?;
+    let min: i32 = hm[3..5].parse().ok()?;
+    if hour > 23 || min > 59 {
+        return None;
+    }
+
+    let mut rest = &time_part[5..];
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let sec_str = after_colon.get(..2)?;
+        if !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let sec: u8 = sec_str.parse().ok()?;
+        if sec > 60 {
+            return None;
+        }
+        rest = &after_colon[2..];
+    }
+    if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz = rest.trim_start();
+    if tz.is_empty() {
+        return Some(hm.to_string());
+    }
+    let source_offset = parse_utc_offset_minutes(tz)?;
+    let shifted_minutes =
+        (hour * 60 + min - source_offset + target_offset_minutes).rem_euclid(24 * 60);
+    Some(format!(
+        "{:02}:{:02}",
+        shifted_minutes / 60,
+        shifted_minutes % 60
+    ))
+}
+
+pub(crate) fn format_iso_hhmm(raw: &str) -> Option<String> {
+    format_iso_hhmm_with_offset(raw, local_utc_offset_minutes())
+}
+
+pub(crate) fn format_epoch_ms_hhmm(ms: i64) -> String {
+    let total_minutes =
+        (ms.div_euclid(60_000) + i64::from(local_utc_offset_minutes())).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", total_minutes / 60, total_minutes % 60)
 }
 
 #[derive(Default)]
@@ -4879,7 +4976,11 @@ Idle: 2
             .expect("turn header");
         assert_eq!(turn_header.badge, "Turn 1");
         assert_eq!(turn_header.body, "");
-        assert_eq!(turn_header.meta.as_deref(), Some("20:44"));
+        assert_eq!(
+            turn_header.meta,
+            format_iso_hhmm("2026-11-26T20:44:12.000Z")
+        );
+        assert!(turn_header.meta.is_some());
 
         let hook_summaries: Vec<_> = items
             .iter()
@@ -5382,5 +5483,41 @@ Idle: 2
             .expect("legacy project uses DELETE directly");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn format_iso_hhmm_with_offset_handles_timezones_and_midnight_rollover() {
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29T04:39:10.123456+00:00", 540).as_deref(),
+            Some("13:39")
+        );
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29T23:30:00Z", 540).as_deref(),
+            Some("08:30")
+        );
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29T01:30:00Z", -300).as_deref(),
+            Some("20:30")
+        );
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29 13:39:10+09:00", 0).as_deref(),
+            Some("04:39")
+        );
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29t04:39z", 540).as_deref(),
+            Some("13:39")
+        );
+        assert_eq!(
+            format_iso_hhmm_with_offset("04:39", 540).as_deref(),
+            Some("04:39")
+        );
+        assert_eq!(format_iso_hhmm_with_offset("invalid", 540), None);
+        assert_eq!(
+            format_iso_hhmm_with_offset("2026-11-29T04:39:10+99:00", 540),
+            None
+        );
+        assert_eq!(parse_utc_offset_minutes("+0900\n"), Some(540));
+        assert_eq!(parse_utc_offset_minutes("-0500"), Some(-300));
+        assert_eq!(parse_utc_offset_minutes("Z"), Some(0));
     }
 }

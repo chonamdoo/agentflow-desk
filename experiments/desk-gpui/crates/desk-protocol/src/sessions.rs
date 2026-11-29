@@ -66,6 +66,8 @@ pub struct StartSessionRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -78,6 +80,12 @@ pub struct UpdateSessionRequest {
         deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub effort: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::bots::deserialize_double_option"
+    )]
+    pub account_id: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -314,4 +322,47 @@ pub struct ResumeRecoveryResponse {
     pub already_queued: bool,
     #[serde(default)]
     pub turn_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdateSessionRequest;
+
+    #[test]
+    fn update_session_request_serializes_provider_and_account_id() {
+        let req = UpdateSessionRequest {
+            provider: Some("codex".to_string()),
+            model: Some(Some("gpt-6.2-sol".to_string())),
+            effort: Some(Some("high".to_string())),
+            account_id: Some(Some("codex-primary".to_string())),
+        };
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "accountId": "codex-primary",
+            })
+        );
+
+        let cleared_account = UpdateSessionRequest {
+            provider: Some("agy".to_string()),
+            model: Some(None),
+            effort: None,
+            account_id: Some(None),
+        };
+        let cleared_val = serde_json::to_value(&cleared_account).unwrap();
+        assert_eq!(
+            cleared_val,
+            serde_json::json!({
+                "provider": "agy",
+                "model": null,
+                "accountId": null,
+            })
+        );
+        let decoded: UpdateSessionRequest = serde_json::from_value(cleared_val).unwrap();
+        assert_eq!(decoded, cleared_account);
+    }
 }

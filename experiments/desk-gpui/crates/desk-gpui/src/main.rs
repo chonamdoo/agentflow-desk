@@ -685,6 +685,7 @@ impl DeskApp {
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
+        let provider_accounts_for_model = provider_accounts_slot.clone();
         let draft_model_for_change = draft_model_slot.clone();
         let draft_models_by_project_for_change = draft_models_by_project.clone();
         let draft_project_for_change = draft_project_slot.clone();
@@ -782,10 +783,19 @@ impl DeskApp {
             );
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
+                    let account_id = resolve_account_id_for_provider(
+                        &provider_accounts_for_model
+                            .lock()
+                            .expect("provider_accounts"),
+                        Some(selection.provider.as_str()),
+                        None,
+                    );
                     backend_for_model.update_session_model(
                         sid.clone(),
+                        Some(selection.provider.clone()),
                         selection.model.clone(),
                         selection.effort.clone(),
+                        Some(account_id),
                     );
                     let role = session_roles_for_change
                         .lock()
@@ -2176,109 +2186,98 @@ impl DeskApp {
 
     fn sync_thread_model_picker(&mut self, cx: &mut Context<Self>) {
         let enabled_providers = self.enabled_picker_providers();
-        let (selection, lock_provider_for_session) =
-            if let Some(sid) = self.active_session_id.as_deref()
-                && let Some(meta) = self.sessions_meta.get(sid)
-            {
-                let role_def = self.resolve_role_default(&meta.role);
-                let provider = if !meta.provider.trim().is_empty() {
-                    meta.provider.clone()
-                } else if let Some(def) = &role_def {
-                    def.provider.clone()
-                } else {
-                    String::new()
-                };
-                if provider.is_empty() {
-                    (None, true)
-                } else {
-                    let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
-                    let role_matches = role_def
-                        .as_ref()
-                        .filter(|d| d.provider == provider);
-                    let model = meta
-                        .model
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
+        let is_active_session = self.active_session_id.is_some();
+        let selection = if let Some(sid) = self.active_session_id.as_deref()
+            && let Some(meta) = self.sessions_meta.get(sid)
+        {
+            let role_def = self.resolve_role_default(&meta.role);
+            let provider = if !meta.provider.trim().is_empty() {
+                meta.provider.clone()
+            } else if let Some(def) = &role_def {
+                def.provider.clone()
+            } else {
+                String::new()
+            };
+            if provider.is_empty() {
+                None
+            } else {
+                let provider_info = self.picker_providers.iter().find(|p| p.id == provider);
+                let role_matches = role_def.as_ref().filter(|d| d.provider == provider);
+                let model = meta
+                    .model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| role_matches.and_then(|d| d.model.clone()))
+                    .or_else(|| {
+                        provider_info
+                            .and_then(|p| resolve_selected_model(p, None))
+                            .map(|m| m.id.clone())
+                    });
+                let req_effort = meta
+                    .effort
+                    .as_deref()
+                    .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
+                let effort = provider_info
+                    .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort))
+                    .or_else(|| meta.effort.clone());
+                Some(ModelSelection {
+                    provider,
+                    model,
+                    effort,
+                })
+            }
+        } else if self.center_mode == CenterMode::Project
+            && let Some(pid) = self.active_project_id.as_deref()
+        {
+            let saved_project_draft = self
+                .draft_models_by_project
+                .lock()
+                .expect("draft_models_by_project")
+                .get(pid)
+                .filter(|saved| !self.is_provider_disabled(&saved.provider))
+                .cloned();
+            if let Some(saved) = saved_project_draft {
+                Some(saved)
+            } else {
+                let role_def = self.resolve_role_default("pm");
+                let proj_def = self.project_defaults.get(pid);
+                let provider = proj_def
+                    .and_then(|d| d.provider.clone())
+                    .filter(|p| !self.is_provider_disabled(p))
+                    .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
+                    .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
+                provider.map(|prov| {
+                    let provider_info = enabled_providers.iter().find(|p| p.id == prov);
+                    let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
+                    let model = proj_def
+                        .and_then(|d| d.model.clone())
                         .or_else(|| role_matches.and_then(|d| d.model.clone()))
                         .or_else(|| {
                             provider_info
                                 .and_then(|p| resolve_selected_model(p, None))
                                 .map(|m| m.id.clone())
                         });
-                    let req_effort = meta
-                        .effort
-                        .as_deref()
+                    let req_effort = proj_def
+                        .and_then(|d| d.effort.as_deref())
                         .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
                     let effort = provider_info
-                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort))
-                        .or_else(|| meta.effort.clone());
-                    (
-                        Some(ModelSelection {
-                            provider,
-                            model,
-                            effort,
-                        }),
-                        true,
-                    )
-                }
-            } else if self.center_mode == CenterMode::Project
-                && let Some(pid) = self.active_project_id.as_deref()
-            {
-                let saved_project_draft = self
-                    .draft_models_by_project
-                    .lock()
-                    .expect("draft_models_by_project")
-                    .get(pid)
-                    .filter(|saved| !self.is_provider_disabled(&saved.provider))
-                    .cloned();
-                if let Some(saved) = saved_project_draft {
-                    (Some(saved), false)
-                } else {
-                    let role_def = self.resolve_role_default("pm");
-                    let proj_def = self.project_defaults.get(pid);
-                    let provider = proj_def
-                        .and_then(|d| d.provider.clone())
-                        .filter(|p| !self.is_provider_disabled(p))
-                        .or_else(|| role_def.as_ref().map(|d| d.provider.clone()))
-                        .or_else(|| enabled_providers.first().map(|p| p.id.clone()));
-                    let sel = provider.map(|prov| {
-                        let provider_info = enabled_providers.iter().find(|p| p.id == prov);
-                        let role_matches = role_def.as_ref().filter(|d| d.provider == prov);
-                        let model = proj_def
-                            .and_then(|d| d.model.clone())
-                            .or_else(|| role_matches.and_then(|d| d.model.clone()))
-                            .or_else(|| {
-                                provider_info
-                                    .and_then(|p| resolve_selected_model(p, None))
-                                    .map(|m| m.id.clone())
-                            });
-                        let req_effort = proj_def
-                            .and_then(|d| d.effort.as_deref())
-                            .or_else(|| role_matches.and_then(|d| d.effort.as_deref()));
-                        let effort = provider_info
-                            .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
-                        ModelSelection {
-                            provider: prov,
-                            model,
-                            effort,
-                        }
-                    });
-                    (sel, false)
-                }
-            } else {
-                (self.resolve_role_default("orchestrator"), false)
-            };
+                        .and_then(|p| clamp_effort_for_model(p, model.as_deref(), req_effort));
+                    ModelSelection {
+                        provider: prov,
+                        model,
+                        effort,
+                    }
+                })
+            }
+        } else {
+            self.resolve_role_default("orchestrator")
+        };
 
-        if !lock_provider_for_session {
+        if !is_active_session {
             *self.draft_model_slot.lock().expect("draft_model") = selection.clone();
         }
-        let providers = if lock_provider_for_session {
-            self.picker_providers.clone()
-        } else {
-            enabled_providers
-        };
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_model_picker_state(providers, selection, lock_provider_for_session, cx);
+            pane.set_model_picker_state(enabled_providers, selection, false, cx);
         });
     }
 
@@ -5298,16 +5297,11 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
 fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
     let created_label = msg.created_at.as_ref().and_then(|v| {
         if let Some(s) = v.as_str() {
-            return s
-                .split_once('T')
-                .map(|(_, t)| t.chars().take(5).collect::<String>());
+            return crate::backend::format_iso_hhmm(s);
         }
-        v.as_i64().filter(|&ms| ms > 0).map(|ms| {
-            let total_secs = (ms / 1000).rem_euclid(86_400);
-            let hours = total_secs / 3600;
-            let mins = (total_secs % 3600) / 60;
-            format!("{hours:02}:{mins:02}")
-        })
+        v.as_i64()
+            .filter(|&ms| ms > 0)
+            .map(crate::backend::format_epoch_ms_hhmm)
     });
     let work_titles = msg
         .work_refs
@@ -10089,6 +10083,23 @@ mod tests {
         assert_eq!(
             resolve_account_id_for_provider(&accounts, Some("codex"), None),
             None
+        );
+    }
+
+    #[test]
+    fn backend_format_iso_hhmm_with_offset_converts_utc_to_local_and_rolls_over() {
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T04:39:10.123456+00:00", 540)
+                .as_deref(),
+            Some("13:39")
+        );
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T23:30:00Z", 540).as_deref(),
+            Some("08:30")
+        );
+        assert_eq!(
+            crate::backend::format_iso_hhmm_with_offset("2026-11-29T01:30:00Z", -300).as_deref(),
+            Some("20:30")
         );
     }
 }
