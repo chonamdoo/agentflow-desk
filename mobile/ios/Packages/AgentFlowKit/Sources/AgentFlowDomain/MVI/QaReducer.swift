@@ -23,6 +23,7 @@ public struct QaState: Sendable, Equatable {
     public var sessionScope: MobileScope?
     public var filter: QaListFilter
     public var nodeOnline: Bool
+    public var nodes: [QaNodeSummary]
     public var isLoading: Bool
     public var isSubmitting: Bool
     public var errorMessage: String?
@@ -37,6 +38,7 @@ public struct QaState: Sendable, Equatable {
         sessionScope: MobileScope? = nil,
         filter: QaListFilter = .all,
         nodeOnline: Bool = true,
+        nodes: [QaNodeSummary] = [],
         isLoading: Bool = false,
         isSubmitting: Bool = false,
         errorMessage: String? = nil,
@@ -50,6 +52,7 @@ public struct QaState: Sendable, Equatable {
         self.sessionScope = sessionScope
         self.filter = filter
         self.nodeOnline = nodeOnline
+        self.nodes = nodes
         self.isLoading = isLoading
         self.isSubmitting = isSubmitting
         self.errorMessage = errorMessage
@@ -133,6 +136,8 @@ public struct QaState: Sendable, Equatable {
 public enum QaIntent: Sendable, Equatable {
     case updateScope(MobileScope?)
     case setNodeOnline(Bool)
+    case loadNodes
+    case nodesLoaded(QaNodesSnapshot)
     case load(projectId: String?, afRun: String?)
     case restoreResumeAnchor
     case resumeAnchorRestored(QaResumeAnchor?)
@@ -156,6 +161,7 @@ public enum QaIntent: Sendable, Equatable {
 public enum QaEffect: Sendable, Equatable {
     case restoreResumeAnchor
     case persistResumeAnchor(QaResumeAnchor)
+    case fetchQaNodes
     case fetchQaRequests(projectId: String?, afRun: String?)
     case fetchQaRequest(requestId: String)
     case approveQaRequest(requestId: String, expectedPayloadSha256: String)
@@ -179,6 +185,16 @@ public struct QaReducer: MviReducer {
 
         case .setNodeOnline(let online):
             next.nodeOnline = online
+            return ReduceResult(state: next)
+
+        case .loadNodes:
+            return ReduceResult(state: next, effects: [.fetchQaNodes])
+
+        case .nodesLoaded(let snapshot):
+            next.nodes = snapshot.nodes
+            if !snapshot.nodes.isEmpty {
+                next.nodeOnline = snapshot.anyOnline
+            }
             return ReduceResult(state: next)
 
         case .load(let projectId, let afRun):

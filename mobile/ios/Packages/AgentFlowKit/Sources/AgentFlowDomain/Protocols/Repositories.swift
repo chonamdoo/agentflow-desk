@@ -24,6 +24,9 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
         case .approvalExpired(let id):
             return "승인 \(id)의 TTL이 지났습니다."
         case .serverRefused(let code, let message):
+            if code == "invalid_datetime" {
+                return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
+            }
             return "[\(code)] \(message)"
         case .networkFailure(let message):
             return message
@@ -31,6 +34,15 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
             return "인증이 필요합니다."
         case .invalidInput(let message):
             return message
+        }
+    }
+
+    public var userFacingMessageKo: String {
+        switch self {
+        case .serverRefused(let code, let message):
+            return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
+        default:
+            return errorDescription ?? "요청을 처리하지 못했습니다."
         }
     }
 }
@@ -60,6 +72,11 @@ public protocol BotRepository: Sendable {
     ) async throws -> WorkflowRunSummary
     func fetchBotTemplates(botId: String?) async throws -> BotTemplatesCatalog
     func fetchConnectors() async throws -> [ConnectorHealthSummary]
+    func fetchResumableSessions() async throws -> [ResumableSessionSummary]
+    func resumeSessionRecovery(sessionId: String) async throws -> ResumeRecoveryOutcome
+    func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer]
+    func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem]
+    func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary]
 }
 
 public extension BotRepository {
@@ -111,6 +128,26 @@ public extension BotRepository {
     }
 
     func fetchConnectors() async throws -> [ConnectorHealthSummary] {
+        []
+    }
+
+    func fetchResumableSessions() async throws -> [ResumableSessionSummary] {
+        []
+    }
+
+    func resumeSessionRecovery(sessionId: String) async throws -> ResumeRecoveryOutcome {
+        throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 세션을 재개할 수 없습니다.")
+    }
+
+    func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer] {
+        []
+    }
+
+    func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem] {
+        []
+    }
+
+    func fetchBotAutomations(botId: String, limit: Int?) async throws -> [BotAutomationSummary] {
         []
     }
 }
@@ -198,6 +235,7 @@ public protocol HostModeRepository: Sendable {
 }
 
 public protocol QaRepository: Sendable {
+    func fetchQaNodes() async throws -> QaNodesSnapshot
     func fetchQaRequests(projectId: String?, afRun: String?) async throws -> [QaRequest]
     func fetchQaRequest(requestId: String) async throws -> QaRequest
     func approveQaRequest(requestId: String, expectedPayloadSha256: String) async throws -> QaRequest
@@ -206,6 +244,12 @@ public protocol QaRepository: Sendable {
     func rerunQaPlatform(requestId: String, platform: QaPlatform) async throws -> QaAttempt
     /// Authenticated artifact bytes verified against both `X-Content-SHA256` and `artifact.sha256`.
     func fetchQaArtifactData(requestId: String, platform: QaPlatform, attempt: Int, artifact: QaArtifact) async throws -> Data
+}
+
+public extension QaRepository {
+    func fetchQaNodes() async throws -> QaNodesSnapshot {
+        QaNodesSnapshot()
+    }
 }
 
 public protocol ConnectionRepository: Sendable {

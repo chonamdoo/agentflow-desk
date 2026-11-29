@@ -123,6 +123,8 @@ public enum UserFacingCopy {
             return "전체 봇 멈춤이 켜져 있어 실행할 수 없습니다."
         case "local_confirmation_required":
             return "연결 추가·수정은 데스크톱에서만 할 수 있습니다."
+        case "invalid_datetime":
+            return "올바르지 않은 날짜 또는 시간 형식입니다. 달력 날짜와 시각(00:00–23:59)을 확인해 주세요."
         default:
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "서버가 요청을 거절했습니다." : trimmed
@@ -188,7 +190,8 @@ public enum UserFacingCopy {
             "mobile_readonly",
             "policy_epoch_stale",
             "approval_expired",
-            "busy"
+            "busy",
+            "invalid_datetime"
         ].map { refusalMessageKo(code: $0, fallback: "") })
         labels.append(contentsOf: [
             "general", "coding", "research", "ops", "finance", "pm", "orchestrator"

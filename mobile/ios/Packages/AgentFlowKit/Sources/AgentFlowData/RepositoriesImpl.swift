@@ -156,11 +156,18 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
+    private let assetGate: BoundedConcurrencyGate
 
-    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore, signer: any BiometricSigner) {
+    public init(
+        apiClient: AgentFlowAPIClient,
+        profileStore: RemoteProfileStore,
+        signer: any BiometricSigner,
+        assetGate: BoundedConcurrencyGate = BoundedConcurrencyGate()
+    ) {
         self.apiClient = apiClient
         self.profileStore = profileStore
         self.signer = signer
+        self.assetGate = assetGate
     }
 
     private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
@@ -219,12 +226,15 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         let (profile, token) = try await activeContext()
         let encodedBot = try encodedSegment(botId, field: "botId")
         let encodedArtifact = try encodedSegment(artifactId, field: "artifactId")
-        let (data, _) = try await apiClient.getData(
-            baseURL: profile.baseURL,
-            path: "/api/bots/\(encodedBot)/browser/screenshots/\(encodedArtifact)",
-            bearerToken: token,
-            accept: "image/png,image/*"
-        )
+        let client = apiClient
+        let (data, _) = try await assetGate.withPermit {
+            try await client.getData(
+                baseURL: profile.baseURL,
+                path: "/api/bots/\(encodedBot)/browser/screenshots/\(encodedArtifact)",
+                bearerToken: token,
+                accept: "image/png,image/*"
+            )
+        }
         return data
     }
 
@@ -354,6 +364,77 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             bearerToken: token
         )
         return response.connectors.map(DtoMapper.mapConnector)
+    }
+
+    public func fetchResumableSessions() async throws -> [ResumableSessionSummary] {
+        let (profile, token) = try await activeContext()
+        let response: ResumableSessionsResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/resumable",
+            bearerToken: token
+        )
+        return (response.sessions ?? []).map(DtoMapper.mapResumableSession)
+    }
+
+    public func resumeSessionRecovery(sessionId: String) async throws -> ResumeRecoveryOutcome {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 세션을 재개할 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let response: ResumeRecoveryResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/resume-recovery",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return DtoMapper.mapResumeRecoveryOutcome(response, fallbackSessionId: sessionId)
+    }
+
+    public func fetchMcpPreview(projectId: String?, botId: String?) async throws -> [McpPreviewServer] {
+        let (profile, token) = try await activeContext()
+        var queryItems: [URLQueryItem] = []
+        if let projectId, !projectId.isEmpty {
+            queryItems.append(URLQueryItem(name: "projectId", value: projectId))
+        }
+        if let botId, !botId.isEmpty {
+            queryItems.append(URLQueryItem(name: "botId", value: botId))
+        }
+        let response: McpPreviewResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/mcp/preview",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return (response.servers ?? []).map(DtoMapper.mapMcpPreviewServer)
+    }
+
+    public func fetchBotIntegrations(botId: String) async throws -> [BotIntegrationItem] {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let response: BotIntegrationsResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/integrations",
+            bearerToken: token
+        )
+        return response.integrations.enumerated().map { index, item in
+            DtoMapper.mapBotIntegration(item, fallbackIndex: index)
+        }
+    }
+
+    public func fetchBotAutomations(botId: String, limit: Int? = nil) async throws -> [BotAutomationSummary] {
+        let (profile, token) = try await activeContext()
+        let clampedLimit = BoundedPaging.clampLimit(limit)
+        let response: AutomationsListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/automations",
+            queryItems: [
+                URLQueryItem(name: "botId", value: botId),
+                URLQueryItem(name: "limit", value: String(clampedLimit))
+            ],
+            bearerToken: token
+        )
+        return response.automations.map(DtoMapper.mapAutomation)
     }
 
     public func fetchRunDiff(runId: String) async throws -> [DiffFile] {
@@ -649,12 +730,13 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {
         let (profile, token) = try await activeContext()
         let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let limit = BoundedPaging.clampLimit(nil)
         let dto: GithubIssuesResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/projects/\(encodedProject)/github/issues",
             queryItems: [
                 URLQueryItem(name: "state", value: "open"),
-                URLQueryItem(name: "limit", value: "50")
+                URLQueryItem(name: "limit", value: String(limit))
             ],
             bearerToken: token
         )

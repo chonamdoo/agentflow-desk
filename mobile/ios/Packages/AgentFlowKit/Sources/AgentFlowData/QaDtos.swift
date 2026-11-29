@@ -99,6 +99,29 @@ public struct QaRequestListResponseDTO: Decodable, Sendable {
     public let requests: [QaRequestDTO]
 }
 
+public struct QaNodeSimulatorDTO: Decodable, Sendable {
+    public let name: String
+    public let platform: String
+    public let udidOrAvd: String?
+    public let state: String?
+}
+
+public struct QaNodeDTO: Decodable, Sendable {
+    public let nodeId: String
+    public let sessionId: String?
+    public let label: String?
+    public let platforms: [String]?
+    public let projectIds: [String]?
+    public let state: String?
+    public let online: Bool?
+    public let simulators: [QaNodeSimulatorDTO]?
+}
+
+public struct QaNodesListResponseDTO: Decodable, Sendable {
+    public let nodes: [QaNodeDTO]?
+    public let anyOnline: Bool?
+}
+
 public struct ApproveQaRequestBodyDTO: Encodable, Sendable {
     public let expectedPayloadSha256: String
 
@@ -242,5 +265,29 @@ enum QaDtoMapper {
             failedStep: dto.failedStep,
             resultSha256: dto.resultSha256
         )
+    }
+
+    static func mapNodesSnapshot(_ dto: QaNodesListResponseDTO) -> QaNodesSnapshot {
+        let mappedNodes = (dto.nodes ?? []).map { node in
+            let simulators = (node.simulators ?? []).map { sim in
+                QaNodeSimulator(
+                    name: sim.name,
+                    platform: sim.platform,
+                    udidOrAvd: sim.udidOrAvd ?? "",
+                    state: sim.state ?? "unknown"
+                )
+            }
+            return QaNodeSummary(
+                nodeId: node.nodeId,
+                label: (node.label?.isEmpty == false ? node.label : nil) ?? node.nodeId,
+                platforms: node.platforms ?? [],
+                projectIds: node.projectIds ?? [],
+                state: node.state ?? "active",
+                online: node.online ?? false,
+                simulators: simulators
+            )
+        }
+        let anyOnline = dto.anyOnline ?? mappedNodes.contains(where: \.online)
+        return QaNodesSnapshot(nodes: mappedNodes, anyOnline: anyOnline)
     }
 }

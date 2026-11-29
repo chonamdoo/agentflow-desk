@@ -345,6 +345,49 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(error.localizedDescription)"))
                     }
+                case .fetchResumableSessions:
+                    do {
+                        dispatch(.resumableSessionsLoaded(try await botRepo.fetchResumableSessions()))
+                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+                        dispatch(.resumableSessionsLoaded([]))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.resumableLoadFailed(Self.errorMessage(error)))
+                    }
+                case .postResumeRecovery(let sessionId):
+                    do {
+                        dispatch(.sessionRecoveryResumed(try await botRepo.resumeSessionRecovery(sessionId: sessionId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sessionRecoveryFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                    }
+                case .fetchMcpPreview(let projectId, let botId):
+                    do {
+                        dispatch(.mcpPreviewLoaded(botId: botId, servers: try await botRepo.fetchMcpPreview(projectId: projectId, botId: botId)))
+                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+                        dispatch(.mcpPreviewLoaded(botId: botId, servers: []))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.mcpPreviewFailed(Self.errorMessage(error)))
+                    }
+                case .fetchBotIntegrations(let botId):
+                    do {
+                        dispatch(.botIntegrationsLoaded(botId: botId, items: try await botRepo.fetchBotIntegrations(botId: botId)))
+                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+                        dispatch(.botIntegrationsLoaded(botId: botId, items: []))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.botIntegrationsFailed(Self.errorMessage(error)))
+                    }
+                case .fetchBotAutomations(let botId):
+                    do {
+                        dispatch(.botAutomationsLoaded(botId: botId, items: try await botRepo.fetchBotAutomations(botId: botId, limit: nil)))
+                    } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+                        dispatch(.botAutomationsLoaded(botId: botId, items: []))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.botAutomationsFailed(Self.errorMessage(error)))
+                    }
                 }
             }
         }
@@ -502,6 +545,12 @@ public final class AppStores {
                     dispatch(.resumeAnchorRestored(qaAnchorStore.load()))
                 case .persistResumeAnchor(let anchor):
                     qaAnchorStore.save(anchor)
+                case .fetchQaNodes:
+                    do {
+                        dispatch(.nodesLoaded(try await qaRepo.fetchQaNodes()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                    }
                 case .fetchQaRequests(let projectId, let afRun):
                     do {
                         dispatch(.requestsLoaded(try await qaRepo.fetchQaRequests(projectId: projectId, afRun: afRun)))
@@ -602,6 +651,15 @@ public final class AppStores {
         halt.send(.refresh)
         hostMode.send(.load)
         qa.send(.load(projectId: nil, afRun: nil))
+        qa.send(.loadNodes)
+        bots.send(.loadResumableSessions)
+    }
+
+    private static func errorMessage(_ error: Error) -> String {
+        if let domainError = error as? DomainError {
+            return domainError.userFacingMessageKo
+        }
+        return error.localizedDescription
     }
 
     public var isHardwareSecureEnclaveAvailable: Bool {
@@ -715,5 +773,7 @@ extension AppStores {
         halt.send(.refresh)
         hostMode.send(.load)
         qa.send(.resumeFromBackgroundOrReconnect)
+        qa.send(.loadNodes)
+        bots.send(.loadResumableSessions)
     }
 }

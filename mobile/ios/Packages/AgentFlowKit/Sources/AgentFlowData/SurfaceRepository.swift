@@ -9,11 +9,18 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let approvals: any InboxRepository
+    private let imageGate: BoundedConcurrencyGate
 
-    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore, approvals: any InboxRepository) {
+    public init(
+        apiClient: AgentFlowAPIClient,
+        profileStore: RemoteProfileStore,
+        approvals: any InboxRepository,
+        imageGate: BoundedConcurrencyGate = BoundedConcurrencyGate()
+    ) {
         self.apiClient = apiClient
         self.profileStore = profileStore
         self.approvals = approvals
+        self.imageGate = imageGate
     }
 
     private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
@@ -190,13 +197,16 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         guard let encoded = RemoteHostProfile.encodePathSegment(item.evidenceId) else {
             throw DomainError.invalidInput("증거 ID가 올바르지 않습니다.")
         }
-        let (data, response) = try await apiClient.getData(
-            baseURL: profile.baseURL,
-            path: "/api/qa-evidence/\(encoded)/image",
-            queryItems: [URLQueryItem(name: "artifactId", value: item.id)],
-            bearerToken: token,
-            accept: "image/*"
-        )
+        let client = apiClient
+        let (data, response) = try await imageGate.withPermit {
+            try await client.getData(
+                baseURL: profile.baseURL,
+                path: "/api/qa-evidence/\(encoded)/image",
+                queryItems: [URLQueryItem(name: "artifactId", value: item.id)],
+                bearerToken: token,
+                accept: "image/*"
+            )
+        }
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let served = response.value(forHTTPHeaderField: "X-Content-SHA256")?.lowercased()
         guard actual == item.sha256.lowercased(), served == nil || served == actual else {
