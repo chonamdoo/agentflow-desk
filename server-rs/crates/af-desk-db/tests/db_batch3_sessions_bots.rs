@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::write_bots::ConsumeBotApprovalInput;
+use af_desk_db::write_sessions::repair_empty_waiting_sessions_on_conn;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::json;
 
@@ -257,4 +260,249 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
         Ok(())
     })
     .expect("foreign_key_check");
+}
+
+#[test]
+fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+
+    let (created, _) = db
+        .create_session(&json!({
+            "role": "worker",
+            "title": "Fresh Worker",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create session");
+    assert_eq!(created.status, "idle");
+
+    let (pm_session, _) = db
+        .ensure_role_session("pm", Some("proj-idle"), false, &json!({ "cwd": "/tmp/ws" }))
+        .expect("ensure pm session");
+    assert_eq!(pm_session.status, "idle");
+
+    let (forked, _) = db
+        .fork_session(&created.id, &json!({}))
+        .expect("fork session");
+    assert_eq!(forked.status, "idle");
+
+    let (archived, _) = db
+        .set_session_archived(&created.id, true)
+        .expect("archive session");
+    assert_eq!(archived.status, "archived");
+    let (unarchived, _) = db
+        .set_session_archived(&created.id, false)
+        .expect("unarchive session");
+    assert_eq!(unarchived.status, "idle");
+
+    let send_res = db
+        .append_session_turn_message(&created.id, "send", &json!({ "text": "go" }))
+        .expect("send turn");
+    assert_eq!(send_res["status"], "running");
+    assert_eq!(db.get_session(&created.id).expect("get").status, "running");
+
+    let steer_res = db
+        .append_session_turn_message(&created.id, "steer", &json!({ "text": "adjust" }))
+        .expect("steer turn");
+    assert_eq!(steer_res["status"], "running");
+    assert_eq!(db.get_session(&created.id).expect("get").status, "running");
+
+    let stop_res = db
+        .append_session_turn_message(&created.id, "stop", &json!({}))
+        .expect("stop turn");
+    assert_eq!(stop_res["status"], "stopped");
+    assert_eq!(db.get_session(&created.id).expect("get").status, "stopped");
+
+    let interrupt_res = db
+        .append_session_turn_message(&created.id, "interrupt", &json!({}))
+        .expect("interrupt turn");
+    assert_eq!(interrupt_res["status"], "interrupted");
+    assert_eq!(
+        db.get_session(&created.id).expect("get").status,
+        "interrupted"
+    );
+
+    let compact_res = db
+        .append_session_turn_message(&created.id, "compact", &json!({}))
+        .expect("compact turn");
+    assert_eq!(compact_res["status"], "idle");
+    assert_eq!(db.get_session(&created.id).expect("get").status, "idle");
+}
+
+#[test]
+fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("af-desk-db-repair-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let db_path = tmp_dir.join("agentflow.db");
+    let mig = migrations_dir();
+
+    let db = DeskDb::open(&db_path, Some(&mig)).expect("open file db");
+    let (empty_pm, _) = db
+        .create_session(&json!({
+            "projectId": "proj-heal",
+            "role": "pm",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create empty waiting pm");
+    assert_eq!(empty_pm.status, "waiting");
+
+    let (with_turn, _) = db
+        .create_session(&json!({
+            "projectId": "proj-heal",
+            "role": "worker",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting worker with turn");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) \
+             VALUES (?1, 't1', 'th1', 'running', '2026-11-29T00:00:00Z')",
+            [&with_turn.id],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn");
+
+    let (with_inbox, _) = db
+        .create_session(&json!({
+            "projectId": "proj-heal",
+            "role": "worker",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting worker with open inbox");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, title, project_id, session_id, created_at, updated_at) \
+             VALUES ('in-open', 'approval', 'open', 'Approve', 'proj-heal', ?1, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            [&with_inbox.id],
+        )?;
+        Ok(())
+    })
+    .expect("insert open inbox item");
+
+    let (with_resolved_inbox, _) = db
+        .create_session(&json!({
+            "projectId": "proj-heal",
+            "role": "worker",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting worker with resolved inbox");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, title, project_id, session_id, created_at, updated_at, resolved_at) \
+             VALUES ('in-done', 'approval', 'resolved', 'Approved', 'proj-heal', ?1, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '2026-11-29T00:01:00Z')",
+            [&with_resolved_inbox.id],
+        )?;
+        Ok(())
+    })
+    .expect("insert resolved inbox item");
+
+    let (ensured_pm, seq) = db
+        .ensure_role_session("pm", Some("proj-heal"), false, &json!({}))
+        .expect("ensure heals empty pm");
+    assert_eq!(seq, 0);
+    assert_eq!(ensured_pm.id, empty_pm.id);
+    assert_eq!(ensured_pm.status, "idle");
+    assert_eq!(
+        db.get_session(&with_turn.id).expect("turn").status,
+        "waiting"
+    );
+    assert_eq!(
+        db.get_session(&with_inbox.id).expect("inbox").status,
+        "waiting"
+    );
+    assert_eq!(
+        db.get_session(&with_resolved_inbox.id)
+            .expect("resolved inbox")
+            .status,
+        "idle"
+    );
+
+    let (rebroken, _) = db
+        .create_session(&json!({
+            "projectId": "proj-reopen",
+            "role": "pm",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create second empty waiting pm");
+    let (with_item, _) = db
+        .create_session(&json!({
+            "projectId": "proj-reopen",
+            "role": "worker",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create waiting worker with item");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+             VALUES (?1, 'it1', 'th1', 't1', 0, 'message', 'completed', '{}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            [&with_item.id],
+        )?;
+        let repaired = repair_empty_waiting_sessions_on_conn(conn)?;
+        assert_eq!(repaired, 1);
+        Ok(())
+    })
+    .expect("direct repair call");
+    assert_eq!(
+        db.get_session(&rebroken.id).expect("rebroken").status,
+        "idle"
+    );
+    assert_eq!(
+        db.get_session(&with_item.id).expect("with item").status,
+        "waiting"
+    );
+
+    let (reopen_target, _) = db
+        .create_session(&json!({
+            "projectId": "proj-reopen-2",
+            "role": "pm",
+            "status": "waiting",
+            "cwd": "/tmp/ws"
+        }))
+        .expect("create empty waiting before reopen");
+    db.close().expect("close db");
+    drop(db);
+
+    let reopened = DeskDb::open(&db_path, Some(&mig)).expect("reopen file db");
+    assert_eq!(
+        reopened
+            .get_session(&reopen_target.id)
+            .expect("reopened target")
+            .status,
+        "idle"
+    );
+    assert_eq!(
+        reopened
+            .get_session(&with_turn.id)
+            .expect("reopened turn")
+            .status,
+        "waiting"
+    );
+    assert_eq!(
+        reopened
+            .get_session(&with_inbox.id)
+            .expect("reopened inbox")
+            .status,
+        "waiting"
+    );
+    assert_eq!(
+        reopened
+            .get_session(&with_item.id)
+            .expect("reopened item")
+            .status,
+        "waiting"
+    );
+    reopened.close().expect("close reopened");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

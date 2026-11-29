@@ -92,6 +92,26 @@ fn load_queued_messages_on_conn(
     Ok(rows)
 }
 
+/// Repairs non-archived sessions stuck in `"waiting"` without turns, items, or open inbox items.
+pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE sessions \
+         SET status = 'idle' \
+         WHERE status = 'waiting' \
+           AND archived_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id) \
+           AND NOT EXISTS (SELECT 1 FROM items WHERE items.session_id = sessions.id) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM inbox_items \
+               WHERE inbox_items.session_id = sessions.id \
+                 AND (inbox_items.status = 'open' \
+                      OR (inbox_items.resolved_at IS NULL \
+                          AND inbox_items.status NOT IN ('resolved', 'dismissed'))) \
+           )",
+        [],
+    )
+}
+
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
         let project_id = input
@@ -158,7 +178,7 @@ impl DeskDb {
         let status = input
             .get("status")
             .and_then(Value::as_str)
-            .unwrap_or("waiting")
+            .unwrap_or("idle")
             .to_string();
         let cwd = input
             .get("cwd")
@@ -325,7 +345,7 @@ impl DeskDb {
                 }
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
-                let status = if archived { "archived" } else { "waiting" };
+                let status = if archived { "archived" } else { "idle" };
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = ?5 WHERE id = ?1",
@@ -370,8 +390,9 @@ impl DeskDb {
                     "running"
                 };
                 let new_status = match act.as_str() {
-                    "stop" | "interrupt" => "waiting",
-                    "compact" => "waiting",
+                    "stop" => "stopped",
+                    "interrupt" => "interrupted",
+                    "compact" => "idle",
                     _ => "running",
                 };
                 tx.execute(
@@ -443,7 +464,7 @@ impl DeskDb {
             "model": body.get("model").and_then(Value::as_str).or(source.model.as_deref()),
             "effort": source.effort,
             "autonomy": source.autonomy,
-            "status": "waiting",
+            "status": "idle",
             "cwd": source.cwd,
             "forkedFrom": source_id,
             "accountId": source.account_id
@@ -639,6 +660,7 @@ impl DeskDb {
     ) -> Result<(SessionRecord, i64), DbError> {
         let existing_id: Option<String> = if !force_new {
             self.with_conn(|conn| {
+                repair_empty_waiting_sessions_on_conn(conn)?;
                 Ok(conn
                     .query_row(
                         "SELECT id FROM sessions WHERE role = ?1 \
