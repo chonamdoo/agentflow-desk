@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,56 +21,93 @@ use crate::bot_import_views::{
     AddBotImportHandlers, AddBotTab, GalleryImportState, ImportInputMode, render_gallery_tab,
     render_import_tab,
 };
-use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::composer::{
+    ComposerBuffer, CursorBlink, build_composer_text_runs, clamp_composer_scroll,
+    compute_wrapped_caret, paint_wrapped_selection,
+};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::selectable_text::selection_highlight_color;
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
+    type_scale,
 };
 
+use crate::ui_components::{BotExecutionMode, DEEP_DRILL_SLUG, render_bot_execution_selector};
+
 actions!(desk_add_bot, [AddBotPaste]);
+
+pub const DEEP_DRILL_DEFAULT_INSTRUCTIONS: &str = "주제와 무관하게 깊은 탐구와 자동 실행을 수행할 때 아래 4단계 분석 후 프롬프트를 재작성해 즉시 실행하세요.\n\nI want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 실행 가능한 최종 프롬프트를 작성하세요.";
+
+const DEEP_DRILL_MENTION_HINT: &str =
+    "세션 대화에서 @deep-drill 로 맥락을 넘겨 심화 실행할 수 있습니다.";
+
+const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
+    slug_base: DEEP_DRILL_SLUG,
+    display_name: "딥 드릴",
+    role: "4가지 전문가 분석 프레임으로 프롬프트를 심화·재작성하고 자동 실행까지 완수합니다.",
+    default_instructions: DEEP_DRILL_DEFAULT_INSTRUCTIONS,
+    execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotQuickPreset {
     pub slug_base: &'static str,
     pub display_name: &'static str,
     pub role: &'static str,
+    pub default_instructions: &'static str,
+    pub execution_mode: &'static str,
 }
 
-pub const BOT_QUICK_PRESETS: [BotQuickPreset; 7] = [
+pub const BOT_QUICK_PRESETS: [BotQuickPreset; 8] = [
+    DEEP_DRILL_PRESET,
     BotQuickPreset {
         slug_base: "coding-lead",
         display_name: "코딩",
         role: "등록된 저장소를 점검하고 수정 계획과 작업 맡기기를 돕습니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "research-brief",
         display_name: "리서치 브리프 봇",
         role: "주제별 자료를 조사하고 출처가 분명한 핵심 브리프를 정리합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "email-inbox",
         display_name: "이메일·인박스 봇",
         role: "받은 메일과 메시지를 분류하고 답장 초안을 준비합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "incident-ops",
         display_name: "장애 대응 봇",
         role: "로그와 알림을 요약해 장애 원인과 즉시 대응 체크리스트를 정리합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "content-studio",
         display_name: "콘텐츠 스튜디오 봇",
         role: "문서·공지·릴리즈 노트 초안을 일관된 어조로 작성하고 다듬습니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "data-audit",
         display_name: "데이터 정합 봇",
         role: "표·지표·데이터 정합성을 점검하고 이상 항목을 보고합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     BotQuickPreset {
         slug_base: "routine-doctor",
         display_name: "자동 점검 봇",
         role: "모델 호출 없이 주기 점검과 상태 확인을 수행합니다.",
+        default_instructions: "",
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
 
@@ -80,6 +118,7 @@ pub enum AddBotModalMode {
     #[default]
     Picker,
     CreateForm,
+    EditInstructions,
     ImportPack,
     CreateRoom,
 }
@@ -126,6 +165,7 @@ pub enum AddBotField {
     ImportBundleText,
     RoomName,
     RoomStarter,
+    Instructions,
 }
 
 impl AddBotField {
@@ -141,6 +181,7 @@ impl AddBotField {
             Self::ImportBundleText => 7,
             Self::RoomName => 8,
             Self::RoomStarter => 9,
+            Self::Instructions => 10,
         }
     }
 }
@@ -283,6 +324,7 @@ pub struct PickerBotMessageEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerBotEntry {
     pub bot_id: String,
+    pub slug: String,
     pub name: String,
     pub role: String,
     pub avatar_seed: Option<String>,
@@ -816,6 +858,9 @@ pub struct AddBotModalState {
     pub search_composer: ComposerBuffer,
     pub name_composer: ComposerBuffer,
     pub role_composer: ComposerBuffer,
+    pub instructions_composer: ComposerBuffer,
+    pub execution_mode: BotExecutionMode,
+    pub editing_bot_id: Option<String>,
     pub link_url_composer: ComposerBuffer,
     pub active_field: AddBotField,
     pub selected_category: PickerCategory,
@@ -855,6 +900,9 @@ impl Default for AddBotModalState {
             search_composer: ComposerBuffer::default(),
             name_composer: ComposerBuffer::default(),
             role_composer: ComposerBuffer::default(),
+            instructions_composer: ComposerBuffer::default(),
+            execution_mode: BotExecutionMode::default(),
+            editing_bot_id: None,
             link_url_composer: ComposerBuffer::default(),
             active_field: AddBotField::Search,
             selected_category: PickerCategory::All,
@@ -893,6 +941,7 @@ impl AddBotModalState {
             AddBotField::Search => &self.search_composer,
             AddBotField::Name => &self.name_composer,
             AddBotField::Role => &self.role_composer,
+            AddBotField::Instructions => &self.instructions_composer,
             AddBotField::LinkUrl => &self.link_url_composer,
             AddBotField::TemplateSearch => &self.import_state.search_composer,
             AddBotField::ImportUrl => &self.import_state.url_composer,
@@ -908,6 +957,7 @@ impl AddBotModalState {
             AddBotField::Search => &mut self.search_composer,
             AddBotField::Name => &mut self.name_composer,
             AddBotField::Role => &mut self.role_composer,
+            AddBotField::Instructions => &mut self.instructions_composer,
             AddBotField::LinkUrl => &mut self.link_url_composer,
             AddBotField::TemplateSearch => &mut self.import_state.search_composer,
             AddBotField::ImportUrl => &mut self.import_state.url_composer,
@@ -998,6 +1048,8 @@ impl AddBotModalState {
         self.selected_template_id = None;
         self.selected_template_badge_chips.clear();
         self.name_composer.clear();
+        self.instructions_composer.clear();
+        self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.lock_safe_tier = false;
@@ -1012,6 +1064,8 @@ impl AddBotModalState {
         self.selected_template_id = Some(tpl.id.to_string());
         self.name_composer.clear();
         self.name_composer.replace_text_in_range(None, tpl.title);
+        self.instructions_composer.clear();
+        self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, tpl.role);
         self.approval_tier = ApprovalTier::AskEveryTime;
@@ -1056,6 +1110,8 @@ impl AddBotModalState {
         self.name_composer.clear();
         self.name_composer
             .replace_text_in_range(None, &format!("{} 사본", bot.name));
+        self.instructions_composer.clear();
+        self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, &bot.role);
         self.approval_tier = ApprovalTier::AskEveryTime;
@@ -1110,7 +1166,6 @@ impl AddBotModalState {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn apply_preset(&mut self, idx: usize) {
         let Some(preset) = BOT_QUICK_PRESETS.get(idx) else {
             return;
@@ -1119,11 +1174,17 @@ impl AddBotModalState {
         self.active_field = AddBotField::Name;
         self.selected_preset = Some(idx);
         self.selected_template_id = Some(preset.slug_base.to_string());
+        self.selected_template_badge_chips.clear();
         self.name_composer.clear();
         self.name_composer
             .replace_text_in_range(None, preset.display_name);
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, preset.role);
+        self.instructions_composer.clear();
+        self.instructions_composer
+            .replace_text_in_range(None, preset.default_instructions);
+        self.instructions_composer.set_cursor_utf8(0);
+        self.execution_mode = BotExecutionMode::from_wire(Some(preset.execution_mode));
         self.error_message = None;
     }
 
@@ -1131,8 +1192,11 @@ impl AddBotModalState {
         self.mode = AddBotModalMode::Picker;
         self.active_tab = AddBotTab::Gallery;
         self.import_state.reset();
+        self.editing_bot_id = None;
         self.search_composer.clear();
         self.name_composer.clear();
+        self.instructions_composer.clear();
+        self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.link_url_composer.clear();
         self.active_field = AddBotField::Search;
@@ -1279,6 +1343,7 @@ impl AddBotModalState {
     pub fn build_request(&mut self) -> Result<CreateBotRequest, String> {
         self.name_composer.unmark_text();
         self.role_composer.unmark_text();
+        self.instructions_composer.unmark_text();
         let display_name = self.name_composer.text().trim().to_string();
         if display_name.is_empty() {
             return Err("봇 이름을 입력해 주세요.".to_string());
@@ -1294,7 +1359,12 @@ impl AddBotModalState {
             .and_then(|idx| BOT_QUICK_PRESETS.get(idx))
             .map(|p| p.slug_base)
             .or(self.selected_template_id.as_deref());
-        let slug = generate_bot_slug(&display_name, preset_base, current_epoch_millis());
+        let slug = if preset_base == Some(DEEP_DRILL_SLUG) && self.deep_drill_slug_available() {
+            DEEP_DRILL_SLUG.to_string()
+        } else {
+            generate_bot_slug(&display_name, preset_base, current_epoch_millis())
+        };
+        let instructions = self.instructions_composer.text();
         let tier = if self.lock_safe_tier {
             ApprovalTier::AskEveryTime
         } else {
@@ -1321,13 +1391,21 @@ impl AddBotModalState {
             kind: "specialist".to_string(),
             role,
             autonomy_level: tier.autonomy_level(),
-            instructions_md: None,
+            instructions_md: (!instructions.trim().is_empty()).then(|| instructions.to_string()),
+            execution_mode: Some(self.execution_mode.as_str().to_string()),
             origin_template_id: self.selected_template_id.clone(),
             exec_host_id: Some(self.selected_host_id.clone()),
             agent_harness: Some(self.selected_agent_harness.clone()),
             capabilities,
             avatar_seed: Some(self.effective_avatar_seed()),
         })
+    }
+
+    fn deep_drill_slug_available(&self) -> bool {
+        !self
+            .existing_bots
+            .iter()
+            .any(|bot| bot.slug == DEEP_DRILL_SLUG)
     }
 }
 
@@ -1401,8 +1479,11 @@ pub struct AddBotModal {
     detail_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
     import_scroll: ScrollHandle,
-    field_bounds: [Option<Bounds<Pixels>>; 10],
-    field_caret_x: [Option<Pixels>; 10],
+    field_bounds: [Option<Bounds<Pixels>>; 11],
+    field_caret_x: [Option<Pixels>; 11],
+    instructions_layout: Option<Rc<InstructionsLayout>>,
+    instructions_scroll: Option<Pixels>,
+    on_save_instructions: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     on_submit: SubmitBotHandler,
     on_create_room: Option<CreateRoomHandler>,
     on_close: CloseAddBotHandler,
@@ -1425,14 +1506,75 @@ impl AddBotModal {
             detail_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
             import_scroll: ScrollHandle::new(),
-            field_bounds: [None; 10],
-            field_caret_x: [None; 10],
+            field_bounds: [None; 11],
+            field_caret_x: [None; 11],
+            instructions_layout: None,
+            instructions_scroll: None,
+            on_save_instructions: None,
             on_submit,
             on_create_room: None,
             on_close,
             on_open_bot: None,
             import_handlers: AddBotImportHandlers::default(),
         }
+    }
+
+    pub fn set_on_save_instructions(&mut self, handler: Arc<dyn Fn(String, String) + Send + Sync>) {
+        self.on_save_instructions = Some(handler);
+    }
+
+    pub fn open_instructions_editor(&mut self, bot_id: String, instructions: &str) {
+        self.state.reset();
+        self.state.mode = AddBotModalMode::EditInstructions;
+        self.state.active_field = AddBotField::Instructions;
+        self.state.editing_bot_id = Some(bot_id);
+        self.state
+            .instructions_composer
+            .replace_text_in_range(None, instructions);
+        self.state.instructions_composer.set_cursor_utf8(0);
+        self.instructions_scroll = None;
+        self.instructions_layout = None;
+    }
+
+    fn save_instructions(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting || self.state.instructions_composer.is_composing() {
+            return;
+        }
+        let (Some(bot_id), Some(save)) = (&self.state.editing_bot_id, &self.on_save_instructions)
+        else {
+            return;
+        };
+        self.state.submitting = true;
+        self.state.error_message = None;
+        save(
+            bot_id.clone(),
+            self.state.instructions_composer.text().to_string(),
+        );
+        cx.notify();
+    }
+
+    fn handle_instructions_shortcut(&mut self, key: &str, cx: &mut Context<Self>) {
+        match key {
+            "a" => self.state.instructions_composer.select_all(),
+            "c" | "x" => {
+                if let Some(text) = self.state.instructions_composer.selected_text() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    if key == "x" {
+                        self.state
+                            .instructions_composer
+                            .replace_text_in_range(None, "");
+                        self.handle_composer_changed();
+                    }
+                }
+            }
+            "enter" if self.state.mode == AddBotModalMode::EditInstructions => {
+                self.save_instructions(cx);
+            }
+            _ => return,
+        }
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn set_on_create_room(&mut self, handler: CreateRoomHandler) {
@@ -1652,6 +1794,7 @@ impl AddBotModal {
             AddBotField::Search => &self.state.search_composer,
             AddBotField::Name => &self.state.name_composer,
             AddBotField::Role => &self.state.role_composer,
+            AddBotField::Instructions => &self.state.instructions_composer,
             AddBotField::LinkUrl => &self.state.link_url_composer,
             AddBotField::TemplateSearch => &self.state.import_state.search_composer,
             AddBotField::ImportUrl => &self.state.import_state.url_composer,
@@ -1749,6 +1892,9 @@ impl AddBotModal {
 
     fn handle_composer_changed(&mut self) {
         self.state.error_message = None;
+        if self.state.active_field == AddBotField::Instructions {
+            self.instructions_scroll = None;
+        }
         if self.state.active_field == AddBotField::Name {
             self.state.selected_preset = None;
         }
@@ -1759,7 +1905,30 @@ impl AddBotModal {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        let instructions_active = self.state.active_field == AddBotField::Instructions;
+        if instructions_active && self.state.submitting {
+            return;
+        }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            if instructions_active && !self.state.instructions_composer.is_composing() {
+                self.handle_instructions_shortcut(&ks.key, cx);
+            }
+            return;
+        }
+        if instructions_active && matches!(ks.key.as_str(), "up" | "down") {
+            if !self.state.instructions_composer.is_composing()
+                && let Some(layout) = &self.instructions_layout
+            {
+                let offset = if ks.key == "up" { -1.0 } else { 1.0 };
+                let target =
+                    gpui::point(layout.caret.x, layout.caret.y + layout.line_height * offset);
+                let index = layout.index_at(target);
+                self.state.instructions_composer.set_cursor_utf8(index);
+                self.instructions_scroll = None;
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         match ks.key.as_str() {
@@ -1795,11 +1964,36 @@ impl AddBotModal {
                 }
                 match self.state.mode {
                     AddBotModalMode::CreateForm => {
-                        let next = match self.state.active_field {
-                            AddBotField::Name => AddBotField::Role,
-                            _ => AddBotField::Name,
+                        let fields = [
+                            AddBotField::Name,
+                            AddBotField::Role,
+                            AddBotField::Instructions,
+                        ];
+                        let current = fields
+                            .iter()
+                            .position(|field| *field == self.state.active_field)
+                            .unwrap_or(0);
+                        let step = if ks.modifiers.shift {
+                            fields.len() - 1
+                        } else {
+                            1
                         };
+                        let next = fields[(current + step) % fields.len()];
                         self.switch_field(next, window, cx);
+                        if next == AddBotField::Instructions
+                            && let Some(layout) = &self.instructions_layout
+                        {
+                            let viewport = self.form_scroll.bounds();
+                            let bottom = layout.viewport.bottom() + px(space::S2U);
+                            let top = layout.viewport.top() - px(space::S2U);
+                            let mut offset = self.form_scroll.offset();
+                            if bottom > viewport.bottom() {
+                                offset.y -= bottom - viewport.bottom();
+                            } else if top < viewport.top() {
+                                offset.y += viewport.top() - top;
+                            }
+                            self.form_scroll.set_offset(offset);
+                        }
                         cx.stop_propagation();
                     }
                     AddBotModalMode::CreateRoom => {
@@ -1828,7 +2022,7 @@ impl AddBotModal {
                         self.switch_field(next, window, cx);
                         cx.stop_propagation();
                     }
-                    AddBotModalMode::Picker => {}
+                    AddBotModalMode::Picker | AddBotModalMode::EditInstructions => {}
                 }
             }
             "enter" => {
@@ -1836,6 +2030,12 @@ impl AddBotModal {
                     return;
                 }
                 match self.state.mode {
+                    _ if instructions_active => {
+                        self.state.instructions_composer.insert_newline();
+                        self.handle_composer_changed();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    }
+                    AddBotModalMode::EditInstructions => {}
                     AddBotModalMode::CreateForm => {
                         self.submit(cx);
                     }
@@ -1904,6 +2104,9 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_left();
+                if instructions_active {
+                    self.instructions_scroll = None;
+                }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -1913,6 +2116,9 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_right();
+                if instructions_active {
+                    self.instructions_scroll = None;
+                }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -1922,6 +2128,9 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_home();
+                if instructions_active {
+                    self.instructions_scroll = None;
+                }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -1931,6 +2140,9 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_end();
+                if instructions_active {
+                    self.instructions_scroll = None;
+                }
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -1941,10 +2153,17 @@ impl AddBotModal {
 
     fn on_paste(&mut self, _: &AddBotPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let single_line = text.replace(['\r', '\n'], " ");
+            let text = if self.state.active_field == AddBotField::Instructions {
+                if self.state.submitting {
+                    return;
+                }
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text.replace(['\r', '\n'], " ")
+            };
             self.state
                 .active_composer_mut()
-                .replace_text_in_range(None, &single_line);
+                .replace_text_in_range(None, &text);
             self.handle_composer_changed();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
@@ -2039,6 +2258,13 @@ impl EntityInputHandler for AddBotModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.state.active_field == AddBotField::Instructions {
+            let layout = self.instructions_layout.as_ref()?;
+            return Some(Bounds::new(
+                layout.caret,
+                size(px(12.0), layout.line_height),
+            ));
+        }
         let idx = self.state.active_field.index();
         let (bounds, caret_x) = (self.field_bounds[idx], self.field_caret_x[idx]);
         let base = bounds.unwrap_or(element_bounds);
@@ -2051,11 +2277,20 @@ impl EntityInputHandler for AddBotModal {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        if self.state.active_field != AddBotField::Instructions {
+            return None;
+        }
+        let index = self.instructions_layout.as_ref()?.index_at(point);
+        Some(
+            self.state
+                .instructions_composer
+                .range_to_utf16(&(index..index))
+                .start,
+        )
     }
 }
 
@@ -2217,11 +2452,362 @@ impl gpui::Element for BotFieldInputHook {
     }
 }
 
+struct InstructionsLayout {
+    lines: Vec<gpui::WrappedLine>,
+    viewport: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    caret: Point<Pixels>,
+    line_height: Pixels,
+    scroll: Pixels,
+    max_scroll: Pixels,
+    text_len: usize,
+}
+
+impl InstructionsLayout {
+    fn index_at(&self, point: Point<Pixels>) -> usize {
+        let mut y = self.origin.y;
+        let mut offset = 0;
+        for line in &self.lines {
+            let height = line.size(self.line_height).height;
+            if point.y < y + height {
+                let relative = gpui::point(point.x - self.origin.x, (point.y - y).max(px(0.0)));
+                let index = line
+                    .closest_index_for_position(relative, self.line_height)
+                    .unwrap_or_else(|index| index);
+                return (offset + index).min(self.text_len);
+            }
+            y += height;
+            offset += line.len() + 1;
+        }
+        self.text_len
+    }
+}
+
 impl AddBotModal {
+    fn layout_instructions(
+        &self,
+        bounds: Bounds<Pixels>,
+        palette: &'static ThemePalette,
+        window: &mut Window,
+    ) -> InstructionsLayout {
+        let composer = &self.state.instructions_composer;
+        let text = composer.text();
+        let display: SharedString = if text.is_empty() {
+            "작업 방식이나 프롬프트를 입력하세요".into()
+        } else {
+            text.to_string().into()
+        };
+        let pad_x = px(space::S3U);
+        let pad_y = px(space::S2U);
+        let line_height = px(type_scale::LH_UI);
+        let viewport = Bounds::new(
+            gpui::point(bounds.left() + pad_x, bounds.top() + pad_y),
+            size(
+                (bounds.size.width - pad_x * 2.0).max(px(1.0)),
+                bounds.size.height - pad_y * 2.0,
+            ),
+        );
+        let runs = build_composer_text_runs(
+            display.len(),
+            text.is_empty(),
+            composer.marked_range().as_ref(),
+            palette,
+            false,
+        );
+        let lines: Vec<gpui::WrappedLine> = window
+            .text_system()
+            .shape_text(
+                display,
+                px(type_scale::UI),
+                &runs,
+                Some(viewport.size.width),
+                None,
+            )
+            .map(|lines| lines.into_iter().collect())
+            .unwrap_or_default();
+        let content_height = lines.iter().fold(px(0.0), |height, line| {
+            height + line.size(line_height).height
+        });
+        let max_scroll = (content_height - viewport.size.height).max(px(0.0));
+        let caret = compute_wrapped_caret(
+            text,
+            composer.selected_range().end,
+            &lines,
+            viewport.origin,
+            line_height,
+        );
+        let scroll = self.instructions_scroll.map_or_else(
+            || {
+                clamp_composer_scroll(
+                    caret.y,
+                    content_height,
+                    viewport.top(),
+                    viewport.bottom(),
+                    line_height,
+                    self.instructions_layout
+                        .as_ref()
+                        .map_or(px(0.0), |layout| layout.scroll),
+                )
+            },
+            |scroll| scroll.clamp(px(0.0), max_scroll),
+        );
+        InstructionsLayout {
+            lines,
+            viewport,
+            origin: gpui::point(viewport.origin.x, viewport.origin.y - scroll),
+            caret: gpui::point(caret.x, caret.y - scroll),
+            line_height,
+            scroll,
+            max_scroll,
+            text_len: text.len(),
+        }
+    }
+
+    fn render_instructions_input(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.state.active_field == AddBotField::Instructions;
+        let editable = active && !self.state.submitting;
+        let modal = cx.entity();
+        let paint_modal = modal.clone();
+        let editor = gpui::canvas(
+            move |bounds, window, cx| {
+                let layout = Rc::new(modal.read(cx).layout_instructions(bounds, palette, window));
+                modal.update(cx, |this, _| {
+                    this.instructions_layout = Some(layout.clone())
+                });
+                layout
+            },
+            move |bounds, layout, window, cx| {
+                let focus = paint_modal.read(cx).focus_handle.clone();
+                if editable {
+                    window.handle_input(
+                        &focus,
+                        ElementInputHandler::new(bounds, paint_modal.clone()),
+                        cx,
+                    );
+                }
+                let composer = paint_modal.read(cx).state.instructions_composer.clone();
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: layout.viewport,
+                    }),
+                    |window| {
+                        if active && focus.is_focused(window) {
+                            paint_wrapped_selection(
+                                composer.text(),
+                                &composer.selected_range(),
+                                &layout.lines,
+                                layout.origin.x,
+                                layout.origin.y,
+                                layout.viewport.size.width,
+                                layout.line_height,
+                                selection_highlight_color(palette.mode),
+                                window,
+                            );
+                        }
+                        let mut origin = layout.origin;
+                        for line in &layout.lines {
+                            let _ = line.paint_background(
+                                origin,
+                                layout.line_height,
+                                gpui::TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let _ = line.paint(
+                                origin,
+                                layout.line_height,
+                                gpui::TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            origin.y += line.size(layout.line_height).height;
+                        }
+                        if editable && caret_visible {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(layout.caret, size(px(2.0), layout.line_height)),
+                                rgb(palette.term_cursor),
+                            ));
+                        }
+                    },
+                );
+            },
+        )
+        .w_full()
+        .h(px(type_scale::LH_UI * 6.0 + space::S2U * 2.0));
+
+        div()
+            .id("bot-instructions-input")
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(if active {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.state.submitting {
+                        return;
+                    }
+                    this.switch_field(AddBotField::Instructions, window, cx);
+                    if let Some(layout) = &this.instructions_layout {
+                        this.state
+                            .instructions_composer
+                            .set_cursor_utf8(layout.index_at(event.position));
+                    }
+                    this.instructions_scroll = None;
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                if let Some(layout) = &this.instructions_layout {
+                    let next_scroll = (layout.scroll
+                        - event.delta.pixel_delta(layout.line_height).y)
+                        .clamp(px(0.0), layout.max_scroll);
+                    if next_scroll != layout.scroll {
+                        this.instructions_scroll = Some(next_scroll);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(editor)
+    }
+
+    fn render_quick_preset(
+        &self,
+        idx: usize,
+        preset: &BotQuickPreset,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = self.state.selected_preset == Some(idx);
+        div()
+            .id(("bot-quick-preset", idx))
+            .rounded(px(radius::PILL))
+            .px_2()
+            .py_1()
+            .bg(rgb(if selected { palette.s3 } else { palette.s2 }))
+            .hover(|style| style.bg(rgb(palette.s3)))
+            .border_1()
+            .border_color(if selected {
+                palette.active_border()
+            } else {
+                rgba(palette.line)
+            })
+            .text_xs()
+            .text_color(rgb(palette.fg))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.apply_quick_preset(idx, window, cx);
+            }))
+            .child(preset.display_name)
+    }
+
+    fn apply_quick_preset(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        self.state.apply_preset(idx);
+        self.form_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.instructions_layout = None;
+        self.instructions_scroll = None;
+        self.switch_field(AddBotField::Name, window, cx);
+    }
+
+    fn render_edit_instructions(
+        &self,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let submitting = self.state.submitting;
+        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
+        let on_close = self.on_close.clone();
+        div()
+            .id("edit-bot-instructions")
+            .key_context("AddBotModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .max_w(px(560.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("상세 지침 · 프롬프트"),
+            )
+            .child(self.render_instructions_input(caret_visible, palette, cx))
+            .when_some(self.state.error_message.clone(), |dialog, error| {
+                dialog.child(div().text_xs().text_color(rgb(palette.failed)).child(error))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-bot-instructions")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|style| style.bg(rgb(palette.s3)))
+                            .text_xs()
+                            .text_color(rgb(palette.fg2))
+                            .when(!submitting, |button| {
+                                button.cursor_pointer().on_click(move |_, _, _| on_close())
+                            })
+                            .child("취소"),
+                    )
+                    .child(
+                        div()
+                            .id("save-bot-instructions")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .text_xs()
+                            .text_color(action_fg)
+                            .when(!submitting, |button| button.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| this.save_instructions(cx)))
+                            .child(if submitting {
+                                "저장 중…"
+                            } else {
+                                "저장"
+                            }),
+                    ),
+            )
+    }
+
     fn render_picker_view(
         &self,
         caret_visible: bool,
         palette: &'static ThemePalette,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let on_close_header = self.on_close.clone();
@@ -2252,7 +2838,9 @@ impl AddBotModal {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
+                    .child(self.render_quick_preset(0, &BOT_QUICK_PRESETS[0], palette, cx))
                     .child(
                         div()
                             .id("add-bot-curated-packs-btn")
@@ -2812,8 +3400,9 @@ impl AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(800.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(800.0))
+            .max_h((viewport_height - px(space::S6U * 2.0)).clamp(px(0.0), px(680.0)))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3465,6 +4054,8 @@ impl AddBotModal {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let name_active = self.state.active_field == AddBotField::Name;
         let role_active = self.state.active_field == AddBotField::Role;
+        let show_mention_hint = self.state.selected_template_id.as_deref() == Some(DEEP_DRILL_SLUG)
+            && self.state.deep_drill_slug_available();
         let selected_tier = if self.state.lock_safe_tier {
             ApprovalTier::AskEveryTime
         } else {
@@ -3821,12 +4412,18 @@ impl AddBotModal {
                 .child("+ 이미지 추가"),
         );
 
+        let mut quick_presets = div().flex().flex_wrap().gap_1();
+        for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
+            quick_presets = quick_presets.child(self.render_quick_preset(idx, preset, palette, cx));
+        }
+
         let mut form_body = div()
             .w_full()
             .py(px(8.0))
             .flex()
             .flex_col()
             .gap_3()
+            .child(quick_presets)
             .child(
                 div()
                     .flex_shrink_0()
@@ -3970,8 +4567,52 @@ impl AddBotModal {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(palette.fg4))
-                            .child("이 글이 봇의 지시문이 됩니다. 나중에 고칠 수 있습니다."),
+                            .child("봇의 역할을 간단히 설명해 주세요."),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("실행 모드"),
+                    )
+                    .child(render_bot_execution_selector(
+                        self.state.execution_mode,
+                        !submitting,
+                        palette,
+                        cx.listener(|this, mode: &BotExecutionMode, _, cx| {
+                            this.state.execution_mode = *mode;
+                            cx.notify();
+                        }),
+                    ))
+                    .when(show_mention_hint, |section| {
+                        section.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.fg3))
+                                .child(DEEP_DRILL_MENTION_HINT),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("상세 지침 · 프롬프트 (선택)"),
+                    )
+                    .child(self.render_instructions_input(caret_visible, palette, cx)),
             )
             .child(
                 div()
@@ -4259,8 +4900,10 @@ impl AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(680.0))
-            .max_h(px(680.0))
+            .w_full()
+            .max_w(px(680.0))
+            .h(px(680.0))
+            .max_h_full()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -5075,6 +5718,7 @@ impl Render for AddBotModal {
             AddBotModalMode::ImportPack => self.state.import_state.committing,
             AddBotModalMode::Picker
             | AddBotModalMode::CreateForm
+            | AddBotModalMode::EditInstructions
             | AddBotModalMode::CreateRoom => self.state.submitting,
         };
         let caret_visible = CursorBlink::sync(
@@ -5085,8 +5729,13 @@ impl Render for AddBotModal {
         );
         let palette = ThemePalette::for_mode(self.theme_mode);
         match self.state.mode {
-            AddBotModalMode::Picker => self.render_picker_view(caret_visible, palette, cx),
+            AddBotModalMode::Picker => {
+                self.render_picker_view(caret_visible, palette, window.viewport_size().height, cx)
+            }
             AddBotModalMode::CreateForm => self.render_create_form(caret_visible, palette, cx),
+            AddBotModalMode::EditInstructions => {
+                self.render_edit_instructions(caret_visible, palette, cx)
+            }
             AddBotModalMode::ImportPack => {
                 self.render_import_pack_view(is_focused, caret_visible, palette, cx)
             }
@@ -5133,6 +5782,8 @@ mod tests {
         assert_eq!(req.autonomy_level, 0);
         assert_eq!(req.exec_host_id.as_deref(), Some("local"));
         assert_eq!(req.agent_harness.as_deref(), Some("claude"));
+        assert_eq!(req.execution_mode.as_deref(), Some("single_pass"));
+        assert!(req.instructions_md.is_none());
         assert!(
             is_valid_server_slug(&req.slug),
             "invalid slug: {}",
@@ -5142,7 +5793,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 7);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 8);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -5151,6 +5802,11 @@ mod tests {
             assert_eq!(req.display_name, preset.display_name);
             assert_eq!(req.role, preset.role);
             assert_eq!(req.autonomy_level, 1);
+            assert_eq!(req.execution_mode.as_deref(), Some(preset.execution_mode));
+            assert_eq!(
+                req.instructions_md.as_deref(),
+                Some(preset.default_instructions).filter(|text| !text.is_empty())
+            );
             assert!(
                 is_valid_server_slug(&req.slug),
                 "invalid slug: {}",
@@ -5158,6 +5814,55 @@ mod tests {
             );
             assert!(req.slug.starts_with(preset.slug_base));
         }
+    }
+
+    #[test]
+    fn deep_drill_prefills_the_exact_prompt_and_allows_overrides() {
+        let mut state = AddBotModalState::default();
+        state.apply_preset(0);
+        let request = state.build_request().expect("deep drill request");
+        assert_eq!(BOT_QUICK_PRESETS[0].slug_base, "deep-drill");
+        assert_eq!(request.slug, "deep-drill");
+        assert_eq!(request.display_name, "딥 드릴");
+        assert_eq!(
+            request.role,
+            "4가지 전문가 분석 프레임으로 프롬프트를 심화·재작성하고 자동 실행까지 완수합니다."
+        );
+        assert_eq!(
+            request.execution_mode.as_deref(),
+            Some("rewrite_and_execute")
+        );
+        assert_eq!(
+            request.instructions_md.as_deref(),
+            Some(concat!(
+                "주제와 무관하게 깊은 탐구와 자동 실행을 수행할 때 아래 4단계 분석 후 프롬프트를 재작성해 즉시 실행하세요.\n\n",
+                "I want a deeper version of this task, not a bigger one. Before rewriting it: ",
+                "(1) say what a top professional in this field would do here that I'm not asking for; ",
+                "(2) name the rawest material they would start from instead of what has already been digested for me; ",
+                "(3) name the specific methods and tools they would use; ",
+                "(4) say what, other than you or me, would show the result is right. ",
+                "Then rewrite my prompt to ask for exactly that.\n\n",
+                "반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 실행 가능한 최종 프롬프트를 작성하세요."
+            ))
+        );
+
+        state.active_field = AddBotField::Instructions;
+        state.active_composer_mut().select_all();
+        state
+            .active_composer_mut()
+            .replace_text_in_range(None, "출처를 확인하세요.\n근거를 첨부하세요.");
+        state.execution_mode = BotExecutionMode::SinglePass;
+        let edited = state.build_request().expect("edited request");
+        assert_eq!(
+            edited.instructions_md.as_deref(),
+            Some("출처를 확인하세요.\n근거를 첨부하세요.")
+        );
+        assert_eq!(edited.execution_mode.as_deref(), Some("single_pass"));
+
+        state.apply_preset(1);
+        let standard = state.build_request().expect("standard preset request");
+        assert_eq!(standard.execution_mode.as_deref(), Some("single_pass"));
+        assert!(standard.instructions_md.is_none());
     }
 
     #[test]
@@ -5176,6 +5881,7 @@ mod tests {
         let mut state = AddBotModalState::default();
         state.set_existing_bots(vec![PickerBotEntry {
             bot_id: "bot-1".to_string(),
+            slug: "bot-1".to_string(),
             name: "PR 리뷰".to_string(),
             role: "PR을 리뷰합니다".to_string(),
             avatar_seed: None,
@@ -5317,6 +6023,7 @@ mod tests {
         state.set_existing_bots(vec![
             PickerBotEntry {
                 bot_id: "bot-a".to_string(),
+                slug: "bot-a".to_string(),
                 name: "조사봇".to_string(),
                 role: "조사".to_string(),
                 avatar_seed: None,
@@ -5329,6 +6036,7 @@ mod tests {
             },
             PickerBotEntry {
                 bot_id: "bot-b".to_string(),
+                slug: "bot-b".to_string(),
                 name: "코딩봇".to_string(),
                 role: "코딩".to_string(),
                 avatar_seed: None,

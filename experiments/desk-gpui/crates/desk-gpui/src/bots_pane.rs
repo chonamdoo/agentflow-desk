@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
     AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
     BotBrowserWallEvent, BotCapability, BotChannelBinding, BotChannelBindingMode,
@@ -25,9 +26,8 @@ use gpui::{
     px, rgb, rgba, size,
 };
 
-use crate::bot_avatars::{
-    ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar,
-};
+use crate::backend::BotChatSettings;
+use crate::bot_avatars::{ResolvedBotAvatar, render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
     add_composer_attachments, build_composer_text_runs, clamp_composer_scroll,
@@ -64,10 +64,11 @@ use crate::thread_pane::{
     render_inline_markdown,
 };
 use crate::ui_components::{
-    BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotMentionCandidate,
-    MentionSegment, apply_at_mention, extract_at_mention_query, filter_mention_candidates,
-    parse_bot_call_events, parse_mention_segments, render_bot_call_row, render_bot_mention_popup,
-    render_mcp_preview_tray, render_user_message_with_mentions,
+    BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
+    BotMentionCandidate, MentionSegment, apply_at_mention, extract_at_mention_query,
+    filter_mention_candidates, parse_bot_call_events, parse_mention_segments, render_bot_call_row,
+    render_bot_execution_selector, render_bot_mention_popup, render_mcp_preview_tray,
+    render_user_message_with_mentions, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -240,6 +241,8 @@ pub struct BotChatMessageView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotListItemView {
     pub bot_id: String,
+    pub slug: String,
+    pub execution_mode: Option<String>,
     pub name: String,
     pub role: String,
     pub origin_template_id: Option<String>,
@@ -317,6 +320,8 @@ pub struct BotsPaneCallbacks {
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
+    pub on_update_execution_mode: Arc<dyn Fn(String, BotExecutionMode) + Send + Sync>,
+    pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_model: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
     pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
@@ -1165,6 +1170,12 @@ pub struct BotsPane {
     selected_bot_id: Option<String>,
     runs_by_bot: HashMap<String, Vec<BotRunItemView>>,
     messages_by_bot: HashMap<String, Vec<BotChatMessageView>>,
+    message_snapshot_at: HashMap<String, Instant>,
+    chat_resynced_at: Option<Instant>,
+    chat_done_at: HashMap<(String, String), Instant>,
+    chat_passes_by_bot: HashMap<String, HashSet<String>>,
+    settings_by_bot: HashMap<String, (Instant, BotChatSettings)>,
+    updating_execution_modes: HashSet<String>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
     browser_state_by_bot: HashMap<String, BotBrowserViewState>,
@@ -1273,6 +1284,12 @@ impl BotsPane {
             selected_bot_id: None,
             runs_by_bot: HashMap::new(),
             messages_by_bot: HashMap::new(),
+            message_snapshot_at: HashMap::new(),
+            chat_resynced_at: None,
+            chat_done_at: HashMap::new(),
+            chat_passes_by_bot: HashMap::new(),
+            settings_by_bot: HashMap::new(),
+            updating_execution_modes: HashSet::new(),
             walkthrough_by_bot: HashMap::new(),
             genui_blocks_by_bot: HashMap::new(),
             browser_state_by_bot: HashMap::new(),
@@ -1510,20 +1527,153 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn reset_chat_streams(&mut self) {
+        self.chat_resynced_at = Some(Instant::now());
+        self.last_delta_seq_by_msg.clear();
+        self.stream_cleaners_by_msg.clear();
+        self.chat_done_at.clear();
+        self.chat_passes_by_bot.clear();
+    }
+
     pub fn set_messages(
         &mut self,
         bot_id: &str,
-        messages: Vec<BotChatMessageView>,
+        requested_at: Instant,
+        mut messages: Vec<BotChatMessageView>,
         cx: &mut Context<Self>,
     ) {
-        self.last_delta_seq_by_msg
-            .retain(|(b_id, _), _| b_id != bot_id);
-        self.stream_cleaners_by_msg
-            .retain(|(b_id, _), _| b_id != bot_id);
-        self.messages_by_bot.insert(bot_id.to_string(), messages);
+        if self
+            .chat_resynced_at
+            .is_some_and(|last| last > requested_at)
+            || self
+                .message_snapshot_at
+                .get(bot_id)
+                .is_some_and(|last| *last > requested_at)
+        {
+            return;
+        }
+        self.message_snapshot_at
+            .insert(bot_id.to_string(), requested_at);
+        self.chat_done_at
+            .retain(|(id, _), done_at| id != bot_id || *done_at >= requested_at);
+        let previous = self.messages_by_bot.entry(bot_id.to_string()).or_default();
+        merge_chat_snapshot(
+            &mut messages,
+            previous.drain(..).filter(|message| {
+                let key = (bot_id.to_string(), message.message_id.clone());
+                self.stream_cleaners_by_msg.contains_key(&key)
+                    || self.chat_done_at.contains_key(&key)
+            }),
+        );
+        *previous = messages;
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
             self.request_scroll_to_bottom_if_following(bot_id);
+        }
+        cx.notify();
+    }
+
+    pub fn set_bot_settings(
+        &mut self,
+        bot_id: &str,
+        requested_at: Instant,
+        settings: BotChatSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .settings_by_bot
+            .get(bot_id)
+            .is_some_and(|(last, _)| *last > requested_at)
+        {
+            return;
+        }
+        self.settings_by_bot
+            .insert(bot_id.to_string(), (requested_at, settings));
+        cx.notify();
+    }
+
+    pub fn finish_bot_settings_patch(
+        &mut self,
+        bot_id: &str,
+        result: Result<BotChatSettings, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating_execution_modes.remove(bot_id);
+        match result {
+            Ok(update) => {
+                let (timestamp, settings) = self
+                    .settings_by_bot
+                    .entry(bot_id.to_string())
+                    .or_insert_with(|| (Instant::now(), BotChatSettings::default()));
+                *timestamp = Instant::now();
+                settings.execution_mode = update.execution_mode.or(settings.execution_mode.take());
+                if let Some(instructions) = update.instructions_md {
+                    settings.instructions_md =
+                        (!instructions.trim().is_empty()).then_some(instructions);
+                }
+            }
+            Err(message) if self.selected_bot_id.as_deref() == Some(bot_id) => {
+                self.error_message = Some(message);
+            }
+            Err(_) => {}
+        }
+        cx.notify();
+    }
+
+    pub fn upsert_created_bot(
+        &mut self,
+        bot: BotListItemView,
+        candidate: BotMentionCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        self.bots.retain(|current| current.bot_id != bot.bot_id);
+        self.mention_candidates
+            .retain(|current| current.bot_id != bot.bot_id);
+        self.bots.push(bot);
+        self.mention_candidates.push(candidate);
+        cx.notify();
+    }
+
+    pub fn apply_chat_progress(
+        &mut self,
+        bot_id: &str,
+        progress: BotChatProgress,
+        cx: &mut Context<Self>,
+    ) {
+        match progress.phase {
+            BotChatPhase::Pass1 | BotChatPhase::Pass2 => {
+                self.chat_passes_by_bot
+                    .entry(bot_id.to_string())
+                    .or_default()
+                    .insert(progress.message_id);
+                let now = self.now_ms();
+                self.quiet_watchers
+                    .entry(bot_id.to_string())
+                    .or_default()
+                    .on_activity(now);
+                if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
+                    turn.last_activity_ms = now;
+                }
+                self.sync_liveness_watchers(cx);
+            }
+            BotChatPhase::Done | BotChatPhase::Failed => {
+                if let Some(messages) = self.chat_passes_by_bot.get_mut(bot_id) {
+                    messages.remove(&progress.message_id);
+                    if !messages.is_empty() {
+                        return;
+                    }
+                    self.chat_passes_by_bot.remove(bot_id);
+                }
+                self.finish_chat_turn(
+                    bot_id,
+                    if progress.phase == BotChatPhase::Done {
+                        WorkingVisualState::Done
+                    } else {
+                        WorkingVisualState::Failed
+                    },
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -1606,6 +1756,7 @@ impl BotsPane {
     ) {
         let key = (bot_id.to_string(), message_id.to_string());
         self.last_delta_seq_by_msg.remove(&key);
+        self.chat_done_at.insert(key.clone(), Instant::now());
         let flushed_tail = self
             .stream_cleaners_by_msg
             .remove(&key)
@@ -1637,11 +1788,28 @@ impl BotsPane {
                 tool_events: Vec::new(),
             });
         }
+        self.finish_chat_turn(bot_id, WorkingVisualState::Done, cx);
+        if self.selected_bot_id.as_deref() == Some(bot_id) {
+            self.sync_auto_fill();
+            self.request_scroll_to_bottom_if_following(bot_id);
+        }
+        if self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id) {
+            self.follow_submitted_scroll_bot_id = None;
+        }
+        cx.notify();
+    }
+
+    fn finish_chat_turn(
+        &mut self,
+        bot_id: &str,
+        outcome: WorkingVisualState,
+        cx: &mut Context<Self>,
+    ) {
         let now = self.now_ms();
         if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
             turn.last_activity_ms = now;
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
-            turn.outcome = Some(WorkingVisualState::Done);
+            turn.outcome = Some(outcome);
             turn.streaming_message_id = None;
             turn.error_detail = None;
         }
@@ -1652,14 +1820,6 @@ impl BotsPane {
             policy.reset();
         }
         self.sync_liveness_poll_timer(cx);
-        if self.selected_bot_id.as_deref() == Some(bot_id) {
-            self.sync_auto_fill();
-            self.request_scroll_to_bottom_if_following(bot_id);
-        }
-        if self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id) {
-            self.follow_submitted_scroll_bot_id = None;
-        }
-        cx.notify();
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
@@ -1774,6 +1934,7 @@ impl BotsPane {
                     });
                 PickerBotEntry {
                     bot_id: bot.bot_id.clone(),
+                    slug: bot.slug.clone(),
                     name: display_bot_title(bot).to_string(),
                     role: bot_role_subtitle(bot).to_string(),
                     avatar_seed: bot.avatar_seed.clone(),
@@ -2399,7 +2560,9 @@ impl BotsPane {
                 .unwrap_or(&[]);
             let approvals = self.approval_cards_for_bot(&bot.bot_id);
             let active = !self.estop_active
-                && roster_status_badge(bot, runs, approvals).tone == StatusTone::Running;
+                && !is_bot_paused(bot)
+                && (self.chat_passes_by_bot.contains_key(&bot.bot_id)
+                    || roster_status_badge(bot, runs, approvals).tone == StatusTone::Running);
             if active {
                 let watcher = self.quiet_watchers.entry(bot.bot_id.clone()).or_default();
                 if !watcher.is_active() {
@@ -3303,8 +3466,7 @@ impl BotsPane {
                     return;
                 }
                 "enter" | "tab" => {
-                    let display_name = filtered[active_ix].display_name.clone();
-                    self.apply_mention_pick(range, &display_name, cx);
+                    self.apply_mention_pick(range, filtered[active_ix].mention_name(), cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4318,7 +4480,7 @@ impl Render for BotsPane {
                 Arc::new(move |picked, window, app| {
                     let range = replace_range.clone();
                     pane_for_pick.update(app, |this, cx| {
-                        this.apply_mention_pick(range, &picked.display_name, cx);
+                        this.apply_mention_pick(range, picked.mention_name(), cx);
                         this.focus_handle.focus(window);
                     });
                 }),
@@ -4326,6 +4488,22 @@ impl Render for BotsPane {
         }
 
         root
+    }
+}
+
+fn merge_chat_snapshot(
+    messages: &mut Vec<BotChatMessageView>,
+    live_messages: impl Iterator<Item = BotChatMessageView>,
+) {
+    for live in live_messages {
+        if let Some(persisted) = messages
+            .iter_mut()
+            .find(|message| message.message_id == live.message_id)
+        {
+            persisted.content = live.content;
+        } else {
+            messages.push(live);
+        }
     }
 }
 
@@ -4493,6 +4671,7 @@ impl BotsPane {
         let busy = self.busy;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
+        let deep_execution = self.bot_execution_mode(bot) == BotExecutionMode::RewriteAndExecute;
 
         let bot_id_for_avatar = bot_id.clone();
         let avatar_picker_trigger = div()
@@ -4591,6 +4770,9 @@ impl BotsPane {
         let actions_bar = div()
             .flex()
             .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .gap(px(8.0))
             .flex_shrink_0()
             .child(status_pill(
@@ -4599,6 +4781,14 @@ impl BotsPane {
                 approval_mode.label(),
                 approval_mode.tone(),
             ))
+            .when(deep_execution, |bar| {
+                bar.child(status_pill(
+                    palette,
+                    "↳",
+                    BotExecutionMode::RewriteAndExecute.label(),
+                    StatusTone::Running,
+                ))
+            })
             .child(
                 div()
                     .id("bots-toggle-state-btn")
@@ -6742,6 +6932,136 @@ impl BotsPane {
             .child(wrapper.child(card))
     }
 
+    fn bot_execution_mode(&self, bot: &BotListItemView) -> BotExecutionMode {
+        let mode = self
+            .settings_by_bot
+            .get(&bot.bot_id)
+            .and_then(|(_, settings)| settings.execution_mode.as_deref())
+            .or(bot.execution_mode.as_deref());
+        BotExecutionMode::from_wire(mode)
+    }
+
+    fn set_execution_mode(&mut self, bot_id: &str, mode: BotExecutionMode, cx: &mut Context<Self>) {
+        if self.settings_by_bot.contains_key(bot_id)
+            && self.updating_execution_modes.insert(bot_id.to_string())
+        {
+            (self.callbacks.on_update_execution_mode)(bot_id.to_string(), mode);
+            cx.notify();
+        }
+    }
+
+    fn render_bot_instructions_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let settings = self
+            .settings_by_bot
+            .get(&bot.bot_id)
+            .map(|(_, settings)| settings);
+        let instructions = settings
+            .and_then(|settings| settings.instructions_md.as_deref())
+            .filter(|text| !text.trim().is_empty());
+        let preview = instructions.map_or_else(
+            || {
+                if settings.is_some() {
+                    "등록된 지침 없음"
+                } else {
+                    "지침 불러오는 중…"
+                }
+                .to_string()
+            },
+            |text| {
+                let prefix = truncate_utf8_chars(text, 180);
+                let mut preview = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+                if prefix.len() < text.len() {
+                    preview.push('…');
+                }
+                preview
+            },
+        );
+        let title = |label| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(label)
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(title("실행 모드"))
+            .child(render_bot_execution_selector(
+                self.bot_execution_mode(bot),
+                settings.is_some() && !self.updating_execution_modes.contains(&bot.bot_id),
+                palette,
+                cx.listener({
+                    let bot_id = bot.bot_id.clone();
+                    move |this, mode: &BotExecutionMode, _, cx| {
+                        this.set_execution_mode(&bot_id, *mode, cx)
+                    }
+                }),
+            ))
+            .child(title("상세 지침 · 프롬프트"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg3))
+                    .line_clamp(3)
+                    .child(preview),
+            );
+
+        if settings.is_some() {
+            let bot_id = bot.bot_id.clone();
+            let on_edit = self.callbacks.on_edit_bot_instructions.clone();
+            let draft = instructions.unwrap_or_default().to_string();
+            let button = |id| {
+                div()
+                    .id(id)
+                    .px_2()
+                    .py_1()
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|style| style.bg(rgb(palette.s3)))
+                    .text_xs()
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+            };
+            let buttons = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .when_some(instructions.map(str::to_string), |row, content| {
+                    row.child(
+                        button("copy-bot-instructions")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))
+                            })
+                            .child("복사"),
+                    )
+                })
+                .when(
+                    !self.updating_execution_modes.contains(&bot.bot_id),
+                    |row| {
+                        row.child(
+                            button("edit-bot-instructions")
+                                .on_click(move |_, _, _| on_edit(bot_id.clone(), draft.clone()))
+                                .child("편집"),
+                        )
+                    },
+                );
+            card = card.child(buttons);
+        }
+        card
+    }
+
     fn render_inspector_column(
         &self,
         bot: &BotListItemView,
@@ -6903,6 +7223,7 @@ impl BotsPane {
 
         body_col = match self.inspector_tab {
             BotsInspectorTab::Overview => body_col
+                .child(self.render_bot_instructions_card(bot, palette, cx))
                 .child(render_inspector_summary_card(
                     bot,
                     runs,
@@ -10723,6 +11044,8 @@ mod tests {
     ) -> BotListItemView {
         BotListItemView {
             bot_id: bot_id.to_string(),
+            slug: bot_id.to_string(),
+            execution_mode: None,
             name: name.to_string(),
             role: role.to_string(),
             origin_template_id: origin_template_id.map(str::to_string),
@@ -10735,6 +11058,35 @@ mod tests {
             soul_sha256: None,
             is_primary: false,
         }
+    }
+
+    #[test]
+    fn persisted_chat_refresh_keeps_live_content_and_adds_new_messages() {
+        let reply = |id: &str, content: &str| BotChatMessageView {
+            message_id: id.to_string(),
+            role: "assistant".to_string(),
+            content: content.to_string(),
+            created_label: None,
+            work_titles: Vec::new(),
+            tool_events: Vec::new(),
+        };
+        let mut snapshot = vec![reply("first", "1단계"), reply("second", "")];
+        merge_chat_snapshot(
+            &mut snapshot,
+            [
+                reply("second", "2단계 진행 중"),
+                reply("third", "후속 응답"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            snapshot,
+            vec![
+                reply("first", "1단계"),
+                reply("second", "2단계 진행 중"),
+                reply("third", "후속 응답")
+            ]
+        );
     }
 
     #[test]

@@ -62,6 +62,20 @@ pub struct ProviderLimitReachedNotice {
 }
 
 /// Discrete notification emitted when `/ws` state changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotChatPhase {
+    Pass1,
+    Pass2,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotChatProgress {
+    pub message_id: String,
+    pub phase: BotChatPhase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealtimeNotice {
     SnapshotLoaded {
@@ -106,6 +120,7 @@ pub enum RealtimeNotice {
         bot_id: String,
         conversation_id: Option<String>,
         event_type: String,
+        progress: Option<BotChatProgress>,
     },
     BotBrowserStep(BotBrowserStepEvent),
     BotBrowserScreenshot(BotBrowserScreenshotEvent),
@@ -574,14 +589,8 @@ impl RealtimeLoop {
                     let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_bot_chat_stream_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
-                } else if let Some((bot_id, conversation_id, event_type)) =
-                    parse_bot_chat_ws_event(&event)
-                {
-                    let _ = self.notice_tx.send(RealtimeNotice::BotChatUpdated {
-                        bot_id,
-                        conversation_id,
-                        event_type,
-                    });
+                } else if let Some(notice) = parse_bot_chat_ws_event(&event) {
+                    let _ = self.notice_tx.send(notice);
                 }
             }
             WsServerMessage::Update { .. }
@@ -756,7 +765,7 @@ fn parse_bot_chat_stream_ws_event(event: &Value) -> Option<RealtimeNotice> {
     })
 }
 
-fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, String)> {
+fn parse_bot_chat_ws_event(event: &Value) -> Option<RealtimeNotice> {
     let event_type = event
         .get("type")
         .or_else(|| event.get("kind"))
@@ -786,7 +795,29 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((bot_id, conversation_id, event_type.to_string()))
+    Some(RealtimeNotice::BotChatUpdated {
+        bot_id,
+        conversation_id,
+        event_type: event_type.to_string(),
+        progress: parse_bot_chat_progress(event_type, event.get("payload").unwrap_or(event)),
+    })
+}
+
+fn parse_bot_chat_progress(event_type: &str, payload: &Value) -> Option<BotChatProgress> {
+    if event_type != "bot.chat.message" {
+        return None;
+    }
+    let phase = match payload.get("phase")?.as_str()? {
+        "pass1" => BotChatPhase::Pass1,
+        "pass2" => BotChatPhase::Pass2,
+        "done" => BotChatPhase::Done,
+        "failed" => BotChatPhase::Failed,
+        _ => return None,
+    };
+    Some(BotChatProgress {
+        message_id: extract_non_empty_str(payload, &["messageId", "message_id"])?,
+        phase,
+    })
 }
 
 fn extract_non_empty_str(val: &Value, keys: &[&str]) -> Option<String> {
@@ -889,6 +920,7 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                     bot_id: bid,
                     conversation_id,
                     event_type: ty.to_string(),
+                    progress: None,
                 });
             }
         }
@@ -917,6 +949,7 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                     bot_id: bid,
                     conversation_id,
                     event_type: ty.to_string(),
+                    progress: parse_bot_chat_progress(ty, payload),
                 });
             }
         }

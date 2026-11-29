@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use desk_protocol::realtime::ProviderLimitReachedNotice;
+use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, AdvanceRoomRequest, AfAbortOutcome,
     AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
@@ -212,7 +212,15 @@ pub enum BackendMsg {
     },
     OpenAddBotModal,
     CloseAddBotModal,
-    BotCreated(Result<Box<BotSummary>, String>),
+    OpenBotInstructions {
+        bot_id: String,
+        instructions: String,
+    },
+    BotSettingsPatched {
+        bot_id: String,
+        result: Result<BotChatSettings, String>,
+    },
+    BotCreated(Result<(Box<BotSummary>, Instant), String>),
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportCommitted(Result<String, String>),
@@ -251,17 +259,19 @@ pub enum BackendMsg {
     BotsLoaded {
         estop: bool,
         bots: Vec<BotSummary>,
+        requested_at: Instant,
     },
     BotScopeLoaded {
         bot_id: String,
         runs: Vec<BotRunSummary>,
-        messages: Vec<BotChatMessage>,
         walkthrough: Option<WalkthroughGraph>,
         genui_blocks: Vec<GenUiBlock>,
         routines: Vec<BotRoutineSummary>,
         workflows: Vec<WorkflowDefinitionRecord>,
         workflow_runs: Vec<WorkflowRunRecord>,
         detail_loaded: bool,
+        settings: Option<BotChatSettings>,
+        requested_at: Instant,
         provider_preference: Option<BotProviderPreference>,
         provider_binding: Option<BotProviderBinding>,
         integrations: Vec<BotIntegrationRecord>,
@@ -311,7 +321,16 @@ pub enum BackendMsg {
         message_id: String,
         content: String,
     },
-    BotChatChanged(String),
+    BotChatChanged {
+        bot_id: String,
+        progress: Option<BotChatProgress>,
+    },
+    BotScopeChanged(String),
+    BotMessagesLoaded {
+        bot_id: String,
+        messages: Vec<BotChatMessage>,
+        requested_at: Instant,
+    },
     BotBrowserCapabilities {
         bot_id: String,
         capabilities: Vec<BotCapability>,
@@ -380,6 +399,12 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<(), String>,
     },
+}
+
+#[derive(Debug, Default)]
+pub struct BotChatSettings {
+    pub execution_mode: Option<String>,
+    pub instructions_md: Option<String>,
 }
 
 pub struct BackendController {
@@ -1705,9 +1730,19 @@ impl BackendController {
         self.runtime.spawn(async move {
             match client.create_bot(&req).await {
                 Ok(created) => {
-                    *active_bot_slot.lock().expect("active bot slot") = Some(created.bot_id.clone());
-                    let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
-                    let _ = tx.send(BackendMsg::BotCreated(Ok(Box::new(created)))).await;
+                    let created_at = Instant::now();
+                    *active_bot_slot.lock().expect("active bot slot") =
+                        Some(created.bot_id.clone());
+                    let bot_id = created.bot_id.clone();
+                    let _ = tx
+                        .send(BackendMsg::BotCreated(Ok((Box::new(created), created_at))))
+                        .await;
+                    if fetch_and_emit_bots(&client, &active_bot_slot, &tx)
+                        .await
+                        .is_err()
+                    {
+                        let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(BackendMsg::BotCreated(Err(err.to_string()))).await;
@@ -1872,6 +1907,40 @@ impl BackendController {
             if let Err(err) = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
+        });
+    }
+
+    pub fn refresh_bot_messages(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            fetch_and_emit_bot_messages(&client, &bot_id, &tx).await;
+        });
+    }
+
+    pub fn patch_bot_settings(&self, bot_id: String, patch: BotPatchRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+                bot_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .patch_bot(&bot_id, &patch)
+                .await
+                .map(|bot| BotChatSettings {
+                    execution_mode: bot.execution_mode,
+                    instructions_md: patch.instructions_md,
+                })
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotSettingsPatched { bot_id, result })
+                .await;
         });
     }
 
@@ -3448,6 +3517,8 @@ async fn fetch_and_emit_bots(
     active_bot_slot: &Arc<Mutex<Option<String>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
+    let requested_at = Instant::now();
+    let initial_selection = active_bot_slot.lock().expect("active bot slot").clone();
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
@@ -3464,7 +3535,9 @@ async fn fetch_and_emit_bots(
                     .map(|b| b.bot_id.clone())
             })
             .or_else(|| bots.first().map(|b| b.bot_id.clone()));
-        *slot = chosen.clone();
+        if *slot == initial_selection {
+            *slot = chosen.clone();
+        }
         chosen
     };
 
@@ -3472,6 +3545,7 @@ async fn fetch_and_emit_bots(
         .send(BackendMsg::BotsLoaded {
             estop: status.estop,
             bots,
+            requested_at,
         })
         .await;
 
@@ -3497,14 +3571,32 @@ async fn fetch_and_emit_connectors(
     res.map(|_| ())
 }
 
+async fn fetch_and_emit_bot_messages(
+    client: &DeskClient,
+    bot_id: &str,
+    tx: &async_channel::Sender<BackendMsg>,
+) {
+    let requested_at = Instant::now();
+    if let Ok(messages) = client.list_bot_messages(bot_id).await {
+        let _ = tx
+            .send(BackendMsg::BotMessagesLoaded {
+                bot_id: bot_id.to_string(),
+                messages,
+                requested_at,
+            })
+            .await;
+    }
+}
+
 async fn fetch_and_emit_bot_scope(
     client: &DeskClient,
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
+    let requested_at = Instant::now();
     let (
         runs_res,
-        messages_res,
+        (),
         walkthrough_res,
         genui_res,
         detail_res,
@@ -3517,7 +3609,7 @@ async fn fetch_and_emit_bot_scope(
         mcp_preview_res,
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
-        client.list_bot_messages(bot_id),
+        fetch_and_emit_bot_messages(client, bot_id, tx),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
         client.get_bot_detail(bot_id),
@@ -3530,20 +3622,28 @@ async fn fetch_and_emit_bot_scope(
         client.preview_mcp_servers(None, Some(bot_id)),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
-    let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
-    let (routines, provider_preference, provider_binding) = if let Ok(detail) = detail_res {
+    let (routines, provider_preference, provider_binding, settings) = if let Ok(detail) = detail_res
+    {
         let _ = tx
             .send(BackendMsg::BotBrowserCapabilities {
                 bot_id: bot_id.to_string(),
                 capabilities: detail.capabilities,
             })
             .await;
-        (detail.routines, detail.provider_preference, detail.provider_binding)
+        (
+            detail.routines,
+            detail.provider_preference,
+            detail.provider_binding,
+            Some(BotChatSettings {
+                execution_mode: detail.execution_mode.or(detail.bot.execution_mode),
+                instructions_md: detail.instructions_md,
+            }),
+        )
     } else {
-        (Vec::new(), None, None)
+        (Vec::new(), None, None, None)
     };
     let workflows = workflows_res.unwrap_or_default();
     let workflow_runs = wf_runs_res
@@ -3560,13 +3660,14 @@ async fn fetch_and_emit_bot_scope(
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
             runs,
-            messages,
             walkthrough,
             genui_blocks,
             routines,
             workflows,
             workflow_runs,
             detail_loaded,
+            settings,
+            requested_at,
             provider_preference,
             provider_binding,
             integrations,
@@ -3995,7 +4096,18 @@ pub fn map_realtime_notice_to_backend_msg(notice: RealtimeNotice) -> Option<Back
             message_id,
             content,
         }),
-        RealtimeNotice::BotChatUpdated { bot_id, .. } => Some(BackendMsg::BotChatChanged(bot_id)),
+        RealtimeNotice::BotChatUpdated {
+            bot_id,
+            event_type,
+            progress,
+            ..
+        } => {
+            if event_type.starts_with("bot.chat.") {
+                Some(BackendMsg::BotChatChanged { bot_id, progress })
+            } else {
+                Some(BackendMsg::BotScopeChanged(bot_id))
+            }
+        }
         RealtimeNotice::Resynced { .. } => Some(BackendMsg::RealtimeResynced),
         RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
