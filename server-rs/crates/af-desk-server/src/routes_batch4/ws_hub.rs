@@ -1,7 +1,8 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use af_desk_db::{DeskDb, normalize_provider_id};
+use af_desk_db::{DeskDb, EventRecord, normalize_provider_id};
 use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -13,6 +14,86 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use crate::agy_account::{is_legacy_agy_alias, resolve_agy_account_env, resolve_user_home_dir};
 use crate::routes_batch1::{parse_query_map, run_db};
 use crate::routes_batch4::Batch4State;
+
+const MAX_TRACKED_TERMINAL_IDS: usize = 512;
+
+#[derive(Default)]
+struct BoundedIdSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    fn insert(&mut self, id: String) {
+        if self.set.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_TRACKED_TERMINAL_IDS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+#[derive(Default)]
+struct TerminalProgressGate {
+    terminal_turns: BoundedIdSet,
+    terminal_bot_messages: BoundedIdSet,
+}
+
+impl TerminalProgressGate {
+    fn record_persisted(&mut self, events: &[EventRecord]) {
+        for ev in events {
+            match ev.event_type.as_str() {
+                "agent.turn.completed" | "agent.turn.failed" | "agent.turn.cancelled" => {
+                    if let Some(turn_id) = ev
+                        .payload
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.terminal_turns.insert(turn_id.to_string());
+                    }
+                }
+                "bot.chat.message" => {
+                    let is_terminal = matches!(
+                        ev.payload.get("phase").and_then(Value::as_str),
+                        Some("done" | "failed")
+                    );
+                    if is_terminal
+                        && let Some(msg_id) = ev
+                            .payload
+                            .get("messageId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        self.terminal_bot_messages.insert(msg_id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn should_drop_ephemeral(&self, event_type: &str, payload: &Value) -> bool {
+        match event_type {
+            "agent.turn.progress" => payload
+                .get("turnId")
+                .and_then(Value::as_str)
+                .is_some_and(|turn_id| self.terminal_turns.contains(turn_id)),
+            "bot.chat.progress" => payload
+                .get("messageId")
+                .and_then(Value::as_str)
+                .is_some_and(|msg_id| self.terminal_bot_messages.contains(msg_id)),
+            _ => false,
+        }
+    }
+}
 
 pub async fn serve_socket(
     path: String,
@@ -58,8 +139,11 @@ async fn run_main_ws(
 
     let mut cursor_seq = head_seq;
     let mut db_rx = realtime.db_notify_tx.subscribe();
+    let mut ephemeral_rx = realtime.subscribe_ephemeral();
+    let mut progress_gate = TerminalProgressGate::default();
     loop {
         tokio::select! {
+            biased;
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -82,6 +166,7 @@ async fn run_main_ws(
                                 .await
                                 .unwrap_or_default();
                             if let Some(last) = events.last() {
+                                progress_gate.record_persisted(&events);
                                 cursor_seq = last.seq;
                                 let frame = json!({
                                     "type": "events",
@@ -117,6 +202,7 @@ async fn run_main_ws(
                             .await
                             .unwrap_or_default();
                         if let Some(last) = events.last() {
+                            progress_gate.record_persisted(&events);
                             cursor_seq = last.seq;
                             let frame = json!({
                                 "type": "events",
@@ -127,6 +213,30 @@ async fn run_main_ws(
                             }
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ephemeral = ephemeral_rx.recv() => {
+                match ephemeral {
+                    Ok(ev) => {
+                        if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
+                            continue;
+                        }
+                        let frame = json!({
+                            "type": "events",
+                            "events": [{
+                                "seq": cursor_seq.max(0),
+                                "sessionId": ev.session_id,
+                                "type": ev.event_type,
+                                "payload": ev.payload,
+                                "ts": ev.ts
+                            }]
+                        });
+                        if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -363,5 +473,69 @@ async fn run_browser_relay_ws(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use af_desk_db::EventRecord;
+    use serde_json::json;
+
+    use super::TerminalProgressGate;
+
+    #[test]
+    fn terminal_progress_gate_drops_late_progress_only_for_finished_turns_and_messages() {
+        let mut gate = TerminalProgressGate::default();
+        gate.record_persisted(&[
+            EventRecord {
+                seq: 10,
+                session_id: Some("s1".to_string()),
+                event_type: "agent.turn.completed".to_string(),
+                payload: json!({ "sessionId": "s1", "turnId": "turn-done" }),
+                ts: String::new(),
+            },
+            EventRecord {
+                seq: 11,
+                session_id: None,
+                event_type: "bot.chat.message".to_string(),
+                payload: json!({ "botId": "b1", "messageId": "msg-pass1", "phase": "pass1" }),
+                ts: String::new(),
+            },
+            EventRecord {
+                seq: 12,
+                session_id: None,
+                event_type: "bot.chat.message".to_string(),
+                payload: json!({ "botId": "b1", "messageId": "msg-done", "phase": "done" }),
+                ts: String::new(),
+            },
+            EventRecord {
+                seq: 13,
+                session_id: None,
+                event_type: "bot.chat.message".to_string(),
+                payload: json!({ "botId": "b1", "messageId": "msg-failed", "phase": "failed" }),
+                ts: String::new(),
+            },
+        ]);
+
+        assert!(gate.should_drop_ephemeral(
+            "agent.turn.progress",
+            &json!({ "sessionId": "s1", "turnId": "turn-done" })
+        ));
+        assert!(!gate.should_drop_ephemeral(
+            "agent.turn.progress",
+            &json!({ "sessionId": "s1", "turnId": "turn-active" })
+        ));
+        assert!(!gate.should_drop_ephemeral(
+            "bot.chat.progress",
+            &json!({ "botId": "b1", "messageId": "msg-pass1" })
+        ));
+        assert!(gate.should_drop_ephemeral(
+            "bot.chat.progress",
+            &json!({ "botId": "b1", "messageId": "msg-done" })
+        ));
+        assert!(gate.should_drop_ephemeral(
+            "bot.chat.progress",
+            &json!({ "botId": "b1", "messageId": "msg-failed" })
+        ));
     }
 }

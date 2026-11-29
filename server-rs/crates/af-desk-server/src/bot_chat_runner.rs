@@ -12,7 +12,7 @@ use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
     redacted_marker,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::agy_account::resolve_user_home_dir;
@@ -20,14 +20,16 @@ use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS, ProviderCli,
-    build_cli_turn_invocation, format_conversation_handoff, resolve_agy_env_for_session,
+    CliProgressSignal, CliTurnError, CliTurnInvocationInput, MAX_HANDOFF_TURNS, ProviderCli,
+    build_cli_turn_invocation, emit_turn_progress, format_conversation_handoff,
+    resolve_agy_env_for_session,
 };
 
-pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow.";
+pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to spawn external tools/orchestrators or access Desktop GUI.";
 
-const RESPONSE_GUIDANCE: &str =
-    "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow.";
+const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to spawn external tools/orchestrators or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Do not spawn external orchestrators, sub-agents, or request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
 const PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
@@ -171,6 +173,8 @@ pub(crate) struct BotChatRuntime {
 pub(crate) enum BotChatOrigin {
     Direct,
     Session {
+        session_id: String,
+        turn_id: String,
         cwd: PathBuf,
         context: Option<String>,
     },
@@ -385,7 +389,13 @@ impl BotCliTurn {
         })
     }
 
-    async fn run_pass(&self, prompt: &str, role_prompt: &str) -> Result<String, CliTurnError> {
+    async fn run_pass(
+        &self,
+        prompt: &str,
+        role_prompt: &str,
+        heartbeat_interval: Duration,
+        on_progress: impl FnMut(CliProgressSignal),
+    ) -> Result<String, CliTurnError> {
         let mut invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: &self.provider,
             prompt,
@@ -428,7 +438,10 @@ impl BotCliTurn {
             ),
             _ => {}
         }
-        let output = self.cli.run(&self.provider, &invocation).await?;
+        let output = self
+            .cli
+            .run_with_progress(&self.provider, &invocation, heartbeat_interval, on_progress)
+            .await?;
         if output.machine_fallback || output.parsed.text.trim().is_empty() {
             return Err(CliTurnError::new(
                 "empty_cli_response",
@@ -437,6 +450,79 @@ impl BotCliTurn {
         }
         Ok(output.parsed.text)
     }
+}
+
+fn sanitize_progress_display_name(raw: Option<&str>) -> String {
+    raw.map(|name| name.replace(['\r', '\n'], " "))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Bot".to_string())
+}
+
+fn bot_progress_label(display_name: &str, phase: &str) -> String {
+    match phase {
+        "pass1" => format!("{display_name} · 1단계: 4항목 분석 및 프롬프트 심화 중…"),
+        "pass2" => format!("{display_name} · 2단계: 재작성된 프롬프트 자동 실행 중…"),
+        _ => format!("{display_name} 응답 생성 중…"),
+    }
+}
+
+fn emit_bot_progress(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    phase: &'static str,
+    label: &str,
+    signal: CliProgressSignal,
+) {
+    runtime.realtime.publish_ephemeral_event(
+        "bot.chat.progress",
+        Some(turn.bot_id().to_owned()),
+        None,
+        json!({
+            "botId": turn.bot_id(),
+            "conversationId": turn.conversation_id,
+            "messageId": turn.message_id,
+            "phase": phase,
+            "label": label,
+            "heartbeat": signal.heartbeat,
+            "hasOutput": signal.has_output,
+        }),
+    );
+    if let BotChatOrigin::Session {
+        session_id,
+        turn_id,
+        ..
+    } = &turn.origin
+    {
+        emit_turn_progress(
+            &runtime.realtime,
+            session_id,
+            turn_id,
+            label,
+            Some(phase),
+            signal,
+        );
+    }
+}
+
+fn build_bot_identity_prompt(display_name: &str, role: &str) -> String {
+    format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}")
+}
+
+fn build_deep_drill_pass1_role_prompt(
+    identity: &str,
+    custom_instructions: Option<&str>,
+) -> String {
+    match custom_instructions {
+        Some(instructions) => format!(
+            "{identity}\n\n{instructions}\n\n{DEEP_DRILL_PASS1_BOUNDARY}\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags."
+        ),
+        None => format!("{identity}\n\n{DEEP_DRILL_PASS1_PROMPT}"),
+    }
+}
+
+fn build_deep_drill_pass2_role_prompt(identity: &str) -> String {
+    format!("{identity}\n\n{DEEP_DRILL_PASS2_BOUNDARY}")
 }
 
 async fn run_pass(
@@ -475,42 +561,76 @@ async fn run_bot_passes(
 ) -> Result<String, CliTurnError> {
     check_bot_active(runtime, turn).await?;
     let cli = BotCliTurn::resolve(runtime, turn).await?;
-    let display_name = turn.bot["displayName"].as_str().unwrap_or("Bot");
+    let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role = turn.bot["role"].as_str().unwrap_or("assistant");
-    let identity = format!("You are {display_name}. Your role is {role}.\n{RESPONSE_GUIDANCE}");
+    let identity = build_bot_identity_prompt(&display_name, role);
+    let heartbeat_interval = runtime.state.progress_heartbeat_interval();
     let mut cancel = cancel;
     if !turn.is_deep_drill() {
         let instructions = cli.instructions.as_deref().unwrap_or_default();
         let role_prompt = format!("{identity}\n\n{instructions}");
+        let single_label = bot_progress_label(&display_name, "single");
+        emit_bot_progress(
+            runtime,
+            turn,
+            "single",
+            &single_label,
+            CliProgressSignal::PHASE_START,
+        );
         return run_pass(
             runtime,
             turn,
             cancel,
-            cli.run_pass(&turn.prompt, &role_prompt),
+            cli.run_pass(&turn.prompt, &role_prompt, heartbeat_interval, |signal| {
+                emit_bot_progress(runtime, turn, "single", &single_label, signal);
+            }),
         )
         .await
         .map(|text| redact_bot_response(&text));
     }
 
     publish_phase(runtime, turn, "pass1", PASS1_PENDING.to_string()).await?;
-    let rewrite_prompt = match cli.instructions.as_deref() {
-        Some(instructions) => format!(
-            "{identity}\n\n{instructions}\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags."
-        ),
-        None => format!("{identity}\n\n{DEEP_DRILL_PASS1_PROMPT}"),
-    };
+    let pass1_label = bot_progress_label(&display_name, "pass1");
+    emit_bot_progress(
+        runtime,
+        turn,
+        "pass1",
+        &pass1_label,
+        CliProgressSignal::PHASE_START,
+    );
+    let rewrite_prompt =
+        build_deep_drill_pass1_role_prompt(&identity, cli.instructions.as_deref());
     let analysis = run_pass(
         runtime,
         turn,
         cancel.as_deref_mut(),
-        cli.run_pass(&turn.prompt, &rewrite_prompt),
+        cli.run_pass(&turn.prompt, &rewrite_prompt, heartbeat_interval, |signal| {
+            emit_bot_progress(runtime, turn, "pass1", &pass1_label, signal);
+        }),
     )
     .await?;
     let (rewritten, analysis) = prepare_rewrite(&analysis);
     *pass1 = Some(analysis);
     let analysis = pass1.as_deref().expect("completed rewrite");
     publish_phase(runtime, turn, "pass2", combine_passes(analysis, "실행 중…")).await?;
-    let result = run_pass(runtime, turn, cancel, cli.run_pass(&rewritten, &identity)).await?;
+    let pass2_label = bot_progress_label(&display_name, "pass2");
+    emit_bot_progress(
+        runtime,
+        turn,
+        "pass2",
+        &pass2_label,
+        CliProgressSignal::PHASE_START,
+    );
+    let pass2_role_prompt = build_deep_drill_pass2_role_prompt(&identity);
+    let result = run_pass(
+        runtime,
+        turn,
+        cancel,
+        cli.run_pass(&rewritten, &pass2_role_prompt, heartbeat_interval, |signal| {
+            emit_bot_progress(runtime, turn, "pass2", &pass2_label, signal);
+        }),
+    )
+    .await?;
     Ok(combine_passes(analysis, &redact_bot_response(&result)))
 }
 
@@ -763,5 +883,76 @@ mod tests {
         ));
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn prompt_guidance_enforces_agentflow_naming_and_read_only_execution_boundary() {
+        let identity = build_bot_identity_prompt("딥 드릴", "analyst");
+        let default_pass1 = build_deep_drill_pass1_role_prompt(&identity, None);
+        let custom_pass1 = build_deep_drill_pass1_role_prompt(
+            &identity,
+            Some("# Custom domain instructions"),
+        );
+        let pass2 = build_deep_drill_pass2_role_prompt(&identity);
+
+        for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
+            assert!(prompt.contains("Refer to AgentFlow only as AgentFlow"));
+            assert!(prompt.contains("bots, workflows, and sessions"));
+            for banned in ["Orca", "OpenBot", "CodeDen", "Ego"] {
+                assert!(
+                    prompt.contains(banned),
+                    "expected explicit negative guardrail for {banned}"
+                );
+            }
+            assert!(prompt.contains("Never mention or recommend external orchestrator"));
+        }
+
+        for pass1_prompt in [&default_pass1, &custom_pass1] {
+            assert!(pass1_prompt.contains("<rewritten_prompt>"));
+            assert!(pass1_prompt.contains("read-only"));
+            assert!(pass1_prompt.contains("Desktop/GUI"));
+            assert!(pass1_prompt.contains("self-contained deliverable"));
+        }
+        assert!(custom_pass1.contains("# Custom domain instructions"));
+        assert!(default_pass1.contains(DEEP_DRILL_PASS1_PROMPT));
+        assert!(pass2.contains("read-only"));
+        assert!(pass2.contains("Desktop/GUI"));
+    }
+
+    #[test]
+    fn mentions_disambiguate_numbered_duplicate_bots() {
+        let bot1 = json!({"botId": "b1", "state": "active", "slug": "deep-drill", "displayName": "딥 드릴"});
+        let bot2 = json!({"botId": "b2", "state": "active", "slug": "deep-drill-2", "displayName": "딥 드릴 2"});
+        let bot10 = json!({"botId": "b10", "state": "active", "slug": "deep-drill-10", "displayName": "딥 드릴 10"});
+        let bots = [bot1, bot2, bot10];
+
+        assert_eq!(
+            resolve_mentioned_bot("@딥 드릴 2 조사해 줘", &bots),
+            Some((&bots[1], "조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill-2 조사해 줘", &bots),
+            Some((&bots[1], "조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥 드릴 2: 원자료 확인", &bots),
+            Some((&bots[1], ": 원자료 확인".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥 드릴 10 분석", &bots),
+            Some((&bots[2], "분석".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@딥 드릴 조사해 줘", &bots),
+            Some((&bots[0], "조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill 조사해 줘", &bots),
+            Some((&bots[0], "조사해 줘".to_string()))
+        );
+        assert_eq!(
+            resolve_mentioned_bot("@deep-drill-20 조사해 줘", &bots),
+            None
+        );
     }
 }

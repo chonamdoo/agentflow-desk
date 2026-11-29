@@ -353,6 +353,13 @@ impl RunningServer {
         }
     }
 
+    /// Configures the periodic progress heartbeat interval for isolated test runs.
+    pub fn set_progress_heartbeat_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self.state.batch3_state.progress_heartbeat_interval.lock() {
+            *guard = interval;
+        }
+    }
+
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         if let Some(manager) = &self.state.qa_browser {
             manager.set_test_binary(bin).await;
