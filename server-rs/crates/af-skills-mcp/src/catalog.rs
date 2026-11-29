@@ -1,0 +1,237 @@
+use std::collections::BTreeMap;
+
+use af_skill_bundle::lock::verify_release_bytes;
+use af_skill_bundle::registry::{ReviewedRelease, reviewed_releases};
+use serde_json::{Map, Value, json};
+
+use crate::publish::load_embedded_publish_config;
+
+/// Published immutable skill entry exposed over read-only MCP transports.
+#[derive(Debug, Clone)]
+pub struct PublishedSkillEntry {
+    pub uri: String,
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub description: String,
+    pub raw_text: String,
+    pub byte_len: u64,
+    pub digest: String,
+    pub manifest: Map<String, Value>,
+}
+
+/// Verified immutable catalog of published desk skills.
+#[derive(Debug, Clone)]
+pub struct SkillCatalog {
+    allowlist_by_uri: BTreeMap<String, PublishedSkillEntry>,
+    ordered_uris: Vec<String>,
+    page_size: usize,
+}
+
+/// Paginated slice of reviewed skill entries and an optional next cursor.
+pub type SkillPage<'a> = (Vec<&'a PublishedSkillEntry>, Option<String>);
+
+/// RPC error pair `(code, message)`.
+pub type RpcErr = (i64, String);
+
+/// Builds the canonical immutable URI for a reviewed desk skill release.
+pub fn canonical_skill_uri(id: &str, version: &str) -> String {
+    format!("skill://desk/{id}/{version}/SKILL.md")
+}
+
+impl SkillCatalog {
+    /// Builds a verified catalog from the embedded reviewed registry and publish config.
+    pub fn from_embedded(only_id: Option<&str>) -> Result<Self, String> {
+        let releases = reviewed_releases().map_err(|e| e.to_string())?;
+        let publish_specs = load_embedded_publish_config()?;
+        Self::from_releases(releases, &publish_specs, only_id, 50)
+    }
+
+    /// Builds a verified catalog from caller-supplied reviewed releases and publish specs.
+    pub fn from_releases(
+        releases: &[ReviewedRelease],
+        publish_specs: &[(String, String)],
+        only_id: Option<&str>,
+        page_size: usize,
+    ) -> Result<Self, String> {
+        let mut allowlist_by_uri = BTreeMap::new();
+        let mut ordered_uris = Vec::new();
+
+        for (pub_id, pub_ver) in publish_specs {
+            if let Some(filter) = only_id
+                && pub_id != filter
+            {
+                continue;
+            }
+            let Some(found) = releases
+                .iter()
+                .find(|r| &r.id == pub_id && &r.release.version == pub_ver)
+            else {
+                return Err(format!(
+                    "Published skill {pub_id}@{pub_ver} was not found in reviewed registry"
+                ));
+            };
+            if found.release.revoked {
+                return Err(format!(
+                    "Published skill {pub_id}@{pub_ver} is revoked and cannot be served"
+                ));
+            }
+            let parsed = verify_release_bytes(&found.id, &found.release, found.raw_skill_md)
+                .map_err(|e| format!("Embedded release failed verification: {e}"))?;
+            let raw_text = std::str::from_utf8(found.raw_skill_md)
+                .map_err(|e| format!("SKILL.md UTF-8 error: {e}"))?
+                .to_string();
+            let uri = canonical_skill_uri(&found.id, &found.release.version);
+            let digest = format!("sha256:{}", found.release.files[0].sha256);
+            let entry = PublishedSkillEntry {
+                uri: uri.clone(),
+                id: found.id.clone(),
+                version: found.release.version.clone(),
+                name: parsed.name.clone(),
+                description: parsed.description.clone(),
+                raw_text,
+                byte_len: found.release.files[0].bytes,
+                digest,
+                manifest: parsed.raw_frontmatter,
+            };
+            if allowlist_by_uri.insert(uri.clone(), entry).is_none() {
+                ordered_uris.push(uri);
+            }
+        }
+
+        if ordered_uris.is_empty() {
+            return Err("No active reviewed skills selected for publication".to_string());
+        }
+
+        Ok(Self {
+            allowlist_by_uri,
+            ordered_uris,
+            page_size: page_size.max(1),
+        })
+    }
+
+    /// Sets pagination page size (minimum 1).
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size.max(1);
+        self
+    }
+
+    /// Returns ordered canonical URIs in the catalog.
+    pub fn uris(&self) -> &[String] {
+        &self.ordered_uris
+    }
+
+    /// Returns one page of entries and an optional next cursor.
+    pub fn paginate(&self, cursor: Option<&str>) -> Result<SkillPage<'_>, RpcErr> {
+        let start = match cursor {
+            None => 0usize,
+            Some(c) => c
+                .parse::<usize>()
+                .map_err(|_| (-32602, format!("Invalid cursor '{c}'")))?,
+        };
+        if start > self.ordered_uris.len() {
+            return Err((-32602, "Cursor out of range".to_string()));
+        }
+        let end = start
+            .saturating_add(self.page_size)
+            .min(self.ordered_uris.len());
+        let next_cursor = (end < self.ordered_uris.len()).then(|| end.to_string());
+        let entries = self.ordered_uris[start..end]
+            .iter()
+            .filter_map(|uri| self.allowlist_by_uri.get(uri))
+            .collect();
+        Ok((entries, next_cursor))
+    }
+
+    /// Looks up a skill strictly by its exact canonical URI.
+    pub fn get_by_uri(&self, uri: &str) -> Option<&PublishedSkillEntry> {
+        self.allowlist_by_uri.get(uri)
+    }
+
+    /// Looks up a skill by ID and optional version, failing closed on missing or ambiguous matches.
+    pub fn get_by_id(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<&PublishedSkillEntry, (i64, String)> {
+        if let Some(ver) = version {
+            let uri = canonical_skill_uri(id, ver);
+            return self
+                .get_by_uri(&uri)
+                .ok_or_else(|| (-32602, format!("Unknown skill {id}@{ver}")));
+        }
+
+        let matches: Vec<&PublishedSkillEntry> = self
+            .ordered_uris
+            .iter()
+            .filter_map(|uri| self.allowlist_by_uri.get(uri))
+            .filter(|entry| entry.id == id)
+            .collect();
+
+        match matches.as_slice() {
+            [single] => Ok(*single),
+            [] => Err((-32602, format!("Unknown skill id: {id}"))),
+            _ => Err((
+                -32602,
+                format!("Ambiguous skill id '{id}'; specify version"),
+            )),
+        }
+    }
+}
+
+/// Parses an optional JSON-RPC `cursor` string field, failing closed on non-string values.
+pub fn parse_optional_cursor(params: &Value) -> Result<Option<&str>, RpcErr> {
+    match params.get("cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(c)) => Ok(Some(c.as_str())),
+        Some(_) => Err((-32602, "Parameter 'cursor' must be a string".to_string())),
+    }
+}
+
+/// Renders the shared progressive-disclosure summary object for one skill.
+pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
+    json!({
+        "uri": entry.uri,
+        "id": entry.id,
+        "name": entry.name,
+        "version": entry.version,
+        "description": entry.description,
+        "manifest": entry.manifest,
+        "files": [
+            {
+                "uri": entry.uri,
+                "relPath": "SKILL.md",
+                "mimeType": "text/markdown",
+                "bytes": entry.byte_len,
+                "digest": entry.digest
+            }
+        ]
+    })
+}
+
+/// Renders the shared inline verified `SKILL.md` payload for one skill.
+pub fn skill_inline_payload_json(entry: &PublishedSkillEntry) -> Value {
+    json!({
+        "resultType": "inline",
+        "ttlMs": 300_000,
+        "cacheScope": "session",
+        "skill": {
+            "uri": entry.uri,
+            "id": entry.id,
+            "name": entry.name,
+            "version": entry.version,
+            "description": entry.description,
+            "manifest": entry.manifest,
+            "files": [
+                {
+                    "uri": entry.uri,
+                    "relPath": "SKILL.md",
+                    "mimeType": "text/markdown",
+                    "bytes": entry.byte_len,
+                    "digest": entry.digest,
+                    "text": entry.raw_text
+                }
+            ]
+        }
+    })
+}

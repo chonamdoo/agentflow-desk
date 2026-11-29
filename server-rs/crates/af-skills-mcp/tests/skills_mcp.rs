@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::lock::{
     SkillLock, SkillLockEntry, SkillRelease, SkillReleaseBody, SkillReleaseFile,
@@ -9,10 +10,19 @@ use af_skill_bundle::lock::{
 };
 use af_skill_bundle::registry::{build_reviewed_registry_with, reviewed_releases};
 use af_skill_bundle::tree::sha256_lower_hex;
-use af_skills_mcp::publish::parse_cli_args;
+#[cfg(feature = "sep2640-beta")]
+use af_skills_mcp::beta_sep2640::{BETA_PROTOCOL_VERSION, SKILLS_EXTENSION_KEY};
+use af_skills_mcp::mcp_standard::DEFAULT_STANDARD_PROTOCOL_VERSION;
+use af_skills_mcp::publish::{ClientConfigTarget, parse_cli_args};
 use af_skills_mcp::transport::serve_stdio;
-use af_skills_mcp::wire::{MCP_PROTOCOL_VERSION, SKILLS_EXTENSION_KEY, SkillsWireState};
+use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use serde_json::{Value, json};
+
+const QA_SUMMARY_URI: &str = "skill://desk/qa-summary/1.0.0/SKILL.md";
+const QA_SUMMARY_DIGEST: &str =
+    "sha256:71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct FragmentedReader {
     chunks: Vec<Vec<u8>>,
@@ -41,142 +51,7 @@ impl Read for FragmentedReader {
     }
 }
 
-#[test]
-fn s1_s2_newline_framing_handles_fragments_batches_and_notifications() {
-    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
-    let line1 = json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string();
-    let notif = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
-    let line2 =
-        json!({"jsonrpc":"2.0","id":"two","method":"server/discover","_meta":{"trace":"1"}})
-            .to_string();
-    let combined = format!("{line1}\n{notif}\n{line2}\n");
-    let bytes = combined.into_bytes();
-
-    let mid1 = 11usize;
-    let mid2 = bytes.len() / 2;
-    let reader = FragmentedReader {
-        chunks: vec![
-            bytes[..mid1].to_vec(),
-            bytes[mid1..mid2].to_vec(),
-            bytes[mid2..].to_vec(),
-        ],
-        idx: 0,
-        offset: 0,
-    };
-
-    let mut out = Vec::new();
-    serve_stdio(&wire, reader, &mut out).expect("serve stdio");
-    let text = String::from_utf8(out).expect("utf8");
-    assert!(!text.contains("Content-Length"));
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
-
-    let r1: Value = serde_json::from_str(lines[0]).expect("json 1");
-    assert_eq!(r1["id"], 1);
-    let r2: Value = serde_json::from_str(lines[1]).expect("json 2");
-    assert_eq!(r2["id"], "two");
-    assert_eq!(r2["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-}
-
-#[test]
-fn s3_through_s8_s11_protocol_contract_and_error_codes() {
-    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
-
-    let disc = wire
-        .dispatch_request(
-            &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","_meta":{"k":"v"}}),
-        )
-        .expect("discover");
-    assert_eq!(disc["result"]["serverInfo"]["name"], "desk-skills");
-    assert!(disc["result"]["capabilities"]["resources"].is_object());
-    assert!(disc["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY].is_object());
-    assert!(
-        disc["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY]
-            .get("directoryRead")
-            .is_none()
-    );
-    assert!(disc["result"]["capabilities"].get("tools").is_none());
-
-    let init = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":2,"method":"initialize"}))
-        .expect("init");
-    assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-
-    let list = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"skills/list"}))
-        .expect("skills/list");
-    let skills = list["result"]["skills"].as_array().expect("skills array");
-    assert_eq!(skills.len(), 1);
-    let uri = skills[0]["uri"].as_str().expect("uri");
-    assert_eq!(uri, "skill://desk/qa-summary/1.0.0/SKILL.md");
-    assert_eq!(
-        skills[0]["files"][0]["digest"],
-        "sha256:71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382"
-    );
-
-    let got = wire
-        .dispatch_request(
-            &json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":uri}}),
-        )
-        .expect("skills/get");
-    assert_eq!(got["result"]["resultType"], "inline");
-    assert_eq!(got["result"]["ttlMs"], 300_000);
-    assert_eq!(got["result"]["cacheScope"], "session");
-    assert_eq!(got["result"]["skill"]["manifest"]["name"], "qa-summary");
-
-    let res_list = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}))
-        .expect("resources/list");
-    assert_eq!(res_list["result"]["resources"][0]["uri"], uri);
-
-    let tmpl = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":6,"method":"resources/templates/list"}))
-        .expect("templates");
-    assert_eq!(
-        tmpl["result"]["resourceTemplates"]
-            .as_array()
-            .expect("arr")
-            .len(),
-        0
-    );
-
-    let read_ok = wire
-        .dispatch_request(
-            &json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":uri}}),
-        )
-        .expect("read");
-    let text = read_ok["result"]["contents"][0]["text"]
-        .as_str()
-        .expect("text");
-    assert_eq!(
-        sha256_lower_hex(text.as_bytes()),
-        "71be67d1972f1e344e8ed802190d03f58fb9640a1d594d1a06df5bb293973382"
-    );
-
-    let bad_alias = wire
-        .dispatch_request(&json!({
-            "jsonrpc":"2.0","id":8,"method":"skills/get",
-            "params":{"uri":"skill://desk/qa%2dsummary/1.0.0/SKILL.md"}
-        }))
-        .expect("alias");
-    assert_eq!(bad_alias["error"]["code"], -32602);
-
-    let unapproved_read = wire
-        .dispatch_request(&json!({
-            "jsonrpc":"2.0","id":9,"method":"resources/read",
-            "params":{"uri":"skill://desk/qa-summary/1.0.0/helper.sh"}
-        }))
-        .expect("unapproved");
-    assert_eq!(unapproved_read["error"]["code"], -32602);
-
-    let unsupported = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":10,"method":"tools/list"}))
-        .expect("tools/list");
-    assert_eq!(unsupported["error"]["code"], -32601);
-}
-
-#[test]
-fn s5_pagination_cursor_iterates_all_published_skills() {
+fn two_skill_wire(mode: ProtocolMode, page_size: usize) -> SkillsWireState {
     let second_bytes: &'static [u8] = b"---\nname: qa-audit\ndescription: Second read-only QA audit skill.\nlicense: MIT\nmetadata:\n  version: \"1.0.0\"\n---\n\n# QA Audit\n";
     let second_sha = sha256_lower_hex(second_bytes);
     let second_parsed =
@@ -237,35 +112,128 @@ fn s5_pagination_cursor_iterates_all_published_skills() {
     })
     .expect("two releases");
 
-    let wire = SkillsWireState::from_releases(
+    SkillsWireState::from_releases_with_mode(
         &releases,
         &[
             ("qa-summary".to_string(), "1.0.0".to_string()),
             ("qa-audit".to_string(), "1.0.0".to_string()),
         ],
         None,
-        1,
+        page_size,
+        mode,
     )
-    .expect("wire");
+    .expect("two-skill wire")
+}
 
-    let p1 = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}))
-        .expect("page 1");
-    assert_eq!(p1["result"]["skills"].as_array().expect("s1").len(), 1);
-    assert_eq!(p1["result"]["skills"][0]["name"], "qa-summary");
-    let cursor = p1["result"]["nextCursor"]
-        .as_str()
-        .expect("nextCursor")
-        .to_string();
+fn multi_version_wire(mode: ProtocolMode) -> SkillsWireState {
+    let v2_bytes: &'static [u8] = b"---\nname: qa-summary\ndescription: Version 2 QA summary skill.\nlicense: MIT\nmetadata:\n  version: \"2.0.0\"\n---\n\n# QA Summary v2\n";
+    let v2_sha = sha256_lower_hex(v2_bytes);
+    let v2_parsed = af_skill_bundle::skill_md::parse_desk_skill_md(v2_bytes).expect("parse v2");
+    let v2_tree = af_skill_bundle::tree::compute_desk_tree_v1(&[(
+        "SKILL.md".to_string(),
+        v2_bytes.len() as u64,
+        v2_sha.clone(),
+    )]);
+    let base = &reviewed_releases().expect("base")[0];
+    let v2_release = SkillRelease {
+        version: "2.0.0".to_string(),
+        source: SkillReleaseSource {
+            path: "skills/desk/qa-summary/2.0.0".to_string(),
+            base_commit: base.release.source.base_commit.clone(),
+        },
+        files: vec![SkillReleaseFile {
+            rel_path: "SKILL.md".to_string(),
+            sha256: v2_sha,
+            bytes: v2_bytes.len() as u64,
+        }],
+        tree: SkillReleaseTree {
+            algo: "desk-tree-v1".to_string(),
+            sha256: v2_tree,
+        },
+        body: SkillReleaseBody {
+            algo: "desk-body-v1".to_string(),
+            sha256: v2_parsed.body_sha256.clone(),
+            bytes: v2_parsed.body_bytes as u64,
+        },
+        tool_policy: vec![],
+        license: "MIT".to_string(),
+        provenance: SkillReleaseProvenance {
+            origin: "agentflow-desk".to_string(),
+            upstream: None,
+        },
+        revoked: false,
+    };
+    let synth_lock = SkillLock {
+        schema: 1,
+        skills: vec![SkillLockEntry {
+            id: base.id.clone(),
+            tier: "desk".to_string(),
+            releases: vec![base.release.clone(), v2_release],
+        }],
+    };
+    let releases = build_reviewed_registry_with(&synth_lock, |id, ver| match (id, ver) {
+        ("qa-summary", "1.0.0") => Some(base.raw_skill_md),
+        ("qa-summary", "2.0.0") => Some(v2_bytes),
+        _ => None,
+    })
+    .expect("two versions");
 
-    let p2 = wire
-        .dispatch_request(
-            &json!({"jsonrpc":"2.0","id":2,"method":"skills/list","params":{"cursor":cursor}}),
-        )
-        .expect("page 2");
-    assert_eq!(p2["result"]["skills"].as_array().expect("s2").len(), 1);
-    assert_eq!(p2["result"]["skills"][0]["name"], "qa-audit");
-    assert!(p2["result"].get("nextCursor").is_none());
+    SkillsWireState::from_releases_with_mode(
+        &releases,
+        &[
+            ("qa-summary".to_string(), "1.0.0".to_string()),
+            ("qa-summary".to_string(), "2.0.0".to_string()),
+        ],
+        None,
+        50,
+        mode,
+    )
+    .expect("multi-version wire")
+}
+
+#[test]
+fn s1_s2_newline_framing_handles_fragments_batches_and_notifications() {
+    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
+    let line1 = json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string();
+    let notif = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
+    let line2 = json!({
+        "jsonrpc":"2.0",
+        "id":"two",
+        "method":"initialize",
+        "params":{"protocolVersion": DEFAULT_STANDARD_PROTOCOL_VERSION},
+        "_meta":{"trace":"1"}
+    })
+    .to_string();
+    let combined = format!("{line1}\n{notif}\n{line2}\n");
+    let bytes = combined.into_bytes();
+
+    let mid1 = 11usize;
+    let mid2 = bytes.len() / 2;
+    let reader = FragmentedReader {
+        chunks: vec![
+            bytes[..mid1].to_vec(),
+            bytes[mid1..mid2].to_vec(),
+            bytes[mid2..].to_vec(),
+        ],
+        idx: 0,
+        offset: 0,
+    };
+
+    let mut out = Vec::new();
+    serve_stdio(&wire, reader, &mut out).expect("serve stdio");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("Content-Length"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+
+    let r1: Value = serde_json::from_str(lines[0]).expect("json 1");
+    assert_eq!(r1["id"], 1);
+    let r2: Value = serde_json::from_str(lines[1]).expect("json 2");
+    assert_eq!(r2["id"], "two");
+    assert_eq!(
+        r2["result"]["protocolVersion"],
+        DEFAULT_STANDARD_PROTOCOL_VERSION
+    );
 
     let null_id_resp = wire
         .dispatch_request(&json!({"jsonrpc":"2.0","id":null,"method":"ping"}))
@@ -273,20 +241,446 @@ fn s5_pagination_cursor_iterates_all_published_skills() {
     assert_eq!(null_id_resp["error"]["code"], -32600);
 }
 
+#[cfg(feature = "sep2640-beta")]
 #[test]
-fn s5_pagination_cursor_single_item_page() {
-    let wire = SkillsWireState::from_embedded(None)
-        .expect("embedded")
-        .with_page_size(1);
-    let page = wire
-        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}))
-        .expect("page");
-    assert_eq!(page["result"]["skills"].as_array().expect("s").len(), 1);
-    assert!(page["result"].get("nextCursor").is_none());
+fn sep2640_only_mode_preserves_strict_zero_tools_contract() {
+    let wire =
+        SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Sep2640Only).expect("wire");
+
+    let disc = wire
+        .dispatch_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","_meta":{"k":"v"}}),
+        )
+        .expect("discover");
+    assert_eq!(disc["result"]["serverInfo"]["name"], "desk-skills");
+    assert!(disc["result"]["capabilities"]["resources"].is_object());
+    assert!(disc["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY].is_object());
+    assert!(
+        disc["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY]
+            .get("directoryRead")
+            .is_none()
+    );
+    assert!(disc["result"]["capabilities"].get("tools").is_none());
+    assert!(disc["result"]["capabilities"].get("prompts").is_none());
+
+    let init = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":2,"method":"initialize"}))
+        .expect("init");
+    assert_eq!(init["result"]["protocolVersion"], BETA_PROTOCOL_VERSION);
+    assert!(init["result"]["capabilities"].get("tools").is_none());
+
+    let list = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"skills/list"}))
+        .expect("skills/list");
+    let skills = list["result"]["skills"].as_array().expect("skills array");
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["uri"], QA_SUMMARY_URI);
+    assert_eq!(skills[0]["files"][0]["digest"], QA_SUMMARY_DIGEST);
+
+    let got = wire
+        .dispatch_request(
+            &json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":QA_SUMMARY_URI}}),
+        )
+        .expect("skills/get");
+    assert_eq!(got["result"]["resultType"], "inline");
+    assert_eq!(got["result"]["ttlMs"], 300_000);
+    assert_eq!(got["result"]["cacheScope"], "session");
+    assert_eq!(got["result"]["skill"]["manifest"]["name"], "qa-summary");
+
+    let bad_alias = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0","id":8,"method":"skills/get",
+            "params":{"uri":"skill://desk/qa%2dsummary/1.0.0/SKILL.md"}
+        }))
+        .expect("alias");
+    assert_eq!(bad_alias["error"]["code"], -32602);
+
+    let unapproved_read = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0","id":9,"method":"resources/read",
+            "params":{"uri":"skill://desk/qa-summary/1.0.0/helper.sh"}
+        }))
+        .expect("unapproved");
+    assert_eq!(unapproved_read["error"]["code"], -32602);
+
+    let unsupported_tools = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":10,"method":"tools/list"}))
+        .expect("tools/list");
+    assert_eq!(unsupported_tools["error"]["code"], -32601);
+
+    let unsupported_prompts = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":11,"method":"prompts/list"}))
+        .expect("prompts/list");
+    assert_eq!(unsupported_prompts["error"]["code"], -32601);
 }
 
 #[test]
-fn s9_startup_refuses_revoked_tampered_empty_and_unknown_only() {
+fn unified_mode_gives_claude_codex_and_agy_identical_verified_skills() {
+    let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
+
+    let init_default = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":0,
+            "method":"initialize"
+        }))
+        .expect("init default");
+    assert_eq!(
+        init_default["result"]["protocolVersion"],
+        DEFAULT_STANDARD_PROTOCOL_VERSION
+    );
+
+    for client_ver in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+        let init = wire
+            .dispatch_request(&json!({
+                "jsonrpc":"2.0",
+                "id":1,
+                "method":"initialize",
+                "params":{"protocolVersion": client_ver}
+            }))
+            .expect("init");
+        assert_eq!(init["result"]["protocolVersion"], client_ver);
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+    }
+
+    #[cfg(feature = "sep2640-beta")]
+    {
+        let init_beta = wire
+            .dispatch_request(&json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"initialize",
+                "params":{"protocolVersion": BETA_PROTOCOL_VERSION}
+            }))
+            .expect("init beta");
+        assert_eq!(
+            init_beta["result"]["protocolVersion"],
+            BETA_PROTOCOL_VERSION
+        );
+        assert!(
+            init_beta["result"]["capabilities"]["extensions"][SKILLS_EXTENSION_KEY].is_object()
+        );
+    }
+
+    let tools_list = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .expect("tools/list");
+    let tools = tools_list["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+    assert_eq!(tools[0]["name"], "skills_list");
+    assert_eq!(tools[1]["name"], "skills_get");
+
+    let list_call = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":4,
+            "method":"tools/call",
+            "params":{"name":"skills_list","arguments":{}}
+        }))
+        .expect("skills_list");
+    assert_eq!(list_call["result"]["isError"], false);
+    let list_structured = &list_call["result"]["structuredContent"];
+    let list_text_parsed: Value = serde_json::from_str(
+        list_call["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json text");
+    assert_eq!(list_structured, &list_text_parsed);
+    assert_eq!(list_structured["skills"][0]["uri"], QA_SUMMARY_URI);
+    assert_eq!(
+        list_structured["skills"][0]["files"][0]["digest"],
+        QA_SUMMARY_DIGEST
+    );
+
+    let get_by_uri = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":5,
+            "method":"tools/call",
+            "params":{
+                "name":"skills_get",
+                "arguments":{"uri": QA_SUMMARY_URI, "expectedDigest": QA_SUMMARY_DIGEST}
+            }
+        }))
+        .expect("get by uri");
+    let get_by_id = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":6,
+            "method":"tools/call",
+            "params":{
+                "name":"skills_get",
+                "arguments":{"id":"qa-summary","version":"1.0.0"}
+            }
+        }))
+        .expect("get by id");
+    let res_read = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":7,
+            "method":"resources/read",
+            "params":{"uri": QA_SUMMARY_URI}
+        }))
+        .expect("resources/read");
+    let prompt_get = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":8,
+            "method":"prompts/get",
+            "params":{"name":"qa-summary"}
+        }))
+        .expect("prompts/get");
+
+    assert_eq!(
+        get_by_uri["result"]["structuredContent"],
+        get_by_id["result"]["structuredContent"]
+    );
+    let md_from_tool = get_by_uri["result"]["structuredContent"]["skill"]["files"][0]["text"]
+        .as_str()
+        .expect("tool md");
+    let md_from_resource = res_read["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("resource md");
+    let md_from_prompt = prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("prompt md");
+
+    assert_eq!(md_from_tool, md_from_resource);
+    assert_eq!(md_from_tool, md_from_prompt);
+    assert_eq!(
+        format!("sha256:{}", sha256_lower_hex(md_from_tool.as_bytes())),
+        QA_SUMMARY_DIGEST
+    );
+
+    #[cfg(feature = "sep2640-beta")]
+    {
+        let beta_get = wire
+            .dispatch_request(&json!({
+                "jsonrpc":"2.0",
+                "id":9,
+                "method":"skills/get",
+                "params":{"uri": QA_SUMMARY_URI}
+            }))
+            .expect("sep2640 skills/get");
+        assert_eq!(
+            beta_get["result"],
+            get_by_uri["result"]["structuredContent"]
+        );
+    }
+
+    let prompt_with_task = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":10,
+            "method":"prompts/get",
+            "params":{"name":"qa-summary","arguments":{"task":"Summarize req-123"}}
+        }))
+        .expect("prompt with task");
+    let task_text = prompt_with_task["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("task text");
+    assert!(task_text.starts_with(md_from_tool));
+    assert!(task_text.contains("Summarize req-123"));
+}
+
+#[test]
+fn standard_tools_and_prompts_reject_invalid_inputs_and_ambiguous_ids() {
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
+
+    for bad_req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown_tool"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skills_list","arguments":"bad"}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skills_list","arguments":{"unknown":1}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"skills_list","arguments":{"cursor":42}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skills_get","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"skills_get","arguments":{"uri":QA_SUMMARY_URI,"id":"qa-summary"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"skills_get","arguments":{"uri":"skill://desk/qa%2dsummary/1.0.0/SKILL.md"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"qa-summary","expectedDigest":"sha256:0000"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"qa-summary","extra":"x"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"missing-skill"}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"qa-summary","arguments":{"unknown":"x"}}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"ping","params":"bad"}),
+        json!({"jsonrpc":"2.0","id":15,"method":"initialize","params":123}),
+        json!({"jsonrpc":"2.0","id":16,"method":"resources/list","params":[]}),
+        json!({"jsonrpc":"2.0","id":17,"method":"tools/list","params":null}),
+        json!({"jsonrpc":"2.0","id":18,"method":"prompts/list","params":false}),
+    ] {
+        let resp = wire.dispatch_request(&bad_req).expect("error response");
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad_req}"
+        );
+    }
+
+    let multi = multi_version_wire(ProtocolMode::StandardOnly);
+    let ambiguous = multi
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":11,
+            "method":"tools/call",
+            "params":{"name":"skills_get","arguments":{"id":"qa-summary"}}
+        }))
+        .expect("ambiguous");
+    assert_eq!(ambiguous["error"]["code"], -32602);
+
+    let pinned_v2 = multi
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":12,
+            "method":"tools/call",
+            "params":{"name":"skills_get","arguments":{"id":"qa-summary","version":"2.0.0"}}
+        }))
+        .expect("v2");
+    assert_eq!(
+        pinned_v2["result"]["structuredContent"]["skill"]["version"],
+        "2.0.0"
+    );
+}
+
+#[test]
+fn pagination_works_uniformly_across_standard_and_beta_endpoints() {
+    let wire = two_skill_wire(ProtocolMode::compile_default(), 1);
+
+    let res_p1 = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}))
+        .expect("res p1");
+    let res_cursor = res_p1["result"]["nextCursor"].as_str().expect("res cursor");
+    let res_p2 = wire
+        .dispatch_request(
+            &json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{"cursor":res_cursor}}),
+        )
+        .expect("res p2");
+    assert_eq!(
+        res_p1["result"]["resources"].as_array().expect("r1").len(),
+        1
+    );
+    assert_eq!(
+        res_p2["result"]["resources"].as_array().expect("r2").len(),
+        1
+    );
+    assert!(res_p2["result"].get("nextCursor").is_none());
+
+    let tool_p1 = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{"name":"skills_list","arguments":{}}
+        }))
+        .expect("tool p1");
+    let tool_cursor = tool_p1["result"]["structuredContent"]["nextCursor"]
+        .as_str()
+        .expect("tool cursor");
+    let tool_p2 = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":4,
+            "method":"tools/call",
+            "params":{"name":"skills_list","arguments":{"cursor":tool_cursor}}
+        }))
+        .expect("tool p2");
+    assert_eq!(
+        tool_p1["result"]["structuredContent"]["skills"][0]["name"],
+        "qa-summary"
+    );
+    assert_eq!(
+        tool_p2["result"]["structuredContent"]["skills"][0]["name"],
+        "qa-audit"
+    );
+    assert!(
+        tool_p2["result"]["structuredContent"]
+            .get("nextCursor")
+            .is_none()
+    );
+
+    let prompt_p1 = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":5,"method":"prompts/list"}))
+        .expect("prompt p1");
+    let prompt_args = prompt_p1["result"]["prompts"][0]["arguments"]
+        .as_array()
+        .expect("prompt args");
+    assert_eq!(prompt_args.len(), 2);
+    assert_eq!(prompt_args[0]["name"], "task");
+    assert_eq!(prompt_args[1]["name"], "version");
+    let prompt_cursor = prompt_p1["result"]["nextCursor"]
+        .as_str()
+        .expect("prompt cursor");
+    let prompt_p2 = wire
+        .dispatch_request(
+            &json!({"jsonrpc":"2.0","id":6,"method":"prompts/list","params":{"cursor":prompt_cursor}}),
+        )
+        .expect("prompt p2");
+    assert_eq!(prompt_p1["result"]["prompts"][0]["name"], "qa-summary");
+    assert_eq!(prompt_p2["result"]["prompts"][0]["name"], "qa-audit");
+
+    #[cfg(feature = "sep2640-beta")]
+    {
+        let beta_p1 = wire
+            .dispatch_request(&json!({"jsonrpc":"2.0","id":7,"method":"skills/list"}))
+            .expect("beta p1");
+        let beta_cursor = beta_p1["result"]["nextCursor"]
+            .as_str()
+            .expect("beta cursor");
+        let beta_p2 = wire
+            .dispatch_request(
+                &json!({"jsonrpc":"2.0","id":8,"method":"skills/list","params":{"cursor":beta_cursor}}),
+            )
+            .expect("beta p2");
+        assert_eq!(beta_p1["result"]["skills"][0]["name"], "qa-summary");
+        assert_eq!(beta_p2["result"]["skills"][0]["name"], "qa-audit");
+        assert!(beta_p2["result"].get("nextCursor").is_none());
+    }
+}
+
+#[test]
+fn runtime_no_beta_mode_removes_all_sep2640_surface_cleanly() {
+    let wire =
+        SkillsWireState::from_embedded_with_mode(None, ProtocolMode::StandardOnly).expect("wire");
+
+    let init = wire
+        .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+        .expect("init");
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        DEFAULT_STANDARD_PROTOCOL_VERSION
+    );
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"].get("extensions").is_none());
+
+    for beta_method in ["server/discover", "skills/list", "skills/get"] {
+        let resp = wire
+            .dispatch_request(&json!({"jsonrpc":"2.0","id":2,"method":beta_method}))
+            .expect("beta method rejected");
+        assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    let tool_get = wire
+        .dispatch_request(&json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{"name":"skills_get","arguments":{"id":"qa-summary"}}
+        }))
+        .expect("tool get");
+    assert_eq!(
+        tool_get["result"]["structuredContent"]["skill"]["files"][0]["digest"],
+        QA_SUMMARY_DIGEST
+    );
+}
+
+#[test]
+fn s9_startup_refuses_revoked_tampered_empty_and_bad_cli_flags() {
     let releases = reviewed_releases().expect("releases");
     assert!(
         SkillsWireState::from_releases(
@@ -310,10 +704,7 @@ fn s9_startup_refuses_revoked_tampered_empty_and_unknown_only() {
         .is_err()
     );
 
-    assert!(
-        SkillsWireState::from_releases(releases, &[], None, 50).is_err(),
-        "empty publish list must refuse startup"
-    );
+    assert!(SkillsWireState::from_releases(releases, &[], None, 50).is_err());
 
     let lock_raw = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../skills/skills.lock.json"),
@@ -323,26 +714,49 @@ fn s9_startup_refuses_revoked_tampered_empty_and_unknown_only() {
     assert!(build_reviewed_registry_with(&lock, |_, _| Some(b"1-byte-tamper")).is_err());
 
     assert!(parse_cli_args(&["--lock".to_string(), "foo.json".to_string()]).is_err());
-    assert_eq!(
-        parse_cli_args(&["--only".to_string(), "qa-summary".to_string()]).expect("--only"),
-        Some("qa-summary".to_string())
+    assert!(
+        parse_cli_args(&[
+            "--no-beta".to_string(),
+            "--mode".to_string(),
+            "unified".to_string(),
+        ])
+        .is_err()
     );
+    assert!(parse_cli_args(&["--print-config".to_string(), "unknown".to_string()]).is_err());
+
+    let parsed = parse_cli_args(&[
+        "--no-beta".to_string(),
+        "--only".to_string(),
+        "qa-summary".to_string(),
+        "--print-config".to_string(),
+        "codex".to_string(),
+    ])
+    .expect("valid cli");
+    assert_eq!(parsed.only_id.as_deref(), Some("qa-summary"));
+    assert_eq!(parsed.mode, ProtocolMode::StandardOnly);
+    assert_eq!(parsed.print_config, Some(ClientConfigTarget::Codex));
+
+    #[cfg(not(feature = "sep2640-beta"))]
+    {
+        assert!(parse_cli_args(&["--mode".to_string(), "unified".to_string()]).is_err());
+        assert!(parse_cli_args(&["--mode".to_string(), "sep2640-only".to_string()]).is_err());
+        assert!(SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Unified).is_err());
+        assert!(SkillsWireState::from_embedded_with_mode(None, ProtocolMode::Sep2640Only).is_err());
+    }
 }
 
 #[test]
-fn s10_spawned_desk_skills_binary_runs_in_isolated_empty_cwd_and_fake_home() {
-    let uniq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
+fn s10_spawned_desk_skills_binary_supports_unified_no_beta_and_print_config() {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let isolated =
-        std::env::temp_dir().join(format!("desk-skills-s10-{}-{uniq}", std::process::id()));
+        std::env::temp_dir().join(format!("desk-skills-s10-{}-{seq}", std::process::id()));
     let empty_cwd = isolated.join("empty-cwd");
     let fake_home = isolated.join("fake-home");
     fs::create_dir_all(&empty_cwd).expect("cwd");
     fs::create_dir_all(&fake_home).expect("home");
 
     let bin = env!("CARGO_BIN_EXE_desk-skills");
+
     let mut child = Command::new(bin)
         .current_dir(&empty_cwd)
         .env_clear()
@@ -357,9 +771,10 @@ fn s10_spawned_desk_skills_binary_runs_in_isolated_empty_cwd_and_fake_home() {
     {
         let mut stdin = child.stdin.take().expect("stdin");
         let reqs = format!(
-            "{}\n{}\n",
-            json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://desk/qa-summary/1.0.0/SKILL.md"}})
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"qa-summary"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":QA_SUMMARY_URI}})
         );
         stdin.write_all(reqs.as_bytes()).expect("write stdin");
     }
@@ -371,28 +786,120 @@ fn s10_spawned_desk_skills_binary_runs_in_isolated_empty_cwd_and_fake_home() {
         String::from_utf8_lossy(&output.stderr)
     );
     let mut reader = BufReader::new(Cursor::new(output.stdout));
-    let mut line1 = String::new();
-    let mut line2 = String::new();
-    reader.read_line(&mut line1).expect("line1");
-    reader.read_line(&mut line2).expect("line2");
-    let v1: Value = serde_json::from_str(&line1).expect("v1");
-    let v2: Value = serde_json::from_str(&line2).expect("v2");
-    assert_eq!(v1["result"]["serverInfo"]["name"], "desk-skills");
-    assert!(
-        v2["result"]["contents"][0]["text"]
-            .as_str()
-            .expect("text")
-            .contains("# QA 요약 (`qa-summary`)")
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read line");
+        lines.push(serde_json::from_str::<Value>(&line).expect("json line"));
+    }
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        lines[1]["result"]["structuredContent"]["skill"]["files"][0]["text"],
+        lines[2]["result"]["contents"][0]["text"]
     );
+
+    let mut no_beta_child = Command::new(bin)
+        .arg("--no-beta")
+        .current_dir(&empty_cwd)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --no-beta");
+    {
+        let mut stdin = no_beta_child.stdin.take().expect("stdin");
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skills_list","arguments":{}}})
+        );
+        stdin.write_all(reqs.as_bytes()).expect("write");
+    }
+    let no_beta_out = no_beta_child.wait_with_output().expect("wait no_beta");
+    assert!(no_beta_out.status.success());
+    let mut nb_reader = BufReader::new(Cursor::new(no_beta_out.stdout));
+    let mut nb_l1 = String::new();
+    let mut nb_l2 = String::new();
+    nb_reader.read_line(&mut nb_l1).expect("nb1");
+    nb_reader.read_line(&mut nb_l2).expect("nb2");
+    let nb_v1: Value = serde_json::from_str(&nb_l1).expect("nb_v1");
+    let nb_v2: Value = serde_json::from_str(&nb_l2).expect("nb_v2");
+    assert_eq!(nb_v1["error"]["code"], -32601);
+    assert_eq!(
+        nb_v2["result"]["structuredContent"]["skills"][0]["uri"],
+        QA_SUMMARY_URI
+    );
+
+    for client in ["claude", "agy"] {
+        let cfg_out = Command::new(bin)
+            .args([
+                "--no-beta",
+                "--only",
+                "qa-summary",
+                "--print-config",
+                client,
+            ])
+            .output()
+            .expect("print-config");
+        assert!(cfg_out.status.success());
+        let parsed: Value = serde_json::from_slice(&cfg_out.stdout).expect("json config");
+        let entry = &parsed["mcpServers"]["desk-skills"];
+        assert_eq!(entry["command"], bin);
+        let args = entry["args"].as_array().expect("args array");
+        if cfg!(feature = "sep2640-beta") {
+            assert_eq!(
+                *args,
+                vec![json!("--no-beta"), json!("--only"), json!("qa-summary")]
+            );
+        } else {
+            assert_eq!(*args, vec![json!("--only"), json!("qa-summary")]);
+        }
+    }
+
+    let codex_out = Command::new(bin)
+        .args([
+            "--no-beta",
+            "--only",
+            "qa-summary",
+            "--print-config",
+            "codex",
+        ])
+        .output()
+        .expect("print-config codex");
+    assert!(codex_out.status.success());
+    let codex_stdout = String::from_utf8(codex_out.stdout).expect("codex utf8");
+    assert!(codex_stdout.starts_with("[mcp_servers.desk-skills]\n"));
+    assert!(codex_stdout.contains(&format!("command = \"{}\"", bin)));
+    if cfg!(feature = "sep2640-beta") {
+        assert!(codex_stdout.contains("args = [\"--no-beta\",\"--only\",\"qa-summary\"]"));
+    } else {
+        assert!(codex_stdout.contains("args = [\"--only\",\"qa-summary\"]"));
+    }
+
+    #[cfg(feature = "sep2640-beta")]
+    {
+        let sep_cfg = Command::new(bin)
+            .args(["--mode", "sep2640-only", "--print-config", "claude"])
+            .output()
+            .expect("print-config sep2640");
+        assert!(sep_cfg.status.success());
+        let parsed: Value = serde_json::from_slice(&sep_cfg.stdout).expect("sep json");
+        assert_eq!(
+            parsed["mcpServers"]["desk-skills"]["args"],
+            json!(["--mode", "sep2640-only"])
+        );
+    }
 
     let _ = fs::remove_dir_all(&isolated);
 }
 
 #[test]
-fn dependency_direction_guards_keep_mcp_isolated_from_desk_db_and_network() {
-    let cargo_toml =
-        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-            .expect("Cargo.toml");
+fn beta_sep2640_and_dependency_boundaries_are_strictly_isolated() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("Cargo.toml");
     for forbidden in ["af-desk-db", "af-desk-server", "rusqlite", "hyper", "tokio"] {
         assert!(
             !cargo_toml.contains(forbidden),
@@ -400,15 +907,36 @@ fn dependency_direction_guards_keep_mcp_isolated_from_desk_db_and_network() {
         );
     }
 
-    let wire_file =
-        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/wire.rs"))
-            .expect("wire.rs");
-    assert!(wire_file.contains(SKILLS_EXTENSION_KEY));
+    let src_dir = manifest_dir.join("src");
+    for file in [
+        "catalog.rs",
+        "mcp_standard.rs",
+        "wire.rs",
+        "publish.rs",
+        "transport.rs",
+        "main.rs",
+        "lib.rs",
+    ] {
+        let body = fs::read_to_string(src_dir.join(file)).expect("read src file");
+        assert!(
+            !body.contains("io.modelcontextprotocol/skills"),
+            "src/{file} must not contain SEP-2640 extension key"
+        );
+    }
 
-    let workspace_crates_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    for crate_name in ["af-desk-db", "af-desk-server", "af-redact"] {
-        let src_dir = workspace_crates_dir.join(crate_name).join("src");
-        let mut stack = vec![src_dir];
+    let beta_body =
+        fs::read_to_string(src_dir.join("beta_sep2640.rs")).expect("read beta_sep2640.rs");
+    assert!(beta_body.contains("io.modelcontextprotocol/skills"));
+
+    let workspace_crates_dir = manifest_dir.join("..");
+    for crate_name in [
+        "af-skill-bundle",
+        "af-desk-db",
+        "af-desk-server",
+        "af-redact",
+    ] {
+        let crate_src = workspace_crates_dir.join(crate_name).join("src");
+        let mut stack = vec![crate_src];
         while let Some(dir) = stack.pop() {
             if !dir.is_dir() {
                 continue;

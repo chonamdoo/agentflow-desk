@@ -11,6 +11,10 @@ workspace = true
 name = "desk-skills"
 path = "src/main.rs"
 
+[features]
+default = ["sep2640-beta"]
+sep2640-beta = []
+
 [dependencies]
 af-skill-bundle = { path = "../af-skill-bundle" }
 serde = { version = "1", features = ["derive"] }
