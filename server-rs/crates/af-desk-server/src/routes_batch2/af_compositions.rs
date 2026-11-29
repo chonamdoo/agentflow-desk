@@ -635,12 +635,18 @@ fn read_kit_and_active_runs(data_dir: &Path, project_id: &str, project_root: &Pa
     }
 
     let kit_val = disk_kit.unwrap_or(Value::Null);
-    let version = kit_val
+    let kit_obj = kit_val
+        .get("kit")
+        .filter(|v| v.is_object())
+        .unwrap_or(&kit_val);
+    let version = kit_obj
         .get("version")
+        .or_else(|| kit_val.get("version"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let capabilities: Vec<String> = kit_val
+    let capabilities: Vec<String> = kit_obj
         .get("capabilities")
+        .or_else(|| kit_val.get("capabilities"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -650,8 +656,9 @@ fn read_kit_and_active_runs(data_dir: &Path, project_id: &str, project_root: &Pa
         })
         .unwrap_or_default();
     let supports_custom = capabilities.iter().any(|c| c == CUSTOM_WORKFLOW_CAPABILITY);
-    let differs = kit_val
+    let differs = kit_obj
         .get("differs_from_machine")
+        .or_else(|| kit_val.get("differs_from_machine"))
         .and_then(Value::as_bool);
 
     let kit = json!({
@@ -1846,4 +1853,47 @@ fn handle_resolve_models(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use super::read_kit_and_active_runs;
+
+    #[test]
+    fn unwraps_nested_kit_json_for_custom_workflow_capability() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("af-comp-kit-{nanos}"));
+        let data_dir = root.join("data");
+        let project_root = root.join("repo");
+        let kit_dir = project_root.join(".git/agent-flow/kit");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&kit_dir).expect("kit dir");
+        fs::write(
+            kit_dir.join("kit.json"),
+            json!({
+                "kit": {
+                    "version": "2.0.0-alpha.2",
+                    "capabilities": ["afdesk/1", "afdesk/5"],
+                }
+            })
+            .to_string(),
+        )
+        .expect("write kit.json");
+
+        let (kit, active_runs) = read_kit_and_active_runs(&data_dir, "proj-1", &project_root);
+        assert_eq!(active_runs, 0);
+        assert_eq!(kit["version"], "2.0.0-alpha.2");
+        assert_eq!(kit["supportsCustomWorkflows"], true);
+        assert_eq!(kit["capabilities"], json!(["afdesk/1", "afdesk/5"]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

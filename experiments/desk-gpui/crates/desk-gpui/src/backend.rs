@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1311,6 +1311,47 @@ impl BackendController {
                 return;
             }
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+        });
+    }
+
+    pub fn schedule_pending_model_poll(&self) {
+        if PENDING_MODEL_POLL_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let client_slot = self.client_slot.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if tx.is_closed() {
+                    break;
+                }
+                let Some(client) = client_slot.lock().expect("client").clone() else {
+                    break;
+                };
+                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                let still_pending = rt_slot
+                    .lock()
+                    .expect("realtime slot")
+                    .as_ref()
+                    .and_then(|h| h.state().borrow().snapshot.clone())
+                    .is_some_and(|snap| {
+                        snap.runner.providers.iter().any(|p| {
+                            p.capabilities
+                                .get("discoveryStatus")
+                                .and_then(|v| v.as_str())
+                                == Some("pending")
+                        })
+                    });
+                if !still_pending {
+                    break;
+                }
+            }
+            PENDING_MODEL_POLL_ACTIVE.store(false, Ordering::Release);
         });
     }
 
@@ -3687,6 +3728,8 @@ async fn execute_add_project(
     refresh_snapshot_and_emit(client, rt_slot, tx).await;
     Ok(project_id)
 }
+
+static PENDING_MODEL_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 async fn refresh_snapshot_and_emit(
     client: &DeskClient,

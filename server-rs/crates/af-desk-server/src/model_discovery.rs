@@ -14,13 +14,12 @@ use tokio::process::{ChildStdout, Command};
 
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
-use crate::session_runner::probe_installed_provider_binary;
+use crate::session_runner::{build_enriched_path, probe_installed_provider_binary};
 
 const CACHE_FILE_NAME: &str = "provider-models-cache.json";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const LIVE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
-const ALL_DISCOVERY_PROVIDERS: &[&str] =
-    &["claude", "codex", "agy", "opencode", "cursor", "gemini"];
+const ALL_DISCOVERY_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 const CODEX_MAX_PAGES: usize = 10;
 
 /// Binary and environment fingerprint used to invalidate cached live model discovery results.
@@ -182,10 +181,12 @@ impl ModelDiscoveryCache {
             return;
         }
         let extra_env = agy_env.map(|(_, env)| env);
+        let child_env = build_child_discovery_env(&home_dir, env_path.as_deref());
         let entry = run_discovery_and_build_entry(
             provider,
             &bin_path,
             fingerprint,
+            &child_env,
             extra_env.as_ref(),
         )
         .await;
@@ -204,9 +205,9 @@ impl ModelDiscoveryCache {
             return RefreshProviderModelsResult {
                 id: norm,
                 models: Vec::new(),
-                status: "live".to_string(),
-                error: None,
-                fetched_at: None,
+                status: "failed".to_string(),
+                error: Some("Unsupported provider".to_string()),
+                fetched_at: Some(now_iso()),
             };
         }
         let Some(lock) = self.provider_lock(&norm) else {
@@ -248,10 +249,12 @@ impl ModelDiscoveryCache {
             };
         };
         let extra_env = agy_env.map(|(_, env)| env);
+        let child_env = build_child_discovery_env(&home_dir, env_path.as_deref());
         let entry = run_discovery_and_build_entry(
             &norm,
             &bin_path,
             fingerprint,
+            &child_env,
             extra_env.as_ref(),
         )
         .await;
@@ -362,10 +365,41 @@ fn provider_metadata(id: &str) -> Option<(&'static str, bool)> {
         "claude" => Some(("Claude", true)),
         "codex" => Some(("Codex", true)),
         "agy" => Some(("Antigravity", true)),
-        "opencode" => Some(("OpenCode", false)),
-        "cursor" => Some(("Cursor", false)),
-        "gemini" => Some(("Gemini", false)),
         _ => None,
+    }
+}
+
+struct ChildDiscoveryEnv {
+    path: String,
+    home: PathBuf,
+    user: Option<String>,
+}
+
+fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
+    let enriched_path = build_enriched_path(Some(home_dir), env_path);
+    let user = std::env::var("USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            home_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+    ChildDiscoveryEnv {
+        path: enriched_path,
+        home: home_dir.to_path_buf(),
+        user,
+    }
+}
+
+fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
+    cmd.env("PATH", &env.path).env("HOME", &env.home);
+    if let Some(ref user) = env.user {
+        cmd.env("USER", user);
     }
 }
 
@@ -424,13 +458,14 @@ async fn run_discovery_and_build_entry(
     provider: &str,
     bin_path: &Path,
     fingerprint: BinaryFingerprint,
+    child_env: &ChildDiscoveryEnv,
     extra_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> CachedProviderModels {
     let fetched_at = now_iso();
     let res = match provider {
-        "claude" => discover_claude_models(bin_path).await,
-        "codex" => discover_codex_models(bin_path).await,
-        "agy" => discover_agy_models(bin_path, extra_env).await,
+        "claude" => discover_claude_models(bin_path, child_env).await,
+        "codex" => discover_codex_models(bin_path, child_env).await,
+        "agy" => discover_agy_models(bin_path, child_env, extra_env).await,
         _ => Ok(Vec::new()),
     };
     match res {
@@ -567,7 +602,10 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
     Ok(out)
 }
 
-async fn discover_claude_models(bin_path: &Path) -> Result<Vec<Value>, String> {
+async fn discover_claude_models(
+    bin_path: &Path,
+    child_env: &ChildDiscoveryEnv,
+) -> Result<Vec<Value>, String> {
     let mut cmd = Command::new(bin_path);
     cmd.args([
         "--print",
@@ -587,6 +625,7 @@ async fn discover_claude_models(bin_path: &Path) -> Result<Vec<Value>, String> {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    apply_child_discovery_env(&mut cmd, child_env);
 
     let mut child = cmd
         .spawn()
@@ -696,13 +735,17 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
     Ok((out, next_cursor))
 }
 
-async fn discover_codex_models(bin_path: &Path) -> Result<Vec<Value>, String> {
+async fn discover_codex_models(
+    bin_path: &Path,
+    child_env: &ChildDiscoveryEnv,
+) -> Result<Vec<Value>, String> {
     let mut cmd = Command::new(bin_path);
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    apply_child_discovery_env(&mut cmd, child_env);
 
     let mut child = cmd
         .spawn()
@@ -857,6 +900,7 @@ pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
 
 async fn discover_agy_models(
     bin_path: &Path,
+    child_env: &ChildDiscoveryEnv,
     extra_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Vec<Value>, String> {
     let mut cmd = Command::new(bin_path);
@@ -865,6 +909,7 @@ async fn discover_agy_models(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    apply_child_discovery_env(&mut cmd, child_env);
     if let Some(env_map) = extra_env {
         for (k, v) in env_map {
             cmd.env(k, v);
@@ -1029,6 +1074,13 @@ mod tests {
             &bin_dir.join("agy"),
             "#!/bin/sh\necho 'Fetching available models...'\nprintf 'agy-live-1\\tAGY Live One\\n'\n",
         );
+        write_exec(&bin_dir.join("gemini"), "#!/bin/sh\nexit 0\n");
+
+        let child_env = super::build_child_discovery_env(&home_dir, Some("/usr/bin:/bin"));
+        assert!(child_env.path.contains(".local/bin"));
+        assert!(child_env.path.contains("/opt/homebrew/bin"));
+        assert_eq!(child_env.home, home_dir);
+        assert!(child_env.user.is_some());
 
         let cache = ModelDiscoveryCache::new_with_env(
             Some(&data_dir),
@@ -1036,6 +1088,7 @@ mod tests {
             Some(bin_dir.display().to_string()),
         );
         let pending = cache.snapshot_providers(&data_dir, &[]);
+        assert!(!pending.iter().any(|p| p["id"] == "gemini"));
         let claude_pending = pending.iter().find(|p| p["id"] == "claude").expect("claude");
         assert_eq!(claude_pending["capabilities"]["discoveryStatus"], "pending");
         assert_eq!(claude_pending["models"], json!([]));
