@@ -12,8 +12,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -48,6 +50,7 @@ import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
@@ -59,6 +62,7 @@ import com.agentflow.mobile.ui.screens.PairingScreen
 import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
+import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
@@ -77,6 +81,7 @@ import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
@@ -118,6 +123,9 @@ fun AgentFlowAppShell(
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
     val connectorsViewModel: ConnectorsViewModel = hiltViewModel()
     val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
+    val roomThreadViewModel: RoomThreadViewModel = hiltViewModel()
+
+    var showCreateRoomSheet by remember { mutableStateOf(false) }
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -137,6 +145,7 @@ fun AgentFlowAppShell(
     val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
     val connectorsState by connectorsViewModel.state.collectAsStateWithLifecycle()
     val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
+    val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -279,6 +288,36 @@ fun AgentFlowAppShell(
     LaunchedEffect(botCatalogViewModel) {
         botCatalogViewModel.botMutated.collect { homeViewModel.refresh() }
     }
+    LaunchedEffect(botCatalogViewModel) {
+        botCatalogViewModel.botDeleted.collect { deletedBotId ->
+            homeViewModel.removeBotLocally(deletedBotId)
+            val top = backStack.lastOrNull()
+            if (top is AppDestination.BotThread && top.botId == deletedBotId) {
+                pop()
+            }
+        }
+    }
+    LaunchedEffect(botLiveViewModel) {
+        botLiveViewModel.deletedBots.collect { deletedBotId ->
+            homeViewModel.removeBotLocally(deletedBotId)
+            val top = backStack.lastOrNull()
+            if (top is AppDestination.BotThread && top.botId == deletedBotId) {
+                pop()
+            }
+        }
+    }
+    LaunchedEffect(roomThreadViewModel) {
+        roomThreadViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(roomThreadViewModel) {
+        roomThreadViewModel.roomMutated.collect { homeViewModel.refresh() }
+    }
+    LaunchedEffect(roomThreadViewModel) {
+        roomThreadViewModel.roomCreated.collect { newRoomId ->
+            showCreateRoomSheet = false
+            push(AppDestination.RoomThread(newRoomId))
+        }
+    }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
@@ -413,6 +452,9 @@ fun AgentFlowAppShell(
                         ).toImmutableList()
                     }
                     val rooms = remember(snapshot?.rooms) { snapshot?.rooms.orEmpty().toImmutableList() }
+                    val canCreateRoom = MobileScope.isMobileOwner(qaState.activeScope) &&
+                        snapshot?.estop?.active != true &&
+                        (snapshot?.bots?.size ?: 0) >= 2
                     ThreadsScreen(
                         bots = threadBots,
                         rooms = rooms,
@@ -426,10 +468,44 @@ fun AgentFlowAppShell(
                             botCatalogViewModel.load()
                             push(AppDestination.BotCatalog)
                         },
+                        onOpenRoom = { room ->
+                            roomThreadViewModel.openRoom(room.roomId, room)
+                            push(AppDestination.RoomThread(room.roomId))
+                        },
+                        onCreateRoomClick = { showCreateRoomSheet = true },
+                        canCreateRoom = canCreateRoom,
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
                         canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
                         onResumeSession = sessionRecoveryViewModel::resume,
+                    )
+                }
+                entry<AppDestination.RoomThread> { key ->
+                    val cachedRoom = remember(snapshot?.rooms, key.roomId) {
+                        snapshot?.rooms?.firstOrNull { it.roomId == key.roomId }
+                    }
+                    val installedBots = remember(snapshot?.bots) {
+                        snapshot?.bots.orEmpty().toImmutableList()
+                    }
+                    LaunchedEffect(key.roomId) {
+                        roomThreadViewModel.openRoom(key.roomId, cachedRoom)
+                    }
+                    RoomThreadScreen(
+                        state = roomThreadState,
+                        installedBots = installedBots,
+                        scope = qaState.activeScope,
+                        estopActive = snapshot?.estop?.active == true,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        nowMs = nowMs,
+                        onEditInput = roomThreadViewModel::editInput,
+                        onInsertMention = roomThreadViewModel::insertMention,
+                        onSendMessage = roomThreadViewModel::sendMessage,
+                        onUpdateRoom = { nextName, nextBotIds, nextMode ->
+                            roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
+                        },
+                        onStopRoom = { roomThreadViewModel.stopRoom() },
+                        onRetry = roomThreadViewModel::refresh,
+                        onBack = ::pop,
                     )
                 }
                 entry<AppDestination.BotCatalog> {
@@ -452,6 +528,7 @@ fun AgentFlowAppShell(
                         onToggleBotPaused = botCatalogViewModel::toggleBotPaused,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
+                        onDeleteBot = botCatalogViewModel::deleteBot,
                     )
                 }
                 entry<AppDestination.Notifications> {
@@ -573,6 +650,9 @@ fun AgentFlowAppShell(
                     val onToggleBotPaused = remember(botLiveViewModel, key.botId) {
                         { paused: Boolean -> botLiveViewModel.toggleBotPaused(key.botId, paused) }
                     }
+                    val onDeleteBot = remember(botLiveViewModel, key.botId) {
+                        { botLiveViewModel.deleteBot(key.botId) }
+                    }
                     val onToggleRoutinePaused = remember(botLiveViewModel, key.botId) {
                         { routineId: String, paused: Boolean ->
                             botLiveViewModel.toggleRoutinePaused(key.botId, routineId, paused)
@@ -616,6 +696,7 @@ fun AgentFlowAppShell(
                         onLoadBrowserScreenshot = onLoadBrowserShot,
                         onResolveBrowserWall = onResolveBrowserWall,
                         onToggleBotPaused = onToggleBotPaused,
+                        onDeleteBot = onDeleteBot,
                         onToggleRoutinePaused = onToggleRoutinePaused,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,
@@ -781,6 +862,20 @@ fun AgentFlowAppShell(
                         ),
                     )
                 }
+            },
+        )
+    }
+
+    if (showCreateRoomSheet) {
+        val installedBots = remember(snapshot?.bots) {
+            snapshot?.bots.orEmpty().toImmutableList()
+        }
+        CreateRoomSheet(
+            installedBots = installedBots,
+            isCreating = roomThreadState.isCreating,
+            onDismiss = { showCreateRoomSheet = false },
+            onCreate = { name, botIds, mode ->
+                roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
             },
         )
     }

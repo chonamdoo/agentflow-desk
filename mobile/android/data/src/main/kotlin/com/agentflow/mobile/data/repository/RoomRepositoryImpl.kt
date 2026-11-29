@@ -1,0 +1,222 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.RoomSendResult
+import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
+import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+
+@Singleton
+class DeskRealtimeRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val realtimeClient: DeskRealtimeClient,
+) : DeskRealtimeRepository {
+
+    override fun observeEvents(): Flow<DeskRealtimeEvent> = flow {
+        val profile = hostRepository.activeProfile.value ?: return@flow
+        val token = hostRepository.activeBearerToken()
+        emitAll(realtimeClient.observeEvents(baseUrl = profile.baseUrl, bearerToken = token))
+    }
+}
+
+@Singleton
+class RoomRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+    private val realtimeRepository: DeskRealtimeRepository,
+) : RoomRepository {
+
+    override suspend fun listRooms(): Result<List<RoomSummary>> = runCatching {
+        requireConnectedHost()
+        val response = api.getRooms()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "그룹 대화 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        body.rooms.ifEmpty { body.items }.map(DeskMappers::mapRoom)
+    }
+
+    override suspend fun getRoom(roomId: String): Result<RoomSummary> = runCatching {
+        requireConnectedHost()
+        val response = api.getRoom(roomId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "그룹 대화를 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        DeskMappers.decodeRoomPayload(body)
+    }
+
+    override suspend fun createRoom(
+        name: String,
+        botIds: List<String>,
+        mode: String,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        starterPrompt: String?,
+    ): Result<RoomSummary> = runCatching {
+        requireMutableScope()
+        val cleanMembers = botIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇을 선택해야 합니다" }
+        val cleanName = name.trim().ifBlank { "새 그룹 대화" }
+        val cleanMode = mode.trim().ifBlank { "roundtable" }
+        val response = api.createRoom(
+            CreateRoomRequestDto(
+                name = cleanName,
+                mode = cleanMode,
+                botIds = cleanMembers,
+                memberBotIds = cleanMembers,
+                members = cleanMembers,
+                maxHops = maxHops,
+                coordinatorBotId = coordinatorBotId?.trim()?.takeIf { it.isNotEmpty() },
+                starterPrompt = starterPrompt?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapRoomError(response.code(), err?.code, err?.message, "그룹 대화를 만들지 못했습니다"),
+            )
+        }
+        DeskMappers.decodeRoomPayload(body)
+    }
+
+    override suspend fun updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: List<String>?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+    ): Result<RoomSummary> = runCatching {
+        requireMutableScope()
+        val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
+        if (cleanMembers != null) {
+            require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇이 필요합니다" }
+        }
+        val response = api.updateRoom(
+            roomId = roomId,
+            request = PatchRoomRequestDto(
+                name = name?.trim()?.takeIf { it.isNotEmpty() },
+                botIds = cleanMembers,
+                memberBotIds = cleanMembers,
+                members = cleanMembers,
+                mode = mode?.trim()?.takeIf { it.isNotEmpty() },
+                maxHops = maxHops,
+                coordinatorBotId = coordinatorBotId?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapRoomError(response.code(), err?.code, err?.message, "그룹 대화 설정을 변경하지 못했습니다"),
+            )
+        }
+        DeskMappers.decodeRoomPayload(body)
+    }
+
+    override suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+    ): Result<RoomSendResult> = runCatching {
+        requireMutableScope()
+        val cleanContent = content.trim()
+        require(cleanContent.isNotEmpty()) { "보낼 메시지를 입력하세요" }
+        val response = api.sendRoomMessage(
+            roomId = roomId,
+            request = SendRoomMessageRequestDto(
+                content = cleanContent,
+                turnSeq = turnSeq,
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapRoomError(response.code(), err?.code, err?.message, "그룹 메시지를 보내지 못했습니다"),
+            )
+        }
+        DeskMappers.decodeRoomSendResult(body, roomId)
+    }
+
+    override suspend fun stopRoom(
+        roomId: String,
+        reason: String?,
+    ): Result<RoomSummary> = runCatching {
+        requireMutableScope()
+        val response = api.stopRoom(
+            roomId = roomId,
+            request = StopRoomRequestDto(reason = reason?.trim()?.takeIf { it.isNotEmpty() }),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapRoomError(response.code(), err?.code, err?.message, "그룹 대화를 멈추지 못했습니다"),
+            )
+        }
+        DeskMappers.decodeRoomPayload(body)
+    }
+
+    override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> =
+        realtimeRepository.observeEvents()
+
+    private fun requireConnectedHost() {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+    }
+
+    private fun requireMutableScope() {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("거부 — 보기만 권한에서는 변경할 수 없습니다 (mobile_readonly)")
+        }
+    }
+
+    private fun mapRoomError(
+        httpCode: Int,
+        code: String?,
+        serverMessage: String?,
+        fallback: String,
+    ): String = when (code) {
+        "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" ->
+            "거부 — 보기만 권한에서는 변경할 수 없습니다 ($code)"
+        "E_ESTOP", "estop_active" ->
+            "전체 봇 멈춤 중이라 실행할 수 없습니다 ($code)"
+        "turn_seq_conflict" ->
+            "다른 기기에서 대화가 업데이트됐습니다. 다시 시도해 주세요."
+        else -> serverMessage?.takeIf { it.isNotBlank() }
+            ?: if (code != null) "$fallback (HTTP $httpCode · $code)" else "$fallback (HTTP $httpCode)"
+    }
+}

@@ -70,6 +70,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data class RoomThread(val roomId: String) : AppDestination
+
+    @Immutable
+    @Serializable
     data object BotCatalog : AppDestination
 
     @Immutable

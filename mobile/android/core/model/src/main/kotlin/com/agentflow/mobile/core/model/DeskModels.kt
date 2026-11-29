@@ -24,9 +24,15 @@ data class BotSummary(
     val identitySeed: String = botId,
     val stateRaw: String = "",
     val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
+    val executionMode: BotExecutionMode = BotExecutionMode.SINGLE_PASS,
+    val provider: String? = null,
+    val model: String? = null,
 ) {
     val isPaused: Boolean
         get() = cardState == CardState.PAUSED || stateRaw.equals("paused", ignoreCase = true)
+
+    val isTwoStageDeepExecution: Boolean
+        get() = executionMode.isTwoStageDeepExecution
 }
 
 @Serializable
@@ -352,7 +358,11 @@ data class BotTemplateSummary(
     val defaultTriggers: ImmutableList<TemplateTriggerSummary> = persistentListOf(),
     val integrations: ImmutableList<TemplateConnectorSlot> = persistentListOf(),
     val needsSetup: Boolean = false,
-)
+    val executionMode: BotExecutionMode = BotExecutionMode.SINGLE_PASS,
+) {
+    val isTwoStageDeepExecution: Boolean
+        get() = executionMode.isTwoStageDeepExecution
+}
 
 enum class ApprovalScopeChoice {
     ONCE,

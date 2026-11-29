@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -23,10 +24,13 @@ object AgUiEventParser {
             throw AgUiParseException("Malformed AG-UI JSON frame")
         }
         val type = root.requiredString("type")
-        val timestamp = if (type.startsWith("bot.browser.")) {
-            root.flexibleTimestamp()
-        } else {
-            root.requiredLong("timestamp")
+        val isProgressType = type == EVENT_AGENT_TURN_PROGRESS ||
+            type == EVENT_BOT_CHAT_PROGRESS ||
+            type == EVENT_ROOM_PROGRESS
+        val timestamp = when {
+            type.startsWith("bot.browser.") -> root.flexibleTimestamp()
+            isProgressType -> root.flexibleTimestampOrNull() ?: System.currentTimeMillis()
+            else -> root.requiredLong("timestamp")
         }
 
         return when (type) {
@@ -168,9 +172,76 @@ object AgUiEventParser {
                 fallbackTimestamp = timestamp,
             )
 
+            EVENT_AGENT_TURN_PROGRESS -> parseTurnProgress(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                fallbackSessionId = root.optionalString("sessionId"),
+                timestamp = timestamp,
+            )
+
+            EVENT_BOT_CHAT_PROGRESS -> parseBotChatProgress(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                timestamp = timestamp,
+            )
+
+            EVENT_ROOM_PROGRESS -> parseRoomProgress(
+                obj = (root["payload"] as? JsonObject) ?: root,
+                timestamp = timestamp,
+            )
+
             else -> throw AgUiParseException("Unsupported AG-UI event type: $type")
         }
     }
+
+    internal fun parseTurnProgress(
+        obj: JsonObject,
+        fallbackSessionId: String? = null,
+        timestamp: Long,
+    ): AgUiEvent.TurnProgress = AgUiEvent.TurnProgress(
+        sessionId = obj.optionalString("sessionId") ?: fallbackSessionId.orEmpty(),
+        turnId = obj.optionalString("turnId").orEmpty(),
+        label = obj.optionalString("label").orEmpty(),
+        phase = obj.optionalString("phase").orEmpty(),
+        heartbeat = obj["heartbeat"]?.jsonPrimitive?.booleanOrNull ?: true,
+        hasOutput = obj["hasOutput"]?.jsonPrimitive?.booleanOrNull ?: false,
+        timestamp = timestamp,
+    )
+
+    internal fun parseBotChatProgress(
+        obj: JsonObject,
+        timestamp: Long,
+    ): AgUiEvent.BotChatProgress = AgUiEvent.BotChatProgress(
+        botId = obj.optionalString("botId").orEmpty(),
+        conversationId = obj.optionalString("conversationId").orEmpty(),
+        messageId = obj.optionalString("messageId").orEmpty(),
+        phase = obj.optionalString("phase").orEmpty(),
+        label = obj.optionalString("label").orEmpty(),
+        heartbeat = obj["heartbeat"]?.jsonPrimitive?.booleanOrNull ?: true,
+        hasOutput = obj["hasOutput"]?.jsonPrimitive?.booleanOrNull ?: false,
+        timestamp = timestamp,
+    )
+
+    internal fun parseRoomProgress(
+        obj: JsonObject,
+        timestamp: Long,
+    ): AgUiEvent.RoomProgress = AgUiEvent.RoomProgress(
+        roomId = obj.optionalString("roomId").orEmpty(),
+        chainId = obj.optionalString("chainId"),
+        botId = obj.optionalString("botId").orEmpty(),
+        displayName = obj.optionalString("displayName") ?: obj.optionalString("botId").orEmpty(),
+        provider = obj.optionalString("provider"),
+        model = obj.optionalString("model"),
+        hop = obj["hop"]?.jsonPrimitive?.intOrNull ?: 0,
+        maxHops = obj["maxHops"]?.jsonPrimitive?.intOrNull ?: 0,
+        phase = obj.optionalString("phase").orEmpty(),
+        label = obj.optionalString("label").orEmpty(),
+        heartbeat = obj["heartbeat"]?.jsonPrimitive?.booleanOrNull ?: true,
+        hasOutput = obj["hasOutput"]?.jsonPrimitive?.booleanOrNull ?: false,
+        timestamp = timestamp,
+    )
+
+    const val EVENT_AGENT_TURN_PROGRESS: String = "agent.turn.progress"
+    const val EVENT_BOT_CHAT_PROGRESS: String = "bot.chat.progress"
+    const val EVENT_ROOM_PROGRESS: String = "room.progress"
 
     private fun parseInterrupt(element: JsonElement): AgUiInterrupt {
         val obj = element.jsonObject
@@ -228,7 +299,10 @@ object AgUiEventParser {
         this[key]?.jsonPrimitive?.longOrNull
             ?: throw AgUiParseException("Missing required integer field: $key")
 
-    private fun JsonObject.flexibleTimestamp(): Long {
+    private fun JsonObject.flexibleTimestamp(): Long =
+        flexibleTimestampOrNull() ?: throw AgUiParseException("Missing required timestamp")
+
+    private fun JsonObject.flexibleTimestampOrNull(): Long? {
         this["timestamp"]?.jsonPrimitive?.longOrNull?.let { return it }
         for (key in listOf("ts", "at", "capturedAt")) {
             val prim = this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive ?: continue
@@ -237,13 +311,13 @@ object AgUiEventParser {
             runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()?.let { return it }
         }
         (this["payload"] as? JsonObject)?.let { payload ->
-            for (key in listOf("at", "capturedAt")) {
+            for (key in listOf("ts", "at", "capturedAt")) {
                 val prim = payload[key]?.takeIf { it !is JsonNull }?.jsonPrimitive ?: continue
                 prim.longOrNull?.let { return it }
                 val iso = prim.contentOrNull ?: continue
                 runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()?.let { return it }
             }
         }
-        throw AgUiParseException("Missing required timestamp")
+        return null
     }
 }

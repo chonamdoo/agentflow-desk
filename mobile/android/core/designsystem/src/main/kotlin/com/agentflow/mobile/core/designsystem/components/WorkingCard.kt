@@ -198,6 +198,7 @@ data class WorkingCardModel(
     val doneSummary: String? = null,
     val details: WorkingDetails? = null,
     val isWaiting: Boolean = stage == WorkingStage.WAITING,
+    val liveHeartbeatLabel: String? = null,
 ) {
     val isBotHeader: Boolean
         get() = !plain && bot != null
@@ -205,8 +206,11 @@ data class WorkingCardModel(
     val isActive: Boolean
         get() = !isWaiting && (status == WorkingStatus.RUNNING || status == WorkingStatus.LATE) && stage != WorkingStage.DONE
 
+    val resolvedHeartbeatLabel: String?
+        get() = liveHeartbeatLabel?.trim()?.takeIf { it.isNotEmpty() } ?: stage.heartbeatLabelKo
+
     val showsLiveHeartbeat: Boolean
-        get() = !isWaiting && status == WorkingStatus.RUNNING && stage.heartbeatLabelKo != null
+        get() = !isWaiting && status == WorkingStatus.RUNNING && resolvedHeartbeatLabel != null
 
     val hasExpandableDetails: Boolean
         get() = status == WorkingStatus.DONE && (steps.isNotEmpty() || details?.hasContent == true)
@@ -475,7 +479,7 @@ fun WorkingCard(
         }
 
         if (model.showsLiveHeartbeat) {
-            model.stage.heartbeatLabelKo?.let { heartbeatLabel ->
+            model.resolvedHeartbeatLabel?.let { heartbeatLabel ->
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 Row(
                     modifier = Modifier
@@ -489,6 +493,8 @@ fun WorkingCard(
                         text = heartbeatLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

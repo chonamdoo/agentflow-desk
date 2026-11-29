@@ -77,10 +77,12 @@ import java.time.LocalTime
 import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -106,6 +108,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
@@ -235,6 +238,11 @@ class HomeViewModel internal constructor(
 
     fun selectFilter(filter: BoardFilter) = dispatch(HomeUiIntent.SelectFilter(filter))
 
+    fun removeBotLocally(botId: String) {
+        dispatch(HomeUiIntent.BotDeleted(botId))
+        refresh()
+    }
+
     fun refresh() {
         if (authHalted.value) {
             authHalted.value = false
@@ -356,7 +364,23 @@ class BotLiveViewModel @Inject constructor(
     private val botChat: BotChatRepository,
     private val botBrowser: BotBrowserRepository,
     private val botOperations: BotOperationsRepository,
+    private val deskRealtime: DeskRealtimeRepository,
 ) : ViewModel() {
+
+    constructor(
+        observeBotLiveRun: ObserveBotLiveRunUseCase,
+        genUi: GenUiRepository,
+        botChat: BotChatRepository,
+        botBrowser: BotBrowserRepository,
+        botOperations: BotOperationsRepository,
+    ) : this(
+        observeBotLiveRun = observeBotLiveRun,
+        genUi = genUi,
+        botChat = botChat,
+        botBrowser = botBrowser,
+        botOperations = botOperations,
+        deskRealtime = NoOpDeskRealtimeRepository,
+    )
 
     constructor(
         observeBotLiveRun: ObserveBotLiveRunUseCase,
@@ -368,6 +392,7 @@ class BotLiveViewModel @Inject constructor(
         botChat = botChat,
         botBrowser = NoOpBotBrowserRepository,
         botOperations = NoOpBotOperationsRepository,
+        deskRealtime = NoOpDeskRealtimeRepository,
     )
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
@@ -377,6 +402,9 @@ class BotLiveViewModel @Inject constructor(
 
     /** Ids of approvals the host created from a submitted form; the shell refreshes the board when one arrives. */
     val submittedApprovals: Flow<String> = submittedChannel.receiveAsFlow()
+
+    private val deletedChannel = Channel<String>(Channel.BUFFERED)
+    val deletedBots: Flow<String> = deletedChannel.receiveAsFlow()
 
     private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
     val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
@@ -414,6 +442,7 @@ class BotLiveViewModel @Inject constructor(
     val composerState: StateFlow<BotChatComposerState> = mutableComposerState.asStateFlow()
 
     private var streamJob: Job? = null
+    private var realtimeJob: Job? = null
     private var historyJob: Job? = null
     private var attachedRunId: String? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
@@ -490,6 +519,54 @@ class BotLiveViewModel @Inject constructor(
                 ).state
             }
         }
+        realtimeJob?.cancel()
+        realtimeJob = viewModelScope.launch {
+            deskRealtime.observeEvents().collect { event ->
+                handleRealtimeEvent(bot.botId, event)
+            }
+        }
+    }
+
+    private fun handleRealtimeEvent(botId: String, event: DeskRealtimeEvent) {
+        val intent = when (event) {
+            is DeskRealtimeEvent.BotChatProgress -> {
+                if (event.botId.isNotEmpty() && event.botId != botId) return
+                BotLiveUiIntent.ProgressEventReceived(
+                    AgUiEvent.BotChatProgress(
+                        botId = event.botId,
+                        conversationId = event.conversationId,
+                        messageId = event.messageId,
+                        phase = event.phase,
+                        label = event.label,
+                        heartbeat = event.heartbeat,
+                        hasOutput = event.hasOutput,
+                        timestamp = event.timestampEpochMs,
+                    ),
+                )
+            }
+            is DeskRealtimeEvent.BotChatMessageTerminal -> {
+                if (event.botId.isNotEmpty() && event.botId != botId) return
+                BotLiveUiIntent.TerminalMessageRecorded(event.messageId)
+            }
+            is DeskRealtimeEvent.AgentTurnProgress -> {
+                val activeRun = mutableState.value.streamState.activeRunId ?: mutableState.value.bot?.activeRunId
+                if (activeRun != null && event.turnId.isNotEmpty() && event.turnId != activeRun) return
+                BotLiveUiIntent.ProgressEventReceived(
+                    AgUiEvent.TurnProgress(
+                        sessionId = event.sessionId,
+                        turnId = event.turnId,
+                        label = event.label,
+                        phase = event.phase,
+                        heartbeat = event.heartbeat,
+                        hasOutput = event.hasOutput,
+                        timestamp = event.timestampEpochMs,
+                    ),
+                )
+            }
+            is DeskRealtimeEvent.AgentTurnTerminal -> BotLiveUiIntent.TerminalTurnRecorded(event.turnId)
+            else -> return
+        }
+        mutableState.value = BotLiveReducer.reduce(mutableState.value, intent).state
     }
 
     fun reconnectIfDisconnected() {
@@ -724,6 +801,36 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    fun deleteBot(botId: String) {
+        if (mutableState.value.isDeletingBot) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.BotDeleteStarted,
+        ).state
+        viewModelScope.launch {
+            botOperations.deleteBot(botId)
+                .onSuccess {
+                    historyJob?.cancel()
+                    streamJob?.cancel()
+                    realtimeJob?.cancel()
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BotDeleted,
+                    ).state
+                    deletedChannel.trySend(botId)
+                    effectChannel.trySend("봇을 삭제했습니다")
+                }
+                .onFailure { error ->
+                    val msg = error.message ?: "봇을 삭제하지 못했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.BotDeleteFailed(msg),
+                    ).state
+                    effectChannel.trySend(msg)
+                }
+        }
+    }
+
     private fun setBrowserScreenshot(key: String, value: EvidenceViewModel.ImageState) {
         mutableBrowserScreenshots.value = (mutableBrowserScreenshots.value + (key to value)).toImmutableMap()
     }
@@ -739,7 +846,12 @@ class BotLiveViewModel @Inject constructor(
     override fun onCleared() {
         historyJob?.cancel()
         streamJob?.cancel()
+        realtimeJob?.cancel()
         super.onCleared()
+    }
+
+    private object NoOpDeskRealtimeRepository : DeskRealtimeRepository {
+        override fun observeEvents(): Flow<DeskRealtimeEvent> = kotlinx.coroutines.flow.emptyFlow()
     }
 
     private object NoOpBotBrowserRepository : BotBrowserRepository {
@@ -1260,6 +1372,9 @@ class BotCatalogViewModel @Inject constructor(
     private val refreshSignal = Channel<String>(Channel.BUFFERED)
     val botMutated: Flow<String> = refreshSignal.receiveAsFlow()
 
+    private val deletedSignal = Channel<String>(Channel.BUFFERED)
+    val botDeleted: Flow<String> = deletedSignal.receiveAsFlow()
+
     fun load() {
         mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
         viewModelScope.launch {
@@ -1304,6 +1419,29 @@ class BotCatalogViewModel @Inject constructor(
                         busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
                     )
                     effectChannel.trySend(error.message ?: "봇 상태를 변경하지 못했습니다")
+                }
+        }
+    }
+
+    fun deleteBot(botId: String) {
+        if (botId in mutableState.value.busyBotIds) return
+        mutableState.value = mutableState.value.copy(
+            busyBotIds = (mutableState.value.busyBotIds + botId).toImmutableSet(),
+        )
+        viewModelScope.launch {
+            botOperations.deleteBot(botId)
+                .onSuccess {
+                    mutableState.value = mutableState.value.copy(
+                        busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
+                    )
+                    deletedSignal.trySend(botId)
+                    effectChannel.trySend("봇을 삭제했습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
+                    )
+                    effectChannel.trySend(error.message ?: "봇을 삭제하지 못했습니다")
                 }
         }
     }

@@ -1,0 +1,559 @@
+package com.agentflow.mobile
+
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.agui.AgUiStateReducer
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.components.WORKING_LATE_THRESHOLD_MS
+import com.agentflow.mobile.core.designsystem.components.WorkingStatus
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotExecutionMode
+import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.RoomMemberDetail
+import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomSendResult
+import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.WaitingKind
+import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.domain.mvi.HomeReducer
+import com.agentflow.mobile.domain.mvi.HomeUiIntent
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
+import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.ui.screens.buildBotWorkingCardModel
+import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
+import com.agentflow.mobile.viewmodel.BotCatalogViewModel
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.serialization.json.Json
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MobileParityViewModelsAndWorkingCardTest {
+
+    private val mainDispatcher = StandardTestDispatcher()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(mainDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun sampleBot(
+        id: String = "bot-deep",
+        name: String = "딥 드릴",
+        executionMode: BotExecutionMode = BotExecutionMode.REWRITE_AND_EXECUTE,
+    ) = BotSummary(
+        botId = id,
+        slug = id,
+        displayName = name,
+        role = "worker",
+        cardState = CardState.WORKING,
+        characterState = BotCharacterState.WORKING,
+        hueSlot = AgentHueSlot.SLOT_2,
+        policyEpoch = 1,
+        activeRunId = "turn-1",
+        executionMode = executionMode,
+    )
+
+    @Test
+    fun workingCardStaysAliveWithLiveHeartbeatLabelAndAvoidsFalseStallBanner() {
+        val bot = sampleBot()
+        val startedAt = 10_000L
+        var stream = AgUiStateReducer.reduce(
+            AgUiStreamState(),
+            AgUiEvent.RunStarted(threadId = "t1", runId = "turn-1", timestamp = startedAt),
+        )
+        stream = AgUiStateReducer.reduce(
+            stream,
+            AgUiEvent.BotChatProgress(
+                botId = bot.botId,
+                conversationId = "conv-1",
+                messageId = "msg-1",
+                phase = "tool",
+                label = "2단계 심화 계획을 검증하는 중 (115초)",
+                heartbeat = true,
+                hasOutput = false,
+                timestamp = 125_000L,
+            ),
+        )
+
+        val nowMs = 130_000L
+        val card = buildBotWorkingCardModel(
+            bot = bot,
+            stream = stream,
+            nowMs = nowMs,
+            runStartedAtMs = startedAt,
+        )!!
+        assertEquals(WorkingStatus.RUNNING, card.status)
+        assertNull(card.note)
+        assertTrue(card.showsLiveHeartbeat)
+        assertEquals("2단계 심화 계획을 검증하는 중 (115초)", card.resolvedHeartbeatLabel)
+        assertEquals(120_000L, card.elapsedMs)
+
+        val stalledCard = buildBotWorkingCardModel(
+            bot = bot,
+            stream = stream,
+            nowMs = 125_000L + WORKING_LATE_THRESHOLD_MS + 3_000L,
+            runStartedAtMs = startedAt,
+        )!!
+        assertEquals(WorkingStatus.LATE, stalledCard.status)
+        assertNotNull(stalledCard.note)
+    }
+
+    @Test
+    fun botLiveViewModelAppliesWsHeartbeatsAndRejectsLateHeartbeatsAfterCompletion() = runTest(mainDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val bot = sampleBot()
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = flowOf(
+                AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE),
+                AgUiStreamSignal.EventReceived(AgUiEvent.RunStarted("t1", "turn-1", timestamp = 1_000L)),
+            )
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = FakeGenUiRepo,
+            botChat = FakeBotChatRepo,
+            botBrowser = FakeBotBrowserRepo,
+            botOperations = FakeBotOpsRepo(),
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+            },
+        )
+        vm.attach(bot)
+        runCurrent()
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.BotChatProgress(
+                botId = bot.botId,
+                conversationId = "c1",
+                messageId = "msg-live",
+                phase = "thinking",
+                label = "문서 근거를 교차 검증하는 중",
+                heartbeat = true,
+                hasOutput = false,
+                timestampEpochMs = 45_000L,
+            ),
+        )
+        runCurrent()
+        assertEquals(45_000L, vm.state.value.streamState.lastEventTimestamp)
+        assertEquals("문서 근거를 교차 검증하는 중", vm.state.value.streamState.liveProgressLabel)
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.BotChatMessageTerminal(
+                botId = bot.botId,
+                conversationId = "c1",
+                messageId = "msg-live",
+                phase = "done",
+                timestampEpochMs = 50_000L,
+            ),
+        )
+        runCurrent()
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.BotChatProgress(
+                botId = bot.botId,
+                conversationId = "c1",
+                messageId = "msg-live",
+                phase = "writing",
+                label = "완료 후 늦게 도착한 하트비트",
+                heartbeat = true,
+                hasOutput = true,
+                timestampEpochMs = 80_000L,
+            ),
+        )
+        runCurrent()
+        assertEquals(45_000L, vm.state.value.streamState.lastEventTimestamp)
+        assertEquals("문서 근거를 교차 검증하는 중", vm.state.value.streamState.liveProgressLabel)
+    }
+
+    @Test
+    fun roomThreadViewModelSupportsCreateSendFollowUpMentionUpdateStopAndLateProgressGuard() = runTest(mainDispatcher) {
+        val realtimeFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        var lastCreatedMembers: List<String> = emptyList()
+        var lastUpdatedMembers: List<String>? = null
+        var lastSentContent: String? = null
+        var stopRequested = false
+
+        val initialRoom = RoomSummary(
+            roomId = "room-1",
+            name = "릴리스 회의",
+            mode = "roundtable",
+            memberCount = 2,
+            turnSeq = 2,
+            maxHops = 4,
+            chainStatus = "completed",
+            state = "COMPLETED",
+            activeChainId = "chain-1",
+            members = listOf("bot-a", "bot-b"),
+            memberDetails = listOf(
+                RoomMemberDetail("bot-a", 0, "설계 봇", provider = "claude", model = "claude-sonnet-4"),
+                RoomMemberDetail("bot-b", 1, "검증 봇", provider = "codex", model = "gpt-5.1"),
+            ),
+            messages = listOf(
+                RoomMessage(
+                    messageId = "m1",
+                    roomId = "room-1",
+                    senderRole = "assistant",
+                    senderBotId = "bot-a",
+                    content = "1차 초안 완료",
+                    turnSeq = 1,
+                    provider = "claude",
+                    model = "claude-sonnet-4",
+                ),
+            ),
+        )
+
+        val repo = object : RoomRepository {
+            override suspend fun listRooms() = Result.success(listOf(initialRoom))
+            override suspend fun getRoom(roomId: String) = Result.success(initialRoom.copy(roomId = roomId))
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> {
+                lastCreatedMembers = botIds
+                return Result.success(
+                    initialRoom.copy(
+                        roomId = "room-created",
+                        name = name,
+                        mode = mode,
+                        state = "IDLE",
+                        chainStatus = "idle",
+                        members = botIds,
+                        memberCount = botIds.size,
+                    ),
+                )
+            }
+
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> {
+                lastUpdatedMembers = botIds
+                return Result.success(
+                    initialRoom.copy(
+                        roomId = roomId,
+                        name = name ?: initialRoom.name,
+                        members = botIds ?: initialRoom.members,
+                        memberCount = botIds?.size ?: initialRoom.memberCount,
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(roomId: String, content: String, turnSeq: Int?): Result<RoomSendResult> {
+                lastSentContent = content
+                val msg = RoomMessage(
+                    messageId = "m-user-followup",
+                    roomId = roomId,
+                    senderRole = "user",
+                    senderBotId = null,
+                    content = content,
+                    turnSeq = 3,
+                    createdAtEpochMs = 100_000L,
+                )
+                return Result.success(
+                    RoomSendResult(
+                        room = initialRoom.copy(
+                            roomId = roomId,
+                            state = "TURN_ACTIVE",
+                            chainStatus = "running",
+                            activeChainId = "chain-2",
+                            turnSeq = 3,
+                        ),
+                        message = msg,
+                    ),
+                )
+            }
+
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> {
+                stopRequested = true
+                return Result.success(
+                    initialRoom.copy(
+                        roomId = roomId,
+                        state = "HALTED",
+                        chainStatus = "halted",
+                        haltReason = reason ?: "owner_stopped",
+                        activeChainId = "chain-2",
+                    ),
+                )
+            }
+
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.createRoom(name = "1인 방", botIds = listOf("bot-a"))
+        runCurrent()
+        assertTrue(lastCreatedMembers.isEmpty())
+
+        val createdIds = mutableListOf<String>()
+        val collectCreated = launch { createdIds += vm.roomCreated.first() }
+        vm.createRoom(name = "다중 봇 방", botIds = listOf("bot-a", "bot-b"), mode = "pipeline")
+        runCurrent()
+        collectCreated.cancel()
+        assertEquals(listOf("bot-a", "bot-b"), lastCreatedMembers)
+        assertEquals(listOf("room-created"), createdIds)
+
+        vm.openRoom("room-1")
+        runCurrent()
+        assertTrue(vm.state.value.room!!.isCompleted)
+
+        vm.editInput("이어서 @")
+        assertEquals("", RoomThreadReducer.extractAtMentionQuery(vm.state.value.composerInput))
+        vm.insertMention("bot-b")
+        assertEquals("이어서 @bot-b ", vm.state.value.composerInput)
+
+        vm.editInput("이어서 @bot-b 테스트 결과 확인해줘")
+        vm.sendMessage()
+        runCurrent()
+        assertEquals("이어서 @bot-b 테스트 결과 확인해줘", lastSentContent)
+        assertEquals("", vm.state.value.composerInput)
+        assertTrue(vm.state.value.room!!.isRunning)
+        assertEquals("chain-2", vm.state.value.room!!.activeChainId)
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.RoomProgressReceived(
+                RoomProgressState(
+                    roomId = "room-1",
+                    chainId = "chain-2",
+                    botId = "bot-b",
+                    displayName = "검증 봇",
+                    provider = "codex",
+                    model = "gpt-5.1",
+                    hop = 1,
+                    maxHops = 4,
+                    phase = "tool",
+                    label = "검증 봇이 회귀 테스트를 돌리는 중",
+                    heartbeat = true,
+                    hasOutput = false,
+                    updatedAtEpochMs = 150_000L,
+                ),
+            ),
+        )
+        runCurrent()
+        val activeProgress = vm.state.value.activeProgress
+        assertNotNull(activeProgress)
+        val roomCard = buildRoomProgressWorkingCard(activeProgress!!, nowMs = 155_000L, startedAtMs = 100_000L)
+        assertEquals(WorkingStatus.RUNNING, roomCard.status)
+        assertNull(roomCard.note)
+        assertEquals("검증 봇이 회귀 테스트를 돌리는 중", roomCard.resolvedHeartbeatLabel)
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.RoomCompleted(
+                roomId = "room-1",
+                chainId = "chain-2",
+                state = "COMPLETED",
+                turnSeq = 4,
+                hopCount = 1,
+                timestampEpochMs = 160_000L,
+            ),
+        )
+        runCurrent()
+        assertNull(vm.state.value.activeProgress)
+        assertTrue(vm.state.value.room!!.isCompleted)
+
+        realtimeFlow.emit(
+            DeskRealtimeEvent.RoomProgressReceived(
+                RoomProgressState(
+                    roomId = "room-1",
+                    chainId = "chain-2",
+                    botId = "bot-b",
+                    displayName = "검증 봇",
+                    label = "완료 후 늦게 온 room.progress",
+                    updatedAtEpochMs = 175_000L,
+                ),
+            ),
+        )
+        runCurrent()
+        assertNull(vm.state.value.activeProgress)
+
+        vm.updateRoom(name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c"))
+        runCurrent()
+        assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
+        assertEquals(3, vm.state.value.room!!.members.size)
+
+        vm.stopRoom("owner_stopped")
+        runCurrent()
+        assertTrue(stopRequested)
+        assertTrue(vm.state.value.room!!.isHalted)
+        assertFalse(vm.state.value.room!!.canSendMessage)
+    }
+
+    @Test
+    fun deleteBotRemovesBotFromHomeSnapshotCatalogAndActiveBotThread() = runTest(mainDispatcher) {
+        val botA = sampleBot(id = "bot-a", name = "봇 A")
+        val botB = sampleBot(id = "bot-b", name = "봇 B", executionMode = BotExecutionMode.SINGLE_PASS)
+        val approvalA = BotApprovalItem(
+            approvalId = "apr-a",
+            botId = "bot-a",
+            botDisplayName = "봇 A",
+            runId = "run-a",
+            actionId = "act-a",
+            descriptor = ActionDescriptor("send", ActionClass.SEND, "t", "a".repeat(64), 1, true, false),
+            botProseNote = "",
+            createdAtEpochMs = 1L,
+            expiresAtEpochMs = 2L,
+        )
+        val snapshot = DeskSnapshot(
+            serverVersion = "0.2.4",
+            generatedAt = "2026-11-30T00:00:00Z",
+            estop = EstopState(active = false),
+            bots = listOf(botA, botB),
+            approvals = listOf(approvalA),
+            rooms = emptyList(),
+            boardCards = listOf(
+                BoardCard("approval:apr-a", "t", "m", CardState.NEEDS_YOU, WaitingKind.HUMAN, approvalId = "apr-a"),
+                BoardCard("run:p:r", "r", "m", CardState.WORKING, WaitingKind.NONE, runId = "r"),
+            ),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+        )
+        val reduced = HomeReducer.reduce(HomeUiState(snapshot = snapshot), HomeUiIntent.BotDeleted("bot-a")).state
+        assertEquals(listOf("bot-b"), reduced.snapshot!!.bots.map { it.botId })
+        assertTrue(reduced.snapshot!!.approvals.isEmpty())
+        assertEquals(1, reduced.snapshot!!.boardCards.size)
+
+        val deletedCalls = mutableListOf<String>()
+        val ops = object : FakeBotOpsRepo() {
+            override suspend fun deleteBot(botId: String): Result<Unit> {
+                deletedCalls += botId
+                return Result.success(Unit)
+            }
+        }
+        val catalogVm = BotCatalogViewModel(ops)
+        val catalogDeleted = mutableListOf<String>()
+        val catJob = launch { catalogDeleted += catalogVm.botDeleted.first() }
+        catalogVm.deleteBot("bot-a")
+        runCurrent()
+        catJob.cancel()
+        assertEquals(listOf("bot-a"), deletedCalls)
+        assertEquals(listOf("bot-a"), catalogDeleted)
+
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
+                flowOf(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        }
+        val liveVm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = FakeGenUiRepo,
+            botChat = FakeBotChatRepo,
+            botBrowser = FakeBotBrowserRepo,
+            botOperations = ops,
+        )
+        liveVm.attach(botB)
+        runCurrent()
+        val liveDeleted = mutableListOf<String>()
+        val liveJob = launch { liveDeleted += liveVm.deletedBots.first() }
+        liveVm.deleteBot("bot-b")
+        runCurrent()
+        liveJob.cancel()
+        assertNull(liveVm.state.value.bot)
+        assertEquals(listOf("bot-b"), liveDeleted)
+    }
+
+    @Test
+    fun roomThreadDestinationSerializesRoundTripAndCanonicalCopyMatchesSpec() {
+        val dest: AppDestination = AppDestination.RoomThread(roomId = "room-abc")
+        val encoded = Json.encodeToString(AppDestination.serializer(), dest)
+        assertEquals(dest, Json.decodeFromString(AppDestination.serializer(), encoded))
+
+        assertEquals("2단계 심화 자동 실행", BotExecutionMode.TWO_STAGE_BADGE_KO)
+        assertEquals("2단계 심화 자동 실행", BotExecutionMode.REWRITE_AND_EXECUTE.labelKo)
+        assertEquals("단일 실행", BotExecutionMode.SINGLE_PASS.labelKo)
+        assertTrue(BotExecutionMode.fromWire("rewrite_and_execute").isTwoStageDeepExecution)
+        assertFalse(BotExecutionMode.fromWire("single_pass").isTwoStageDeepExecution)
+        assertFalse(BotExecutionMode.fromWire(null).isTwoStageDeepExecution)
+    }
+
+    private object FakeGenUiRepo : GenUiRepository {
+        override suspend fun submit(botId: String, blockId: String, values: Map<String, String>) =
+            Result.failure<GenUiSubmission>(UnsupportedOperationException())
+    }
+
+    private object FakeBotChatRepo : BotChatRepository {
+        override suspend fun loadMessages(botId: String, conversationId: String?) =
+            Result.success(com.agentflow.mobile.core.model.BotChatThread())
+        override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?) =
+            Result.failure<com.agentflow.mobile.core.model.BotChatSendResult>(UnsupportedOperationException())
+    }
+
+    private object FakeBotBrowserRepo : BotBrowserRepository {
+        override suspend fun loadScreenshot(botId: String, artifactId: String) =
+            Result.failure<ByteArray>(UnsupportedOperationException())
+        override suspend fun resolveWall(botId: String, action: String, runId: String?) =
+            Result.success(Unit)
+    }
+
+    private open class FakeBotOpsRepo : BotOperationsRepository {
+        override suspend fun loadBotDetail(botId: String) =
+            Result.failure<BotDetailSummary>(UnsupportedOperationException())
+        override suspend fun toggleBotPaused(botId: String, paused: Boolean) =
+            Result.failure<BotSummary>(UnsupportedOperationException())
+        override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
+            Result.failure<BotRoutineSummary>(UnsupportedOperationException())
+        override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) =
+            Result.failure<WorkflowRunSummary>(UnsupportedOperationException())
+        override suspend fun loadTemplates() =
+            Result.failure<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>(UnsupportedOperationException())
+        override suspend fun loadConnectors() =
+            Result.failure<List<ConnectorHealthSummary>>(UnsupportedOperationException())
+    }
+}

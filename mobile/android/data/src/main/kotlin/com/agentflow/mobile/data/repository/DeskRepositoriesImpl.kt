@@ -79,7 +79,9 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 ),
                 bots = bots,
                 approvals = approvals,
-                rooms = roomsRes?.body()?.rooms.orEmpty().map(DeskMappers::mapRoom),
+                rooms = roomsRes?.body()?.let { body ->
+                    body.rooms.ifEmpty { body.items }
+                }.orEmpty().map(DeskMappers::mapRoom),
                 boardCards = DeskMappers.mapBoard(snapBody.af, approvals, System.currentTimeMillis()),
                 notifications = snapBody.inbox.map(DeskMappers::mapNotification),
                 evidence = DeskMappers.mapEvidenceTargets(snapBody.af, snapBody.sessions),

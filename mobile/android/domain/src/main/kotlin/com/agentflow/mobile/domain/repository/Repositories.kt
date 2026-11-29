@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DeviceOverview
@@ -39,6 +40,8 @@ import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
+import com.agentflow.mobile.core.model.RoomSendResult
+import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -227,9 +230,46 @@ interface BotOperationsRepository {
         Result.success(emptyList())
     suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> =
         Result.success(emptyList())
+    suspend fun deleteBot(botId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("deleteBot is not configured"))
 }
 
 interface SessionRecoveryRepository {
     suspend fun loadResumableSessions(): Result<List<ResumableSession>>
     suspend fun resumeSession(sessionId: String): Result<ResumeRecoveryResult>
+}
+
+interface DeskRealtimeRepository {
+    fun observeEvents(): Flow<DeskRealtimeEvent>
+}
+
+interface RoomRepository {
+    suspend fun listRooms(): Result<List<RoomSummary>>
+    suspend fun getRoom(roomId: String): Result<RoomSummary>
+    suspend fun createRoom(
+        name: String,
+        botIds: List<String>,
+        mode: String = "roundtable",
+        maxHops: Int? = null,
+        coordinatorBotId: String? = null,
+        starterPrompt: String? = null,
+    ): Result<RoomSummary>
+    suspend fun updateRoom(
+        roomId: String,
+        name: String? = null,
+        botIds: List<String>? = null,
+        mode: String? = null,
+        maxHops: Int? = null,
+        coordinatorBotId: String? = null,
+    ): Result<RoomSummary>
+    suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int? = null,
+    ): Result<RoomSendResult>
+    suspend fun stopRoom(
+        roomId: String,
+        reason: String? = null,
+    ): Result<RoomSummary>
+    fun observeRealtimeEvents(): Flow<DeskRealtimeEvent>
 }

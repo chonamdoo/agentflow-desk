@@ -1,0 +1,307 @@
+package com.agentflow.mobile.domain.mvi
+
+import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomSummary
+import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.collections.immutable.toImmutableSet
+
+@Immutable
+data class RoomThreadUiState(
+    val roomId: String? = null,
+    val room: RoomSummary? = null,
+    val isLoading: Boolean = false,
+    val isSending: Boolean = false,
+    val isUpdating: Boolean = false,
+    val isStopping: Boolean = false,
+    val isCreating: Boolean = false,
+    val composerInput: String = "",
+    val errorMessage: String? = null,
+    val activeProgress: RoomProgressState? = null,
+    val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
+    val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
+)
+
+object RoomThreadReducer {
+    private const val MAX_TERMINAL_IDS: Int = 256
+
+    fun opening(roomId: String, cached: RoomSummary? = null): RoomThreadUiState =
+        RoomThreadUiState(
+            roomId = roomId,
+            room = cached?.takeIf { it.roomId == roomId },
+            isLoading = true,
+        )
+
+    fun loaded(state: RoomThreadUiState, room: RoomSummary): RoomThreadUiState {
+        val nextTerminalChains = if (room.isCompleted || room.isHalted || room.isArchived) {
+            appendBounded(state.terminalChainIds, room.activeChainId)
+        } else {
+            state.terminalChainIds
+        }
+        val nextTerminalMsgs = room.messages
+            .filter { it.status.equals("done", ignoreCase = true) || it.status.equals("failed", ignoreCase = true) }
+            .fold(state.terminalMessageIds) { acc, msg -> appendBounded(acc, msg.messageId) }
+        val keepProgress = if (room.isRunning) state.activeProgress else null
+        return state.copy(
+            roomId = room.roomId,
+            room = room.copy(messages = sortMessages(room.messages)),
+            isLoading = false,
+            isUpdating = false,
+            isStopping = false,
+            errorMessage = null,
+            activeProgress = keepProgress,
+            terminalChainIds = nextTerminalChains,
+            terminalMessageIds = nextTerminalMsgs,
+        )
+    }
+
+    fun loadFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
+        state.copy(isLoading = false, errorMessage = message)
+
+    fun editInput(state: RoomThreadUiState, input: String): RoomThreadUiState =
+        state.copy(composerInput = input, errorMessage = null)
+
+    fun sendStarted(state: RoomThreadUiState): RoomThreadUiState =
+        state.copy(isSending = true, errorMessage = null)
+
+    fun sendSucceeded(
+        state: RoomThreadUiState,
+        updatedRoom: RoomSummary?,
+        sentMessage: RoomMessage?,
+    ): RoomThreadUiState {
+        val baseRoom = updatedRoom ?: state.room
+        val mergedRoom = when {
+            baseRoom == null -> null
+            sentMessage != null -> baseRoom.copy(
+                messages = mergeMessages(baseRoom.messages, sentMessage),
+            )
+            else -> baseRoom.copy(messages = sortMessages(baseRoom.messages))
+        }
+        val nextTerminalChains = if (mergedRoom != null && mergedRoom.isRunning && mergedRoom.activeChainId != null) {
+            (state.terminalChainIds - mergedRoom.activeChainId!!).toImmutableSet()
+        } else {
+            state.terminalChainIds
+        }
+        return state.copy(
+            room = mergedRoom,
+            isSending = false,
+            composerInput = "",
+            errorMessage = null,
+            terminalChainIds = nextTerminalChains,
+        )
+    }
+
+    fun sendFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
+        state.copy(isSending = false, errorMessage = message)
+
+    fun updateStarted(state: RoomThreadUiState): RoomThreadUiState =
+        state.copy(isUpdating = true, errorMessage = null)
+
+    fun updateFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
+        state.copy(isUpdating = false, errorMessage = message)
+
+    fun stopStarted(state: RoomThreadUiState): RoomThreadUiState =
+        state.copy(isStopping = true, errorMessage = null)
+
+    fun stopSucceeded(state: RoomThreadUiState, updatedRoom: RoomSummary): RoomThreadUiState =
+        loaded(state, updatedRoom).copy(
+            activeProgress = null,
+            terminalChainIds = appendBounded(state.terminalChainIds, updatedRoom.activeChainId ?: state.room?.activeChainId),
+        )
+
+    fun stopFailed(state: RoomThreadUiState, message: String): RoomThreadUiState =
+        state.copy(isStopping = false, errorMessage = message)
+
+    fun applyRealtime(state: RoomThreadUiState, event: DeskRealtimeEvent): RoomThreadUiState {
+        val currentRoom = state.room
+        val targetRoomId = state.roomId ?: currentRoom?.roomId ?: return state
+
+        return when (event) {
+            is DeskRealtimeEvent.RoomMessageReceived -> {
+                if (event.roomId != targetRoomId) return state
+                val base = currentRoom ?: return state
+                val nextState = event.state?.takeIf { it.isNotBlank() } ?: base.state
+                val nextTurnSeq = event.turnSeq ?: base.turnSeq
+                val nextChainId = event.chainId?.takeIf { it.isNotBlank() } ?: base.activeChainId
+                val nextMessages = mergeMessages(base.messages, event.message)
+                val updated = base.copy(
+                    state = nextState,
+                    chainStatus = deriveChainStatus(nextState, base.chainStatus),
+                    turnSeq = nextTurnSeq,
+                    activeChainId = nextChainId,
+                    messages = nextMessages,
+                )
+                val isMessageTerminal = event.message.status.equals("done", ignoreCase = true) ||
+                    event.message.status.equals("failed", ignoreCase = true)
+                val clearProgress = isMessageTerminal &&
+                    state.activeProgress != null &&
+                    state.activeProgress.botId == event.message.senderBotId
+                state.copy(
+                    room = updated,
+                    activeProgress = if (clearProgress) null else state.activeProgress,
+                    terminalMessageIds = if (isMessageTerminal) {
+                        appendBounded(state.terminalMessageIds, event.message.messageId)
+                    } else {
+                        state.terminalMessageIds
+                    },
+                )
+            }
+
+            is DeskRealtimeEvent.RoomUpdated -> {
+                if (event.roomId != targetRoomId) return state
+                val base = currentRoom ?: return state
+                val nextState = event.state?.takeIf { it.isNotBlank() } ?: base.state
+                val nextMembers = event.members ?: base.members
+                val nextChainStatus = deriveChainStatus(nextState, base.chainStatus)
+                val updated = base.copy(
+                    name = event.name?.takeIf { it.isNotBlank() } ?: base.name,
+                    mode = event.mode?.takeIf { it.isNotBlank() } ?: base.mode,
+                    state = nextState,
+                    chainStatus = nextChainStatus,
+                    turnOwner = event.turnOwner ?: base.turnOwner,
+                    turnSeq = event.turnSeq ?: base.turnSeq,
+                    hopCount = event.hopCount ?: base.hopCount,
+                    maxHops = event.maxHops ?: base.maxHops,
+                    activeChainId = event.activeChainId ?: base.activeChainId,
+                    haltReason = event.haltReason ?: if (nextChainStatus == "running") null else base.haltReason,
+                    members = nextMembers,
+                    memberCount = if (nextMembers.isNotEmpty()) nextMembers.size else base.memberCount,
+                )
+                val nextTerminalChains = if (updated.isCompleted || updated.isHalted || updated.isArchived) {
+                    appendBounded(state.terminalChainIds, updated.activeChainId)
+                } else if (updated.isRunning && updated.activeChainId != null) {
+                    (state.terminalChainIds - updated.activeChainId!!).toImmutableSet()
+                } else {
+                    state.terminalChainIds
+                }
+                state.copy(
+                    room = updated,
+                    activeProgress = if (updated.isRunning) state.activeProgress else null,
+                    terminalChainIds = nextTerminalChains,
+                )
+            }
+
+            is DeskRealtimeEvent.RoomCompleted -> {
+                if (event.roomId != targetRoomId) return state
+                val base = currentRoom ?: return state
+                val nextState = event.state.ifBlank { "COMPLETED" }
+                val terminalChain = event.chainId ?: base.activeChainId
+                val updated = base.copy(
+                    state = nextState,
+                    chainStatus = "completed",
+                    turnSeq = event.turnSeq ?: base.turnSeq,
+                    hopCount = event.hopCount ?: base.hopCount,
+                    turnOwner = null,
+                    activeChainId = terminalChain,
+                )
+                state.copy(
+                    room = updated,
+                    activeProgress = null,
+                    terminalChainIds = appendBounded(state.terminalChainIds, terminalChain),
+                )
+            }
+
+            is DeskRealtimeEvent.RoomHalted -> {
+                if (event.roomId != targetRoomId) return state
+                val base = currentRoom ?: return state
+                val nextState = event.state?.takeIf { it.isNotBlank() } ?: "HALTED"
+                val terminalChain = event.chainId ?: base.activeChainId
+                val updated = base.copy(
+                    state = nextState,
+                    chainStatus = "halted",
+                    haltReason = event.reason?.takeIf { it.isNotBlank() } ?: base.haltReason,
+                    turnOwner = null,
+                    activeChainId = terminalChain,
+                )
+                state.copy(
+                    room = updated,
+                    activeProgress = null,
+                    terminalChainIds = appendBounded(state.terminalChainIds, terminalChain),
+                )
+            }
+
+            is DeskRealtimeEvent.RoomProgressReceived -> {
+                val progress = event.progress
+                if (progress.roomId != targetRoomId) return state
+                val incomingChain = progress.chainId?.trim().orEmpty()
+                if (incomingChain.isNotEmpty() && incomingChain in state.terminalChainIds) {
+                    return state
+                }
+                if (currentRoom != null && (currentRoom.isCompleted || currentRoom.isHalted || currentRoom.isArchived)) {
+                    val activeChain = currentRoom.activeChainId?.trim().orEmpty()
+                    if (incomingChain.isEmpty() || activeChain.isEmpty() || incomingChain == activeChain) {
+                        return state
+                    }
+                }
+                val prev = state.activeProgress
+                val nextTimestamp = maxOf(prev?.updatedAtEpochMs ?: 0L, progress.updatedAtEpochMs)
+                val mergedProgress = progress.copy(
+                    label = progress.label.trim().ifBlank { prev?.label.orEmpty() },
+                    updatedAtEpochMs = nextTimestamp,
+                )
+                state.copy(activeProgress = mergedProgress)
+            }
+
+            else -> state
+        }
+    }
+
+    fun extractAtMentionQuery(input: String): String? {
+        val atIndex = input.lastIndexOf('@')
+        if (atIndex < 0) return null
+        if (atIndex > 0 && !input[atIndex - 1].isWhitespace()) return null
+        val tail = input.substring(atIndex + 1)
+        if (tail.any { it.isWhitespace() }) return null
+        return tail
+    }
+
+    fun applyAtMention(input: String, mentionHandle: String): String {
+        val cleanHandle = mentionHandle.trim().removePrefix("@")
+        if (cleanHandle.isEmpty()) return input
+        val query = extractAtMentionQuery(input)
+        return if (query != null) {
+            val atIndex = input.lastIndexOf('@')
+            input.substring(0, atIndex) + "@$cleanHandle "
+        } else {
+            val prefix = when {
+                input.isEmpty() -> ""
+                input.last().isWhitespace() -> input
+                else -> "$input "
+            }
+            "$prefix@$cleanHandle "
+        }
+    }
+
+    private fun mergeMessages(existing: List<RoomMessage>, incoming: RoomMessage): List<RoomMessage> {
+        val byId = LinkedHashMap<String, RoomMessage>()
+        existing.forEach { byId[it.messageId] = it }
+        byId[incoming.messageId] = incoming
+        return sortMessages(byId.values.toList())
+    }
+
+    private fun sortMessages(messages: List<RoomMessage>): List<RoomMessage> =
+        messages.sortedWith(compareBy<RoomMessage> { it.turnSeq }.thenBy { it.createdAtEpochMs }.thenBy { it.messageId })
+
+    private fun deriveChainStatus(state: String, fallback: String): String = when (state.trim().uppercase()) {
+        "TURN_ACTIVE", "ROUTING", "AWAITING_OWNER" -> "running"
+        "COMPLETED" -> "completed"
+        "HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED", "HALTED" -> "halted"
+        "ARCHIVED" -> "archived"
+        "IDLE" -> "idle"
+        else -> fallback
+    }
+
+    private fun appendBounded(existing: ImmutableSet<String>, id: String?): ImmutableSet<String> {
+        val clean = id?.trim().orEmpty()
+        if (clean.isEmpty() || clean in existing) return existing
+        val list = existing.toMutableList()
+        list.add(clean)
+        while (list.size > MAX_TERMINAL_IDS) {
+            list.removeAt(0)
+        }
+        return list.toImmutableSet()
+    }
+}

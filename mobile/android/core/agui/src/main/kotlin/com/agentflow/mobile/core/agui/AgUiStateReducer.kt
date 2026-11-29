@@ -4,10 +4,13 @@ import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.BotBrowserActivityState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -72,11 +75,17 @@ data class AgUiStreamState(
     val customEvents: ImmutableList<AgUiCustomRecord> = persistentListOf(),
     val browserActivity: BotBrowserActivityState = BotBrowserActivityState(),
     val lastEventTimestamp: Long = 0L,
+    val liveProgressLabel: String? = null,
+    val liveProgressPhase: String? = null,
+    val terminalRunIds: ImmutableSet<String> = persistentSetOf(),
+    val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
 )
 
 object AgUiStateReducer {
-    fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState =
-        when (event) {
+    private const val MAX_TERMINAL_IDS: Int = 256
+
+    fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState {
+        return when (event) {
             is AgUiEvent.RunStarted -> state.copy(
                 threadId = event.threadId,
                 activeRunId = event.runId,
@@ -84,6 +93,9 @@ object AgUiStateReducer {
                 lastOutcome = null,
                 activeInterrupt = null,
                 lastError = null,
+                liveProgressLabel = null,
+                liveProgressPhase = null,
+                terminalRunIds = (state.terminalRunIds - event.runId).toImmutableSet(),
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -93,6 +105,9 @@ object AgUiStateReducer {
                 isRunning = false,
                 lastOutcome = event.outcome,
                 activeInterrupt = if (event.outcome == AgUiRunOutcome.INTERRUPT) event.interrupt else null,
+                liveProgressLabel = null,
+                liveProgressPhase = null,
+                terminalRunIds = appendBoundedId(state.terminalRunIds, event.runId),
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -101,6 +116,9 @@ object AgUiStateReducer {
                 activeRunId = event.runId,
                 isRunning = false,
                 lastError = if (event.code != null) "${event.code}: ${event.message}" else event.message,
+                liveProgressLabel = null,
+                liveProgressPhase = null,
+                terminalRunIds = appendBoundedId(state.terminalRunIds, event.runId),
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -175,7 +193,11 @@ object AgUiStateReducer {
                 } else {
                     state.messages
                 }
-                state.copy(messages = updated, lastEventTimestamp = event.timestamp)
+                state.copy(
+                    messages = updated,
+                    terminalMessageIds = appendBoundedId(state.terminalMessageIds, event.messageId),
+                    lastEventTimestamp = event.timestamp,
+                )
             }
 
             is AgUiEvent.ToolCallStart -> {
@@ -258,6 +280,8 @@ object AgUiStateReducer {
                 activeInterrupt = null,
                 activeSteps = persistentListOf(),
                 lastError = null,
+                liveProgressLabel = null,
+                liveProgressPhase = null,
                 lastEventTimestamp = event.timestamp,
             )
 
@@ -325,8 +349,32 @@ object AgUiStateReducer {
             }
 
             is AgUiEvent.Custom -> {
-                val nextBrowser = (event.value as? JsonObject)?.let { obj ->
-                    when (event.name.lowercase()) {
+                val customObj = event.value as? JsonObject
+                val normalizedName = event.name.lowercase()
+                if (customObj != null) {
+                    when (normalizedName) {
+                        AgUiEventParser.EVENT_AGENT_TURN_PROGRESS -> {
+                            return reduceTurnProgress(
+                                state = state,
+                                event = AgUiEventParser.parseTurnProgress(customObj, timestamp = event.timestamp),
+                            )
+                        }
+                        AgUiEventParser.EVENT_BOT_CHAT_PROGRESS -> {
+                            return reduceBotChatProgress(
+                                state = state,
+                                event = AgUiEventParser.parseBotChatProgress(customObj, timestamp = event.timestamp),
+                            )
+                        }
+                        AgUiEventParser.EVENT_ROOM_PROGRESS -> {
+                            return reduceRoomProgress(
+                                state = state,
+                                event = AgUiEventParser.parseRoomProgress(customObj, timestamp = event.timestamp),
+                            )
+                        }
+                    }
+                }
+                val nextBrowser = customObj?.let { obj ->
+                    when (normalizedName) {
                         BotBrowserEventMapper.EVENT_STEP -> runCatching {
                             BotBrowserActivityReducer.reduceStep(
                                 state.browserActivity,
@@ -373,7 +421,102 @@ object AgUiStateReducer {
                 browserActivity = BotBrowserActivityReducer.reduceWall(state.browserActivity, event),
                 lastEventTimestamp = event.timestamp,
             )
+
+            is AgUiEvent.TurnProgress -> reduceTurnProgress(state, event)
+
+            is AgUiEvent.BotChatProgress -> reduceBotChatProgress(state, event)
+
+            is AgUiEvent.RoomProgress -> reduceRoomProgress(state, event)
         }
+    }
+
+    fun recordTerminalTurn(state: AgUiStreamState, turnId: String): AgUiStreamState {
+        if (turnId.isBlank()) return state
+        val isActiveMatch = state.activeRunId == turnId
+        return state.copy(
+            terminalRunIds = appendBoundedId(state.terminalRunIds, turnId),
+            liveProgressLabel = if (isActiveMatch) null else state.liveProgressLabel,
+            liveProgressPhase = if (isActiveMatch) null else state.liveProgressPhase,
+        )
+    }
+
+    fun recordTerminalMessage(state: AgUiStreamState, messageId: String): AgUiStreamState {
+        if (messageId.isBlank()) return state
+        return state.copy(
+            terminalMessageIds = appendBoundedId(state.terminalMessageIds, messageId),
+            liveProgressLabel = if (!state.isRunning) null else state.liveProgressLabel,
+            liveProgressPhase = if (!state.isRunning) null else state.liveProgressPhase,
+        )
+    }
+
+    private fun reduceTurnProgress(
+        state: AgUiStreamState,
+        event: AgUiEvent.TurnProgress,
+    ): AgUiStreamState {
+        val turnId = event.turnId.trim()
+        if (turnId.isNotEmpty() && turnId in state.terminalRunIds) return state
+        val finishedTurn = !state.isRunning && (state.lastOutcome != null || state.lastError != null)
+        if (finishedTurn && (turnId.isEmpty() || state.activeRunId == null || state.activeRunId == turnId)) {
+            return state
+        }
+        val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
+        val cleanPhase = event.phase.trim().takeIf { it.isNotEmpty() }
+        return state.copy(
+            lastEventTimestamp = maxOf(state.lastEventTimestamp, event.timestamp),
+            liveProgressLabel = cleanLabel ?: state.liveProgressLabel,
+            liveProgressPhase = cleanPhase ?: state.liveProgressPhase,
+        )
+    }
+
+    private fun reduceBotChatProgress(
+        state: AgUiStreamState,
+        event: AgUiEvent.BotChatProgress,
+    ): AgUiStreamState {
+        val messageId = event.messageId.trim()
+        if (messageId.isNotEmpty() && messageId in state.terminalMessageIds) return state
+        if (messageId.isNotEmpty() && state.messages.any { it.messageId == messageId && it.completed }) {
+            return state
+        }
+        if (!state.isRunning && (state.lastOutcome != null || state.lastError != null)) {
+            return state
+        }
+        val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
+        val cleanPhase = event.phase.trim().takeIf { it.isNotEmpty() }
+        return state.copy(
+            lastEventTimestamp = maxOf(state.lastEventTimestamp, event.timestamp),
+            liveProgressLabel = cleanLabel ?: state.liveProgressLabel,
+            liveProgressPhase = cleanPhase ?: state.liveProgressPhase,
+        )
+    }
+
+    private fun reduceRoomProgress(
+        state: AgUiStreamState,
+        event: AgUiEvent.RoomProgress,
+    ): AgUiStreamState {
+        val chainId = event.chainId?.trim().orEmpty()
+        if (chainId.isNotEmpty() && chainId in state.terminalRunIds) return state
+        if (!state.isRunning && (state.lastOutcome != null || state.lastError != null)) {
+            return state
+        }
+        val cleanLabel = event.label.trim().takeIf { it.isNotEmpty() }
+        val cleanPhase = event.phase.trim().takeIf { it.isNotEmpty() }
+        return state.copy(
+            lastEventTimestamp = maxOf(state.lastEventTimestamp, event.timestamp),
+            liveProgressLabel = cleanLabel ?: state.liveProgressLabel,
+            liveProgressPhase = cleanPhase ?: state.liveProgressPhase,
+        )
+    }
+
+    private fun appendBoundedId(existing: ImmutableSet<String>, id: String): ImmutableSet<String> {
+        val clean = id.trim()
+        if (clean.isEmpty() || clean in existing) return existing
+        val list = existing.toMutableList()
+        list.add(clean)
+        while (list.size > MAX_TERMINAL_IDS) {
+            list.removeAt(0)
+        }
+        return list.toImmutableSet()
+    }
 
     private fun reduceBrowserActivity(
         current: BotBrowserActivityState,

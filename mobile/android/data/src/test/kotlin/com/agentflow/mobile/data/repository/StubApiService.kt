@@ -9,6 +9,8 @@ import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
@@ -31,6 +33,8 @@ import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffResponseDto
 import com.agentflow.mobile.core.network.dto.ConnectorsResponseDto
+import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
+import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -40,6 +44,7 @@ import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
@@ -75,6 +80,7 @@ import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import retrofit2.Response
@@ -99,6 +105,11 @@ open class StubApiService : AgentFlowApiService {
     // Paths under test must not reach these endpoints; fail loudly if they do.
     override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
     override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
+    override suspend fun createRoom(request: CreateRoomRequestDto): Response<JsonObject> = unused()
+    override suspend fun getRoom(roomId: String): Response<JsonObject> = unused()
+    override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> = unused()
+    override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> = unused()
+    override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
@@ -133,6 +144,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun toggleMcpInstall(installId: String, request: McpInstallToggleRequestDto): Response<McpInstallEnvelopeDto> = unused()
     override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> = unused()
     override suspend fun patchBot(botId: String, request: PatchBotRequestDto): Response<PatchBotResponseDto> = unused()
+    override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> = unused()
     override suspend fun patchBotRoutine(botId: String, routineId: String, request: PatchBotRoutineRequestDto): Response<PatchBotRoutineResponseDto> = unused()
     override suspend fun getBotBrowserScreenshot(botId: String, artifactId: String): Response<ResponseBody> = unused()
     override suspend fun resolveBotBrowserWall(botId: String, request: ResolveBrowserWallRequestDto): Response<ResolveBrowserWallResponseDto> = unused()
