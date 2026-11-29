@@ -5267,13 +5267,20 @@ impl DeskApp {
         let disabled_providers = self.provider_accounts_state.disabled_providers.clone();
         if state.snapshot.is_some() {
             let effective_provider_ids = if provider_ids.is_empty() {
-                desk_protocol::KNOWN_PROVIDER_IDS
+                ["claude", "codex", "agy"]
                     .iter()
                     .map(|id| (*id).to_string())
                     .collect()
             } else {
                 provider_ids
             };
+            if self
+                .picker_providers
+                .iter()
+                .any(|p| p.discovery_status.as_deref() == Some("pending"))
+            {
+                self.backend.schedule_pending_model_poll();
+            }
             let enabled_modal_providers = self.enabled_picker_providers();
             self.new_session_modal.update(cx, |modal, _| {
                 modal.state.sync_disabled_providers(disabled_providers);
@@ -10423,6 +10430,7 @@ mod tests {
                     id: "opus".to_string(),
                     label: "Claude Opus".to_string(),
                     resolved_id: None,
+                    description: None,
                     efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
                     default_effort: Some("medium".to_string()),
                     is_default: true,
@@ -10438,6 +10446,7 @@ mod tests {
                     id: "gemini-3".to_string(),
                     label: "Gemini 3".to_string(),
                     resolved_id: None,
+                    description: None,
                     efforts: Vec::new(),
                     default_effort: None,
                     is_default: true,

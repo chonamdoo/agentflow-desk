@@ -19,6 +19,7 @@ pub struct PickerModelOption {
     pub id: String,
     pub label: String,
     pub resolved_id: Option<String>,
+    pub description: Option<String>,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub is_default: bool,
@@ -85,6 +86,12 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
+                    let description = raw
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
                     let efforts = raw
                         .get("efforts")
                         .and_then(|v| v.as_array())
@@ -110,6 +117,7 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                         id: id.to_string(),
                         label,
                         resolved_id,
+                        description,
                         efforts,
                         default_effort,
                         is_default,
@@ -388,8 +396,8 @@ pub fn render_model_picker_popover(
             }
             on_close(win, app);
         })
-        .w(px(300.0))
-        .max_w(px(340.0))
+        .w(px(330.0))
+        .max_w(px(370.0))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_popover))
         .border_1()
@@ -517,6 +525,10 @@ pub fn render_model_picker_popover(
                     model: Some(opt.id.clone()),
                     effort: next_effort,
                 };
+                let subline = opt
+                    .description
+                    .clone()
+                    .or_else(|| opt.resolved_id.clone());
                 let select_cb = Arc::clone(&on_select);
                 list_inner = list_inner.child(
                     div()
@@ -548,35 +560,51 @@ pub fn render_model_picker_popover(
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(px(6.0))
+                                .flex_col()
+                                .gap(px(1.5))
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .font_weight(if is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_selected {
-                                            rgb(palette.fg)
-                                        } else {
-                                            rgb(palette.fg2)
-                                        })
-                                        .truncate()
-                                        .child(opt.label.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_selected {
+                                                    rgb(palette.fg)
+                                                } else {
+                                                    rgb(palette.fg2)
+                                                })
+                                                .truncate()
+                                                .child(opt.label.clone()),
+                                        )
+                                        .when(opt.is_default, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(radius::XS))
+                                                    .bg(rgb(palette.s2))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(palette.fg3))
+                                                    .child("기본"),
+                                            )
+                                        }),
                                 )
-                                .when(opt.is_default, |d| {
+                                .when_some(subline, |d, desc| {
                                     d.child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(radius::XS))
-                                            .bg(rgb(palette.s2))
-                                            .text_size(px(10.0))
+                                            .text_size(px(10.5))
                                             .text_color(rgb(palette.fg3))
-                                            .child("기본"),
+                                            .truncate()
+                                            .child(desc),
                                     )
                                 }),
                         )
@@ -594,7 +622,7 @@ pub fn render_model_picker_popover(
                     .id((id_prefix, 1usize))
                     .block()
                     .w_full()
-                    .max_h(px(220.0))
+                    .max_h(px(280.0))
                     .overflow_y_scroll()
                     .child(list_inner),
             );
