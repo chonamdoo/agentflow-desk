@@ -82,33 +82,42 @@ public enum DeskRealtimeFrameParser {
 
     public static func parseAgUiEvents(from data: Data) -> [AgUiEvent] {
         let decoder = JSONDecoder()
-        guard let frame = try? decoder.decode(WsEventsFrame.self, from: data),
-              let events = frame.events else {
-            return []
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
+           let events = frame.events {
+            return events.compactMap { decodeAgUiEnvelope($0, decoder: decoder) }
         }
-        return events.compactMap { envelope -> AgUiEvent? in
-            let timestamp = envelope.ts ?? 0
-            switch envelope.type {
-            case "agent.turn.progress":
-                guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder) else {
-                    return nil
-                }
-                return .agentTurnProgress(payload, timestamp: timestamp)
-            case "bot.chat.progress":
-                guard let payload = decodePayload(BotChatProgressEvent.self, from: envelope.payload, decoder: decoder) else {
-                    return nil
-                }
-                return .botChatProgress(payload, timestamp: timestamp)
-            case "room.progress":
-                guard let payload = decodePayload(RoomProgressEvent.self, from: envelope.payload, decoder: decoder) else {
-                    return nil
-                }
-                return .roomProgress(payload, timestamp: timestamp)
-            case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
-                return .custom(name: envelope.type, value: envelope.payload ?? .null, timestamp: timestamp)
-            default:
+        if let single = try? decoder.decode(WsEventEnvelope.self, from: data),
+           let decoded = decodeAgUiEnvelope(single, decoder: decoder) {
+            return [decoded]
+        }
+        return []
+    }
+
+    private static func decodeAgUiEnvelope(
+        _ envelope: WsEventEnvelope,
+        decoder: JSONDecoder
+    ) -> AgUiEvent? {
+        let timestamp = envelope.ts ?? 0
+        switch envelope.type {
+        case "agent.turn.progress":
+            guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder) else {
                 return nil
             }
+            return .agentTurnProgress(payload, timestamp: timestamp)
+        case "bot.chat.progress":
+            guard let payload = decodePayload(BotChatProgressEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .botChatProgress(payload, timestamp: timestamp)
+        case "room.progress":
+            guard let payload = decodePayload(RoomProgressEvent.self, from: envelope.payload, decoder: decoder) else {
+                return nil
+            }
+            return .roomProgress(payload, timestamp: timestamp)
+        case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled", "bot.chat.message":
+            return .custom(name: envelope.type, value: envelope.payload ?? .null, timestamp: timestamp)
+        default:
+            return nil
         }
     }
 
@@ -192,8 +201,8 @@ public enum DeskRealtimeFrameParser {
     }
 }
 
-/// Connects to Desk `/ws` and yields live `DeskRoomEvent` updates for a single room.
-public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, Sendable {
+/// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
+public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
     private let profileStore: RemoteProfileStore
     private let session: URLSession
 
@@ -227,6 +236,43 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, Sendable {
     }
 
     public func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseRoomEvents(from: data).filter { $0.roomId == roomId }
+        }
+    }
+
+    public func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        streamWebSocketFrames { data in
+            DeskRealtimeFrameParser.parseAgUiEvents(from: data).filter { event in
+                Self.matchesBotScope(event: event, botId: botId, runId: runId)
+            }
+        }
+    }
+
+    public static func matchesBotScope(event: AgUiEvent, botId: String, runId: String?) -> Bool {
+        switch event {
+        case .botChatProgress(let progress, _):
+            return progress.botId.isEmpty || progress.botId == botId
+        case .custom(let name, let value, _) where name == "bot.chat.message":
+            guard let eventBotId = value.objectValue?["botId"]?.stringValue, !eventBotId.isEmpty else {
+                return true
+            }
+            return eventBotId == botId
+        case .agentTurnProgress:
+            return true
+        case .custom(let name, _, _)
+            where name == "agent.turn.completed" || name == "agent.turn.failed" || name == "agent.turn.cancelled":
+            return true
+        case .roomProgress:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private func streamWebSocketFrames<Element: Sendable>(
+        decode: @escaping @Sendable (Data) -> [Element]
+    ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
         let session = self.session
         return AsyncStream { continuation in
@@ -265,9 +311,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, Sendable {
                                 try? await socket.send(.string(subscribePayload))
                                 continue
                             }
-                            let events = DeskRealtimeFrameParser.parseRoomEvents(from: data)
-                            for event in events where event.roomId == roomId {
-                                continuation.yield(event)
+                            for item in decode(data) {
+                                continuation.yield(item)
                             }
                         }
                     } catch {

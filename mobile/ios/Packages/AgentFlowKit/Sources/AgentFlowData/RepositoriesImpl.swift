@@ -1043,7 +1043,15 @@ public extension Container {
         self { URLSessionAgUiStreamClient() }.singleton
     }
 
-    var roomRealtimeClient: Factory<any RoomRealtimeClient> {
+    var deskRealtimeClient: Factory<LiveDeskRoomRealtimeClient> {
         self { LiveDeskRoomRealtimeClient(profileStore: self.remoteProfileStore()) }.singleton
+    }
+
+    var roomRealtimeClient: Factory<any RoomRealtimeClient> {
+        self { self.deskRealtimeClient() }.singleton
+    }
+
+    var deskProgressStreamClient: Factory<any DeskProgressStreamingClient> {
+        self { self.deskRealtimeClient() }.singleton
     }
 }

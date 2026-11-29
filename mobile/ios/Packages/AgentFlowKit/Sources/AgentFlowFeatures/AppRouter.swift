@@ -81,16 +81,20 @@ public final class AppRouter {
 public final class BotLiveStreamViewModel {
     public private(set) var sessionState = AgUiSessionState()
     private let client: any AgUiStreamingClient
+    private let progressClient: any DeskProgressStreamingClient
     private let profileStore: RemoteProfileStore
     private var streamTask: Task<Void, Never>?
+    private var progressStreamTask: Task<Void, Never>?
     private var currentBotId: String?
     private var currentRunId: String?
 
     public init(
         client: any AgUiStreamingClient = Container.shared.agUiStreamClient(),
+        progressClient: any DeskProgressStreamingClient = Container.shared.deskProgressStreamClient(),
         profileStore: RemoteProfileStore = Container.shared.remoteProfileStore()
     ) {
         self.client = client
+        self.progressClient = progressClient
         self.profileStore = profileStore
     }
 
@@ -118,6 +122,13 @@ public final class BotLiveStreamViewModel {
                 }
             }
         }
+        progressStreamTask = Task { [weak self] in
+            guard let self else { return }
+            for await event in self.progressClient.streamProgressEvents(botId: botId, runId: runId) {
+                if Task.isCancelled { break }
+                self.sessionState = AgUiStateReducer.apply(event, to: self.sessionState)
+            }
+        }
     }
 
     public func reconnect() {
@@ -128,5 +139,7 @@ public final class BotLiveStreamViewModel {
     public func disconnect() {
         streamTask?.cancel()
         streamTask = nil
+        progressStreamTask?.cancel()
+        progressStreamTask = nil
     }
 }

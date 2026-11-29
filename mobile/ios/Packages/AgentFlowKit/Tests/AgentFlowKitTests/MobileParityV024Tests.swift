@@ -71,6 +71,74 @@ private struct StubRoomRealtimeClient: RoomRealtimeClient {
     }
 }
 
+private final class ScriptedAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AgUiStreamOutput>.Continuation?
+
+    func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
+        AsyncStream { continuation in
+            self.lock.lock()
+            self.continuation = continuation
+            self.lock.unlock()
+            continuation.yield(.status(.connected))
+        }
+    }
+
+    func emit(_ output: AgUiStreamOutput) {
+        lock.lock()
+        let active = continuation
+        lock.unlock()
+        active?.yield(output)
+    }
+
+    func finish() {
+        lock.lock()
+        let active = continuation
+        continuation = nil
+        lock.unlock()
+        active?.finish()
+    }
+}
+
+private final class ScriptedDeskProgressClient: DeskProgressStreamingClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AgUiEvent>.Continuation?
+    private var lastBotId: String?
+    private var cancelledCount = 0
+
+    func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        AsyncStream { continuation in
+            self.lock.lock()
+            self.lastBotId = botId
+            self.continuation = continuation
+            self.lock.unlock()
+            continuation.onTermination = { _ in
+                self.lock.lock()
+                self.cancelledCount += 1
+                self.lock.unlock()
+            }
+        }
+    }
+
+    func emitRawWsFrame(_ json: String) {
+        lock.lock()
+        let active = continuation
+        let botId = lastBotId ?? ""
+        lock.unlock()
+        let parsed = DeskRealtimeFrameParser.parseAgUiEvents(from: Data(json.utf8))
+            .filter { LiveDeskRoomRealtimeClient.matchesBotScope(event: $0, botId: botId, runId: nil) }
+        for event in parsed {
+            active?.yield(event)
+        }
+    }
+
+    func terminationCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledCount
+    }
+}
+
 final class MobileParityV024Tests: XCTestCase {
     private func makeRepo(scope: MobileScope = .standard) async throws -> LiveAgentFlowRepository {
         let config = URLSessionConfiguration.ephemeral
@@ -579,5 +647,154 @@ final class MobileParityV024Tests: XCTestCase {
         _ = createSheet
         _ = roomView
         _ = catalogView
+    }
+
+    @MainActor
+    func testBotLiveStreamViewModelSubscribesToWsProgressEventsAndRejectsLateHeartbeats() async throws {
+        let tokenStore = ParityV024TokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "tok_ws")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let sseClient = ScriptedAgUiStreamClient()
+        let wsProgressClient = ScriptedDeskProgressClient()
+        let viewModel = BotLiveStreamViewModel(
+            client: sseClient,
+            progressClient: wsProgressClient,
+            profileStore: profileStore
+        )
+
+        viewModel.connect(botId: "bot-target", runId: "run-42")
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        sseClient.emit(.event(.runStarted(threadId: "t1", runId: "run-42", timestamp: 1000)))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(viewModel.sessionState.isRunning)
+        let seqAfterStart = viewModel.sessionState.lastHeartbeatSequence
+
+        let mismatchedBotFrame = """
+        {
+          "type": "events",
+          "events": [{
+            "seq": 1,
+            "type": "bot.chat.progress",
+            "payload": {
+              "botId": "bot-other",
+              "conversationId": "c2",
+              "messageId": "m-other",
+              "phase": "pass1",
+              "label": "다른 봇 진행 메시지",
+              "heartbeat": true,
+              "hasOutput": false
+            },
+            "ts": 2000
+          }]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(mismatchedBotFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart)
+
+        let matchingBotFrame = """
+        {
+          "type": "events",
+          "events": [{
+            "seq": 2,
+            "type": "bot.chat.progress",
+            "payload": {
+              "botId": "bot-target",
+              "conversationId": "c1",
+              "messageId": "m-1",
+              "phase": "pass1",
+              "label": "1단계: 4항목 분석 중…",
+              "heartbeat": true,
+              "hasOutput": false
+            },
+            "ts": 3000
+          }]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(matchingBotFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(viewModel.sessionState.liveProgressLabel, "1단계: 4항목 분석 중…")
+        XCTAssertEqual(viewModel.sessionState.liveProgressPhase, "pass1")
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 1)
+
+        let singleEnvelopeTurnProgress = """
+        {
+          "seq": 3,
+          "type": "agent.turn.progress",
+          "payload": {
+            "sessionId": "sess-99",
+            "turnId": "turn-distinct-99",
+            "label": "2단계: 재작성된 프롬프트 실행 중…",
+            "phase": "pass2",
+            "heartbeat": true,
+            "hasOutput": true
+          },
+          "ts": 4000
+        }
+        """
+        wsProgressClient.emitRawWsFrame(singleEnvelopeTurnProgress)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(viewModel.sessionState.liveProgressLabel, "2단계: 재작성된 프롬프트 실행 중…")
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        let terminalAndLateFrame = """
+        {
+          "type": "events",
+          "events": [
+            {
+              "seq": 4,
+              "type": "bot.chat.message",
+              "payload": {
+                "botId": "bot-target",
+                "messageId": "m-1",
+                "phase": "done"
+              },
+              "ts": 5000
+            },
+            {
+              "seq": 5,
+              "type": "bot.chat.progress",
+              "payload": {
+                "botId": "bot-target",
+                "conversationId": "c1",
+                "messageId": "m-1",
+                "phase": "pass2",
+                "label": "완료 후 지연 하트비트",
+                "heartbeat": true,
+                "hasOutput": false
+              },
+              "ts": 6000
+            }
+          ]
+        }
+        """
+        wsProgressClient.emitRawWsFrame(terminalAndLateFrame)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        sseClient.emit(.event(.runFinished(threadId: "t1", runId: "run-42", timestamp: 7000, outcome: .success, interrupt: nil, result: nil)))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(viewModel.sessionState.isRunning)
+
+        wsProgressClient.emitRawWsFrame(singleEnvelopeTurnProgress)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(viewModel.sessionState.isRunning)
+        XCTAssertNil(viewModel.sessionState.liveProgressLabel)
+        XCTAssertEqual(viewModel.sessionState.lastHeartbeatSequence, seqAfterStart + 2)
+
+        viewModel.disconnect()
+        sseClient.finish()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertGreaterThanOrEqual(wsProgressClient.terminationCount(), 1)
     }
 }
