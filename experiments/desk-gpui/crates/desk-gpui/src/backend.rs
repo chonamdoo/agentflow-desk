@@ -133,7 +133,10 @@ pub enum BackendMsg {
     NavigateSettings,
     NavigateConnections,
     SelectSchedule,
-    ScheduleCalendarLoaded(Result<ScheduleCalendarResponse, String>),
+    ScheduleCalendarLoaded {
+        request_gen: u64,
+        result: Result<ScheduleCalendarResponse, String>,
+    },
     OpenConnectWizard(Option<ExternalConnectorKind>),
     CloseConnectWizard,
     ConnectorsLoaded(Result<UnifiedConnectorsResponse, String>),
@@ -2462,15 +2465,17 @@ impl BackendController {
     /// Loads calendar routines, occurrences, and upcoming runs from `GET /api/schedules/calendar`.
     pub fn load_schedule_calendar(
         &self,
+        request_gen: u64,
         start_ms: i64,
         end_ms: i64,
         tz_offset_minutes: i32,
         upcoming_limit: usize,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ScheduleCalendarLoaded(Err(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = self.ui_tx.try_send(BackendMsg::ScheduleCalendarLoaded {
+                request_gen,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -2479,7 +2484,12 @@ impl BackendController {
                 .get_schedule_calendar(start_ms, end_ms, tz_offset_minutes, upcoming_limit)
                 .await
                 .map_err(|err| format_automation_api_error_ko(&err));
-            let _ = tx.send(BackendMsg::ScheduleCalendarLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::ScheduleCalendarLoaded {
+                    request_gen,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -2504,7 +2514,7 @@ impl BackendController {
     /// Fetches a bot's routine list and opens `RoutineModal` populated with the matching routine.
     pub fn open_schedule_routine_for_edit(&self, bot_id: String, routine_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ScheduleCalendarLoaded(Err(
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
@@ -2527,7 +2537,7 @@ impl BackendController {
                             .await;
                     } else {
                         let _ = tx
-                            .send(BackendMsg::ScheduleCalendarLoaded(Err(
+                            .send(BackendMsg::BotsActionResult(Err(
                                 "선택한 스케줄 루틴을 찾을 수 없습니다. 새로고침해 주세요."
                                     .to_string(),
                             )))
@@ -2536,7 +2546,7 @@ impl BackendController {
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::ScheduleCalendarLoaded(Err(
+                        .send(BackendMsg::BotsActionResult(Err(
                             format_automation_api_error_ko(&err),
                         )))
                         .await;

@@ -22,6 +22,7 @@ const MS_PER_MINUTE: i64 = 60_000;
 const MS_PER_DAY: i64 = 86_400_000;
 const WEEK_CARD_VISIBLE_LIMIT: usize = 4;
 const MONTH_CHIP_VISIBLE_LIMIT: usize = 2;
+const MONTH_ROW_HEIGHT_PX: f32 = 90.0;
 const WEEKDAY_LABELS_KO: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
 
 /// Active calendar granularity in the Schedule view.
@@ -353,12 +354,17 @@ fn current_utc_ms() -> i64 {
 /// Callback hooks connecting `SchedulePane` user actions to backend commands and modals.
 #[derive(Clone)]
 pub struct SchedulePaneCallbacks {
-    pub on_reload_range: Arc<dyn Fn(i64, i64, i32) + Send + Sync>,
+    pub on_reload_range: Arc<dyn Fn(u64, i64, i64, i32) + Send + Sync>,
     pub on_new_schedule: Arc<dyn Fn() + Send + Sync>,
     pub on_edit_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_toggle_pause: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_open_bot: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// Returns true only when an async calendar response matches the latest issued request generation.
+pub fn should_apply_calendar_response(current_gen: u64, response_gen: u64) -> bool {
+    current_gen != 0 && current_gen == response_gen
 }
 
 /// Interactive AgentFlow Schedule Calendar supporting Day/Week/Month views and Upcoming runs.
@@ -370,6 +376,7 @@ pub struct SchedulePane {
     today: CivilDate,
     tz_offset_minutes: i32,
     timezone_label: String,
+    request_gen: u64,
     loading: bool,
     error_message: Option<String>,
     has_bots: bool,
@@ -393,6 +400,7 @@ impl SchedulePane {
             today,
             tz_offset_minutes,
             timezone_label,
+            request_gen: 0,
             loading: false,
             error_message: None,
             has_bots: false,
@@ -435,18 +443,23 @@ impl SchedulePane {
     pub fn reload_current_range(&mut self, cx: &mut Context<Self>) {
         let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), self.tz_offset_minutes);
         self.today = today;
+        self.request_gen = self.request_gen.wrapping_add(1).max(1);
         self.loading = true;
         self.error_message = None;
         let (start_ms, end_ms, tz_offset) = self.current_query_window();
-        (self.callbacks.on_reload_range)(start_ms, end_ms, tz_offset);
+        (self.callbacks.on_reload_range)(self.request_gen, start_ms, end_ms, tz_offset);
         cx.notify();
     }
 
     pub fn apply_calendar_result(
         &mut self,
+        request_gen: u64,
         result: Result<ScheduleCalendarResponse, String>,
         cx: &mut Context<Self>,
     ) {
+        if !should_apply_calendar_response(self.request_gen, request_gen) {
+            return;
+        }
         self.loading = false;
         match result {
             Ok(resp) => {
@@ -849,6 +862,7 @@ impl SchedulePane {
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .overflow_hidden()
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -1245,17 +1259,16 @@ impl SchedulePane {
         }
 
         let mut weeks_col = div()
-            .flex_1()
-            .min_h_0()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(6.0))
+            .pb(px(8.0));
 
         for week_ix in 0..week_count {
             let mut row = div()
-                .flex_1()
-                .min_h(px(74.0))
+                .h(px(MONTH_ROW_HEIGHT_PX))
+                .flex_shrink_0()
                 .w_full()
                 .flex()
                 .gap(px(6.0));
@@ -1273,6 +1286,8 @@ impl SchedulePane {
                     .id(("schedule-month-cell", cell_ix))
                     .flex_1()
                     .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
                     .rounded(px(radius::MD))
                     .p(px(6.0))
                     .bg(if in_month {
@@ -1393,7 +1408,11 @@ impl SchedulePane {
             .flex()
             .flex_col()
             .child(header_row)
-            .child(weeks_col)
+            .child(render_block_scroll_viewport(
+                "schedule-month-scroll",
+                &self.calendar_scroll,
+                weeks_col,
+            ))
     }
 
     fn render_upcoming_sidebar(
@@ -2053,5 +2072,15 @@ mod tests {
         }
         assert!(!prod_source.contains(concat!("rgb", "(0x")));
         assert!(!prod_source.contains(concat!("rgba", "(0x")));
+    }
+
+    #[test]
+    fn request_generation_guard_drops_stale_responses_and_month_rows_fit_two_chips() {
+        assert!(!should_apply_calendar_response(0, 0));
+        assert!(!should_apply_calendar_response(3, 1));
+        assert!(!should_apply_calendar_response(3, 2));
+        assert!(!should_apply_calendar_response(3, 4));
+        assert!(should_apply_calendar_response(3, 3));
+        const { assert!(MONTH_ROW_HEIGHT_PX >= 86.0) };
     }
 }

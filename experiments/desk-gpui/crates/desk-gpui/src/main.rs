@@ -1676,14 +1676,17 @@ impl DeskApp {
             SchedulePane::new(
                 cx,
                 SchedulePaneCallbacks {
-                    on_reload_range: Arc::new(move |start_ms, end_ms, tz_offset_minutes| {
-                        backend_sched_reload.load_schedule_calendar(
-                            start_ms,
-                            end_ms,
-                            tz_offset_minutes,
-                            25,
-                        );
-                    }),
+                    on_reload_range: Arc::new(
+                        move |request_gen, start_ms, end_ms, tz_offset_minutes| {
+                            backend_sched_reload.load_schedule_calendar(
+                                request_gen,
+                                start_ms,
+                                end_ms,
+                                tz_offset_minutes,
+                                25,
+                            );
+                        },
+                    ),
                     on_new_schedule: Arc::new(move || {
                         if let Some(bot_id) =
                             sched_default_bot_slot.lock().expect("sched_bot").clone()
@@ -3157,9 +3160,12 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
-            BackendMsg::ScheduleCalendarLoaded(res) => {
+            BackendMsg::ScheduleCalendarLoaded {
+                request_gen,
+                result,
+            } => {
                 self.schedule_pane.update(cx, |pane, cx| {
-                    pane.apply_calendar_result(res, cx);
+                    pane.apply_calendar_result(request_gen, result, cx);
                 });
                 cx.notify();
             }
