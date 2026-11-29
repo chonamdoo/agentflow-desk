@@ -312,8 +312,51 @@ fn format_registered_projects(projects: &[(String, String)]) -> String {
     }
 }
 
+const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str =
+    "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
+     When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image/HTML references so AgentFlow displays them inline and in its right-side preview panel.";
+
 const AGENTFLOW_NAMING_INSTRUCTION: &str =
     "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
+
+const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-chrome",
+];
+
+const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
+    "--disable",
+    "browser_use",
+    "--disable",
+    "browser_use_external",
+    "--disable",
+    "browser_use_full_cdp_access",
+    "--disable",
+    "in_app_browser",
+    "--disable",
+    "computer_use",
+    "--disable",
+    "plugins",
+    "--disable",
+    "remote_plugin",
+    "--disable",
+    "apps",
+    "--disable",
+    "skill_search",
+    "--disable",
+    "skill_mcp_dependency_install",
+    "--enable",
+    "skip_host_skill_discovery",
+    "-c",
+    "mcp_servers={}",
+    "-c",
+    "plugins={}",
+    "-c",
+    r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
+];
+
+const AGY_SESSION_ISOLATION_ARGS: &[&str] = &["--disable-slash-commands"];
 
 fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     let resolved_name = project_name
@@ -333,6 +376,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
@@ -349,6 +393,7 @@ fn build_orchestrator_role_prompt(clean_cwd: &str, projects: &[(String, String)]
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
+         {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION}"
     )
 }
@@ -523,6 +568,11 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
             args.push(format_cli_prompt(input.prompt, None, handoff_context));
             args.push("--output-format".to_string());
             args.push("json".to_string());
+            args.extend(
+                CLAUDE_SESSION_ISOLATION_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string()),
+            );
             if let Some(rp) = clean_role_prompt {
                 args.push("--append-system-prompt".to_string());
                 args.push(rp.to_string());
@@ -548,6 +598,11 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
             }
             args.push("--json".to_string());
             args.push("--skip-git-repo-check".to_string());
+            args.extend(
+                CODEX_SESSION_ISOLATION_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string()),
+            );
             if let Some(m) = clean_model {
                 args.push("-m".to_string());
                 args.push(m.to_string());
@@ -574,6 +629,11 @@ pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvoc
             ));
             args.push("--output-format".to_string());
             args.push("json".to_string());
+            args.extend(
+                AGY_SESSION_ISOLATION_ARGS
+                    .iter()
+                    .map(|arg| (*arg).to_string()),
+            );
             if let Some(tok) = clean_resume {
                 args.push("--resume".to_string());
                 args.push(tok.to_string());
@@ -2158,11 +2218,21 @@ mod tests {
     use serde_json::json;
 
     use super::{
+        AGY_SESSION_ISOLATION_ARGS, CLAUDE_SESSION_ISOLATION_ARGS, CODEX_SESSION_ISOLATION_ARGS,
         CliTurnInvocationInput, RolePromptContext, agy_model_has_embedded_effort,
         build_cli_invocation, build_cli_turn_invocation, build_conversation_handoff_context,
         build_role_system_prompt, classify_cli_turn_error, resolve_workflow_step_invocation,
         session_needs_role_prompt,
     };
+
+    fn with_slice<'a>(prefix: &[&'a str], middle: &[&'a str], suffix: &[&'a str]) -> Vec<&'a str> {
+        prefix
+            .iter()
+            .chain(middle.iter())
+            .chain(suffix.iter())
+            .copied()
+            .collect()
+    }
 
     #[test]
     fn handoff_uses_the_last_twelve_nonempty_turns_in_session_order() {
@@ -2279,14 +2349,11 @@ mod tests {
         );
         assert_eq!(
             agy_embedded.args,
-            vec![
-                "-p",
-                "solve",
-                "--output-format",
-                "json",
-                "--model",
-                "gemini-4-neon-high",
-            ]
+            with_slice(
+                &["-p", "solve", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--model", "gemini-4-neon-high"],
+            )
         );
 
         let agy_future_embedded = build_cli_invocation(
@@ -2299,14 +2366,11 @@ mod tests {
         );
         assert_eq!(
             agy_future_embedded.args,
-            vec![
-                "-p",
-                "solve",
-                "--output-format",
-                "json",
-                "--model",
-                "gemini-5-pro-xhigh",
-            ]
+            with_slice(
+                &["-p", "solve", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--model", "gemini-5-pro-xhigh"],
+            )
         );
 
         let agy_plain = build_cli_invocation(
@@ -2319,16 +2383,11 @@ mod tests {
         );
         assert_eq!(
             agy_plain.args,
-            vec![
-                "-p",
-                "solve",
-                "--output-format",
-                "json",
-                "--model",
-                "gemini-4-neon",
-                "--effort",
-                "medium",
-            ]
+            with_slice(
+                &["-p", "solve", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--model", "gemini-4-neon", "--effort", "medium"],
+            )
         );
 
         let agy_default_with_effort = build_cli_invocation(
@@ -2341,7 +2400,11 @@ mod tests {
         );
         assert_eq!(
             agy_default_with_effort.args,
-            vec!["-p", "solve", "--output-format", "json", "--effort", "high"]
+            with_slice(
+                &["-p", "solve", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--effort", "high"],
+            )
         );
 
         let codex_future_effort = build_cli_invocation(
@@ -2354,16 +2417,17 @@ mod tests {
         );
         assert_eq!(
             codex_future_effort.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-6.0",
-                "-c",
-                "model_reasoning_effort=extreme_v2-tier",
-                "ship",
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &[
+                    "-m",
+                    "gpt-6.0",
+                    "-c",
+                    "model_reasoning_effort=extreme_v2-tier",
+                    "ship",
+                ],
+            )
         );
 
         let codex_unsafe_effort = build_cli_invocation(
@@ -2376,14 +2440,11 @@ mod tests {
         );
         assert_eq!(
             codex_unsafe_effort.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-6.0",
-                "ship"
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &["-m", "gpt-6.0", "ship"],
+            )
         );
     }
 
@@ -2394,7 +2455,11 @@ mod tests {
         assert!(!claude_default.args.iter().any(|a| a == "--model"));
         assert_eq!(
             claude_default.args,
-            vec!["-p", "hello", "--output-format", "json", "--effort", "high"]
+            with_slice(
+                &["-p", "hello", "--output-format", "json"],
+                CLAUDE_SESSION_ISOLATION_ARGS,
+                &["--effort", "high"],
+            )
         );
 
         let agy_default =
@@ -2405,14 +2470,11 @@ mod tests {
             build_cli_invocation("codex", "fix", None, Some("default"), Some("HIGH"), None);
         assert_eq!(
             codex_default_effort.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-c",
-                "model_reasoning_effort=high",
-                "fix",
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &["-c", "model_reasoning_effort=high", "fix"],
+            )
         );
 
         let codex_explicit = build_cli_invocation(
@@ -2425,18 +2487,17 @@ mod tests {
         );
         assert_eq!(
             codex_explicit.args,
-            vec![
-                "exec",
-                "resume",
-                "th-1",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-5.4",
-                "-c",
-                "model_reasoning_effort=xhigh",
-                "ship it",
-            ]
+            with_slice(
+                &["exec", "resume", "th-1", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &[
+                    "-m",
+                    "gpt-5.4",
+                    "-c",
+                    "model_reasoning_effort=xhigh",
+                    "ship it",
+                ],
+            )
         );
 
         let codex_ultra = build_cli_invocation(
@@ -2449,27 +2510,22 @@ mod tests {
         );
         assert_eq!(
             codex_ultra.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-5.4",
-                "-c",
-                "model_reasoning_effort=ultra",
-                "deep task",
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &[
+                    "-m",
+                    "gpt-5.4",
+                    "-c",
+                    "model_reasoning_effort=ultra",
+                    "deep task",
+                ],
+            )
         );
     }
 
     #[test]
     fn build_role_system_prompt_covers_pm_orchestrator_and_other_roles() {
-        let forbidden = [
-            concat!("code", "den"),
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-        ];
-
         let pm = build_role_system_prompt(&RolePromptContext {
             role: "pm",
             project_name: Some("ai_bot_trading"),
@@ -2488,9 +2544,6 @@ mod tests {
         assert!(pm.contains("verify edge cases and regressions with tests"));
         assert!(pm.contains("Korean"));
         assert!(!pm.contains('\n'));
-        for token in forbidden {
-            assert!(!pm.to_ascii_lowercase().contains(token));
-        }
 
         let pm_fallback = build_role_system_prompt(&RolePromptContext {
             role: "PM",
@@ -2519,11 +2572,13 @@ mod tests {
         assert!(orch.contains("Beta (/work/beta)"));
         assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
         assert!(!orch.contains('\n'));
-        for token in forbidden {
-            assert!(!orch.to_ascii_lowercase().contains(token));
-        }
         for prompt in [&pm, &orch] {
             assert!(!prompt.contains("`af`"));
+            assert!(prompt.contains("Never invoke external browsers (such as ego-browser)"));
+            assert!(prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)"));
+            assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
+            assert!(prompt.contains("markdown image/HTML references"));
+            assert!(prompt.contains("right-side preview panel"));
             assert!(prompt.ends_with(
                 r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
             ));
@@ -2600,14 +2655,11 @@ mod tests {
         });
         assert_eq!(
             claude_fresh.args,
-            vec![
-                "-p",
-                "너 pm역할하는거지?",
-                "--output-format",
-                "json",
-                "--append-system-prompt",
-                rp.as_str(),
-            ]
+            with_slice(
+                &["-p", "너 pm역할하는거지?", "--output-format", "json"],
+                CLAUDE_SESSION_ISOLATION_ARGS,
+                &["--append-system-prompt", rp.as_str()],
+            )
         );
 
         let claude_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2622,20 +2674,20 @@ mod tests {
         });
         assert_eq!(
             claude_resume.args,
-            vec![
-                "-p",
-                "후속 질문",
-                "--output-format",
-                "json",
-                "--append-system-prompt",
-                rp.as_str(),
-                "--resume",
-                "c-tok-1",
-                "--model",
-                "opus",
-                "--effort",
-                "high",
-            ]
+            with_slice(
+                &["-p", "후속 질문", "--output-format", "json"],
+                CLAUDE_SESSION_ISOLATION_ARGS,
+                &[
+                    "--append-system-prompt",
+                    rp.as_str(),
+                    "--resume",
+                    "c-tok-1",
+                    "--model",
+                    "opus",
+                    "--effort",
+                    "high",
+                ],
+            )
         );
 
         let codex_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2650,14 +2702,11 @@ mod tests {
         });
         assert_eq!(
             codex_fresh.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-5.4",
-                expected_prefixed.as_str(),
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &["-m", "gpt-5.4", expected_prefixed.as_str()],
+            )
         );
 
         let codex_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2672,16 +2721,11 @@ mod tests {
         });
         assert_eq!(
             codex_resume.args,
-            vec![
-                "exec",
-                "resume",
-                "th-42",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-5.4",
-                "후속 질문",
-            ]
+            with_slice(
+                &["exec", "resume", "th-42", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &["-m", "gpt-5.4", "후속 질문"],
+            )
         );
 
         let agy_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2696,14 +2740,11 @@ mod tests {
         });
         assert_eq!(
             agy_fresh.args,
-            vec![
-                "-p",
-                expected_prefixed.as_str(),
-                "--output-format",
-                "json",
-                "--effort",
-                "medium",
-            ]
+            with_slice(
+                &["-p", expected_prefixed.as_str(), "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--effort", "medium"],
+            )
         );
 
         let agy_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2718,14 +2759,11 @@ mod tests {
         });
         assert_eq!(
             agy_resume.args,
-            vec![
-                "-p",
-                "후속 질문",
-                "--output-format",
-                "json",
-                "--resume",
-                "conv-9",
-            ]
+            with_slice(
+                &["-p", "후속 질문", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--resume", "conv-9"],
+            )
         );
 
         let claude_blank_role = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -2742,6 +2780,82 @@ mod tests {
             .args
             .iter()
             .any(|a| a == "--append-system-prompt"));
+    }
+
+    #[test]
+    fn session_cli_isolation_flags_block_host_skills_external_browsers_and_mcps() {
+        let codex = build_cli_invocation("codex", "inspect repo", None, None, None, None);
+        assert_eq!(
+            codex.args,
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "browser_use_external",
+                "--disable",
+                "browser_use_full_cdp_access",
+                "--disable",
+                "in_app_browser",
+                "--disable",
+                "computer_use",
+                "--disable",
+                "plugins",
+                "--disable",
+                "remote_plugin",
+                "--disable",
+                "apps",
+                "--disable",
+                "skill_search",
+                "--disable",
+                "skill_mcp_dependency_install",
+                "--enable",
+                "skip_host_skill_discovery",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "plugins={}",
+                "-c",
+                r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
+                "inspect repo",
+            ]
+        );
+        assert!(!codex.args.iter().any(|arg| arg == "--sandbox" || arg == "--ephemeral"));
+
+        let claude = build_cli_invocation("claude", "inspect repo", None, None, None, None);
+        assert_eq!(
+            claude.args,
+            vec![
+                "-p",
+                "inspect repo",
+                "--output-format",
+                "json",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
+            ]
+        );
+        assert!(
+            !claude
+                .args
+                .iter()
+                .any(|arg| arg == "--tools" || arg == "--no-session-persistence" || arg == "--bare")
+        );
+
+        let agy = build_cli_invocation("agy", "inspect repo", None, None, None, None);
+        assert_eq!(
+            agy.args,
+            vec![
+                "-p",
+                "inspect repo",
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+            ]
+        );
+        assert!(!agy.args.iter().any(|arg| arg == "--mode" || arg == "--sandbox"));
     }
 
     #[test]
@@ -2785,16 +2899,17 @@ mod tests {
         assert!(!work_model.inherited);
         assert_eq!(
             work_inv.args,
-            vec![
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-m",
-                "gpt-5.4",
-                "-c",
-                "model_reasoning_effort=max",
-                "run work",
-            ]
+            with_slice(
+                &["exec", "--json", "--skip-git-repo-check"],
+                CODEX_SESSION_ISOLATION_ARGS,
+                &[
+                    "-m",
+                    "gpt-5.4",
+                    "-c",
+                    "model_reasoning_effort=max",
+                    "run work",
+                ],
+            )
         );
 
         let (survey_model, survey_inv) = resolve_workflow_step_invocation(
@@ -2812,14 +2927,11 @@ mod tests {
         assert!(!survey_model.inherited);
         assert_eq!(
             survey_inv.args,
-            vec![
-                "-p",
-                "run survey",
-                "--output-format",
-                "json",
-                "--model",
-                "gemini-4-neon-high",
-            ]
+            with_slice(
+                &["-p", "run survey", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &["--model", "gemini-4-neon-high"],
+            )
         );
 
         let (review_model, review_inv) = resolve_workflow_step_invocation(
@@ -2837,16 +2949,11 @@ mod tests {
         assert!(review_model.inherited);
         assert_eq!(
             review_inv.args,
-            vec![
-                "-p",
-                "run review",
-                "--output-format",
-                "json",
-                "--model",
-                "opus",
-                "--effort",
-                "high",
-            ]
+            with_slice(
+                &["-p", "run review", "--output-format", "json"],
+                CLAUDE_SESSION_ISOLATION_ARGS,
+                &["--model", "opus", "--effort", "high"],
+            )
         );
 
         let (fallback_model, fallback_inv) = resolve_workflow_step_invocation(
@@ -2864,7 +2971,11 @@ mod tests {
         assert!(fallback_model.inherited);
         assert_eq!(
             fallback_inv.args,
-            vec!["-p", "run plan", "--output-format", "json"]
+            with_slice(
+                &["-p", "run plan", "--output-format", "json"],
+                AGY_SESSION_ISOLATION_ARGS,
+                &[],
+            )
         );
     }
 
