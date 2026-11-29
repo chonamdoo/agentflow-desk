@@ -261,6 +261,9 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let res = run_db(ctx.db, move |db| db.update_session(&sid, &body)).await;
+            if res.is_ok() {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
             return Some(match res {
                 Ok((session, _seq)) => {
                     json_response_opts(StatusCode::OK, &session, ctx.csp_host, ctx.skip_csp)

@@ -420,6 +420,373 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
+fn parse_json_objects_rev(raw: &str) -> Vec<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return vec![val];
+    }
+    let mut objects = Vec::new();
+    for line in trimmed.lines().rev() {
+        let candidate = line.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(candidate)
+            && val.is_object()
+        {
+            objects.push(val);
+        }
+    }
+    objects
+}
+
+fn json_object_has_error_signal(val: &Value) -> bool {
+    val.get("is_error").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            val.get("type").and_then(Value::as_str),
+            Some("error" | "turn.failed")
+        )
+        || val.get("error").is_some_and(|v| !v.is_null())
+        || val.get("api_error").is_some_and(|v| !v.is_null())
+        || val.get("api_error_type").is_some_and(|v| !v.is_null())
+        || val
+            .get("api_error_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+        || val
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+}
+
+fn codex_object_has_assistant_message(val: &Value) -> bool {
+    if val.get("type").and_then(Value::as_str) == Some("item.completed")
+        && let Some(item) = val.get("item")
+        && matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("agent_message" | "assistant_message")
+        )
+        && extract_codex_item_text(item).is_some()
+    {
+        return true;
+    }
+    non_empty_trimmed(val.get("last_agent_message")).is_some()
+        || val
+            .get("msg")
+            .and_then(|m| non_empty_trimmed(m.get("last_agent_message")))
+            .is_some()
+        || non_empty_trimmed(val.get("result")).is_some()
+}
+
+fn is_cli_error_output(provider: &str, stdout: &str) -> bool {
+    let objects = parse_json_objects_rev(stdout);
+    if objects.is_empty() {
+        return false;
+    }
+    if objects
+        .iter()
+        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if objects
+        .iter()
+        .any(|val| val.get("type").and_then(Value::as_str) == Some("turn.failed"))
+    {
+        return true;
+    }
+    if provider.trim().eq_ignore_ascii_case("codex") {
+        let has_message = objects.iter().any(codex_object_has_assistant_message);
+        return !has_message && objects.iter().any(json_object_has_error_signal);
+    }
+    let primary = &objects[0];
+    if matches!(primary.get("type").and_then(Value::as_str), Some("error"))
+        || primary
+            .get("api_error_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+        || primary
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| s >= 400)
+    {
+        return true;
+    }
+    primary.get("error").is_some_and(|v| !v.is_null())
+        && non_empty_trimmed(primary.get("result")).is_none()
+        && non_empty_trimmed(primary.get("response")).is_none()
+        && non_empty_trimmed(primary.get("text")).is_none()
+}
+
+fn extract_direct_json_error_message(val: &Value) -> Option<String> {
+    non_empty_trimmed(val.get("result"))
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| non_empty_trimmed(e.get("message")))
+        })
+        .or_else(|| non_empty_trimmed(val.get("error")))
+        .or_else(|| non_empty_trimmed(val.get("message")))
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("error"))
+                .and_then(|e| non_empty_trimmed(e.get("message")))
+        })
+        .or_else(|| non_empty_trimmed(val.get("detail")))
+        .or_else(|| non_empty_trimmed(val.get("error_description")))
+}
+
+fn extract_clean_json_error_message(val: &Value) -> Option<String> {
+    let raw = extract_direct_json_error_message(val)?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(nested) = serde_json::from_str::<Value>(trimmed)
+        && nested.is_object()
+    {
+        return extract_direct_json_error_message(&nested).filter(|inner| {
+            !(inner.starts_with('{')
+                && serde_json::from_str::<Value>(inner).is_ok_and(|v| v.is_object()))
+        });
+    }
+    Some(trimmed.to_string())
+}
+
+fn find_structured_error_object(raw: &str) -> Option<Value> {
+    let objects = parse_json_objects_rev(raw);
+    if let Some(with_msg) = objects
+        .iter()
+        .find(|obj| json_object_has_error_signal(obj) && extract_clean_json_error_message(obj).is_some())
+    {
+        return Some(with_msg.clone());
+    }
+    objects
+        .into_iter()
+        .find(json_object_has_error_signal)
+}
+
+fn collect_error_tags(val: &Value) -> Vec<String> {
+    let candidates = [
+        val.get("api_error"),
+        val.get("api_error_type"),
+        val.get("code"),
+        val.get("error").and_then(|e| e.get("type")),
+        val.get("error").and_then(|e| e.get("code")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn extract_http_status_code(val: &Value) -> Option<i64> {
+    val.get("api_error_status")
+        .and_then(Value::as_i64)
+        .or_else(|| val.get("status").and_then(Value::as_i64))
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("status"))
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64)
+        })
+}
+
+fn text_indicates_rate_limit(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("usage limit")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("usage_limit_reached")
+        || lower.contains("weekly limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("too many requests")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+}
+
+fn text_indicates_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("unauthorized")
+        || lower.contains("authentication")
+        || lower.contains("not logged in")
+        || lower.contains("please log in")
+        || lower.contains("login required")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid x-api-key")
+        || lower.contains("token expired")
+        || lower.contains("expired token")
+        || lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+}
+
+fn provider_display_label(provider: &str) -> &str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "Claude",
+        "codex" => "Codex",
+        "agy" | "antigravity" => "AGY",
+        "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        "cursor" => "Cursor",
+        other if !other.is_empty() => provider.trim(),
+        _ => "CLI",
+    }
+}
+
+fn provider_switch_alternatives(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "codex, agy",
+        "codex" => "claude, agy",
+        "agy" | "antigravity" => "claude, codex",
+        _ => "claude, codex, agy",
+    }
+}
+
+fn provider_login_hint(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "claude login",
+        "codex" => "codex login",
+        "agy" | "antigravity" => "agy acp --login",
+        "gemini" => "gemini",
+        "opencode" => "opencode",
+        "cursor" => "cursor agent login",
+        _ => "CLI 로그인",
+    }
+}
+
+fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
+    let label = provider_display_label(provider);
+    let alts = provider_switch_alternatives(provider);
+    format!(
+        "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 공급자({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
+    )
+}
+
+fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
+    let label = provider_display_label(provider);
+    let login_hint = provider_login_hint(provider);
+    format!(
+        "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
+    )
+}
+
+/// Extracts a concise error code and sanitized human-readable message from provider CLI output.
+pub fn extract_cli_error(
+    provider: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> (&'static str, String) {
+    let structured = find_structured_error_object(stdout)
+        .map(|obj| (obj, stderr.trim()))
+        .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
+
+    if let Some((err_obj, alt_stream)) = structured {
+        let mut human_reason = extract_clean_json_error_message(&err_obj);
+        if human_reason.is_none()
+            && !alt_stream.is_empty()
+            && parse_json_objects_rev(alt_stream).is_empty()
+        {
+            human_reason = Some(alt_stream.to_string());
+        }
+
+        let status_code = extract_http_status_code(&err_obj);
+        let tags = collect_error_tags(&err_obj);
+        let is_rate_limit = status_code == Some(429)
+            || tags.iter().any(|t| {
+                t == "usage_limit_reached"
+                    || t.contains("rate_limit")
+                    || t.contains("quota")
+                    || t == "too_many_requests"
+            })
+            || human_reason
+                .as_deref()
+                .is_some_and(text_indicates_rate_limit);
+
+        if is_rate_limit {
+            let reason = human_reason
+                .unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
+            let msg = format_usage_limit_message(provider, &reason);
+            return (
+                "usage_limit_reached",
+                truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            );
+        }
+
+        let is_auth = matches!(status_code, Some(401 | 403))
+            || tags.iter().any(|t| {
+                t.contains("auth")
+                    || t.contains("unauthorized")
+                    || t == "permission_error"
+                    || t == "invalid_api_key"
+                    || t == "token_expired"
+                    || t == "login_required"
+            })
+            || human_reason
+                .as_deref()
+                .is_some_and(text_indicates_auth_error);
+
+        if is_auth {
+            let reason = human_reason
+                .unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
+            let msg = format_auth_required_message(provider, &reason);
+            return (
+                "auth_required",
+                truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            );
+        }
+
+        let label = provider_display_label(provider);
+        let reason = human_reason
+            .unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
+        return (
+            "cli_error",
+            truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        );
+    }
+
+    let plain = if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        format!(
+            "Provider CLI exited with status {}",
+            exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string())
+        )
+    };
+
+    if text_indicates_rate_limit(&plain) {
+        let msg = format_usage_limit_message(provider, &plain);
+        return (
+            "usage_limit_reached",
+            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        );
+    }
+    if text_indicates_auth_error(&plain) {
+        let msg = format_auth_required_message(provider, &plain);
+        return (
+            "auth_required",
+            truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+        );
+    }
+    (
+        "cli_exit_nonzero",
+        truncate_utf8_chars(&plain, MAX_ERROR_MESSAGE_CHARS).to_string(),
+    )
+}
+
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     if let Ok(mut guard) = state.active_turns.lock()
@@ -718,6 +1085,25 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                 }
                 match wait_res {
                     Ok(status) if status.success() => {
+                        if is_cli_error_output(&session.provider, &stdout_str) {
+                            let (code, detail) = extract_cli_error(
+                                &session.provider,
+                                &stdout_str,
+                                &stderr_str,
+                                status.code(),
+                            );
+                            fail_turn_and_notify(
+                                &db,
+                                &realtime,
+                                &session.id,
+                                &thread_id,
+                                &turn_id,
+                                code,
+                                &detail,
+                            )
+                            .await;
+                            return;
+                        }
                         let parsed = parse_cli_output(&session.provider, &stdout_str);
                         let sid = session.id.clone();
                         let tid = thread_id.clone();
@@ -744,23 +1130,19 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
                         sync_db_events_and_notify(&db, &realtime).await;
                     }
                     Ok(status) => {
-                        let detail = if !stderr_str.trim().is_empty() {
-                            stderr_str.trim().to_string()
-                        } else if !stdout_str.trim().is_empty() {
-                            stdout_str.trim().to_string()
-                        } else {
-                            format!(
-                                "Provider CLI exited with status {}",
-                                status.code().map_or_else(|| "signal".to_string(), |c| c.to_string())
-                            )
-                        };
+                        let (code, detail) = extract_cli_error(
+                            &session.provider,
+                            &stdout_str,
+                            &stderr_str,
+                            status.code(),
+                        );
                         fail_turn_and_notify(
                             &db,
                             &realtime,
                             &session.id,
                             &thread_id,
                             &turn_id,
-                            "cli_exit_nonzero",
+                            code,
                             &detail,
                         )
                         .await;

@@ -12,8 +12,8 @@ use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{
-    build_cli_invocation, build_enriched_path, parse_cli_output, resolve_provider_binary,
-    resolve_provider_binary_with_system_dirs,
+    build_cli_invocation, build_enriched_path, extract_cli_error, parse_cli_output,
+    resolve_provider_binary, resolve_provider_binary_with_system_dirs,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
@@ -1160,6 +1160,292 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
             .iter()
             .all(|t| matches!(t["status"].as_str(), Some("completed" | "interrupted")))
     );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
+    let claude_429 = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":12,"duration_api_ms":10,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-secret-1","usage":{"input_tokens":5},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
+    let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
+    assert_eq!(code, "usage_limit_reached");
+    assert!(msg.contains("You've hit your weekly limit"));
+    assert!(msg.contains("하단 모델 선택에서 다른 공급자(codex, agy)나 계정으로 전환"));
+    assert!(!msg.contains("credential_expires_at"));
+    assert!(!msg.contains("duration_api_ms"));
+    assert!(!msg.contains("session_id"));
+    assert!(!msg.contains('{'));
+    assert!(!msg.contains('}'));
+
+    let codex_jsonl = concat!(
+        r#"{"type":"thread.started","thread_id":"th-err-1"}"#,
+        "\n",
+        r#"{"type":"error","message":"Reconnecting... 1/3"}"#,
+        "\n",
+        r#"{"type":"turn.failed","error":{"message":"You have exceeded your current quota"}}"#,
+        "\n"
+    );
+    let (codex_code, codex_msg) = extract_cli_error("codex", codex_jsonl, "", Some(1));
+    assert_eq!(codex_code, "cli_error");
+    assert_eq!(codex_msg, "You have exceeded your current quota");
+
+    let codex_rate_limit =
+        r#"{"type":"turn.failed","error":{"message":"Rate limit reached for requests"}}"#;
+    let (codex_rl_code, codex_rl_msg) = extract_cli_error("codex", codex_rate_limit, "", Some(1));
+    assert_eq!(codex_rl_code, "usage_limit_reached");
+    assert!(codex_rl_msg.contains("Rate limit reached for requests"));
+    assert!(codex_rl_msg.contains("claude, agy"));
+
+    let agy_auth =
+        r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
+    let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
+    assert_eq!(agy_code, "auth_required");
+    assert!(agy_msg.contains("Unauthorized: token expired"));
+    assert!(agy_msg.contains("agy acp --login"));
+    assert!(!agy_msg.contains("agy-s-1"));
+
+    let agy_str = r#"{"error":"Backend model temporarily unavailable"}"#;
+    let (agy_err_code, agy_err_msg) = extract_cli_error("agy", agy_str, "", Some(1));
+    assert_eq!(agy_err_code, "cli_error");
+    assert_eq!(agy_err_msg, "Backend model temporarily unavailable");
+
+    let (plain_code, plain_msg) = extract_cli_error("claude", "", "plain stderr failure", Some(2));
+    assert_eq!(plain_code, "cli_exit_nonzero");
+    assert_eq!(plain_msg, "plain stderr failure");
+}
+
+#[tokio::test]
+async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_json_leak() {
+    let payload = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":25,"duration_api_ms":19,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-429-leak","usage":{"input_tokens":0},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
+
+    for (label, exit_code) in [("exit1", 1), ("exit0", 0)] {
+        let root = unique_temp_dir(&format!("claude-429-{label}"));
+        let lock_dir = root.join("lock");
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&lock_dir).expect("lock");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&repo_dir).expect("repo");
+
+        let fake_cli = root.join("fake-claude");
+        let script = format!("#!/bin/sh\ncat <<'AFEOF'\n{payload}\nAFEOF\nexit {exit_code}\n");
+        write_executable(&fake_cli, &script);
+
+        let cfg = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: lock_dir,
+            data_dir: Some(data_dir),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.2.0-test".to_string(),
+            instance_id: format!("claude-429-{label}"),
+            headless_host: true,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        srv.set_test_provider_bin(Some(fake_cli));
+        let port = srv.port();
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "text": "한도 테스트",
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st, StatusCode::CREATED);
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+        let snap = wait_for_session_idle(port, &sid, 1).await;
+        assert_eq!(snap["session"]["status"], "idle");
+        assert!(snap["session"]["resumeToken"].is_null());
+        assert_eq!(snap["turns"][0]["status"], "failed");
+        assert_eq!(snap["turns"][0]["error"]["code"], "usage_limit_reached");
+
+        let items = snap["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["item"]["kind"], "user_message");
+        assert_eq!(items[1]["item"]["kind"], "error");
+        assert_eq!(items[1]["item"]["status"], "failed");
+        assert_eq!(items[1]["item"]["error"]["code"], "usage_limit_reached");
+
+        let err_msg = items[1]["item"]["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(err_msg.contains("You've hit your weekly limit"));
+        assert!(err_msg.contains("하단 모델 선택에서 다른 공급자(codex, agy)나 계정으로 전환"));
+        assert!(!err_msg.contains("credential_expires_at"));
+        assert!(!err_msg.contains("duration_api_ms"));
+        assert!(!err_msg.contains("sess-429-leak"));
+        assert!(!err_msg.contains('{'));
+        assert!(!err_msg.contains('}'));
+
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[tokio::test]
+async fn patch_session_provider_and_account_switches_live_and_clears_resume_token() {
+    let root = unique_temp_dir("provider-switch");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let calls_log = root.join("calls.log");
+    let fake_cli = root.join("fake-cli");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$@\" >> \"{}\"\n\
+         case \"$1\" in\n\
+           exec)\n\
+             echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-th-99\"}}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 전환 완료\"}}}}'\n\
+             ;;\n\
+           *)\n\
+             echo '{{\"result\":\"Claude 첫 응답\",\"session_id\":\"claude-tok-77\"}}'\n\
+             ;;\n\
+         esac\n",
+        calls_log.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "provider-switch-inst".to_string(),
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "text": "초기 질문",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create claude session");
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let snap1 = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(snap1["session"]["provider"], "claude");
+    assert_eq!(snap1["session"]["resumeToken"], "claude-tok-77");
+
+    let (st, bad_patch) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "not-a-provider" })),
+    )
+    .await
+    .expect("unknown provider patch");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_patch["error"]["code"], "unknown_provider");
+
+    let (st, switched) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({
+            "provider": "codex",
+            "accountId": "codex-acc-1",
+            "model": null
+        })),
+    )
+    .await
+    .expect("switch to codex");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(switched["provider"], "codex");
+    assert_eq!(switched["accountId"], "codex-acc-1");
+    assert!(switched["resumeToken"].is_null());
+
+    let (st, cleared_acc) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "accountId": null })),
+    )
+    .await
+    .expect("clear accountId");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cleared_acc["provider"], "codex");
+    assert!(cleared_acc["accountId"].is_null());
+    assert!(cleared_acc["resumeToken"].is_null());
+
+    let (st, msg2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "Codex로 이어서 진행" } })),
+    )
+    .await
+    .expect("send message after switch");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(msg2["status"], "running");
+
+    let snap2 = wait_for_session_idle(port, &sid, 2).await;
+    assert_eq!(snap2["session"]["status"], "idle");
+    assert_eq!(snap2["session"]["provider"], "codex");
+    assert_eq!(snap2["session"]["resumeToken"], "codex-th-99");
+    let items2 = snap2["items"].as_array().expect("items2");
+    assert_eq!(items2.len(), 4);
+    assert_eq!(items2[3]["item"]["kind"], "assistant_message");
+    assert_eq!(items2[3]["item"]["text"], "Codex 전환 완료");
+
+    let (st, switched_agy) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "antigravity", "account_id": "agy-acc-2" })),
+    )
+    .await
+    .expect("switch to agy");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(switched_agy["provider"], "agy");
+    assert_eq!(switched_agy["accountId"], "agy-acc-2");
+    assert!(switched_agy["resumeToken"].is_null());
+
+    let log_text = fs::read_to_string(&calls_log).expect("read calls.log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].starts_with("exec --json"));
+    assert!(!lines[1].contains("claude-tok-77"));
+    assert!(!lines[1].contains("--resume"));
+    assert!(!lines[1].contains("resume"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
