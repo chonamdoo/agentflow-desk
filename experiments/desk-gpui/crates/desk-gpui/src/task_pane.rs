@@ -10,7 +10,9 @@ use gpui::{
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
-use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
+use crate::bot_avatars::{
+    ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar, resolve_bot_avatar,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::qa_state::OverallQaVerdict;
@@ -292,10 +294,15 @@ pub struct RoomSidebarItem {
     pub max_hops: u32,
     pub member_count: usize,
     pub standup_next_index: u32,
+    pub member_avatars: Vec<(String, Option<String>)>,
 }
 
 pub fn should_show_sidebar_rooms(rooms: &[RoomSidebarItem]) -> bool {
     !rooms.is_empty()
+}
+
+pub fn should_show_create_group_room_button(bots: &[BotSidebarItem]) -> bool {
+    bots.iter().filter(|b| !b.paused).count() >= 2
 }
 
 pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
@@ -304,6 +311,24 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
         return ProjectLiveBadge {
             label: "반복 멈춤".to_string(),
             tone: StatusTone::Failed,
+        };
+    }
+    if state_upper == "HALTED_BUDGET" {
+        return ProjectLiveBadge {
+            label: "한도 멈춤".to_string(),
+            tone: StatusTone::Failed,
+        };
+    }
+    if state_upper == "ESTOPPED" {
+        return ProjectLiveBadge {
+            label: "긴급 멈춤".to_string(),
+            tone: StatusTone::Failed,
+        };
+    }
+    if state_upper == "AWAITING_OWNER" {
+        return ProjectLiveBadge {
+            label: "확인 대기".to_string(),
+            tone: StatusTone::Needs,
         };
     }
     if state_upper == "COMPLETED" {
@@ -322,7 +347,11 @@ pub fn room_live_status_badge(room: &RoomSidebarItem) -> ProjectLiveBadge {
         let done = (room.standup_next_index as usize).min(room.member_count);
         return ProjectLiveBadge {
             label: format!("{done}/{}", room.member_count),
-            tone: StatusTone::Running,
+            tone: if state_upper == "IDLE" {
+                StatusTone::Idle
+            } else {
+                StatusTone::Running
+            },
         };
     }
     let cap = if room.max_hops == 0 { 6 } else { room.max_hops };
@@ -359,6 +388,7 @@ pub struct SidebarCallbacks {
     pub on_select_bot: BotSelectHandler,
     pub on_delete_bot: BotSelectHandler,
     pub on_select_room: RoomSelectHandler,
+    pub on_create_room: NavClickHandler,
     pub on_add_bot: NavClickHandler,
     pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
@@ -1585,6 +1615,8 @@ impl Render for TaskListPane {
             }
         }
 
+        let show_create_room = should_show_create_group_room_button(&self.bots);
+        let on_create_room = self.callbacks.on_create_room.clone();
         flat_nav = flat_nav.child(
             div()
                 .flex_shrink_0()
@@ -1594,6 +1626,7 @@ impl Render for TaskListPane {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -1603,18 +1636,52 @@ impl Render for TaskListPane {
                 )
                 .child(
                     div()
-                        .id("sidebar-add-bot-btn")
-                        .size(px(22.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(rgb(palette.s2)))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            on_add_bot();
+                        .gap(px(4.0))
+                        .when(show_create_room, |d| {
+                            d.child(
+                                div()
+                                    .id("sidebar-create-room-btn")
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_create_room();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg2))
+                                            .whitespace_nowrap()
+                                            .child("그룹 대화 +"),
+                                    ),
+                            )
                         })
-                        .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
+                        .child(
+                            div()
+                                .id("sidebar-add-bot-btn")
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    on_add_bot();
+                                })
+                                .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
+                        ),
                 ),
         );
 
@@ -1680,9 +1747,23 @@ impl Render for TaskListPane {
                 let live_badge = room_live_status_badge(room);
                 let room_id = room.room_id.clone();
                 let on_room = self.callbacks.on_select_room.clone();
+                let member_avatars: Vec<(String, Option<String>)> = room
+                    .member_avatars
+                    .iter()
+                    .map(|(bot_id, seed)| {
+                        let resolved_seed = seed.clone().or_else(|| {
+                            self.bots
+                                .iter()
+                                .find(|b| &b.bot_id == bot_id)
+                                .and_then(|b| b.avatar_seed.clone())
+                        });
+                        (bot_id.clone(), resolved_seed)
+                    })
+                    .collect();
                 flat_nav = flat_nav.child(render_sidebar_room_row(
                     ("sidebar-room", ix),
                     room.name.clone(),
+                    &member_avatars,
                     is_active,
                     live_badge,
                     palette,
@@ -1825,12 +1906,31 @@ fn render_sidebar_footer_icon_btn(
 fn render_sidebar_room_row(
     id: (&'static str, usize),
     label: String,
+    member_avatars: &[(String, Option<String>)],
     active: bool,
     badge: ProjectLiveBadge,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let badge_color = rgb(palette.tone_hex(badge.tone));
+    let ground_hex = if active {
+        match palette.mode {
+            ThemeMode::Dark => palette.s2,
+            ThemeMode::Light => palette.s1,
+        }
+    } else {
+        palette.sunk
+    };
+    let resolved_avatars: Vec<ResolvedBotAvatar> = member_avatars
+        .iter()
+        .take(3)
+        .map(|(bot_id, seed)| resolve_bot_avatar(seed.as_deref(), bot_id, palette.agents.len()))
+        .collect();
+    let pip_hex = matches!(
+        badge.tone,
+        StatusTone::Running | StatusTone::Needs | StatusTone::Failed
+    )
+    .then(|| palette.tone_hex(badge.tone));
     div()
         .id(id)
         .relative()
@@ -1866,15 +1966,27 @@ fn render_sidebar_room_row(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon_svg(
-                    IconName::Bots,
-                    13.5,
-                    Hsla::from(if active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    }),
-                ))
+                .child(if resolved_avatars.is_empty() {
+                    icon_svg(
+                        IconName::Bots,
+                        14.0,
+                        Hsla::from(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        }),
+                    )
+                    .into_any_element()
+                } else {
+                    render_composite_group_avatar(
+                        &resolved_avatars,
+                        palette,
+                        pip_hex,
+                        18.0,
+                        ground_hex,
+                    )
+                    .into_any_element()
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -2853,7 +2965,7 @@ mod tests {
         let mixed_bot = BotSidebarItem {
             working: false,
             permission_hint: Some("맡김".into()),
-            ..bot
+            ..bot.clone()
         };
         assert_eq!(
             bot_live_status_badge(&mixed_bot).map(|b| (b.label, b.tone)),
@@ -2861,6 +2973,22 @@ mod tests {
         );
 
         assert!(!should_show_sidebar_rooms(&[]));
+        assert!(!should_show_create_group_room_button(std::slice::from_ref(&bot)));
+        let second_bot = BotSidebarItem {
+            bot_id: "b2".into(),
+            title: "리뷰봇".into(),
+            ..bot.clone()
+        };
+        assert!(should_show_create_group_room_button(&[
+            bot.clone(),
+            second_bot.clone()
+        ]));
+        let paused_bot = BotSidebarItem {
+            paused: true,
+            ..second_bot
+        };
+        assert!(!should_show_create_group_room_button(&[bot, paused_bot]));
+
         let pipe_room = RoomSidebarItem {
             room_id: "r1".into(),
             name: "버그 조사".into(),
@@ -2870,13 +2998,18 @@ mod tests {
             max_hops: 6,
             member_count: 3,
             standup_next_index: 0,
+            member_avatars: vec![
+                ("b1".into(), None),
+                ("b2".into(), None),
+                ("b3".into(), None),
+            ],
         };
         assert!(should_show_sidebar_rooms(std::slice::from_ref(&pipe_room)));
         assert_eq!(room_live_status_badge(&pipe_room).label, "2/6");
 
         let halted_room = RoomSidebarItem {
             state: "HALTED_LOOP".into(),
-            ..pipe_room
+            ..pipe_room.clone()
         };
         assert_eq!(
             (
@@ -2884,6 +3017,22 @@ mod tests {
                 room_live_status_badge(&halted_room).tone
             ),
             ("반복 멈춤".to_string(), StatusTone::Failed)
+        );
+        let budget_room = RoomSidebarItem {
+            state: "HALTED_BUDGET".into(),
+            ..pipe_room.clone()
+        };
+        assert_eq!(
+            room_live_status_badge(&budget_room).tone,
+            StatusTone::Failed
+        );
+        let awaiting_room = RoomSidebarItem {
+            state: "AWAITING_OWNER".into(),
+            ..pipe_room
+        };
+        assert_eq!(
+            room_live_status_badge(&awaiting_room).tone,
+            StatusTone::Needs
         );
     }
 

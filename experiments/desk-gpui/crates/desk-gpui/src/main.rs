@@ -852,6 +852,7 @@ impl DeskApp {
         let task_theme_tx = backend.ui_tx.clone();
         let task_qa_tx = backend.ui_tx.clone();
         let task_room_tx = backend.ui_tx.clone();
+        let task_create_room_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
@@ -940,6 +941,9 @@ impl DeskApp {
                     }),
                     on_select_room: Arc::new(move |room_id| {
                         let _ = task_room_tx.try_send(BackendMsg::SelectRoom(room_id));
+                    }),
+                    on_create_room: Arc::new(move || {
+                        let _ = task_create_room_tx.try_send(BackendMsg::OpenCreateRoomModal);
                     }),
                 },
             )
@@ -1214,6 +1218,7 @@ impl DeskApp {
         let backend_for_room_send = backend.clone();
         let backend_for_room_advance = backend.clone();
         let backend_for_room_halt = backend.clone();
+        let backend_for_room_update = backend.clone();
         let backend_for_room_archive = backend.clone();
         let bot_open_qa_tx = backend.ui_tx.clone();
         let bot_open_connections_tx = backend.ui_tx.clone();
@@ -1412,7 +1417,10 @@ impl DeskApp {
                         backend_for_room_advance.advance_room(room_id, turn_seq);
                     }),
                     on_halt_room: Arc::new(move |room_id| {
-                        backend_for_room_halt.halt_room(room_id);
+                        backend_for_room_halt.stop_room(room_id);
+                    }),
+                    on_update_room: Arc::new(move |room_id, req| {
+                        backend_for_room_update.update_room(room_id, req);
                     }),
                     on_archive_room: Arc::new(move |room_id| {
                         backend_for_room_archive.archive_room(room_id);
@@ -3962,6 +3970,18 @@ impl DeskApp {
                 self.backend.load_bot_templates();
                 cx.notify();
             }
+            BackendMsg::OpenCreateRoomModal => {
+                self.show_add_bot_modal = true;
+                self.pending_add_bot_focus = true;
+                let snapshot = self.bots_pane.read(cx).picker_snapshot();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.reset();
+                    modal.state.set_existing_bots(snapshot);
+                    modal.state.open_create_room();
+                    cx.notify();
+                });
+                cx.notify();
+            }
             BackendMsg::CloseAddBotModal => {
                 self.show_add_bot_modal = false;
                 self.add_bot_modal.update(cx, |modal, cx| {
@@ -4514,6 +4534,132 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::RoomProgressEvent(ev) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_room_progress_event(ev, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::RoomMessageEvent {
+                room_id,
+                chain_id,
+                state,
+                turn_seq,
+                message,
+            } => {
+                let needs_reload = message.is_none()
+                    || self.bots_pane.read(cx).room_summary_by_id(&room_id).is_none();
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_room_message_event(
+                        room_id.clone(),
+                        chain_id,
+                        state,
+                        turn_seq,
+                        message,
+                        cx,
+                    );
+                });
+                if let Some(item) = self
+                    .bots_pane
+                    .read(cx)
+                    .room_summary_by_id(&room_id)
+                    .map(room_summary_to_sidebar_item)
+                {
+                    self.task_pane.update(cx, |pane, cx| {
+                        if let Some(slot) =
+                            pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                        {
+                            *slot = item;
+                        } else {
+                            pane.rooms.push(item);
+                        }
+                        cx.notify();
+                    });
+                }
+                if needs_reload {
+                    self.backend.load_room(room_id);
+                }
+                cx.notify();
+            }
+            BackendMsg::RoomUpdatedEvent {
+                room_id,
+                event_type,
+                name,
+                mode,
+                state,
+                turn_owner,
+                turn_seq,
+                hop_count,
+                max_hops,
+                active_chain_id,
+                halt_reason,
+                members,
+            } => {
+                let was_known = self
+                    .bots_pane
+                    .read(cx)
+                    .room_summary_by_id(&room_id)
+                    .is_some();
+                let should_reload_active = self.bots_pane.read(cx).active_room_id()
+                    == Some(room_id.as_str())
+                    && matches!(
+                        event_type.as_str(),
+                        "room.completed" | "room.halted_loop" | "room.halted"
+                    );
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_room_updated_event(
+                        room_id.clone(),
+                        event_type,
+                        name,
+                        mode,
+                        state,
+                        turn_owner,
+                        turn_seq,
+                        hop_count,
+                        max_hops,
+                        active_chain_id,
+                        halt_reason,
+                        members,
+                        cx,
+                    );
+                });
+                let updated_item = self
+                    .bots_pane
+                    .read(cx)
+                    .room_summary_by_id(&room_id)
+                    .map(room_summary_to_sidebar_item);
+                self.task_pane.update(cx, |pane, cx| {
+                    if let Some(item) = updated_item {
+                        if let Some(slot) =
+                            pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                        {
+                            *slot = item;
+                        } else {
+                            pane.rooms.push(item);
+                        }
+                    } else {
+                        pane.rooms.retain(|r| r.room_id != room_id);
+                    }
+                    cx.notify();
+                });
+                self.sync_sidebar_selection(cx);
+                if !was_known {
+                    self.backend.refresh_rooms(None);
+                } else if should_reload_active {
+                    self.backend.load_room(room_id);
+                }
+                cx.notify();
+            }
+            BackendMsg::BotModelPreferencesLoaded(prefs) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.seed_bot_model_preferences(prefs, cx);
+                });
+                let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.sync_picker_bots(picker_snapshot, cx);
+                });
+                cx.notify();
+            }
             BackendMsg::BotsLoaded {
                 estop,
                 bots,
@@ -4545,6 +4691,17 @@ impl DeskApp {
                 self.schedule_pane.update(cx, |pane, cx| {
                     pane.set_has_bots(has_bots, cx);
                 });
+                let model_prefs: Vec<_> = bots
+                    .iter()
+                    .filter(|b| b.provider_preference.is_some() || b.provider_binding.is_some())
+                    .map(|b| {
+                        (
+                            b.bot_id.clone(),
+                            b.provider_preference.clone(),
+                            b.provider_binding.clone(),
+                        )
+                    })
+                    .collect();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
                 let distinct_levels = {
@@ -4593,6 +4750,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
+                    pane.seed_bot_model_preferences(model_prefs, cx);
                     pane.set_mention_candidates(mention_candidates.clone(), cx);
                     pane.set_error(None, cx);
                 });
@@ -4656,9 +4814,12 @@ impl DeskApp {
                     self.add_bot_modal.update(cx, |modal, cx| {
                         modal.sync_picker_bots(picker_snapshot, cx);
                     });
-                    if self.center_mode == CenterMode::Bots
-                        && (was_active_bot || matched_active_bot_id)
-                    {
+                    if should_leave_bots_mode_after_delete(
+                        self.center_mode == CenterMode::Bots,
+                        was_active_bot,
+                        matched_active_bot_id,
+                        self.bots_pane.read(cx).active_room_id(),
+                    ) {
                         self.center_mode = CenterMode::Home;
                         self.last_workspace_mode = CenterMode::Home;
                         self.activate_home_session(session_slot, cx);
@@ -6356,7 +6517,17 @@ fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope
     }
 }
 
+fn should_leave_bots_mode_after_delete(
+    in_bots_mode: bool,
+    was_active_bot: bool,
+    matched_active_bot_id: bool,
+    active_room_id: Option<&str>,
+) -> bool {
+    in_bots_mode && (was_active_bot || matched_active_bot_id) && active_room_id.is_none()
+}
+
 fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSidebarItem {
+    let member_ids = room.member_bot_ids();
     RoomSidebarItem {
         room_id: room.room_id.clone(),
         name: room.name.clone(),
@@ -6364,8 +6535,9 @@ fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSideba
         state: room.state.clone(),
         hop_count: room.hop_count,
         max_hops: room.effective_max_hops(),
-        member_count: room.member_bot_ids().len(),
+        member_count: member_ids.len(),
         standup_next_index: room.standup_next_index,
+        member_avatars: member_ids.into_iter().map(|id| (id, None)).collect(),
     }
 }
 
@@ -12058,5 +12230,23 @@ mod tests {
                 effort: None,
             })
         );
+    }
+
+    #[test]
+    fn bot_deleted_preserves_active_room_in_bots_mode() {
+        assert!(!should_leave_bots_mode_after_delete(
+            true,
+            true,
+            true,
+            Some("room-1"),
+        ));
+        assert!(should_leave_bots_mode_after_delete(true, true, false, None));
+        assert!(should_leave_bots_mode_after_delete(true, false, true, None));
+        assert!(!should_leave_bots_mode_after_delete(
+            false, true, true, None
+        ));
+        assert!(!should_leave_bots_mode_after_delete(
+            true, false, false, None
+        ));
     }
 }

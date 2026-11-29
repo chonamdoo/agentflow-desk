@@ -1344,6 +1344,47 @@ pub fn render_delete_blocker_banner(
         )
 }
 
+pub fn format_provider_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "codex" => "Codex".to_string(),
+        "claude" => "Claude".to_string(),
+        "agy" | "antigravity" => "Agy".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+pub fn format_bot_model_badge(provider: Option<&str>, model: Option<&str>) -> Option<String> {
+    let clean_provider = provider
+        .map(format_provider_display_name)
+        .filter(|s| !s.is_empty());
+    let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_provider, clean_model) {
+        (Some(p), Some(m)) => Some(format!("{p} · {m}")),
+        (Some(p), None) => Some(p),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => None,
+    }
+}
+
+pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Div {
+    let (fg, bg, border) = palette.chip_colors();
+    div()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family(crate::theme::MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS3))
+        .line_height(px(type_scale::LH_XS3))
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(label.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1658,5 +1699,26 @@ mod tests {
             assert_eq!(style.padding.top, style.padding.bottom);
             assert!(style.background.is_some());
         }
+    }
+
+    #[test]
+    fn bot_model_badge_formats_canonical_provider_and_model_labels() {
+        assert_eq!(
+            format_bot_model_badge(Some("codex"), Some("gpt-5.4")).as_deref(),
+            Some("Codex · gpt-5.4")
+        );
+        assert_eq!(
+            format_bot_model_badge(Some("claude"), Some("claude-opus-4-6")).as_deref(),
+            Some("Claude · claude-opus-4-6")
+        );
+        assert_eq!(
+            format_bot_model_badge(Some("agy"), None).as_deref(),
+            Some("Agy")
+        );
+        assert_eq!(
+            format_bot_model_badge(None, Some("gemini-2.5-pro")).as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(format_bot_model_badge(Some("  "), None), None);
     }
 }
