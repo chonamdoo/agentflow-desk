@@ -4929,11 +4929,18 @@ impl DeskApp {
                         {
                             self.project_delete_blocker = None;
                         }
-                        let was_active_project = self.active_project_id.as_deref()
-                            == Some(project_id.as_str())
-                            || self.active_draft_project_id().as_deref()
-                                == Some(project_id.as_str())
-                            || (was_pending_remove && self.center_mode == CenterMode::Project);
+                        let active_draft_pid = self.active_draft_project_id();
+                        let enter_empty = should_enter_workspace_empty_on_project_remove(
+                            self.center_mode,
+                            &project_id,
+                            self.active_project_id.as_deref(),
+                            active_draft_pid.as_deref(),
+                            was_pending_remove,
+                        );
+                        let matched_active_project =
+                            self.active_project_id.as_deref() == Some(project_id.as_str());
+                        let matched_draft_project =
+                            active_draft_pid.as_deref() == Some(project_id.as_str());
                         let active_session_in_project = self
                             .active_session_id
                             .as_deref()
@@ -4955,9 +4962,21 @@ impl DeskApp {
                             pane.collapsed_projects.remove(&project_id);
                             pane.expanded_overflow_projects.remove(&project_id);
                         });
-                        if was_active_project {
+                        if enter_empty {
                             self.enter_workspace_empty(session_slot, cx);
                         } else {
+                            if matched_active_project {
+                                self.active_project_id = None;
+                                if self.last_workspace_mode == CenterMode::Project {
+                                    self.last_workspace_mode = CenterMode::WorkspaceEmpty;
+                                }
+                            }
+                            if matched_draft_project {
+                                self.new_task_draft_mode = false;
+                                *self.draft_project_slot.lock().expect("draft_project") = None;
+                                *self.draft_text_slot.lock().expect("draft_text") = None;
+                                *self.draft_model_slot.lock().expect("draft_model") = None;
+                            }
                             if active_session_in_project {
                                 self.clear_active_session_surfaces(session_slot, cx);
                             }
@@ -6497,6 +6516,7 @@ impl DeskApp {
         let mut actions_row = div()
             .mt(px(4.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_center()
             .gap(px(10.0))
@@ -6516,6 +6536,7 @@ impl DeskApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, _| {
                         let _ = this
@@ -6544,6 +6565,7 @@ impl DeskApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.begin_new_project_task(None, Some(window), cx);
@@ -6557,7 +6579,8 @@ impl DeskApp {
         let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
         let shortcuts = div()
             .mt(px(12.0))
-            .w(px(270.0))
+            .w_full()
+            .max_w(px(270.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -8748,6 +8771,19 @@ fn cycle_project_id(
     Some(projects[target_index].id.clone())
 }
 
+fn should_enter_workspace_empty_on_project_remove(
+    center_mode: CenterMode,
+    removed_project_id: &str,
+    active_project_id: Option<&str>,
+    active_draft_project_id: Option<&str>,
+    was_pending_remove: bool,
+) -> bool {
+    center_mode == CenterMode::Project
+        && (active_project_id == Some(removed_project_id)
+            || active_draft_project_id == Some(removed_project_id)
+            || was_pending_remove)
+}
+
 fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
     if has_projects {
         "시작하려면 사이드바에서 프로젝트를 선택하세요."
@@ -10548,6 +10584,55 @@ mod tests {
             workspace_empty_subtitle(false),
             "시작하려면 프로젝트를 추가하세요."
         );
+    }
+
+    #[test]
+    fn enters_workspace_empty_on_project_remove_only_when_viewing_that_project() {
+        assert!(should_enter_workspace_empty_on_project_remove(
+            CenterMode::Project,
+            "proj-a",
+            Some("proj-a"),
+            None,
+            false,
+        ));
+        assert!(should_enter_workspace_empty_on_project_remove(
+            CenterMode::Project,
+            "proj-a",
+            Some("proj-b"),
+            Some("proj-a"),
+            false,
+        ));
+        assert!(should_enter_workspace_empty_on_project_remove(
+            CenterMode::Project,
+            "proj-a",
+            None,
+            None,
+            true,
+        ));
+        assert!(!should_enter_workspace_empty_on_project_remove(
+            CenterMode::Project,
+            "proj-a",
+            Some("proj-b"),
+            None,
+            false,
+        ));
+
+        for non_project_mode in [
+            CenterMode::Home,
+            CenterMode::Bots,
+            CenterMode::Settings,
+            CenterMode::Confirm,
+            CenterMode::Connections,
+            CenterMode::WorkspaceEmpty,
+        ] {
+            assert!(!should_enter_workspace_empty_on_project_remove(
+                non_project_mode,
+                "proj-a",
+                Some("proj-a"),
+                Some("proj-a"),
+                true,
+            ));
+        }
     }
 
     #[test]
