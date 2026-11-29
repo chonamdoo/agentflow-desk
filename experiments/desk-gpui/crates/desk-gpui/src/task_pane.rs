@@ -23,6 +23,7 @@ actions!(desk_tasks, [TaskFilterPaste]);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSelection {
+    None,
     Home,
     Confirm,
     Connections,

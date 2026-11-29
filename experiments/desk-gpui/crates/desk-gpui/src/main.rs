@@ -145,6 +145,8 @@ actions!(
         ToggleTheme,
         OpenWebUi,
         OpenNewSession,
+        SelectPrevProject,
+        SelectNextProject,
         CloseWindow,
         QuitApp
     ]
@@ -153,6 +155,7 @@ actions!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterMode {
     Home,
+    WorkspaceEmpty,
     Project,
     Confirm,
     Bots,
@@ -209,12 +212,40 @@ enum PendingDeleteConfirm {
         project_id: String,
         project_name: String,
         is_af_managed: bool,
+        workspace_count: usize,
     },
     Task {
         project_id: String,
         session_id: String,
         task_title: String,
     },
+}
+
+fn count_project_workspaces(project: &ProjectOverview) -> usize {
+    let mut distinct_sessions = HashSet::new();
+    for task in &project.tasks {
+        if let Some(sid) = task
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            distinct_sessions.insert(sid);
+        }
+    }
+    if let Some(primary) = project
+        .primary_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        distinct_sessions.insert(primary);
+    }
+    if !distinct_sessions.is_empty() {
+        distinct_sessions.len()
+    } else {
+        project.tasks.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +285,7 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
 struct DeleteConfirmDialogCopy {
     title: &'static str,
     body: String,
+    secondary_body: Option<String>,
     highlight_range: std::ops::Range<usize>,
     confirm_label: &'static str,
 }
@@ -261,7 +293,11 @@ struct DeleteConfirmDialogCopy {
 fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
     const PREFIX: &str = "이 작업은 ";
     match confirm {
-        PendingDeleteConfirm::Project { project_name, .. } => {
+        PendingDeleteConfirm::Project {
+            project_name,
+            workspace_count,
+            ..
+        } => {
             let target = if project_name.trim().is_empty() {
                 "프로젝트"
             } else {
@@ -271,9 +307,17 @@ fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDia
                 "을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.";
             let start = PREFIX.len();
             let end = start + target.len();
+            let secondary_body = if *workspace_count > 0 {
+                Some(format!(
+                    "이 프로젝트의 작업 {workspace_count}개도 AgentFlow에서 제거됩니다."
+                ))
+            } else {
+                None
+            };
             DeleteConfirmDialogCopy {
                 title: "프로젝트 제거",
                 body: format!("{PREFIX}{target}{suffix}"),
+                secondary_body,
                 highlight_range: start..end,
                 confirm_label: "제거",
             }
@@ -290,6 +334,7 @@ fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDia
             DeleteConfirmDialogCopy {
                 title: "대화 삭제",
                 body: format!("{PREFIX}{target}{suffix}"),
+                secondary_body: None,
                 highlight_range: start..end,
                 confirm_label: "삭제",
             }
@@ -1792,7 +1837,7 @@ impl DeskApp {
                     .update(cx, |p, cx| p.focus_composer(window, cx));
             }
             CenterMode::Connections => app.connections_pane.read(cx).focus_handle.focus(window),
-            CenterMode::Settings => {}
+            CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
 
         cx.spawn(async move |this, cx| {
@@ -2025,10 +2070,12 @@ impl DeskApp {
         let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
             return;
         };
+        let workspace_count = count_project_workspaces(project);
         self.pending_delete_confirm = Some(PendingDeleteConfirm::Project {
             project_id: project.id.clone(),
             project_name: project.name.clone(),
             is_af_managed: project.is_af_managed,
+            workspace_count,
         });
         self.pending_delete_confirm_focus = true;
         cx.notify();
@@ -2145,6 +2192,15 @@ impl DeskApp {
                                 .with_highlights([(copy.highlight_range, highlight_style)]),
                         ),
                 )
+                .when_some(copy.secondary_body, |d, extra| {
+                    d.child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(extra),
+                    )
+                })
                 .child(
                     div()
                         .mt(px(6.0))
@@ -2242,6 +2298,26 @@ impl DeskApp {
             cx.notify();
         });
         self.sync_thread_model_picker(cx);
+    }
+
+    fn enter_workspace_empty(
+        &mut self,
+        session_slot: &Arc<Mutex<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let keep_diff_open = self.show_diff_pane;
+        self.active_project_id = None;
+        self.new_task_draft_mode = false;
+        *self.draft_project_slot.lock().expect("draft_project") = None;
+        *self.draft_text_slot.lock().expect("draft_text") = None;
+        *self.draft_model_slot.lock().expect("draft_model") = None;
+        self.center_mode = CenterMode::WorkspaceEmpty;
+        self.last_workspace_mode = CenterMode::WorkspaceEmpty;
+        self.clear_active_session_surfaces(session_slot, cx);
+        self.show_diff_pane = keep_diff_open;
+        self.sync_sidebar_projects(cx);
+        self.sync_thread_pending_approvals(cx);
+        self.sync_sidebar_selection(cx);
     }
 
     fn is_provider_disabled(&self, id: &str) -> bool {
@@ -2947,7 +3023,11 @@ impl DeskApp {
                     });
                 } else if matches!(
                     self.center_mode,
-                    CenterMode::Confirm | CenterMode::Bots | CenterMode::Connections | CenterMode::Settings
+                    CenterMode::WorkspaceEmpty
+                        | CenterMode::Confirm
+                        | CenterMode::Bots
+                        | CenterMode::Connections
+                        | CenterMode::Settings
                 ) {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
@@ -4876,10 +4956,7 @@ impl DeskApp {
                             pane.expanded_overflow_projects.remove(&project_id);
                         });
                         if was_active_project {
-                            self.active_project_id = None;
-                            self.center_mode = CenterMode::Home;
-                            self.last_workspace_mode = CenterMode::Home;
-                            self.activate_home_session(session_slot, cx);
+                            self.enter_workspace_empty(session_slot, cx);
                         } else {
                             if active_session_in_project {
                                 self.clear_active_session_surfaces(session_slot, cx);
@@ -5313,10 +5390,7 @@ impl DeskApp {
             .is_some_and(|id| !self.projects.iter().any(|p| &p.id == id));
         if active_project_missing {
             if self.center_mode == CenterMode::Project {
-                self.active_project_id = None;
-                self.center_mode = CenterMode::Home;
-                self.last_workspace_mode = CenterMode::Home;
-                self.activate_home_session(session_slot, cx);
+                self.enter_workspace_empty(session_slot, cx);
             } else {
                 self.active_project_id = None;
             }
@@ -5380,7 +5454,7 @@ impl DeskApp {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
-        } else if self.center_mode != CenterMode::Home
+        } else if self.center_mode == CenterMode::Project
             && self.active_session_id.is_none()
             && !self.new_task_draft_mode
             && !self.initial_session_loaded
@@ -5605,6 +5679,7 @@ impl DeskApp {
             .or_else(|| self.projects.first().map(|p| p.id.clone()));
         let selection = match self.center_mode {
             CenterMode::Home => SidebarSelection::Home,
+            CenterMode::WorkspaceEmpty => SidebarSelection::None,
             CenterMode::Confirm => SidebarSelection::Confirm,
             CenterMode::Project => self
                 .active_project_id
@@ -5644,7 +5719,10 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.center_mode = target;
-        if matches!(target, CenterMode::Home | CenterMode::Project) {
+        if matches!(
+            target,
+            CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+        ) {
             self.last_workspace_mode = target;
         }
         self.sync_sidebar_selection(cx);
@@ -5661,7 +5739,7 @@ impl DeskApp {
                 self.backend.refresh_connectors();
                 self.connections_pane.read(cx).focus_handle.focus(window);
             }
-            CenterMode::Settings => {}
+            CenterMode::Settings | CenterMode::WorkspaceEmpty => {}
         }
         cx.notify();
     }
@@ -5968,7 +6046,7 @@ impl DeskApp {
 
         let mut right = div().flex().items_center().gap(px(7.0)).flex_shrink_0();
 
-        if in_workspace {
+        if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
             if show_diff_btn {
                 let diff_open = self.show_diff_pane;
                 let diff_count = self.diff_file_count;
@@ -6408,6 +6486,157 @@ impl DeskApp {
         )
     }
 
+    fn render_workspace_empty_body(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let has_projects = !self.projects.is_empty();
+        let subtitle = workspace_empty_subtitle(has_projects);
+
+        let mut actions_row = div()
+            .mt(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .id("empty-workspace-add-project-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        let _ = this
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::OpenAddProjectModal);
+                    }))
+                    .child(icon_svg(IconName::Folder, 13.5, Hsla::from(rgb(palette.fg2))))
+                    .child("프로젝트 추가"),
+            );
+
+        if has_projects {
+            actions_row = actions_row.child(
+                div()
+                    .id("empty-workspace-new-task-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_new_project_task(None, Some(window), cx);
+                    }))
+                    .child(icon_svg(IconName::Plus, 13.5, Hsla::from(rgb(palette.fg2))))
+                    .child("새 작업 만들기"),
+            );
+        }
+
+        let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
+        let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
+        let shortcuts = div()
+            .mt(px(12.0))
+            .w(px(270.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(render_shortcut_hint_row(
+                "새 작업 만들기",
+                &[primary_mod, "N"],
+                palette,
+            ))
+            .child(render_shortcut_hint_row(
+                "이전 프로젝트 선택",
+                &[primary_mod, shift_mod, "↑"],
+                palette,
+            ))
+            .child(render_shortcut_hint_row(
+                "다음 프로젝트 선택",
+                &[primary_mod, shift_mod, "↓"],
+                palette,
+            ));
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(24.0))
+            .bg(rgb(palette.bg))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(380.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .size(px(56.0))
+                            .rounded(px(radius::XL))
+                            .bg(rgb(palette.surface_elevated))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .shadow(palette.lift_2())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_svg(
+                                IconName::BrandMark,
+                                28.0,
+                                Hsla::from(rgb(palette.fg)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("AgentFlow"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(actions_row)
+                    .child(shortcuts),
+            )
+    }
+
     fn render_project_body(
         &self,
         palette: &'static ThemePalette,
@@ -6695,7 +6924,7 @@ impl DeskApp {
                                     11.5,
                                     Hsla::from(rgb(palette.text_secondary)),
                                 ))
-                                .child("프로젝트 삭제"),
+                                .child("프로젝트 제거"),
                         )
                     }),
             );
@@ -8099,6 +8328,7 @@ impl DeskApp {
     ) -> gpui::Div {
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
+            CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
             CenterMode::Confirm => div()
                 .flex_1()
                 .min_w_0()
@@ -8125,7 +8355,10 @@ impl DeskApp {
         };
 
         let show_diff_drawer = self.show_diff_pane
-            && matches!(self.center_mode, CenterMode::Home | CenterMode::Project);
+            && matches!(
+                self.center_mode,
+                CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+            );
 
         let mut row = div()
             .flex_1()
@@ -8444,6 +8677,7 @@ fn resolve_context_label(
 ) -> String {
     match mode {
         CenterMode::Home => "홈".to_string(),
+        CenterMode::WorkspaceEmpty => "AgentFlow".to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
                 format!("확인 · {confirm_count}건")
@@ -8493,6 +8727,74 @@ fn resolve_new_task_target_project(
                 .map(str::to_string)
         })
         .or_else(|| projects.first().map(|p| p.id.clone()))
+}
+
+fn cycle_project_id(
+    projects: &[ProjectOverview],
+    active_project_id: Option<&str>,
+    delta: isize,
+) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+    let len = projects.len() as isize;
+    let target_index = match active_project_id
+        .and_then(|active_id| projects.iter().position(|p| p.id == active_id))
+    {
+        Some(idx) => (idx as isize + delta).rem_euclid(len) as usize,
+        None if delta < 0 => projects.len() - 1,
+        None => 0,
+    };
+    Some(projects[target_index].id.clone())
+}
+
+fn workspace_empty_subtitle(has_projects: bool) -> &'static str {
+    if has_projects {
+        "시작하려면 사이드바에서 프로젝트를 선택하세요."
+    } else {
+        "시작하려면 프로젝트를 추가하세요."
+    }
+}
+
+fn render_shortcut_hint_row(
+    label: &'static str,
+    keys: &[&'static str],
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let mut caps = div().flex().items_center().gap(px(4.0));
+    for &key in keys {
+        caps = caps.child(
+            div()
+                .min_w(px(22.0))
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg2))
+                .child(key),
+        );
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(palette.fg3))
+                .child(label),
+        )
+        .child(caps)
 }
 
 fn is_active_turn_status(status: &str) -> bool {
@@ -8831,7 +9133,10 @@ impl Render for DeskApp {
                 this.switch_session_submode(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
-                if !matches!(this.center_mode, CenterMode::Home | CenterMode::Project) {
+                if !matches!(
+                    this.center_mode,
+                    CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+                ) {
                     this.center_mode = this.last_workspace_mode;
                 }
                 this.show_diff_pane = true;
@@ -8866,6 +9171,20 @@ impl Render for DeskApp {
             .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
                 let pid = this.active_project_id.clone();
                 this.begin_new_project_task(pid, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevProject, _, _| {
+                if let Some(pid) =
+                    cycle_project_id(&this.projects, this.active_project_id.as_deref(), -1)
+                {
+                    let _ = this.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextProject, _, _| {
+                if let Some(pid) =
+                    cycle_project_id(&this.projects, this.active_project_id.as_deref(), 1)
+                {
+                    let _ = this.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
+                }
             }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
@@ -8995,6 +9314,8 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-t", ToggleTheme, None),
         KeyBinding::new("secondary-shift-w", OpenWebUi, None),
         KeyBinding::new("secondary-n", OpenNewSession, None),
+        KeyBinding::new("secondary-shift-up", SelectPrevProject, None),
+        KeyBinding::new("secondary-shift-down", SelectNextProject, None),
         KeyBinding::new("secondary-w", CloseWindow, None),
         KeyBinding::new("secondary-q", QuitApp, None),
         KeyBinding::new("secondary-v", ComposerPaste, Some("ThreadPane")),
@@ -9477,6 +9798,10 @@ mod tests {
             "홈"
         );
         assert_eq!(
+            resolve_context_label(CenterMode::WorkspaceEmpty, None, None, None, None, 0),
+            "AgentFlow"
+        );
+        assert_eq!(
             resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
             "확인"
         );
@@ -9951,6 +10276,7 @@ mod tests {
             project_id: "proj-1".into(),
             project_name: "agentflow-desk".into(),
             is_af_managed: true,
+            workspace_count: 2,
         };
         let proj_copy = build_delete_confirm_copy(&project_confirm);
         assert_eq!(proj_copy.title, "프로젝트 제거");
@@ -9960,9 +10286,22 @@ mod tests {
             "이 작업은 agentflow-desk을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다."
         );
         assert_eq!(
+            proj_copy.secondary_body.as_deref(),
+            Some("이 프로젝트의 작업 2개도 AgentFlow에서 제거됩니다.")
+        );
+        assert_eq!(
             &proj_copy.body[proj_copy.highlight_range.clone()],
             "agentflow-desk"
         );
+
+        let empty_project_confirm = PendingDeleteConfirm::Project {
+            project_id: "proj-empty".into(),
+            project_name: "empty-repo".into(),
+            is_af_managed: false,
+            workspace_count: 0,
+        };
+        let empty_proj_copy = build_delete_confirm_copy(&empty_project_confirm);
+        assert_eq!(empty_proj_copy.secondary_body, None);
 
         let task_confirm = PendingDeleteConfirm::Task {
             project_id: "proj-1".into(),
@@ -9972,6 +10311,7 @@ mod tests {
         let task_copy = build_delete_confirm_copy(&task_confirm);
         assert_eq!(task_copy.title, "대화 삭제");
         assert_eq!(task_copy.confirm_label, "삭제");
+        assert_eq!(task_copy.secondary_body, None);
         assert_eq!(
             task_copy.body,
             "이 작업은 결제 웹훅 정리 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
@@ -9989,6 +10329,7 @@ mod tests {
         let pm_copy = build_delete_confirm_copy(&pm_confirm);
         assert_eq!(pm_copy.title, "대화 삭제");
         assert_eq!(pm_copy.confirm_label, "삭제");
+        assert_eq!(pm_copy.secondary_body, None);
         assert_eq!(
             pm_copy.body,
             "이 작업은 모바일 앱 대화 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
@@ -9998,8 +10339,13 @@ mod tests {
             "모바일 앱 대화"
         );
 
-        for copy in [&proj_copy, &task_copy, &pm_copy] {
-            for text in [copy.title, copy.confirm_label, copy.body.as_str()] {
+        for copy in [&proj_copy, &empty_proj_copy, &task_copy, &pm_copy] {
+            for text in [
+                copy.title,
+                copy.confirm_label,
+                copy.body.as_str(),
+                copy.secondary_body.as_deref().unwrap_or(""),
+            ] {
                 let lower = text.to_ascii_lowercase();
                 for forbidden in ["codeden", "orca", "e-stop", "비상정지", "arbiter"] {
                     assert!(
@@ -10042,6 +10388,7 @@ mod tests {
             project_id: "proj-a".into(),
             project_name: "Alpha".into(),
             is_af_managed: true,
+            workspace_count: 1,
         });
         assert!(!prune_pending_delete_confirm(&mut pending, &projects));
         assert!(pending.is_some());
@@ -10050,6 +10397,7 @@ mod tests {
             project_id: "proj-removed".into(),
             project_name: "Gone".into(),
             is_af_managed: false,
+            workspace_count: 0,
         });
         assert!(prune_pending_delete_confirm(&mut pending, &projects));
         assert_eq!(pending, None);
@@ -10090,6 +10438,7 @@ mod tests {
             project_id: "proj-1".into(),
             project_name: "Alpha".into(),
             is_af_managed: true,
+            workspace_count: 2,
         };
         assert_eq!(
             resolve_delete_confirm_action(project_confirm),
@@ -10097,6 +10446,107 @@ mod tests {
                 project_id: "proj-1".into(),
                 is_af_managed: true,
             }
+        );
+    }
+
+    #[test]
+    fn counts_distinct_project_workspaces_from_tasks_and_primary_session() {
+        let empty = ProjectOverview {
+            id: "proj-0".into(),
+            name: "Zero".into(),
+            branch: None,
+            is_af_managed: false,
+            held: false,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            primary_session_id: None,
+            tasks: Vec::new(),
+        };
+        assert_eq!(count_project_workspaces(&empty), 0);
+
+        let deduped = ProjectOverview {
+            id: "proj-1".into(),
+            name: "One".into(),
+            branch: Some("main".into()),
+            is_af_managed: true,
+            held: false,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            primary_session_id: Some("sess-1".into()),
+            tasks: vec![
+                ProjectTaskItem {
+                    id: "task-1".into(),
+                    session_id: Some("sess-1".into()),
+                    project_id: "proj-1".into(),
+                    project_name: "One".into(),
+                    title: "A".into(),
+                    origin: "앱 대화".into(),
+                    status_key: "idle".into(),
+                    is_card_state: false,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+                ProjectTaskItem {
+                    id: "task-2".into(),
+                    session_id: Some("sess-2".into()),
+                    project_id: "proj-1".into(),
+                    project_name: "One".into(),
+                    title: "B".into(),
+                    origin: "앱 대화".into(),
+                    status_key: "idle".into(),
+                    is_card_state: false,
+                    branch_or_worktree: None,
+                    af_run: None,
+                    af_request_id: None,
+                },
+            ],
+        };
+        assert_eq!(count_project_workspaces(&deduped), 2);
+    }
+
+    #[test]
+    fn cycles_projects_forward_and_backward_with_wraparound() {
+        assert_eq!(cycle_project_id(&[], None, 1), None);
+        let projects = ["proj-a", "proj-b", "proj-c"]
+            .into_iter()
+            .map(|id| ProjectOverview {
+                id: id.into(),
+                name: id.into(),
+                branch: None,
+                is_af_managed: false,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(cycle_project_id(&projects, None, 1).as_deref(), Some("proj-a"));
+        assert_eq!(cycle_project_id(&projects, None, -1).as_deref(), Some("proj-c"));
+        assert_eq!(
+            cycle_project_id(&projects, Some("proj-a"), -1).as_deref(),
+            Some("proj-c")
+        );
+        assert_eq!(
+            cycle_project_id(&projects, Some("proj-c"), 1).as_deref(),
+            Some("proj-a")
+        );
+        assert_eq!(
+            cycle_project_id(&projects, Some("proj-b"), 1).as_deref(),
+            Some("proj-c")
+        );
+        assert_eq!(
+            workspace_empty_subtitle(true),
+            "시작하려면 사이드바에서 프로젝트를 선택하세요."
+        );
+        assert_eq!(
+            workspace_empty_subtitle(false),
+            "시작하려면 프로젝트를 추가하세요."
         );
     }
 
