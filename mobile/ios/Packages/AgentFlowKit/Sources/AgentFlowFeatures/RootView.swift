@@ -6,6 +6,7 @@ import UIKit
 #endif
 
 public struct RootView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
@@ -18,74 +19,91 @@ public struct RootView: View {
     }
 
     public var body: some View {
-        Group {
-            switch router.selectedTab {
-            case .home:
-                NavigationStack(path: $router.homePath) {
-                    BriefingView(
-                        board: stores.board,
-                        orchestrator: stores.orchestrator,
-                        connection: stores.connection,
-                        unreadCount: stores.notifications.state.unreadCount,
-                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                        estopActive: stores.halt.state.estop.active,
-                        onOpenCard: open,
-                        onOpenConfirmations: { router.selectedTab = .confirmations },
-                        onOpenProjects: { router.selectedTab = .projects },
-                        onOpenQa: { router.push(.qaList) },
-                        onOpenNotifications: { router.push(.notifications) },
-                        onOpenHalt: { router.push(.halt) },
-                        onOpenSettings: { router.push(.settings) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .confirmations:
-                NavigationStack(path: $router.confirmationsPath) {
-                    BoardView(
-                        board: stores.board,
-                        connection: stores.connection,
-                        unreadCount: stores.notifications.state.unreadCount,
-                        estopActive: stores.halt.state.estop.active,
-                        onOpenCard: open,
-                        onOpenNotifications: { router.push(.notifications) },
-                        onOpenHalt: { router.push(.halt) },
-                        onOpenSettings: { router.push(.settings) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .projects:
-                NavigationStack(path: $router.projectsPath) {
-                    EvidenceListView(
-                        board: stores.board,
-                        projects: stores.projects,
-                        connection: stores.connection,
-                        qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                        onOpen: open,
-                        onOpenQa: { router.push(.qaList) },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .bots:
-                NavigationStack(path: $router.botsPath) {
-                    ThreadsView(
-                        bots: stores.bots,
-                        connection: stores.connection,
-                        onOpenBot: { bot in
-                            stores.bots.send(.selectBot(bot.id))
-                            router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
-                        },
-                        onOpenCatalog: {
-                            router.botsPath.append(.botCatalog)
-                        },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+
+        VStack(spacing: 0) {
+            Group {
+                switch router.selectedTab {
+                case .home:
+                    NavigationStack(path: $router.homePath) {
+                        BriefingView(
+                            board: stores.board,
+                            orchestrator: stores.orchestrator,
+                            connection: stores.connection,
+                            unreadCount: stores.notifications.state.unreadCount,
+                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                            estopActive: stores.halt.state.estop.active,
+                            onOpenCard: open,
+                            onOpenConfirmations: { router.selectedTab = .confirmations },
+                            onOpenProjects: { router.selectedTab = .projects },
+                            onOpenQa: { router.push(.qaList) },
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenHalt: { router.push(.halt) },
+                            onOpenSettings: { router.push(.settings) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
+                case .confirmations:
+                    NavigationStack(path: $router.confirmationsPath) {
+                        BoardView(
+                            board: stores.board,
+                            connection: stores.connection,
+                            unreadCount: stores.notifications.state.unreadCount,
+                            estopActive: stores.halt.state.estop.active,
+                            onOpenCard: open,
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenHalt: { router.push(.halt) },
+                            onOpenSettings: { router.push(.settings) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
+                case .projects:
+                    NavigationStack(path: $router.projectsPath) {
+                        EvidenceListView(
+                            board: stores.board,
+                            projects: stores.projects,
+                            connection: stores.connection,
+                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                            onOpen: open,
+                            onOpenQa: { router.push(.qaList) },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
+                case .bots:
+                    NavigationStack(path: $router.botsPath) {
+                        ThreadsView(
+                            bots: stores.bots,
+                            connection: stores.connection,
+                            onOpenBot: { bot in
+                                stores.bots.send(.selectBot(bot.id))
+                                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                            },
+                            onOpenCatalog: {
+                                router.botsPath.append(.botCatalog)
+                            },
+                            onPair: { router.isPairingPresented = true }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destination)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if RootShellVisibility.shouldShowTabBar(
+                keyboardVisible: keyboardVisible,
+                selectedTab: router.selectedTab,
+                botsPath: router.botsPath
+            ) {
+                AgentFlowTabBar(
+                    selection: router.selectedTab,
+                    confirmationsBadgeCount: stores.board.state.titleCount
+                ) { router.selectedTab = $0 }
+            }
         }
+        .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
             if hasTopShellBanner {
                 VStack(spacing: 0) {
@@ -114,18 +132,6 @@ public struct RootView: View {
                         onOpenDetail: { router.push(.hostModeResume) }
                     )
                 }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if RootShellVisibility.shouldShowTabBar(
-                keyboardVisible: keyboardVisible,
-                selectedTab: router.selectedTab,
-                botsPath: router.botsPath
-            ) {
-                AgentFlowTabBar(
-                    selection: router.selectedTab,
-                    confirmationsBadgeCount: stores.board.state.titleCount
-                ) { router.selectedTab = $0 }
             }
         }
         #if canImport(UIKit)

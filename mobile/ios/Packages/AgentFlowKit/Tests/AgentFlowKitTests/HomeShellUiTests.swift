@@ -55,10 +55,11 @@ final class HomeShellUiTests: XCTestCase {
 
     func testComposerStateHelperAndQuickActions() {
         XCTAssertEqual(HomeComposerStateHelper.placeholder, "메시지나 작업을 입력하세요")
-        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "", isSending: false))
-        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "   \n\t ", isSending: false))
-        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "작업 상태 확인", isSending: true))
-        XCTAssertTrue(HomeComposerStateHelper.canSend(text: "  작업 상태 확인  ", isSending: false))
+        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "", isConnected: true, isSending: false))
+        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "   \n\t ", isConnected: true, isSending: false))
+        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "작업 상태 확인", isConnected: true, isSending: true))
+        XCTAssertFalse(HomeComposerStateHelper.canSend(text: "작업 상태 확인", isConnected: false, isSending: false))
+        XCTAssertTrue(HomeComposerStateHelper.canSend(text: "  작업 상태 확인  ", isConnected: true, isSending: false))
         XCTAssertEqual(HomeComposerStateHelper.trimmedPrompt("  안녕  \n"), "안녕")
 
         let connectedActions = HomeComposerStateHelper.quickActions(isConnected: true)

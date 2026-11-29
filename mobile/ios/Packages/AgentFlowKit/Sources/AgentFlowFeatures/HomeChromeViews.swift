@@ -170,7 +170,6 @@ struct HomeUserBubble: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
 
         HStack {
@@ -182,7 +181,7 @@ struct HomeUserBubble: View {
                 .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(shape.fill(isDark ? palette.s2 : palette.s2))
+                .background(shape.fill(palette.s2))
                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
                 .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
         }
@@ -350,7 +349,11 @@ struct HomeFloatingComposer: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        let canSend = HomeComposerStateHelper.canSend(text: text, isSending: isSending)
+        let canSend = HomeComposerStateHelper.canSend(
+            text: text,
+            isConnected: isConnected,
+            isSending: isSending
+        )
         let actions = HomeComposerStateHelper.quickActions(isConnected: isConnected)
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         let shadowColor = AgentFlowElevation.lift2.shadowColor(isDark: isDark)

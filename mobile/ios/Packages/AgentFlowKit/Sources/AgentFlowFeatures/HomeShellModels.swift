@@ -113,8 +113,8 @@ public enum HomeComposerStateHelper {
         rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func canSend(text: String, isSending: Bool) -> Bool {
-        !isSending && !trimmedPrompt(text).isEmpty
+    public static func canSend(text: String, isConnected: Bool, isSending: Bool) -> Bool {
+        isConnected && !isSending && !trimmedPrompt(text).isEmpty
     }
 
     public static func quickActions(isConnected: Bool) -> [HomeComposerQuickAction] {

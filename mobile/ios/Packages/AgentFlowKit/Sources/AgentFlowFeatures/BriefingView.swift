@@ -239,6 +239,7 @@ public struct BriefingView: View {
     private func submitPrompt() {
         guard HomeComposerStateHelper.canSend(
             text: orchestrator.state.composerText,
+            isConnected: connection.state.activeProfile != nil,
             isSending: orchestrator.state.isSending
         ) else {
             return
@@ -250,6 +251,11 @@ public struct BriefingView: View {
     private func handleComposerQuickAction(_ destination: HomeComposerQuickAction.Destination) {
         switch destination {
         case .fillPrompt(let prompt):
+            guard connection.state.activeProfile != nil else {
+                composerFocused = false
+                onPair()
+                return
+            }
             if orchestrator.state.isSending {
                 orchestrator.send(.updateComposer(prompt))
                 composerFocused = true
