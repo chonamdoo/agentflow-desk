@@ -41,7 +41,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 };
                 let (orchestrator, pms) = db.role_session_refs()?;
                 let providers = match discovery {
-                    Some(cache) => cache.snapshot_providers(&data_dir, &accounts),
+                    Some(cache) => {
+                        let items = cache.snapshot_providers(&data_dir, &accounts);
+                        if std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() != Ok("1")
+                            && tokio::runtime::Handle::try_current().is_ok()
+                        {
+                            cache.trigger_background_refresh_if_needed(&data_dir, &accounts);
+                        }
+                        items
+                    }
                     None => Vec::new(),
                 };
                 let runners = db.list_runners()?;

@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
@@ -17,7 +17,10 @@ use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::session_runner::{build_enriched_path, probe_installed_provider_binary};
 
 const CACHE_FILE_NAME: &str = "provider-models-cache.json";
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const LIVE_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 const ALL_DISCOVERY_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 const CODEX_MAX_PAGES: usize = 10;
@@ -66,9 +69,49 @@ struct PersistedModelCacheFile {
     providers: HashMap<String, CachedProviderModels>,
 }
 
+/// Returns `true` when a cached provider entry has exceeded its TTL or lacks a valid RFC-3339 timestamp.
+pub fn is_entry_stale(
+    entry: &CachedProviderModels,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    live_ttl: Duration,
+    failed_ttl: Duration,
+) -> bool {
+    let Some(raw) = entry.fetched_at.as_deref() else {
+        return true;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return true;
+    };
+    let fetched_utc = parsed.with_timezone(&chrono::Utc);
+    let ttl = if entry.status == "live" {
+        live_ttl
+    } else {
+        failed_ttl
+    };
+    let Ok(ttl_chrono) = chrono::Duration::from_std(ttl) else {
+        return true;
+    };
+    now_utc.signed_duration_since(fetched_utc) >= ttl_chrono
+}
+
+struct InFlightGuard {
+    cache: Arc<ModelDiscoveryCache>,
+    provider: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cache.in_flight.lock() {
+            guard.remove(&self.provider);
+        }
+    }
+}
+
 /// Thread-safe cache of zero-turn live CLI model discovery results backed by `provider-models-cache.json`.
 pub struct ModelDiscoveryCache {
     entries: Mutex<HashMap<String, CachedProviderModels>>,
+    in_flight: Mutex<HashSet<String>>,
+    failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
     claude_lock: tokio::sync::Mutex<()>,
     codex_lock: tokio::sync::Mutex<()>,
     agy_lock: tokio::sync::Mutex<()>,
@@ -93,6 +136,8 @@ impl ModelDiscoveryCache {
             .unwrap_or_default();
         Self {
             entries: Mutex::new(initial),
+            in_flight: Mutex::new(HashSet::new()),
+            failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
             claude_lock: tokio::sync::Mutex::new(()),
             codex_lock: tokio::sync::Mutex::new(()),
             agy_lock: tokio::sync::Mutex::new(()),
@@ -129,6 +174,26 @@ impl ModelDiscoveryCache {
             .and_then(|guard| guard.get(provider).cloned())
     }
 
+    fn record_failed_revalidation(&self, provider: &str) {
+        if let Ok(mut guard) = self.failed_revalidation_cooldowns.lock() {
+            guard.insert(provider.to_string(), Instant::now());
+        }
+    }
+
+    fn clear_failed_revalidation(&self, provider: &str) {
+        if let Ok(mut guard) = self.failed_revalidation_cooldowns.lock() {
+            guard.remove(provider);
+        }
+    }
+
+    fn is_in_revalidation_cooldown(&self, provider: &str, now_instant: Instant) -> bool {
+        self.failed_revalidation_cooldowns
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(provider).copied())
+            .is_some_and(|last| now_instant.saturating_duration_since(last) < FAILED_RETRY_COOLDOWN)
+    }
+
     fn upsert_and_persist(&self, data_dir: &Path, entry: CachedProviderModels) {
         let snapshot = if let Ok(mut guard) = self.entries.lock() {
             guard.insert(entry.provider.clone(), entry);
@@ -137,7 +202,7 @@ impl ModelDiscoveryCache {
             return;
         };
         let payload = PersistedModelCacheFile {
-            version: 1,
+            version: CACHE_SCHEMA_VERSION,
             providers: snapshot,
         };
         if let Ok(val) = serde_json::to_value(payload) {
@@ -155,6 +220,20 @@ impl ModelDiscoveryCache {
     }
 
     async fn warmup_single(&self, data_dir: &Path, provider: &str, accounts: &[Value]) {
+        self.refresh_stale_single(data_dir, provider, accounts)
+            .await;
+    }
+
+    /// Revalidates all installed and enabled providers whose cache entry is missing, mismatched, or stale.
+    pub async fn refresh_stale_providers(&self, data_dir: &Path, accounts: &[Value]) {
+        let _ = tokio::join!(
+            self.refresh_stale_single(data_dir, "claude", accounts),
+            self.refresh_stale_single(data_dir, "codex", accounts),
+            self.refresh_stale_single(data_dir, "agy", accounts),
+        );
+    }
+
+    async fn refresh_stale_single(&self, data_dir: &Path, provider: &str, accounts: &[Value]) {
         let disabled = read_disabled_providers(data_dir);
         if is_provider_disabled(provider, &disabled) {
             return;
@@ -174,9 +253,15 @@ impl ModelDiscoveryCache {
         let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
             return;
         };
-        if let Some(cached) = self.get_cached(provider)
-            && cached.status == "live"
+        let existing = self.get_cached(provider);
+        if let Some(ref cached) = existing
             && cached.fingerprint == fingerprint
+            && !is_entry_stale(
+                cached,
+                chrono::Utc::now(),
+                MODEL_CACHE_TTL,
+                FAILED_RETRY_COOLDOWN,
+            )
         {
             return;
         }
@@ -190,7 +275,86 @@ impl ModelDiscoveryCache {
             extra_env.as_ref(),
         )
         .await;
+        if entry.status != "live" {
+            if let Some(prev) = existing
+                && prev.status == "live"
+                && prev.fingerprint == entry.fingerprint
+                && !prev.models.is_empty()
+            {
+                self.record_failed_revalidation(provider);
+                return;
+            }
+        } else {
+            self.clear_failed_revalidation(provider);
+        }
         self.upsert_and_persist(data_dir, entry);
+    }
+
+    /// Spawns deduplicated non-blocking background refreshes for any installed provider whose cache is missing or stale.
+    pub fn trigger_background_refresh_if_needed(
+        self: &Arc<Self>,
+        data_dir: &Path,
+        accounts: &[Value],
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let disabled = read_disabled_providers(data_dir);
+        let (home_dir, env_path) = self.effective_env(data_dir);
+        let now_utc = chrono::Utc::now();
+        let now_instant = Instant::now();
+
+        for &provider in LIVE_PROVIDERS {
+            if is_provider_disabled(provider, &disabled) {
+                continue;
+            }
+            if self.is_in_revalidation_cooldown(provider, now_instant) {
+                continue;
+            }
+            let Some(bin_path) =
+                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+            else {
+                continue;
+            };
+            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+            let active_agy_home = agy_env.map(|(home, _)| home);
+            let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
+                continue;
+            };
+            let needs_refresh = match self.get_cached(provider) {
+                Some(cached) => {
+                    cached.fingerprint != fingerprint
+                        || is_entry_stale(
+                            &cached,
+                            now_utc,
+                            MODEL_CACHE_TTL,
+                            FAILED_RETRY_COOLDOWN,
+                        )
+                }
+                None => true,
+            };
+            if !needs_refresh {
+                continue;
+            }
+            let acquired = self
+                .in_flight
+                .lock()
+                .map(|mut set| set.insert(provider.to_string()))
+                .unwrap_or(false);
+            if !acquired {
+                continue;
+            }
+            let cache = Arc::clone(self);
+            let dir = data_dir.to_path_buf();
+            let accs = accounts.to_vec();
+            handle.spawn(async move {
+                let _guard = InFlightGuard {
+                    cache: Arc::clone(&cache),
+                    provider: provider.to_string(),
+                };
+                cache.refresh_stale_single(&dir, provider, &accs).await;
+            });
+        }
     }
 
     /// Runs live zero-turn discovery for `provider_id`, updates the cache, and returns the refresh result.
@@ -258,6 +422,7 @@ impl ModelDiscoveryCache {
             extra_env.as_ref(),
         )
         .await;
+        self.clear_failed_revalidation(&norm);
         let result = RefreshProviderModelsResult {
             id: norm,
             models: entry.models.clone(),
@@ -348,6 +513,9 @@ fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels
     let Ok(parsed) = serde_json::from_str::<PersistedModelCacheFile>(&raw) else {
         return HashMap::new();
     };
+    if parsed.version != CACHE_SCHEMA_VERSION {
+        return HashMap::new();
+    }
     parsed.providers
 }
 
@@ -364,7 +532,7 @@ fn provider_metadata(id: &str) -> Option<(&'static str, bool)> {
     match id {
         "claude" => Some(("Claude", true)),
         "codex" => Some(("Codex", true)),
-        "agy" => Some(("Antigravity", true)),
+        "agy" => Some(("Antigravity", false)),
         _ => None,
     }
 }
@@ -887,8 +1055,8 @@ pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
         out.push(json!({
             "id": id,
             "label": label,
-            "efforts": ["low", "medium", "high", "xhigh", "max"],
-            "defaultEffort": "medium",
+            "efforts": [],
+            "defaultEffort": Value::Null,
             "isDefault": is_default,
         }));
     }
@@ -940,13 +1108,15 @@ async fn discover_agy_models(
 mod tests {
     use std::fs;
     use std::path::Path;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{
-        CACHE_FILE_NAME, ModelDiscoveryCache, parse_agy_models_output,
-        parse_claude_control_models, parse_codex_model_list_page,
+        BinaryFingerprint, CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, CachedProviderModels,
+        FAILED_RETRY_COOLDOWN, MODEL_CACHE_TTL, ModelDiscoveryCache, is_entry_stale,
+        parse_agy_models_output, parse_claude_control_models, parse_codex_model_list_page,
     };
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -1049,8 +1219,255 @@ mod tests {
         assert_eq!(agy_models[0]["id"], "gemini-4-neon-high");
         assert_eq!(agy_models[0]["label"], "Gemini 4 Neon (High)");
         assert_eq!(agy_models[0]["isDefault"], true);
-        assert_eq!(agy_models[0]["defaultEffort"], "medium");
+        assert_eq!(agy_models[0]["efforts"], json!([]));
+        assert_eq!(agy_models[0]["defaultEffort"], Value::Null);
         assert_eq!(agy_models[1]["isDefault"], false);
+        assert_eq!(agy_models[1]["efforts"], json!([]));
+        assert_eq!(agy_models[1]["defaultEffort"], Value::Null);
+    }
+
+    #[test]
+    fn is_entry_stale_handles_live_failed_and_invalid_timestamps() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .expect("now")
+            .with_timezone(&chrono::Utc);
+        let fp = BinaryFingerprint {
+            binary_path: "/usr/local/bin/agy".to_string(),
+            file_size_bytes: 128,
+            mtime_unix_secs: 1000,
+            active_agy_home: None,
+        };
+        let make = |status: &str, fetched_at: Option<&str>| CachedProviderModels {
+            provider: "agy".to_string(),
+            fingerprint: fp.clone(),
+            status: status.to_string(),
+            error: None,
+            fetched_at: fetched_at.map(ToString::to_string),
+            models: vec![json!({ "id": "gemini-4-neon-high" })],
+        };
+
+        assert!(!is_entry_stale(
+            &make("live", Some("2026-11-29T11:46:00Z")),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+        assert!(is_entry_stale(
+            &make("live", Some("2026-11-29T11:45:00Z")),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+        assert!(!is_entry_stale(
+            &make("failed", Some("2026-11-29T11:59:30Z")),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+        assert!(is_entry_stale(
+            &make("failed", Some("2026-11-29T11:59:00Z")),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+        assert!(is_entry_stale(
+            &make("live", None),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+        assert!(is_entry_stale(
+            &make("live", Some("not-a-timestamp")),
+            now,
+            MODEL_CACHE_TTL,
+            FAILED_RETRY_COOLDOWN,
+        ));
+    }
+
+    #[tokio::test]
+    async fn v1_cache_is_invalidated_and_swr_refreshes_all_providers_preserving_last_known_good() {
+        let root = temp_dir("swr-v2");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let claude_state = root.join("claude_state.txt");
+        let codex_state = root.join("codex_state.txt");
+        let agy_state = root.join("agy_state.txt");
+        let agy_count = root.join("agy_count.txt");
+        fs::write(&claude_state, "v1").expect("claude state");
+        fs::write(&codex_state, "v1").expect("codex state");
+        fs::write(&agy_state, "v1").expect("agy state");
+
+        write_exec(
+            &bin_dir.join("claude"),
+            &format!(
+                "#!/bin/sh\nread -r line\nread -r state < '{}'\nif [ \"$state\" = \"fail\" ]; then echo 'transient error' >&2; exit 1; fi\nif [ \"$state\" = \"v2\" ]; then echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{{\"models\":[{{\"value\":\"claude-opus-5\",\"displayName\":\"Claude Opus 5\",\"supportedEffortLevels\":[\"low\",\"extreme\"]}}]}}}}}}'; exit 0; fi\necho '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{{\"models\":[{{\"value\":\"claude-opus-4\",\"displayName\":\"Claude Opus 4\",\"supportedEffortLevels\":[\"low\",\"high\"]}}]}}}}}}'\n",
+                claude_state.display()
+            ),
+        );
+        write_exec(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\nread -r state < '{}'\nif [ \"$state\" = \"fail\" ]; then echo 'codex transient' >&2; exit 1; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"codex-mock\"}}}}' ;;\n    *\"\\\"id\\\":2\"*) if [ \"$state\" = \"v2\" ]; then echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-6.0\",\"displayName\":\"GPT-6.0\",\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"extreme\"}}],\"defaultReasoningEffort\":\"extreme\",\"isDefault\":true}}],\"nextCursor\":null}}}}'; else echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"high\"}}],\"defaultReasoningEffort\":\"high\",\"isDefault\":true}}],\"nextCursor\":null}}}}'; fi; break ;;\n  esac\ndone\n",
+                codex_state.display()
+            ),
+        );
+        write_exec(
+            &bin_dir.join("agy"),
+            &format!(
+                "#!/bin/sh\necho x >> '{}'\nread -r state < '{}'\nif [ \"$state\" = \"fail\" ]; then echo 'agy transient' >&2; exit 1; fi\nif [ \"$state\" = \"v2\" ]; then printf 'gemini-5-pro-xhigh\\tGemini 5 Pro (XHigh)\\n'; exit 0; fi\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+                agy_count.display(),
+                agy_state.display()
+            ),
+        );
+
+        let v1_cache = json!({
+            "version": 1,
+            "providers": {
+                "agy": {
+                    "provider": "agy",
+                    "fingerprint": {
+                        "binaryPath": bin_dir.join("agy").display().to_string(),
+                        "fileSizeBytes": fs::metadata(bin_dir.join("agy")).expect("meta").len(),
+                        "mtimeUnixSecs": 0
+                    },
+                    "status": "live",
+                    "fetchedAt": "2026-11-29T12:00:00Z",
+                    "models": [{ "id": "stale-v1", "efforts": ["medium"], "defaultEffort": "medium" }]
+                }
+            }
+        });
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_string(&v1_cache).expect("serialize v1"),
+        )
+        .expect("write v1 cache");
+
+        let cache = Arc::new(ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir.clone()),
+            Some(bin_dir.display().to_string()),
+        ));
+        let before_warmup = cache.snapshot_providers(&data_dir, &[]);
+        let agy_before = before_warmup
+            .iter()
+            .find(|p| p["id"] == "agy")
+            .expect("agy before");
+        assert_eq!(agy_before["capabilities"]["discoveryStatus"], "pending");
+        assert_eq!(agy_before["capabilities"]["reasoningEffort"], false);
+
+        cache.warmup(&data_dir, &[]).await;
+        let persisted_raw =
+            fs::read_to_string(data_dir.join(CACHE_FILE_NAME)).expect("read v2 cache");
+        let mut persisted_val: Value = serde_json::from_str(&persisted_raw).expect("parse v2");
+        assert_eq!(persisted_val["version"], CACHE_SCHEMA_VERSION);
+
+        let old_ts = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+        for pid in ["claude", "codex", "agy"] {
+            persisted_val["providers"][pid]["fetchedAt"] = Value::String(old_ts.clone());
+        }
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_string(&persisted_val).expect("serialize aged"),
+        )
+        .expect("write aged");
+
+        fs::write(&claude_state, "v2").expect("claude v2");
+        fs::write(&codex_state, "v2").expect("codex v2");
+        fs::write(&agy_state, "v2").expect("agy v2");
+        let _ = fs::remove_file(&agy_count);
+
+        let aged_cache = Arc::new(ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir.clone()),
+            Some(bin_dir.display().to_string()),
+        ));
+        let stale_snap = aged_cache.snapshot_providers(&data_dir, &[]);
+        assert_eq!(
+            stale_snap
+                .iter()
+                .find(|p| p["id"] == "agy")
+                .expect("stale agy")["models"][0]["id"],
+            "gemini-4-neon-high"
+        );
+
+        for _ in 0..4 {
+            aged_cache.trigger_background_refresh_if_needed(&data_dir, &[]);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = aged_cache.snapshot_providers(&data_dir, &[]);
+            let agy_updated = snap
+                .iter()
+                .find(|p| p["id"] == "agy")
+                .and_then(|p| p["models"][0]["id"].as_str())
+                == Some("gemini-5-pro-xhigh");
+            let claude_updated = snap
+                .iter()
+                .find(|p| p["id"] == "claude")
+                .and_then(|p| p["models"][0]["id"].as_str())
+                == Some("claude-opus-5");
+            let codex_updated = snap
+                .iter()
+                .find(|p| p["id"] == "codex")
+                .and_then(|p| p["models"][0]["id"].as_str())
+                == Some("gpt-6.0");
+            if agy_updated && claude_updated && codex_updated {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for SWR background refresh across all three providers"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let agy_invocations = fs::read_to_string(&agy_count)
+            .expect("agy count")
+            .lines()
+            .count();
+        assert_eq!(agy_invocations, 1);
+
+        let refreshed_raw =
+            fs::read_to_string(data_dir.join(CACHE_FILE_NAME)).expect("read refreshed");
+        let mut refreshed_val: Value = serde_json::from_str(&refreshed_raw).expect("parse");
+        for pid in ["claude", "codex", "agy"] {
+            refreshed_val["providers"][pid]["fetchedAt"] = Value::String(old_ts.clone());
+        }
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_string(&refreshed_val).expect("serialize aged 2"),
+        )
+        .expect("write aged 2");
+        fs::write(&claude_state, "fail").expect("claude fail");
+        fs::write(&codex_state, "fail").expect("codex fail");
+        fs::write(&agy_state, "fail").expect("agy fail");
+
+        let failing_reval_cache = ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home_dir),
+            Some(bin_dir.display().to_string()),
+        );
+        failing_reval_cache
+            .refresh_stale_providers(&data_dir, &[])
+            .await;
+        let preserved_snap = failing_reval_cache.snapshot_providers(&data_dir, &[]);
+        for (pid, expected_id) in [
+            ("claude", "claude-opus-5"),
+            ("codex", "gpt-6.0"),
+            ("agy", "gemini-5-pro-xhigh"),
+        ] {
+            let prov = preserved_snap
+                .iter()
+                .find(|p| p["id"] == pid)
+                .expect("preserved provider");
+            assert_eq!(prov["capabilities"]["discoveryStatus"], "live");
+            assert_eq!(prov["models"][0]["id"], expected_id);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
