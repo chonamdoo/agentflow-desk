@@ -5,12 +5,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+pub use crate::settings::KNOWN_PROVIDER_IDS as ALLOWED_PROVIDERS;
+
 pub const MAX_PROJECT_CONFIG_BYTES: usize = 256 * 1024;
 pub const CHECK_DEFAULT_TIMEOUT_SEC: u64 = 600;
 pub const CHECK_MAX_TIMEOUT_SEC: u64 = 3600;
 pub const MAX_PROJECT_CHECKS: usize = 20;
 pub const MAX_CHECK_COMMAND_LEN: usize = 2000;
-pub const ALLOWED_PROVIDERS: &[&str] = &["claude", "codex", "cursor", "gemini", "opencode"];
 
 const CANONICAL_TOP_KEYS: &[&str] = &["setup", "devServer", "defaultProvider", "checks"];
 const TOP_KEY_ALIASES: &[(&str, &str)] = &[

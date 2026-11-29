@@ -607,3 +607,21 @@
   - [M3.md](file:///Users/namdoo/Developer/Aiproject/agentflow-desk/design/SPEC/M3.md) (`K15`, `C21`, `C22`, `X35`)
   - [M4.md](file:///Users/namdoo/Developer/Aiproject/agentflow-desk/design/SPEC/M4.md) (`K18`, `C23`)
   - [M5.md](file:///Users/namdoo/Developer/Aiproject/agentflow-desk/design/SPEC/M5.md) (`S32`, `S33`, `C24`, `C26`, `C28`)
+
+
+---
+
+## 2026-11-29 선별 감사 (`#678`–`#687`, `ADR-0006 §1.1` 순수 Rust 구현)
+
+- **워터마크**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`), 이슈·PR **`#687`까지 감사 완료** `[이슈 확인]`.
+- **순수 Rust 채택·구현 (`server-rs/` + `experiments/desk-gpui/`)**:
+  - **`#678`** (PR): 활성 작업(`workKey = issue:<n>`) 분류 중복 차단 (`session_lifecycle::report_triage_ready` / `accept_triage_inbox_item`, `automations_github_qa.rs`).
+  - **`#679`** (PR, `#652` 수정): `settings.providers.disabled` 기반 프로바이더 ON/OFF 전환·신규 세션/자동 선택 409 `provider_disabled` 차단(기존 활성 세션 유지), GPUI 설정 스위치 및 신규 세션 필터 (`settings.rs`, `providers_secrets.rs`, `sessions_inbox_orch.rs`, `desk-protocol`, `desk-gpui`).
+  - **`#684`** (이슈): `.codeden/project.json`(및 `.agentflow/project.json`) 침묵 실패 차단 — 심볼릭 링크 거부·문법/타입 오류·오타 제안(`check` → `checks` 등)·스키마 요약 API (`project_config.rs`, `GET /api/projects/config-schema`, `GET /api/projects/:id/config-diagnostics`).
+  - **`#685`** (이슈): Runner 턴/세션 완료 이벤트(`turn.completed`, `turn.failed`, `turn.cancelled`, `session.idle`, `session.end`, `SessionEnd`) 수신 시 Orchestrator(`project_id IS NULL`) 포함 세션을 `idle`/`failed`/`interrupted`로 전환 (`session_lifecycle.rs`, `runner_hub.rs`).
+- **미적용·범위 밖 (`#680`–`#683`, `#686`, `#687`)**:
+  - `#680` / `#681`: 레거시 TS 서버 Vitest 타이밍 수정 (`app/` 무변경).
+  - `#682`: Gitea/Forgejo 포지 지원 (범위 밖, `#609` GitLab과 동일).
+  - `#683`: Node 26 V8 JS 정규식 `/u` 플래그 비-BMP 처리 (`app/apps/web` 대상; Rust/네이티브 클라이언트 해당 없음).
+  - `#686`: Software Factory 토큰 캡 PR 핸드오프 (`T9` / `ADR-0004` Factory 비활성).
+  - `#687`: 외부 모델 라우터(FreeLLMAPI 등, `ADR-0002 C-2` 범위 밖).
