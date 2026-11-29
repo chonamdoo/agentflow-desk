@@ -29,3 +29,7 @@ harness = false
 [[test]]
 name = "media_preview_layout"
 harness = false
+
+[[test]]
+name = "chat_scroll_reachability"
+harness = false

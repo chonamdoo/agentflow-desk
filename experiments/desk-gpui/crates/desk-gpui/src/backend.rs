@@ -228,6 +228,11 @@ pub enum BackendMsg {
         result: Result<BotChatSettings, String>,
     },
     BotCreated(Result<(Box<BotSummary>, Instant), String>),
+    RequestDeleteBot(String),
+    BotDeleted {
+        bot_id: String,
+        result: Result<(), String>,
+    },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportCommitted(Result<String, String>),
@@ -2143,6 +2148,45 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn delete_bot(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotDeleted {
+                bot_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.delete_bot(&bot_id).await {
+                Ok(true) => {
+                    {
+                        let mut slot = active_bot_slot.lock().expect("active_bot");
+                        if slot.as_deref() == Some(bot_id.as_str()) {
+                            *slot = None;
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(false) => Err("봇을 삭제하지 못했습니다.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let succeeded = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::BotDeleted {
+                    bot_id: bot_id.clone(),
+                    result,
+                })
+                .await;
+            if succeeded {
+                let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+            }
+            let _ = tx.send(BackendMsg::BotsBusy(false)).await;
         });
     }
 

@@ -978,6 +978,27 @@ pub fn render_block_scroll_viewport(
         .child(body)
 }
 
+/// Renders a vertical scroll viewport that horizontally centers a `max_w`-clamped
+/// column without triggering Taffy's flex-column cross-axis height under-measurement.
+pub fn render_centered_block_scroll_viewport(
+    id: impl Into<gpui::ElementId>,
+    scroll_handle: &ScrollHandle,
+    pad_x: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+    inner: impl IntoElement,
+) -> gpui::Stateful<Div> {
+    let centered_row = div()
+        .w_full()
+        .px(px(pad_x))
+        .pt(px(pad_top))
+        .pb(px(pad_bottom))
+        .flex()
+        .justify_center()
+        .child(inner);
+    render_block_scroll_viewport(id, scroll_handle, centered_row)
+}
+
 /// Returns a UTF-8 safe prefix slice containing at most `max_chars` scalar values.
 pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
     if max_chars == 0 {
@@ -1526,6 +1547,19 @@ mod tests {
         );
         assert_eq!(scroll_style.flex_grow, Some(1.0));
         assert_eq!(scroll_style.size.width, Some(gpui::relative(1.0).into()));
+
+        let mut centered = render_centered_block_scroll_viewport(
+            "test-centered-scroll-viewport",
+            &handle,
+            24.0,
+            28.0,
+            28.0,
+            div().w_full().max_w(px(780.0)).child("항목"),
+        );
+        let centered_style = centered.style();
+        assert_eq!(centered_style.display, Some(gpui::Display::Block));
+        assert_eq!(centered_style.overflow.y, Some(gpui::Overflow::Scroll));
+        assert_eq!(centered_style.flex_grow, Some(1.0));
 
         for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);

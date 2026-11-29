@@ -234,6 +234,10 @@ enum PendingDeleteConfirm {
         session_id: String,
         task_title: String,
     },
+    Bot {
+        bot_id: String,
+        bot_name: String,
+    },
 }
 
 fn count_project_workspaces(project: &ProjectOverview) -> usize {
@@ -273,6 +277,9 @@ enum DeleteConfirmBackendAction {
         project_id: String,
         session_id: String,
     },
+    DeleteBot {
+        bot_id: String,
+    },
 }
 
 fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirmBackendAction {
@@ -293,6 +300,9 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
             project_id,
             session_id,
         },
+        PendingDeleteConfirm::Bot { bot_id, .. } => {
+            DeleteConfirmBackendAction::DeleteBot { bot_id }
+        }
     }
 }
 
@@ -354,6 +364,23 @@ fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDia
                 confirm_label: "삭제",
             }
         }
+        PendingDeleteConfirm::Bot { bot_name, .. } => {
+            let target = if bot_name.trim().is_empty() {
+                "봇"
+            } else {
+                bot_name.as_str()
+            };
+            let suffix = "을(를) 활성 봇 목록에서 삭제합니다. 연결된 멘션 후보에서도 함께 제거됩니다.";
+            let start = PREFIX.len();
+            let end = start + target.len();
+            DeleteConfirmDialogCopy {
+                title: "봇을 삭제할까요?",
+                body: format!("{PREFIX}{target}{suffix}"),
+                secondary_body: None,
+                highlight_range: start..end,
+                confirm_label: "삭제",
+            }
+        }
     }
 }
 
@@ -376,6 +403,23 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
+        Some(PendingDeleteConfirm::Bot { .. }) => true,
+    };
+    if keep {
+        false
+    } else {
+        *pending = None;
+        true
+    }
+}
+
+fn prune_pending_bot_delete_confirm(
+    pending: &mut Option<PendingDeleteConfirm>,
+    bot_ids: &[&str],
+) -> bool {
+    let keep = match pending.as_ref() {
+        Some(PendingDeleteConfirm::Bot { bot_id, .. }) => bot_ids.contains(&bot_id.as_str()),
+        _ => return false,
     };
     if keep {
         false
@@ -795,6 +839,7 @@ impl DeskApp {
         let task_discard_draft_tx = backend.ui_tx.clone();
         let task_add_project_tx = backend.ui_tx.clone();
         let task_bot_tx = backend.ui_tx.clone();
+        let task_delete_bot_tx = backend.ui_tx.clone();
         let task_add_bot_tx = backend.ui_tx.clone();
         let task_home_tx = backend.ui_tx.clone();
         let task_confirm_tx = backend.ui_tx.clone();
@@ -850,6 +895,9 @@ impl DeskApp {
                     }),
                     on_select_bot: Arc::new(move |bot_id| {
                         let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }),
+                    on_delete_bot: Arc::new(move |bot_id| {
+                        let _ = task_delete_bot_tx.try_send(BackendMsg::RequestDeleteBot(bot_id));
                     }),
                     on_add_bot: Arc::new(move || {
                         let _ = task_add_bot_tx.try_send(BackendMsg::OpenAddBotModal);
@@ -1141,6 +1189,7 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let backend_for_bot_mcp = backend.ui_tx.clone();
+        let bot_delete_tx = backend.ui_tx.clone();
         let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
         let backend_for_rt_dry = backend.clone();
@@ -1337,6 +1386,9 @@ impl DeskApp {
                     }),
                     on_update_bot_model: Arc::new(move |bot_id, harness, model| {
                         backend_for_bot_model.patch_bot_model(bot_id, Some(harness), model);
+                    }),
+                    on_delete_bot: Arc::new(move |bot_id| {
+                        let _ = bot_delete_tx.try_send(BackendMsg::RequestDeleteBot(bot_id));
                     }),
                     on_open_connections: Arc::new(move || {
                         let _ = bot_open_connections_tx.try_send(BackendMsg::NavigateConnections);
@@ -2334,6 +2386,28 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let bot_name = self
+            .bots_pane
+            .read(cx)
+            .bot_display_name(bot_id)
+            .or_else(|| {
+                self.bot_options
+                    .iter()
+                    .find(|(id, _)| id == bot_id)
+                    .map(|(_, name)| name.clone())
+            });
+        let Some(bot_name) = bot_name else {
+            return;
+        };
+        self.pending_delete_confirm = Some(PendingDeleteConfirm::Bot {
+            bot_id: bot_id.to_string(),
+            bot_name,
+        });
+        self.pending_delete_confirm_focus = true;
+        cx.notify();
+    }
+
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_delete_confirm.take() else {
             return;
@@ -2352,6 +2426,9 @@ impl DeskApp {
                 session_id,
             } => {
                 self.backend.archive_session(project_id, session_id);
+            }
+            DeleteConfirmBackendAction::DeleteBot { bot_id } => {
+                self.backend.delete_bot(bot_id);
             }
         }
         self.schedule_workspace_focus();
@@ -4522,6 +4599,12 @@ impl DeskApp {
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.set_mention_candidates(mention_candidates, cx);
                 });
+                let bot_ids: Vec<&str> = self
+                    .bot_options
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                prune_pending_bot_delete_confirm(&mut self.pending_delete_confirm, &bot_ids);
                 let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.sync_picker_bots(picker_snapshot, cx);
@@ -4530,6 +4613,68 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
+            BackendMsg::RequestDeleteBot(bot_id) => {
+                self.open_bot_delete_confirm(&bot_id, cx);
+            }
+            BackendMsg::BotDeleted { bot_id, result } => match result {
+                Ok(()) => {
+                    let matched_active_bot_id =
+                        self.active_bot_id.as_deref() == Some(bot_id.as_str());
+                    if matched_active_bot_id {
+                        self.active_bot_id = None;
+                    }
+                    self.bot_options.retain(|(id, _)| id != &bot_id);
+                    self.bots_count = self.bot_options.len();
+                    let bot_ids: Vec<&str> = self
+                        .bot_options
+                        .iter()
+                        .map(|(id, _)| id.as_str())
+                        .collect();
+                    prune_pending_bot_delete_confirm(&mut self.pending_delete_confirm, &bot_ids);
+                    self.task_pane.update(cx, |pane, cx| {
+                        pane.bots.retain(|b| b.bot_id != bot_id);
+                        cx.notify();
+                    });
+                    let was_active_bot = self
+                        .bots_pane
+                        .update(cx, |pane, cx| pane.remove_bot(&bot_id, cx));
+                    let remaining_mentions: Vec<_> = self
+                        .bots_pane
+                        .read(cx)
+                        .bots()
+                        .iter()
+                        .map(bot_mention_candidate)
+                        .collect();
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_mention_candidates(remaining_mentions.clone(), cx);
+                        pane.set_error(None, cx);
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_mention_candidates(remaining_mentions, cx);
+                    });
+                    let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
+                    self.add_bot_modal.update(cx, |modal, cx| {
+                        modal.sync_picker_bots(picker_snapshot, cx);
+                    });
+                    if self.center_mode == CenterMode::Bots
+                        && (was_active_bot || matched_active_bot_id)
+                    {
+                        self.center_mode = CenterMode::Home;
+                        self.last_workspace_mode = CenterMode::Home;
+                        self.activate_home_session(session_slot, cx);
+                    }
+                    self.sync_safety_gates(cx);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_error(Some(err.clone()), cx);
+                    });
+                    self.action_notice = Some((err, true));
+                    cx.notify();
+                }
+            },
             BackendMsg::BotScopeLoaded {
                 bot_id,
                 runs,
@@ -11185,7 +11330,38 @@ mod tests {
             "모바일 앱 대화"
         );
 
-        for copy in [&proj_copy, &empty_proj_copy, &task_copy, &pm_copy] {
+        let bot_confirm = PendingDeleteConfirm::Bot {
+            bot_id: "bot-deep-drill".into(),
+            bot_name: "딥 드릴".into(),
+        };
+        let bot_copy = build_delete_confirm_copy(&bot_confirm);
+        assert_eq!(bot_copy.title, "봇을 삭제할까요?");
+        assert_eq!(bot_copy.confirm_label, "삭제");
+        assert_eq!(bot_copy.secondary_body, None);
+        assert_eq!(&bot_copy.body[bot_copy.highlight_range.clone()], "딥 드릴");
+        assert_eq!(
+            resolve_delete_confirm_action(bot_confirm),
+            DeleteConfirmBackendAction::DeleteBot {
+                bot_id: "bot-deep-drill".into(),
+            }
+        );
+
+        let mut bot_pending = Some(PendingDeleteConfirm::Bot {
+            bot_id: "bot-deep-drill".into(),
+            bot_name: "딥 드릴".into(),
+        });
+        assert!(!prune_pending_bot_delete_confirm(
+            &mut bot_pending,
+            &["bot-deep-drill", "bot-other"]
+        ));
+        assert!(bot_pending.is_some());
+        assert!(prune_pending_bot_delete_confirm(
+            &mut bot_pending,
+            &["bot-other"]
+        ));
+        assert!(bot_pending.is_none());
+
+        for copy in [&proj_copy, &empty_proj_copy, &task_copy, &pm_copy, &bot_copy] {
             for text in [
                 copy.title,
                 copy.confirm_label,

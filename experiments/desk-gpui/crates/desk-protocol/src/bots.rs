@@ -1171,6 +1171,15 @@ impl DeskClient {
             .ok_or_else(|| DeskError::Protocol("bot record missing from response".to_string()))
     }
 
+    /// Calls `DELETE /api/bots/:id` to archive and remove a bot from the active roster.
+    pub async fn delete_bot(&self, bot_id: &str) -> Result<bool, DeskError> {
+        let url = self.bot_scoped_url(bot_id, None)?;
+        let envelope: BotRoutineDeleteEnvelope = self
+            .bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.ok)
+    }
+
     /// Calls `POST /api/bots/estop` to engage or release the workspace E-Stop.
     pub async fn set_bots_estop(&self, active: bool) -> Result<BotsStatus, DeskError> {
         let url = self.config().http_url("api/bots/estop")?;

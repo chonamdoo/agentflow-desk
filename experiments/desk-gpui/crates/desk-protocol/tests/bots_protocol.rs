@@ -1385,3 +1385,70 @@ async fn bot_templates_import_preview_and_2step_commit_round_trip() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn delete_bot_sends_percent_encoded_delete_and_maps_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let method = parts[0].to_string();
+            let path = parts[1].to_string();
+            let mut auth = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("authorization")
+                {
+                    auth = Some(v.trim().to_string());
+                }
+            }
+            assert_eq!(auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+            let (status, payload) = match (method.as_str(), path.as_str()) {
+                ("DELETE", "/api/bots/bot%20alpha%2F1") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "bot": {
+                            "botId": "bot alpha/1",
+                            "displayName": "딥 드릴",
+                            "state": "archived"
+                        }
+                    }),
+                ),
+                ("DELETE", "/api/bots/missing-bot") => (
+                    404,
+                    json!({
+                        "error": { "code": "not_found", "message": "bot not found" }
+                    }),
+                ),
+                other => (500, json!({ "unexpected": format!("{other:?}") })),
+            };
+            write_json(&mut stream, status, &payload).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://{addr}"), TEST_TOKEN);
+
+    assert!(client.delete_bot("   ").await.is_err());
+    assert!(client.delete_bot("..").await.is_err());
+
+    let deleted = client.delete_bot("bot alpha/1").await.unwrap();
+    assert!(deleted);
+
+    let err = client.delete_bot("missing-bot").await.unwrap_err();
+    assert!(err.to_string().contains("404") || err.to_string().contains("not_found"));
+
+    server.await.unwrap();
+}

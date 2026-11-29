@@ -905,6 +905,7 @@ pub fn render_chat_image_gallery_observed(
         .w_full()
         .min_w_0()
         .max_w_full()
+        .flex_shrink_0()
         .flex()
         .flex_wrap()
         .items_start()
@@ -924,6 +925,7 @@ pub fn render_chat_image_gallery_observed(
             Ok(decoded) => {
                 let mut card = div()
                     .id(card_id)
+                    .flex_shrink_0()
                     .w(px(INLINE_THUMB_CARD_WIDTH_PX))
                     .max_w_full()
                     .min_w_0()
@@ -1027,6 +1029,7 @@ pub fn render_chat_image_gallery_observed(
             Err(err) => {
                 let fallback = div()
                     .id(card_id)
+                    .flex_shrink_0()
                     .w(px(INLINE_THUMB_CARD_WIDTH_PX))
                     .max_w_full()
                     .min_w_0()
