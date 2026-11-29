@@ -257,65 +257,90 @@ fn fallback_project_label(cwd: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Semantic context used to construct an AgentFlow role system prompt.
+#[derive(Debug, Clone, Copy)]
+pub struct RolePromptContext<'a> {
+    pub role: &'a str,
+    pub project_name: Option<&'a str>,
+    pub cwd: &'a str,
+    pub projects: &'a [(String, String)],
+}
+
+/// Semantic inputs required to build a provider CLI invocation for a single session turn.
+#[derive(Debug, Clone, Copy)]
+pub struct CliTurnInvocationInput<'a> {
+    pub provider: &'a str,
+    pub prompt: &'a str,
+    pub resume_token: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub agy_env: Option<&'a BTreeMap<String, String>>,
+    pub role_prompt: Option<&'a str>,
+}
+
+fn format_registered_projects(projects: &[(String, String)]) -> String {
+    let listed: Vec<String> = projects
+        .iter()
+        .filter_map(|(name, path)| {
+            let clean_name = sanitize_inline_field(name);
+            let clean_path = sanitize_inline_field(path);
+            match (clean_name.is_empty(), clean_path.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(clean_name),
+                (true, false) => Some(clean_path),
+                (false, false) => Some(format!("{clean_name} ({clean_path})")),
+            }
+        })
+        .collect();
+    if listed.is_empty() {
+        " No projects are currently registered.".to_string()
+    } else {
+        format!(" Active registered projects: {}.", listed.join("; "))
+    }
+}
+
+fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
+    let resolved_name = project_name
+        .map(sanitize_inline_field)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_project_label(clean_cwd))
+        .unwrap_or_else(|| "this project".to_string());
+    let workspace_note = if clean_cwd.is_empty() {
+        String::new()
+    } else {
+        format!(" (workspace: {clean_cwd})")
+    };
+    format!(
+        "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
+         Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
+         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and `af` workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
+         Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
+         Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
+         Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+    )
+}
+
+fn build_orchestrator_role_prompt(clean_cwd: &str, projects: &[(String, String)]) -> String {
+    let workspace_note = if clean_cwd.is_empty() {
+        String::new()
+    } else {
+        format!(" (home workspace: {clean_cwd})")
+    };
+    let projects_note = format_registered_projects(projects);
+    format!(
+        "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
+         Always identify yourself as the AgentFlow Home Orchestrator. \
+         Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
+         Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
+    )
+}
+
 /// Builds the AgentFlow role system prompt for `pm` and `orchestrator` sessions, returning `None` for other roles.
-pub fn build_role_system_prompt(
-    role: &str,
-    project_name: Option<&str>,
-    cwd: &str,
-    projects: &[(String, String)],
-) -> Option<String> {
-    let clean_cwd = sanitize_inline_field(cwd);
-    match role.trim().to_ascii_lowercase().as_str() {
-        "pm" => {
-            let resolved_name = project_name
-                .map(sanitize_inline_field)
-                .filter(|s| !s.is_empty())
-                .or_else(|| fallback_project_label(&clean_cwd))
-                .unwrap_or_else(|| "this project".to_string());
-            let workspace_note = if clean_cwd.is_empty() {
-                String::new()
-            } else {
-                format!(" (workspace: {clean_cwd})")
-            };
-            Some(format!(
-                "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
-                 Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
-                 Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and `af` workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
-                 Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
-                 Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
-            ))
-        }
-        "orchestrator" => {
-            let workspace_note = if clean_cwd.is_empty() {
-                String::new()
-            } else {
-                format!(" (home workspace: {clean_cwd})")
-            };
-            let listed: Vec<String> = projects
-                .iter()
-                .filter_map(|(name, path)| {
-                    let clean_name = sanitize_inline_field(name);
-                    let clean_path = sanitize_inline_field(path);
-                    match (clean_name.is_empty(), clean_path.is_empty()) {
-                        (true, true) => None,
-                        (false, true) => Some(clean_name),
-                        (true, false) => Some(clean_path),
-                        (false, false) => Some(format!("{clean_name} ({clean_path})")),
-                    }
-                })
-                .collect();
-            let projects_note = if listed.is_empty() {
-                " No projects are currently registered.".to_string()
-            } else {
-                format!(" Active registered projects: {}.", listed.join("; "))
-            };
-            Some(format!(
-                "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects.{projects_note} \
-                 Always identify yourself as the AgentFlow Home Orchestrator. \
-                 Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
-                 Always respond concisely in the user's language (respond in Korean when addressed in Korean)."
-            ))
-        }
+pub fn build_role_system_prompt(ctx: &RolePromptContext<'_>) -> Option<String> {
+    let clean_cwd = sanitize_inline_field(ctx.cwd);
+    match ctx.role.trim().to_ascii_lowercase().as_str() {
+        "pm" => Some(build_pm_role_prompt(ctx.project_name, &clean_cwd)),
+        "orchestrator" => Some(build_orchestrator_role_prompt(&clean_cwd, ctx.projects)),
         _ => None,
     }
 }
@@ -331,6 +356,15 @@ fn format_role_prefixed_prompt(
     }
 }
 
+fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool {
+    let has_resume = resume_token.map(str::trim).is_some_and(|s| !s.is_empty());
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => true,
+        "codex" | "agy" | "antigravity" => !has_resume,
+        _ => false,
+    }
+}
+
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
 pub fn build_cli_invocation(
     provider: &str,
@@ -340,32 +374,33 @@ pub fn build_cli_invocation(
     effort: Option<&str>,
     agy_env: Option<&BTreeMap<String, String>>,
 ) -> CliInvocation {
-    build_cli_invocation_with_role(provider, prompt, resume_token, model, effort, agy_env, None)
+    build_cli_turn_invocation(&CliTurnInvocationInput {
+        provider,
+        prompt,
+        resume_token,
+        model,
+        effort,
+        agy_env,
+        role_prompt: None,
+    })
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
-pub fn build_cli_invocation_with_role(
-    provider: &str,
-    prompt: &str,
-    resume_token: Option<&str>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    agy_env: Option<&BTreeMap<String, String>>,
-    role_prompt: Option<&str>,
-) -> CliInvocation {
+pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     let mut args = Vec::new();
     let mut env = BTreeMap::new();
-    let clean_resume = resume_token.map(str::trim).filter(|s| !s.is_empty());
-    let clean_model = model
+    let clean_resume = input.resume_token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_model = input
+        .model
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
-    let clean_effort = effort.map(str::trim).filter(|s| !s.is_empty());
-    let clean_role_prompt = role_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let clean_effort = input.effort.map(str::trim).filter(|s| !s.is_empty());
+    let clean_role_prompt = input.role_prompt.map(str::trim).filter(|s| !s.is_empty());
 
-    match provider.trim().to_ascii_lowercase().as_str() {
+    match input.provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
             args.push("-p".to_string());
-            args.push(prompt.to_string());
+            args.push(input.prompt.to_string());
             args.push("--output-format".to_string());
             args.push("json".to_string());
             if let Some(rp) = clean_role_prompt {
@@ -405,7 +440,7 @@ pub fn build_cli_invocation_with_role(
                 }
             }
             args.push(format_role_prefixed_prompt(
-                prompt,
+                input.prompt,
                 clean_resume,
                 clean_role_prompt,
             ));
@@ -413,7 +448,7 @@ pub fn build_cli_invocation_with_role(
         "agy" | "antigravity" => {
             args.push("-p".to_string());
             args.push(format_role_prefixed_prompt(
-                prompt,
+                input.prompt,
                 clean_resume,
                 clean_role_prompt,
             ));
@@ -433,7 +468,7 @@ pub fn build_cli_invocation_with_role(
                 args.push("--effort".to_string());
                 args.push(e.to_string());
             }
-            if let Some(extra) = agy_env {
+            if let Some(extra) = input.agy_env {
                 for (k, v) in extra {
                     env.insert(k.clone(), v.clone());
                 }
@@ -441,7 +476,7 @@ pub fn build_cli_invocation_with_role(
         }
         _ => {
             args.push("-p".to_string());
-            args.push(prompt.to_string());
+            args.push(input.prompt.to_string());
             if let Some(m) = clean_model {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -1271,6 +1306,9 @@ async fn resolve_role_prompt_for_session(
     session: &SessionRecord,
     cwd: &str,
 ) -> Option<String> {
+    if !session_needs_role_prompt(&session.provider, session.resume_token.as_deref()) {
+        return None;
+    }
     match session.role.trim().to_ascii_lowercase().as_str() {
         "pm" => {
             let project_name = if let Some(pid) = session
@@ -1287,7 +1325,12 @@ async fn resolve_role_prompt_for_session(
             } else {
                 None
             };
-            build_role_system_prompt("pm", project_name.as_deref(), cwd, &[])
+            build_role_system_prompt(&RolePromptContext {
+                role: "pm",
+                project_name: project_name.as_deref(),
+                cwd,
+                projects: &[],
+            })
         }
         "orchestrator" => {
             let projects: Vec<(String, String)> = run_db(db, |d| d.list_projects(false))
@@ -1296,7 +1339,12 @@ async fn resolve_role_prompt_for_session(
                 .into_iter()
                 .map(|p| (p.name, p.path))
                 .collect();
-            build_role_system_prompt("orchestrator", None, cwd, &projects)
+            build_role_system_prompt(&RolePromptContext {
+                role: "orchestrator",
+                project_name: None,
+                cwd,
+                projects: &projects,
+            })
         }
         _ => None,
     }
@@ -1421,15 +1469,15 @@ pub fn spawn_session_turn(params: SpawnTurnParams) {
             .unwrap_or(session.cwd.as_str());
         let role_prompt = resolve_role_prompt_for_session(&db, &session, preferred_cwd).await;
 
-        let invocation = build_cli_invocation_with_role(
-            &session.provider,
-            &prompt,
-            session.resume_token.as_deref(),
-            session.model.as_deref(),
-            session.effort.as_deref(),
-            agy_env.as_ref(),
-            role_prompt.as_deref(),
-        );
+        let invocation = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: &session.provider,
+            prompt: &prompt,
+            resume_token: session.resume_token.as_deref(),
+            model: session.model.as_deref(),
+            effort: session.effort.as_deref(),
+            agy_env: agy_env.as_ref(),
+            role_prompt: role_prompt.as_deref(),
+        });
 
         let mut cmd = Command::new(&binary);
         cmd.args(&invocation.args)
@@ -1612,8 +1660,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        agy_model_has_embedded_effort, build_cli_invocation, build_cli_invocation_with_role,
-        build_role_system_prompt, resolve_workflow_step_invocation,
+        CliTurnInvocationInput, RolePromptContext, agy_model_has_embedded_effort,
+        build_cli_invocation, build_cli_turn_invocation, build_role_system_prompt,
+        resolve_workflow_step_invocation, session_needs_role_prompt,
     };
 
     #[test]
@@ -1832,25 +1881,34 @@ mod tests {
             concat!("open", "bot"),
         ];
 
-        let pm = build_role_system_prompt(
-            "pm",
-            Some("ai_bot_trading"),
-            "/Users/dev/ai_bot_trading",
-            &[],
-        )
+        let pm = build_role_system_prompt(&RolePromptContext {
+            role: "pm",
+            project_name: Some("ai_bot_trading"),
+            cwd: "/Users/dev/ai_bot_trading",
+            projects: &[],
+        })
         .expect("pm prompt");
         assert!(pm.contains("AgentFlow"));
         assert!(pm.contains("Project Manager (PM)"));
         assert!(pm.contains("ai_bot_trading"));
         assert!(pm.contains("/Users/dev/ai_bot_trading"));
+        assert!(pm.contains("tight scope focus without unrelated refactors"));
+        assert!(pm.contains("delegate clearly"));
+        assert!(pm.contains("fail fast on invalid assumptions"));
+        assert!(pm.contains("verify edge cases and regressions with tests"));
         assert!(pm.contains("Korean"));
         assert!(!pm.contains('\n'));
         for token in forbidden {
             assert!(!pm.to_ascii_lowercase().contains(token));
         }
 
-        let pm_fallback = build_role_system_prompt("PM", None, "/tmp/demo-app", &[])
-            .expect("pm fallback prompt");
+        let pm_fallback = build_role_system_prompt(&RolePromptContext {
+            role: "PM",
+            project_name: None,
+            cwd: "/tmp/demo-app",
+            projects: &[],
+        })
+        .expect("pm fallback prompt");
         assert!(pm_fallback.contains("demo-app"));
         assert!(pm_fallback.contains("/tmp/demo-app"));
 
@@ -1858,12 +1916,12 @@ mod tests {
             ("Alpha".to_string(), "/work/alpha".to_string()),
             ("Beta".to_string(), "/work/beta".to_string()),
         ];
-        let orch = build_role_system_prompt(
-            "orchestrator",
-            None,
-            "/Users/dev/.agentflow-desk/orchestrator",
-            &projects,
-        )
+        let orch = build_role_system_prompt(&RolePromptContext {
+            role: "orchestrator",
+            project_name: None,
+            cwd: "/Users/dev/.agentflow-desk/orchestrator",
+            projects: &projects,
+        })
         .expect("orchestrator prompt");
         assert!(orch.contains("AgentFlow"));
         assert!(orch.contains("Home Orchestrator"));
@@ -1875,31 +1933,74 @@ mod tests {
             assert!(!orch.to_ascii_lowercase().contains(token));
         }
 
-        let orch_empty = build_role_system_prompt("orchestrator", None, "", &[])
-            .expect("orchestrator empty prompt");
+        let orch_empty = build_role_system_prompt(&RolePromptContext {
+            role: "orchestrator",
+            project_name: None,
+            cwd: "",
+            projects: &[],
+        })
+        .expect("orchestrator empty prompt");
         assert!(orch_empty.contains("No projects are currently registered."));
 
-        assert!(build_role_system_prompt("agent", Some("Alpha"), "/work/alpha", &[]).is_none());
-        assert!(build_role_system_prompt("worker", None, "/work/alpha", &[]).is_none());
-        assert!(build_role_system_prompt("", None, "/work/alpha", &[]).is_none());
+        assert!(
+            build_role_system_prompt(&RolePromptContext {
+                role: "agent",
+                project_name: Some("Alpha"),
+                cwd: "/work/alpha",
+                projects: &[],
+            })
+            .is_none()
+        );
+        assert!(
+            build_role_system_prompt(&RolePromptContext {
+                role: "worker",
+                project_name: None,
+                cwd: "/work/alpha",
+                projects: &[],
+            })
+            .is_none()
+        );
+        assert!(
+            build_role_system_prompt(&RolePromptContext {
+                role: "",
+                project_name: None,
+                cwd: "/work/alpha",
+                projects: &[],
+            })
+            .is_none()
+        );
     }
 
     #[test]
-    fn build_cli_invocation_with_role_injects_per_provider_semantics() {
-        let rp = build_role_system_prompt("pm", Some("DemoProj"), "/work/demo", &[])
-            .expect("pm prompt");
+    fn build_cli_turn_invocation_injects_per_provider_semantics_and_resume_guards() {
+        assert!(session_needs_role_prompt("claude", None));
+        assert!(session_needs_role_prompt("claude-code", Some("c-tok-1")));
+        assert!(session_needs_role_prompt("codex", None));
+        assert!(session_needs_role_prompt("codex", Some("   ")));
+        assert!(!session_needs_role_prompt("codex", Some("th-42")));
+        assert!(session_needs_role_prompt("agy", None));
+        assert!(!session_needs_role_prompt("antigravity", Some("conv-9")));
+        assert!(!session_needs_role_prompt("cursor", None));
+
+        let rp = build_role_system_prompt(&RolePromptContext {
+            role: "pm",
+            project_name: Some("DemoProj"),
+            cwd: "/work/demo",
+            projects: &[],
+        })
+        .expect("pm prompt");
         let expected_prefixed =
             format!("[Role & Workspace Context]\n{rp}\n\n[User Message]\n너 pm역할하는거지?");
 
-        let claude_fresh = build_cli_invocation_with_role(
-            "claude",
-            "너 pm역할하는거지?",
-            None,
-            None,
-            None,
-            None,
-            Some(&rp),
-        );
+        let claude_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "너 pm역할하는거지?",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             claude_fresh.args,
             vec![
@@ -1912,15 +2013,15 @@ mod tests {
             ]
         );
 
-        let claude_resume = build_cli_invocation_with_role(
-            "claude-code",
-            "후속 질문",
-            Some("c-tok-1"),
-            Some("opus"),
-            Some("high"),
-            None,
-            Some(&rp),
-        );
+        let claude_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude-code",
+            prompt: "후속 질문",
+            resume_token: Some("c-tok-1"),
+            model: Some("opus"),
+            effort: Some("high"),
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             claude_resume.args,
             vec![
@@ -1939,15 +2040,15 @@ mod tests {
             ]
         );
 
-        let codex_fresh = build_cli_invocation_with_role(
-            "codex",
-            "너 pm역할하는거지?",
-            None,
-            Some("gpt-5.4"),
-            None,
-            None,
-            Some(&rp),
-        );
+        let codex_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "너 pm역할하는거지?",
+            resume_token: None,
+            model: Some("gpt-5.4"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             codex_fresh.args,
             vec![
@@ -1960,15 +2061,15 @@ mod tests {
             ]
         );
 
-        let codex_resume = build_cli_invocation_with_role(
-            "codex",
-            "후속 질문",
-            Some("th-42"),
-            Some("gpt-5.4"),
-            None,
-            None,
-            Some(&rp),
-        );
+        let codex_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "codex",
+            prompt: "후속 질문",
+            resume_token: Some("th-42"),
+            model: Some("gpt-5.4"),
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             codex_resume.args,
             vec![
@@ -1983,15 +2084,15 @@ mod tests {
             ]
         );
 
-        let agy_fresh = build_cli_invocation_with_role(
-            "agy",
-            "너 pm역할하는거지?",
-            None,
-            None,
-            Some("medium"),
-            None,
-            Some(&rp),
-        );
+        let agy_fresh = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "agy",
+            prompt: "너 pm역할하는거지?",
+            resume_token: None,
+            model: None,
+            effort: Some("medium"),
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             agy_fresh.args,
             vec![
@@ -2004,15 +2105,15 @@ mod tests {
             ]
         );
 
-        let agy_resume = build_cli_invocation_with_role(
-            "antigravity",
-            "후속 질문",
-            Some("conv-9"),
-            None,
-            None,
-            None,
-            Some(&rp),
-        );
+        let agy_resume = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "antigravity",
+            prompt: "후속 질문",
+            resume_token: Some("conv-9"),
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some(&rp),
+        });
         assert_eq!(
             agy_resume.args,
             vec![
@@ -2025,15 +2126,15 @@ mod tests {
             ]
         );
 
-        let claude_blank_role = build_cli_invocation_with_role(
-            "claude",
-            "hello",
-            None,
-            None,
-            None,
-            None,
-            Some("   "),
-        );
+        let claude_blank_role = build_cli_turn_invocation(&CliTurnInvocationInput {
+            provider: "claude",
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some("   "),
+        });
         assert!(!claude_blank_role
             .args
             .iter()
