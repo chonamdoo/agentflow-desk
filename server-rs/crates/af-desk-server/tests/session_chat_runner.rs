@@ -1346,7 +1346,7 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     let fake_cli = root.join("fake-cli");
     let script = format!(
         "#!/bin/sh\n\
-         echo \"$@\" >> \"{}\"\n\
+         printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> \"{}\"\n\
          case \"$1\" in\n\
            exec)\n\
              echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-th-99\"}}'\n\
@@ -1525,6 +1525,7 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     let lines: Vec<&str> = log_text.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[1].starts_with("exec --json"));
+    assert!(lines[1].contains("[Previous Conversation Handoff]"));
     assert!(!lines[1].contains("claude-tok-77"));
     assert!(!lines[1].contains("--resume"));
     assert!(!lines[1].contains("resume"));
