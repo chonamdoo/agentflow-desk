@@ -493,6 +493,54 @@ async fn handle_structured_bot_event(
     })
 }
 
+async fn handle_session_lifecycle_event(
+    kind: &str,
+    msg: Value,
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+) -> Value {
+    let event_kind = kind.to_string();
+    match run_db(db, move |d| {
+        d.apply_runner_session_lifecycle_event(&event_kind, &msg)
+    })
+    .await
+    {
+        Ok(Some((session, seq))) => {
+            realtime
+                .last_broadcast_seq
+                .fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+            realtime.publish_event(
+                seq,
+                "session.updated",
+                None,
+                Some(session.id.clone()),
+                json!({ "session": session }),
+            );
+            realtime.notify_db_changed();
+            json!({
+                "type": "lifecycle_recorded",
+                "recorded": true,
+                "event": kind,
+                "sessionId": session.id,
+                "status": session.status,
+                "seq": seq,
+                "session": session
+            })
+        }
+        Ok(None) => json!({
+            "type": "lifecycle_recorded",
+            "recorded": false,
+            "event": kind
+        }),
+        Err(err) => json!({
+            "type": "lifecycle_error",
+            "code": "database_error",
+            "message": err.to_string(),
+            "event": kind
+        }),
+    }
+}
+
 /// Handles `GET /runner/status` returning registered runner records.
 pub async fn handle_status(ctx: &Batch4HttpContext<'_>) -> Response<Full<Bytes>> {
     match run_db(ctx.db, |db| db.list_runners()).await {
@@ -523,6 +571,7 @@ pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<
                 let msg = serde_json::from_str::<Value>(&txt).unwrap_or(Value::Null);
                 let kind = msg
                     .get("type")
+                    .or_else(|| msg.get("event"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
@@ -623,6 +672,18 @@ pub async fn serve_runner_ws(upgraded: Upgraded, db: Arc<DeskDb>, realtime: Arc<
                             &realtime,
                         )
                         .await;
+                        if ws
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    "turn.completed" | "turn.failed" | "turn.cancelled" | "session.idle"
+                    | "session.end" | "SessionEnd" => {
+                        let reply =
+                            handle_session_lifecycle_event(&kind, msg, &db, &realtime).await;
                         if ws
                             .send(Message::Text(reply.to_string().into()))
                             .await

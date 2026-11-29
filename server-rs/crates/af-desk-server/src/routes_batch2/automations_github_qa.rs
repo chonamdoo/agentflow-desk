@@ -175,6 +175,107 @@ pub async fn handle(
     None
 }
 
+async fn handle_triage_route(
+    method: &Method,
+    path: &str,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    if path == "/automations/triage/report" && *method == Method::POST {
+        let body = match parse_json_body(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(project_id) = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "projectId is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let Some(issue_number) = body
+            .get("issueNumber")
+            .or_else(|| body.get("issue").and_then(|i| i.get("number")))
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+        else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "issueNumber is required",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        let decision = body
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("ready");
+        if decision != "ready" {
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &json!({ "status": "recorded" }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let title = body
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                body.get("issue")
+                    .and_then(|i| i.get("title"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.report_triage_ready(&project_id, issue_number, &title, &body)
+        })
+        .await;
+        return Some(match res {
+            Ok((mut val, seq)) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("seq").or_insert_with(|| json!(seq));
+                }
+                json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/automations/triage/")
+        && let Some(item_id) = rest.strip_suffix("/accept")
+        && !item_id.is_empty()
+        && !item_id.contains('/')
+        && *method == Method::POST
+    {
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let id = item_id.to_string();
+        let res = run_db(ctx.db, move |db| db.accept_triage_inbox_item(&id, &body)).await;
+        return Some(match res {
+            Ok((mut val, seq)) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("seq").or_insert_with(|| json!(seq));
+                }
+                json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    None
+}
+
 async fn handle_automations(
     method: &Method,
     path: &str,
@@ -268,6 +369,9 @@ async fn handle_automations(
             ctx.csp_host,
             ctx.skip_csp,
         ));
+    }
+    if path.starts_with("/automations/triage") {
+        return handle_triage_route(method, path, ctx).await;
     }
     if let Some(rest) = path.strip_prefix("/automations/runs/") {
         if let Some(rid) = rest.strip_suffix("/cancel")

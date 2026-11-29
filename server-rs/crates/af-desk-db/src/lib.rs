@@ -10,6 +10,7 @@ pub mod projection;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
 pub mod write;

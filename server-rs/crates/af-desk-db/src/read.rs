@@ -24,7 +24,7 @@ const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
 
 const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at FROM projects";
 
-const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
+pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
 
 fn parse_json_opt(raw: Option<String>) -> Option<Value> {
     raw.and_then(|s| serde_json::from_str(&s).ok())
@@ -73,7 +73,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     })
 }
 
-fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
+pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
     let start_meta = parse_json_opt(row.get(34)?);
     let col_af_run: Option<String> = row.get(35)?;
     let col_af_task: Option<String> = row.get(36)?;
@@ -205,7 +205,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<ItemRecord> {
     })
 }
 
-fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
+pub(crate) fn row_to_inbox(row: &Row<'_>) -> rusqlite::Result<InboxItemRecord> {
     Ok(InboxItemRecord {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -782,19 +782,7 @@ impl DeskDb {
     }
 
     pub fn get_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
-                 FROM inbox_items WHERE id = ?1 LIMIT 1",
-                [id],
-                row_to_inbox,
-            )
-            .optional()?
-            .ok_or_else(|| DbError::NotFound {
-                code: "inbox_not_found",
-                message: format!("No inbox item {id}"),
-            })
-        })
+        self.with_conn(|conn| get_inbox_item_on_conn(conn, id))
     }
 
     pub fn list_automations(&self) -> Result<Vec<AutomationRecord>, DbError> {
@@ -1454,6 +1442,23 @@ pub(crate) fn get_session_on_conn(conn: &Connection, id: &str) -> Result<Session
             code: "session_not_found",
             message: format!("No such session {id}"),
         })
+}
+
+pub(crate) fn get_inbox_item_on_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<InboxItemRecord, DbError> {
+    conn.query_row(
+        "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
+         FROM inbox_items WHERE id = ?1 LIMIT 1",
+        [id],
+        row_to_inbox,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "inbox_not_found",
+        message: format!("No inbox item {id}"),
+    })
 }
 
 fn list_threads_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {

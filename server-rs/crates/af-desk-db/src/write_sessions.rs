@@ -112,147 +112,150 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
     )
 }
 
+pub(crate) fn create_session_on_conn(
+    tx: &Connection,
+    input: &Value,
+) -> Result<(SessionRecord, i64), DbError> {
+    let project_id = input
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let role = input
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("worker")
+        .to_string();
+    let parent_session_id = input
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let started_by = match input.get("startedBy") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if !v.is_null() => serde_json::to_string(v)?,
+        _ => "human".to_string(),
+    };
+    let purpose = input
+        .get("purpose")
+        .or_else(|| input.get("prompt"))
+        .or_else(|| input.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Session")
+        .to_string();
+    let work_key = input
+        .get("workKey")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("work-{}", &new_uuid()[..8]));
+    let scope = match input.get("scope") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if !v.is_null() => serde_json::to_string(v)?,
+        _ => "project".to_string(),
+    };
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let provider = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("codex")
+        .to_string();
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let effort = input
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let autonomy = input
+        .get("autonomy")
+        .and_then(Value::as_str)
+        .unwrap_or("supervised")
+        .to_string();
+    let status = input
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("idle")
+        .to_string();
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| ".".to_string());
+    let plan_mode = input
+        .get("planMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let forked_from = input
+        .get("forkedFrom")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let account_id = input
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let issue_json = json_text(input.get("issue"));
+
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let root_thread_id = input
+        .get("rootThreadId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let now = now_iso();
+
+    tx.execute(
+        "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
+         purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
+         cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21)",
+        params![
+            id,
+            project_id,
+            role,
+            parent_session_id,
+            started_by,
+            purpose,
+            work_key,
+            scope,
+            title,
+            provider,
+            model,
+            effort,
+            autonomy,
+            status,
+            cwd,
+            root_thread_id,
+            now,
+            i64::from(plan_mode),
+            forked_from,
+            account_id,
+            issue_json
+        ],
+    )?;
+    let created = get_session_on_conn(tx, &id)?;
+    let seq = append_event_on_conn(
+        tx,
+        Some(&id),
+        "session.created",
+        &json!({ "session": created }),
+    )?;
+    Ok((created, seq))
+}
+
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
-        let project_id = input
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let role = input
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("worker")
-            .to_string();
-        let parent_session_id = input
-            .get("parentSessionId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let started_by = input
-            .get("startedBy")
-            .and_then(Value::as_str)
-            .unwrap_or("human")
-            .to_string();
-        let purpose = input
-            .get("purpose")
-            .or_else(|| input.get("prompt"))
-            .or_else(|| input.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("Session")
-            .to_string();
-        let work_key = input
-            .get("workKey")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("work-{}", &new_uuid()[..8]));
-        let scope = input
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("project")
-            .to_string();
-        let title = input
-            .get("title")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let provider = input
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("codex")
-            .to_string();
-        let model = input
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let effort = input
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let autonomy = input
-            .get("autonomy")
-            .and_then(Value::as_str)
-            .unwrap_or("supervised")
-            .to_string();
-        let status = input
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("idle")
-            .to_string();
-        let cwd = input
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| ".".to_string());
-        let plan_mode = input
-            .get("planMode")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let forked_from = input
-            .get("forkedFrom")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let account_id = input
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let root_thread_id = input
-            .get("rootThreadId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let now = now_iso();
-
-        let sid = id.clone();
-        let seq = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
-                     purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-                     cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20)",
-                    params![
-                        sid,
-                        project_id,
-                        role,
-                        parent_session_id,
-                        started_by,
-                        purpose,
-                        work_key,
-                        scope,
-                        title,
-                        provider,
-                        model,
-                        effort,
-                        autonomy,
-                        status,
-                        cwd,
-                        root_thread_id,
-                        now,
-                        i64::from(plan_mode),
-                        forked_from,
-                        account_id
-                    ],
-                )?;
-                let created = get_session_on_conn(tx, &sid)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.created",
-                    &json!({ "session": created }),
-                )
-            })
-        })?;
-        let record = self.get_session(&id)?;
-        Ok((record, seq))
+        self.with_conn(|conn| with_write_tx(conn, |tx| create_session_on_conn(tx, input)))
     }
 
     pub fn update_session(&self, id: &str, patch: &Value) -> Result<(SessionRecord, i64), DbError> {
