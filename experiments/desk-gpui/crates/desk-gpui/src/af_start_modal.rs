@@ -71,6 +71,7 @@ pub struct AfStartModalCallbacks {
     pub on_submit: Arc<dyn Fn(AfStartRunRequest) + Send + Sync>,
     pub on_open_workflow_editor: Arc<dyn Fn(String, Option<String>) + Send + Sync>,
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_refresh_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_tasks_pr: Arc<dyn Fn() + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1379,6 +1380,27 @@ impl Render for AfStartTaskModal {
         );
 
         let available_models = self.state.available_models();
+        let models_empty = available_models.is_empty();
+        let active_provider_id = self
+            .state
+            .provider_choice
+            .resolve_wire_provider(&self.state.default_provider);
+        let active_provider_info = self
+            .state
+            .picker_providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&active_provider_id));
+        let discovery_status_ko = active_provider_info.and_then(|p| {
+            match p.discovery_status.as_deref() {
+                Some("failed") => Some(
+                    p.discovery_error
+                        .clone()
+                        .unwrap_or_else(|| "모델 목록 조회에 실패했습니다.".to_string()),
+                ),
+                Some("pending") => Some("CLI에서 모델 목록을 조회하는 중입니다...".to_string()),
+                _ => None,
+            }
+        });
         let has_custom_selected_model = self.state.selected_model.as_deref().is_some_and(|mid| {
             !available_models
                 .iter()
@@ -1456,6 +1478,8 @@ impl Render for AfStartTaskModal {
                     .child(model_opt.label),
             );
         }
+        let on_refresh_models = self.callbacks.on_refresh_models.clone();
+        let refresh_provider_id = active_provider_id.clone();
         body_col = body_col.child(
             div()
                 .w_full()
@@ -1465,12 +1489,49 @@ impl Render for AfStartTaskModal {
                 .gap(px(5.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg2))
-                        .child("모델 (선택)"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("모델 (선택)"),
+                        )
+                        .child(
+                            div()
+                                .id("af-start-refresh-models")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    on_refresh_models(refresh_provider_id.clone());
+                                })
+                                .child("모델 새로고침"),
+                        ),
                 )
-                .child(model_row),
+                .child(model_row)
+                .when(models_empty, |d| {
+                    let msg = discovery_status_ko.unwrap_or_else(|| {
+                        "CLI 모델 목록을 아직 불러오지 못했습니다. '모델 새로고침'을 눌러 주세요."
+                            .to_string()
+                    });
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(msg),
+                    )
+                }),
         );
 
         let available_efforts = self.state.available_efforts();

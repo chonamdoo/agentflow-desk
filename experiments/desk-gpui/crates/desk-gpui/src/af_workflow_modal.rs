@@ -103,6 +103,7 @@ pub struct AfWorkflowModalState {
     pub form_edited: bool,
     pub loading: bool,
     pub busy: bool,
+    pub pending_save_model_default: Option<(String, Option<AfWorkflowModelDefault>)>,
     pub check_result: Option<AfCheckCompositionResponse>,
     pub status_notice_ko: Option<String>,
     pub error_notice_ko: Option<String>,
@@ -118,6 +119,7 @@ impl AfWorkflowModalState {
         self.project_name = project_name;
         self.loading = true;
         self.busy = false;
+        self.pending_save_model_default = None;
         self.active_tab = AfWorkflowTab::Stages;
         self.active_field = AfWorkflowInputField::CustomId;
         self.check_result = None;
@@ -1218,10 +1220,15 @@ impl AfWorkflowModalState {
     pub fn apply_save_result(
         &mut self,
         result: Result<desk_protocol::AfSaveCompositionOutcome, String>,
-    ) {
+    ) -> Option<(String, Option<AfWorkflowModelDefault>)> {
         self.busy = false;
         match result {
             Ok(desk_protocol::AfSaveCompositionOutcome::Saved(saved)) => {
+                let flushed_model = self.pending_save_model_default.take().map(|(_, value)| {
+                    let key = normalize_workflow_default_key(&saved.selector);
+                    self.apply_model_default_saved_locally(&key, value.clone());
+                    (key, value)
+                });
                 self.selected_id = Some(saved.id.clone());
                 self.selected_rel_path = Some(saved.rel_path.clone());
                 self.selected_is_builtin = false;
@@ -1244,11 +1251,13 @@ impl AfWorkflowModalState {
                     self.error_notice_ko = saved.check.errors.first().map(format_finding_summary_ko);
                 }
                 self.check_result = Some(saved.check);
+                flushed_model
             }
             Ok(desk_protocol::AfSaveCompositionOutcome::Conflict {
                 current_sha256,
                 message,
             }) => {
+                self.pending_save_model_default = None;
                 self.status_notice_ko = None;
                 self.conflict_remote_sha256 = current_sha256.clone();
                 self.conflict_notice_ko = Some(
@@ -1259,12 +1268,15 @@ impl AfWorkflowModalState {
                     "conflict: {message} (remote={})",
                     current_sha256.as_deref().unwrap_or("none")
                 ));
+                None
             }
             Err(err) => {
+                self.pending_save_model_default = None;
                 self.status_notice_ko = None;
                 self.error_notice_ko =
                     Some("작업 흐름을 저장하지 못했습니다. 아래 문제 해결 정보를 확인해 주세요.".to_string());
                 self.raw_diagnostic_detail = Some(err);
+                None
             }
         }
     }
@@ -1419,12 +1431,11 @@ impl AfWorkflowModal {
         }
         match self.state.build_save_request() {
             Ok((id, req)) => {
-                if self.state.model_default_dirty
-                    && let Ok((key, value)) = self.state.build_model_default_save_payload()
-                {
-                    (self.callbacks.on_save_model_default)(key.clone(), value.clone());
-                    self.state.apply_model_default_saved_locally(&key, value);
-                }
+                self.state.pending_save_model_default = if self.state.model_default_dirty {
+                    self.state.build_model_default_save_payload().ok()
+                } else {
+                    None
+                };
                 self.state.busy = true;
                 self.state.error_notice_ko = None;
                 self.state.conflict_notice_ko = None;
@@ -5217,5 +5228,40 @@ mod tests {
 
         state.clear_step_override("work");
         assert!(state.effective_step_model("work").inherited);
+
+        state.select_default_provider(Some("codex"));
+        assert!(state.model_default_dirty);
+        state.pending_save_model_default = state.build_model_default_save_payload().ok();
+        let failed_flush = state.apply_save_result(Err("validation error".to_string()));
+        assert!(failed_flush.is_none());
+        assert!(state.pending_save_model_default.is_none());
+        assert!(state.model_default_dirty);
+
+        state.pending_save_model_default = state.build_model_default_save_payload().ok();
+        let saved_flush = state.apply_save_result(Ok(
+            desk_protocol::AfSaveCompositionOutcome::Saved(Box::new(
+                desk_protocol::AfSaveCompositionResponse {
+                    id: "core-stage1-custom".to_string(),
+                    selector: ".agent-flow/compositions/core-stage1-custom.yaml".to_string(),
+                    rel_path: ".agent-flow/compositions/core-stage1-custom.yaml".to_string(),
+                    sha256: "abc".to_string(),
+                    check: desk_protocol::AfCheckCompositionResponse {
+                        ok: true,
+                        digest: Some("abc".to_string()),
+                        digest_expanded: None,
+                        fuel_bound: None,
+                        entry: Some("spec".to_string()),
+                        graph_id: Some("core-stage1-custom".to_string()),
+                        version: Some(1),
+                        disposition: None,
+                        errors: Vec::new(),
+                        nodes: None,
+                        edges: None,
+                    },
+                },
+            )),
+        ));
+        assert!(saved_flush.is_some());
+        assert!(!state.model_default_dirty);
     }
 }

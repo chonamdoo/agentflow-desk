@@ -133,10 +133,25 @@ pub fn resolve_effective_step_model(
     };
 
     if let Some(step_provider) = ov.provider.clone() {
+        let same_provider = wf_norm
+            .as_ref()
+            .and_then(|d| d.provider.as_deref())
+            .is_some_and(|p| p == step_provider);
+        let model = ov
+            .model
+            .clone()
+            .or_else(|| if same_provider { wf_norm.as_ref().and_then(|d| d.model.clone()) } else { None });
+        let effort = ov.effort.clone().or_else(|| {
+            if same_provider && ov.model.is_none() {
+                wf_norm.as_ref().and_then(|d| d.effort.clone())
+            } else {
+                None
+            }
+        });
         return EffectiveStepModel {
             provider: Some(step_provider),
-            model: ov.model.clone(),
-            effort: ov.effort.clone(),
+            model,
+            effort,
             inherited: false,
         };
     }
@@ -2218,6 +2233,14 @@ edges:
                 effort: Some("high".to_string()),
             },
         );
+        steps.insert(
+            "plan".to_string(),
+            AfStepModelOverride {
+                provider: Some("claude".to_string()),
+                model: None,
+                effort: None,
+            },
+        );
         let wf = AfWorkflowModelDefault {
             provider: Some("claude-code".to_string()),
             model: Some("opus-5-5".to_string()),
@@ -2233,7 +2256,7 @@ edges:
         assert_eq!(parsed.badge_label_ko().as_deref(), Some("Claude · opus-5-5"));
         assert_eq!(
             parsed.summary_label_ko().as_deref(),
-            Some("Claude · opus-5-5 · 중간 (+2단계)")
+            Some("Claude · opus-5-5 · 중간 (+3단계)")
         );
         assert_eq!(
             parsed.badge_label_with_providers_ko(&providers).as_deref(),
@@ -2241,8 +2264,14 @@ edges:
         );
         assert_eq!(
             parsed.summary_label_with_providers_ko(&providers).as_deref(),
-            Some("Claude · Opus 5.5 · 중간 (+2단계)")
+            Some("Claude · Opus 5.5 · 중간 (+3단계)")
         );
+
+        let plan_eff = resolve_effective_step_model(Some(parsed), "plan");
+        assert!(!plan_eff.inherited);
+        assert_eq!(plan_eff.provider.as_deref(), Some("claude"));
+        assert_eq!(plan_eff.model.as_deref(), Some("opus-5-5"));
+        assert_eq!(plan_eff.effort.as_deref(), Some("medium"));
 
         let spec_eff = resolve_effective_step_model(Some(parsed), "spec");
         assert!(spec_eff.inherited);

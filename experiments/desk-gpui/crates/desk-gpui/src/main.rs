@@ -1560,6 +1560,7 @@ impl DeskApp {
 
         let backend_af_start_submit = backend.clone();
         let backend_af_start_kit = backend.clone();
+        let backend_af_start_refresh_models = backend.clone();
         let af_start_edit_tx = backend.ui_tx.clone();
         let af_start_tasks_tx = backend.ui_tx.clone();
         let af_start_close_tx = backend.ui_tx.clone();
@@ -1579,6 +1580,9 @@ impl DeskApp {
                     }),
                     on_install_kit: Arc::new(move |pid| {
                         backend_af_start_kit.install_project_kit(pid);
+                    }),
+                    on_refresh_models: Arc::new(move |pid| {
+                        backend_af_start_refresh_models.refresh_provider_models(pid);
                     }),
                     on_open_tasks_pr: Arc::new(move || {
                         let _ = af_start_tasks_tx.try_send(BackendMsg::CloseAfStartModal);
@@ -4219,10 +4223,18 @@ impl DeskApp {
                     result.as_deref(),
                     Ok(desk_protocol::AfSaveCompositionOutcome::Saved(_))
                 );
+                let mut flushed_model = None;
                 self.af_workflow_modal.update(cx, |modal, cx| {
-                    modal.state.apply_save_result(result.map(|b| *b));
+                    flushed_model = modal.state.apply_save_result(result.map(|b| *b));
                     cx.notify();
                 });
+                if let Some((key, default)) = flushed_model {
+                    let patch = crate::af_workflow_codec::build_workflow_default_settings_patch(
+                        &key,
+                        default.as_ref(),
+                    );
+                    self.backend.patch_provider_settings(patch);
+                }
                 if saved_ok {
                     self.backend.list_af_compositions(project_id);
                 }
