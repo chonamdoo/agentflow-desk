@@ -130,10 +130,13 @@ public struct QaBindingChain: Codable, Sendable, Equatable, Hashable {
 
     public func links(reasonCode: String? = nil) -> [LinkItem] {
         let checkoutMismatch = Self.shasDiffer(approvedSha, checkoutSha)
-        let binaryMismatch = Self.shasDiffer(builtSha, installedSha)
+        let builtMismatch = Self.shasDiffer(approvedSha, builtSha)
         let normalizedReason = reasonCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let installMismatch = binaryMismatch
-            || (!matched && !checkoutMismatch && normalizedReason == QaBlockedReason.bindingMismatch.rawValue)
+        let isNonBindingReason = normalizedReason == QaBlockedReason.requiredMissing.rawValue
+            || normalizedReason == QaBlockedReason.noReport.rawValue
+            || normalizedReason == QaBlockedReason.interrupted.rawValue
+            || normalizedReason == QaBlockedReason.infraError.rawValue
+        let installMismatch = Self.hasValue(installedSha) && !matched && !isNonBindingReason
 
         return [
             LinkItem(
@@ -152,13 +155,13 @@ public struct QaBindingChain: Codable, Sendable, Equatable, Hashable {
                 index: 3,
                 titleKo: "빌드",
                 value: builtSha,
-                status: Self.hasValue(builtSha) ? .matched : .missing
+                status: builtMismatch ? .mismatched : (Self.hasValue(builtSha) ? .matched : .missing)
             ),
             LinkItem(
                 index: 4,
                 titleKo: "설치",
                 value: installedSha,
-                status: installMismatch ? .mismatched : (Self.hasValue(installedSha) ? .matched : .missing)
+                status: !Self.hasValue(installedSha) ? .missing : (installMismatch ? .mismatched : .matched)
             ),
             LinkItem(
                 index: 5,
@@ -409,7 +412,7 @@ public struct QaAttempt: Identifiable, Codable, Sendable, Equatable, Hashable {
         return QaBindingChain(
             approvedSha: approvedCommitSha,
             checkoutSha: result.builtCommitSha,
-            builtSha: result.artifactSha256,
+            builtSha: result.builtCommitSha,
             installedSha: result.installedSha256,
             runId: result.appQaRunId,
             matched: result.isBinaryBindingMatched && commitMatched

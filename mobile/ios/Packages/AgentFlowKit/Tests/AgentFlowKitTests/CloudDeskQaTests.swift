@@ -718,4 +718,50 @@ final class CloudDeskQaTests: XCTestCase {
         )
         _ = QaNodeOfflineBanner()
     }
+
+    func testQaBindingChainLinksHandlePassingGitVsBinaryShaAndMismatches() {
+        let passingChain = QaBindingChain(
+            approvedSha: "abc1234",
+            checkoutSha: "abc1234",
+            builtSha: "abc1234",
+            installedSha: "sha256deadbeef0123456789",
+            runId: "dq-pass-1",
+            matched: true
+        )
+        let passingLinks = passingChain.links(reasonCode: nil)
+        XCTAssertEqual(passingLinks.count, 6)
+        XCTAssertEqual(passingLinks[2].status, .matched)
+        XCTAssertEqual(passingLinks[3].status, .matched)
+        XCTAssertTrue(passingLinks.allSatisfy { $0.status == .matched })
+
+        let installMismatchChain = QaBindingChain(
+            approvedSha: "abc1234",
+            checkoutSha: "abc1234",
+            builtSha: "abc1234",
+            installedSha: "sha256other987654321",
+            runId: "dq-mismatch-1",
+            matched: false
+        )
+        let mismatchLinks = installMismatchChain.links(reasonCode: "binding_mismatch")
+        XCTAssertEqual(mismatchLinks[0].status, .matched)
+        XCTAssertEqual(mismatchLinks[1].status, .matched)
+        XCTAssertEqual(mismatchLinks[2].status, .matched)
+        XCTAssertEqual(mismatchLinks[3].status, .mismatched)
+        XCTAssertEqual(mismatchLinks[4].status, .matched)
+        XCTAssertEqual(mismatchLinks[5].status, .mismatched)
+
+        let multiMismatchChain = QaBindingChain(
+            approvedSha: "abc1234",
+            checkoutSha: "def5678",
+            builtSha: "def5678",
+            installedSha: "sha256other987654321",
+            runId: "dq-mismatch-2",
+            matched: false
+        )
+        let multiLinks = multiMismatchChain.links(reasonCode: "binding_mismatch")
+        XCTAssertEqual(multiLinks[1].status, .mismatched)
+        XCTAssertEqual(multiLinks[2].status, .mismatched)
+        XCTAssertEqual(multiLinks[3].status, .mismatched)
+        XCTAssertEqual(multiLinks[5].status, .mismatched)
+    }
 }
