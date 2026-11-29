@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use desk_protocol::{
-    AbortTarget, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeviceExchangeRequest,
-    HostMode, QaPlatform, QaRequestState, QaVerdict, SessionGate, SessionScope,
+    AbortTarget, AdvanceRoomRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient,
+    DeskConfig, DeskError, DeviceExchangeRequest, HostMode, QaPlatform, QaRequestState, QaVerdict,
+    SendRoomMessageRequest, SessionGate, SessionScope,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -196,4 +197,131 @@ fn af_ops_boot_hold_409_error_helper_matches_wire_code() {
         message: r#"{"error":{"code":"conflict"}}"#.to_string(),
     };
     assert!(!other.is_host_boot_hold());
+}
+
+#[tokio::test]
+async fn qa_discard_and_bounded_room_routes_roundtrip() {
+    let discard_body = r#"{
+        "request": {
+            "requestId": "req-qa-discard",
+            "projectId": "proj-1",
+            "afRun": "run-1",
+            "commitSha": "deadbeef",
+            "suiteId": "smoke",
+            "requiredPlatforms": ["android"],
+            "payloadSha256": "sha-p",
+            "state": "closed",
+            "discardedAt": "2026-11-29T01:00:00Z",
+            "attempts": []
+        }
+    }"#;
+    let (base_url, _, req_rx) = spawn_one_shot_http("HTTP/1.1 200 OK", "", discard_body).await;
+    let client = DeskClient::new(DeskConfig::new(&base_url, "local-tok").unwrap()).unwrap();
+    let discarded = client.discard_qa_request("req-qa-discard").await.expect("discard");
+    assert_eq!(discarded.state, QaRequestState::Closed);
+    assert_eq!(discarded.discarded_at.as_deref(), Some("2026-11-29T01:00:00Z"));
+    let raw = req_rx.await.unwrap();
+    assert!(raw.starts_with("POST /api/qa/requests/req-qa-discard/discard "));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let responses = [
+            (
+                "GET /api/rooms ",
+                r#"{"rooms":[{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"IDLE","turnSeq":0,"hopCount":0,"maxHops":6,"members":["b1","b2"]}]}"#,
+            ),
+            (
+                "POST /api/rooms ",
+                r#"{"room":{"roomId":"room-2","name":"스탠드업","mode":"standup","state":"ACTIVE","turnSeq":1,"members":["b1","b2"]}}"#,
+            ),
+            (
+                "GET /api/rooms/room-1 ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"ACTIVE","turnSeq":1,"hopCount":1,"maxHops":6,"members":["b1","b2"]},"messages":[{"messageId":"m1","roomId":"room-1","senderBotId":"b1","senderRole":"assistant","content":"시작","hop":1}]}"#,
+            ),
+            (
+                "POST /api/rooms/room-1/messages ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"ACTIVE","turnSeq":2,"hopCount":1,"maxHops":6,"members":["b1","b2"]},"messages":[]}"#,
+            ),
+            (
+                "POST /api/rooms/room-1/advance ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"HALTED_LOOP","turnSeq":3,"hopCount":2,"maxHops":6,"members":["b1","b2"]},"messages":[]}"#,
+            ),
+            (
+                "POST /api/rooms/room-1/halt ",
+                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"HALTED_LOOP","turnSeq":3,"hopCount":2,"maxHops":6,"members":["b1","b2"]},"messages":[]}"#,
+            ),
+            ("POST /api/rooms/room-1/archive ", r#"{"ok":true}"#),
+        ];
+        for (expected_prefix, resp_body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with(expected_prefix),
+                "expected `{expected_prefix}`, got `{}`",
+                req.lines().next().unwrap_or("")
+            );
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(http.as_bytes()).await.unwrap();
+        }
+    });
+
+    let room_client =
+        DeskClient::new(DeskConfig::new(format!("http://{addr}"), "local-tok").unwrap()).unwrap();
+    let rooms = room_client.list_rooms(None).await.expect("list_rooms");
+    assert_eq!(rooms.len(), 1);
+    let created = room_client
+        .create_room(&CreateRoomRequest {
+            room_id: None,
+            name: "스탠드업".to_string(),
+            mode: "standup".to_string(),
+            coordinator_bot_id: None,
+            member_bot_ids: vec!["b1".to_string(), "b2".to_string()],
+            max_hops: None,
+            starter_prompt: None,
+        })
+        .await
+        .expect("create_room");
+    assert_eq!(created.room_id, "room-2");
+    let detail = room_client.get_room("room-1").await.expect("get_room");
+    assert_eq!(detail.messages.len(), 1);
+    let sent = room_client
+        .send_room_message(
+            "room-1",
+            &SendRoomMessageRequest {
+                content: "진행".to_string(),
+                sender_bot_id: None,
+                turn_seq: Some(1),
+            },
+        )
+        .await
+        .expect("send_room_message");
+    assert_eq!(sent.room.turn_seq, 2);
+    let adv = room_client
+        .advance_room(
+            "room-1",
+            &AdvanceRoomRequest {
+                turn_seq: Some(2),
+                handoff_to_bot_id: Some("b2".to_string()),
+                content: None,
+            },
+        )
+        .await
+        .expect("advance_room");
+    assert!(adv.room.is_halted_loop());
+    let halted = room_client
+        .halt_room("room-1", Some("manual"))
+        .await
+        .expect("halt_room");
+    assert!(halted.room.is_halted_loop());
+    room_client
+        .archive_room("room-1")
+        .await
+        .expect("archive_room");
+    server.await.unwrap();
 }

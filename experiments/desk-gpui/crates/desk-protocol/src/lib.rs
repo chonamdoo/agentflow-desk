@@ -35,6 +35,7 @@ pub mod pty;
 pub mod qa;
 pub mod realtime;
 pub mod resilience;
+pub mod rooms;
 pub mod routine_framing;
 pub mod search;
 pub mod sessions;
@@ -166,14 +167,18 @@ pub use pty::{
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
 pub use qa::{
-    CreateQaRequestBody, QaArtifact, QaAttempt, QaJobResult, QaJobState, QaPlatform, QaRequest,
-    QaRequestState, QaTestOutcome, QaVerdict,
+    CreateQaRequestBody, QaArtifact, QaAttempt, QaBindingChain, QaJobResult, QaJobState, QaPlatform,
+    QaRequest, QaRequestState, QaTestOutcome, QaVerdict,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
     RequestFingerprints, TimeoutConfig, jittered_backoff_for_attempt, parse_retry_after,
     parse_retry_after_at, splitmix64,
+};
+pub use rooms::{
+    AdvanceRoomRequest, CreateRoomRequest, RoomDetail, RoomMemberRef, RoomMessage, RoomMode,
+    RoomSummary, SendRoomMessageRequest,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

@@ -8,11 +8,12 @@ use desk_protocol::{
     BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotCapability, BotChannelBinding, BotChannelBindingMode, BotProviderBinding,
     BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope,
-    ExternalConnectorStatus, GenUiBlock, HostMode, QuietRunAction, QuietRunWatcher,
-    RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness, UntrustedWebSnippet,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    clean_bot_response, extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness,
-    read_firing,
+    ExternalConnectorStatus, GenUiBlock, HostMode, QaJobState, QaPlatform, QaRequest,
+    QaRequestState, QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision,
+    RecoveryFailureKind, RecoveryPolicy, RoomDetail, RoomMessage, RoomMode, RoomSummary,
+    SessionLiveness, UntrustedWebSnippet, WorkflowDefinitionRecord, WorkflowDryRunResponse,
+    WorkflowRunRecord, WorkflowRunStepsResponse, clean_bot_response,
+    extract_untrusted_web_snippets, is_broken_stream, project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, ElementId,
@@ -43,6 +44,11 @@ use crate::model_picker::{
     render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
     render_model_picker_popover, render_model_picker_trigger,
 };
+use crate::qa_state::{
+    OverallQaVerdict, QaSessionCapability, attempt_reason_code, blocked_reason_info,
+    can_approve_qa_request, can_discard_qa, compute_qa_overall_verdict,
+    latest_attempt_for_platform,
+};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
     context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
@@ -50,7 +56,7 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    motion, primary_action_style, radius, spacing, status_badge, status_pill,
+    dashed_unfilled_pill, motion, primary_action_style, radius, spacing, status_badge, status_pill,
 };
 use crate::thread_pane::{
     MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_composer_stop_button,
@@ -313,6 +319,14 @@ pub struct BotsPaneCallbacks {
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_model: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
     pub on_open_connections: Arc<dyn Fn() + Send + Sync>,
+    pub on_approve_qa_request: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_discard_qa_request: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_rerun_qa_job: Arc<dyn Fn(String, QaPlatform) + Send + Sync>,
+    pub on_open_task_qa: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_send_room_message: Arc<dyn Fn(String, String, Option<i64>) + Send + Sync>,
+    pub on_advance_room: Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
+    pub on_halt_room: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_archive_room: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1163,6 +1177,10 @@ pub struct BotsPane {
     available_connectors: Vec<ExternalConnectorStatus>,
     bindings_by_bot: HashMap<String, Vec<BotChannelBinding>>,
     approval_cards_by_bot: HashMap<String, Vec<BotApprovalCard>>,
+    qa_requests: Vec<QaRequest>,
+    rooms: Vec<RoomSummary>,
+    room_details: HashMap<String, RoomDetail>,
+    active_room_id: Option<String>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
@@ -1263,6 +1281,10 @@ impl BotsPane {
             available_connectors: Vec::new(),
             bindings_by_bot: HashMap::new(),
             approval_cards_by_bot: HashMap::new(),
+            qa_requests: Vec::new(),
+            rooms: Vec::new(),
+            room_details: HashMap::new(),
+            active_room_id: None,
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_card_ids: Vec::new(),
@@ -1632,6 +1654,7 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.active_room_id = None;
         self.selected_bot_id = Some(bot_id);
         self.selected_run_id = None;
         self.selected_node_id = None;
@@ -1644,7 +1667,59 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_qa_requests(&mut self, requests: Vec<QaRequest>, cx: &mut Context<Self>) {
+        self.qa_requests = requests;
+        cx.notify();
+    }
+
+    pub fn set_rooms(&mut self, rooms: Vec<RoomSummary>, cx: &mut Context<Self>) {
+        self.rooms = rooms;
+        if let Some(active) = &self.active_room_id
+            && !self.rooms.iter().any(|r| &r.room_id == active)
+        {
+            self.active_room_id = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_room_detail(&mut self, detail: RoomDetail, cx: &mut Context<Self>) {
+        let rid = detail.room.room_id.clone();
+        if let Some(slot) = self.rooms.iter_mut().find(|r| r.room_id == rid) {
+            *slot = detail.room.clone();
+        } else {
+            self.rooms.push(detail.room.clone());
+        }
+        self.room_details.insert(rid, detail);
+        cx.notify();
+    }
+
+    pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
+        self.active_room_id = room_id;
+        self.context_menu = None;
+        self.model_picker_open = false;
+        self.pending_scroll_to_bottom = false;
+        self.text_selection.borrow_mut().clear();
+        cx.notify();
+    }
+
+    pub fn active_room_id(&self) -> Option<&str> {
+        self.active_room_id.as_deref()
+    }
+
+    fn active_room_and_messages(&self) -> Option<(RoomSummary, Vec<RoomMessage>)> {
+        let rid = self.active_room_id.as_deref()?;
+        if let Some(detail) = self.room_details.get(rid) {
+            return Some((detail.room.clone(), detail.messages.clone()));
+        }
+        let room = self.rooms.iter().find(|r| r.room_id == rid)?.clone();
+        let msgs = room.messages.clone();
+        Some((room, msgs))
+    }
+
     pub fn active_bot_title(&self) -> Option<String> {
+        if let Some((room, _)) = self.active_room_and_messages() {
+            return Some(format!("그룹 대화 · {}", room.name));
+        }
         self.active_bot()
             .map(|bot| display_bot_title(bot).to_string())
     }
@@ -2673,6 +2748,13 @@ impl BotsPane {
     }
 
     fn is_input_disabled(&self) -> bool {
+        if let Some((room, _)) = self.active_room_and_messages() {
+            return !self.connected
+                || self.host_mode != HostMode::Normal
+                || self.estop_active
+                || self.busy
+                || room_is_terminal(&room);
+        }
         let Some(bot) = self.active_bot() else {
             return true;
         };
@@ -2777,6 +2859,23 @@ impl BotsPane {
 
     fn trigger_submit(&mut self, cx: &mut Context<Self>) {
         if self.is_input_disabled() || self.composer.is_composing() {
+            return;
+        }
+        if let Some((room, _)) = self.active_room_and_messages() {
+            let room_id = room.room_id.clone();
+            let turn_seq = Some(room.turn_seq);
+            let raw = self.composer.take_for_send().unwrap_or_default();
+            let attachments = std::mem::take(&mut self.pending_attachments);
+            let Some(outgoing) = compose_prompt_with_attachments(&raw, &attachments) else {
+                return;
+            };
+            self.last_submitted_draft = Some((raw, attachments));
+            self.composer_scroll_y = px(0.0);
+            self.error_message = None;
+            self.pending_scroll_to_bottom = true;
+            self.scroll_chat_to_bottom();
+            (self.callbacks.on_send_room_message)(room_id, outgoing, turn_seq);
+            cx.notify();
             return;
         }
         let Some(bot_id) = self.selected_bot_id.clone() else {
@@ -3874,19 +3973,33 @@ impl Render for BotsPane {
             );
         }
 
-        let center_data = BotCenterData {
-            runs: &active_runs,
-            messages: &active_messages,
-            genui_blocks: &active_genui_blocks,
-        };
+        let active_room_pair = self
+            .active_room_and_messages()
+            .map(|(room, msgs)| (room.clone(), msgs.to_vec()));
         let mut body = div()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
             .flex_row()
-            .overflow_hidden()
-            .child(self.render_center_column(
+            .overflow_hidden();
+
+        if let Some((ref room, ref room_msgs)) = active_room_pair {
+            body = body.child(self.render_room_workspace(
+                room,
+                room_msgs,
+                composer_focused,
+                composer_caret_visible,
+                palette,
+                cx,
+            ));
+        } else {
+            let center_data = BotCenterData {
+                runs: &active_runs,
+                messages: &active_messages,
+                genui_blocks: &active_genui_blocks,
+            };
+            body = body.child(self.render_center_column(
                 active_bot.as_ref(),
                 center_data,
                 composer_focused,
@@ -3897,16 +4010,17 @@ impl Render for BotsPane {
                 cx,
             ));
 
-        if self.inspector_open
-            && let Some(bot) = active_bot.as_ref()
-        {
-            body = body.child(self.render_inspector_column(
-                bot,
-                &active_runs,
-                active_walkthrough.as_ref(),
-                palette,
-                cx,
-            ));
+            if self.inspector_open
+                && let Some(bot) = active_bot.as_ref()
+            {
+                body = body.child(self.render_inspector_column(
+                    bot,
+                    &active_runs,
+                    active_walkthrough.as_ref(),
+                    palette,
+                    cx,
+                ));
+            }
         }
 
         root = root.child(body);
@@ -4857,6 +4971,19 @@ impl BotsPane {
 
         let gate_blocked =
             self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        for (ix, req) in qa_requests_for_bot(&self.qa_requests, &bot.bot_id)
+            .into_iter()
+            .take(3)
+            .enumerate()
+        {
+            feed_inner = feed_inner.child(self.render_bot_qa_card(
+                ("bots-inline-qa", ix),
+                req,
+                gate_blocked,
+                None,
+                palette,
+            ));
+        }
         for (ix, card) in inline_confirm_cards.iter().take(3).enumerate() {
             let on_decide_approve = self.callbacks.on_decide_bot_approval.clone();
             let on_decide_deny = self.callbacks.on_decide_bot_approval.clone();
@@ -5339,6 +5466,840 @@ impl BotsPane {
         }
 
         section.child(feed)
+    }
+
+    fn render_bot_qa_card(
+        &self,
+        id: (&'static str, usize),
+        req: &QaRequest,
+        gate_blocked: bool,
+        room_hops: Option<(u32, u32)>,
+        palette: &'static ThemePalette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let verdict = compute_qa_overall_verdict(&req.required_platforms, &req.attempts);
+        let verdict_badge = match verdict {
+            OverallQaVerdict::Pass => {
+                status_pill(palette, "✓", verdict.label(), StatusTone::Done)
+            }
+            OverallQaVerdict::Fail => {
+                status_pill(palette, "✕", verdict.label(), StatusTone::Failed)
+            }
+            OverallQaVerdict::Blocked => {
+                status_pill(palette, "⚠", verdict.label(), StatusTone::Refusal)
+            }
+            OverallQaVerdict::Unknown => {
+                dashed_unfilled_pill(palette, "?", verdict.label())
+            }
+            OverallQaVerdict::Queued => {
+                status_pill(palette, "◐", verdict.label(), StatusTone::Running)
+            }
+        };
+
+        let (_, chip_bg, chip_border) = palette.badge_colors(StatusTone::Needs);
+        let (done_fg, done_bg, done_border) = palette.badge_colors(StatusTone::Done);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
+
+        let short_sha: String = req.commit_sha.chars().take(8).collect();
+        let mut header_badges = div().flex().items_center().flex_wrap().gap(px(6.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(radius::PILL))
+                .bg(chip_bg)
+                .border_1()
+                .border_color(chip_border)
+                .child(icon_svg(IconName::Shield, 11.0, rgb(palette.ember).into()))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("AgentFlow가 만든 카드"),
+                ),
+        );
+
+        if req.participants.len() > 1 {
+            let group_label = if let Some((hop_count, max_hops)) = room_hops {
+                format!(
+                    "QA 요청 1 · 봇 {} · hops {hop_count}/{max_hops} 유지",
+                    req.participants.len()
+                )
+            } else {
+                format!("QA 요청 1 · 봇 {}", req.participants.len())
+            };
+            header_badges =
+                header_badges.child(status_pill(palette, "◎", group_label, StatusTone::Idle));
+        }
+
+        if !req.node_online {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⊘",
+                "QA 노드 오프라인",
+                StatusTone::Refusal,
+            ));
+        }
+
+        let mut card = amber_rimmed_card(palette)
+            .id(id)
+            .flex_shrink_0()
+            .w_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(header_badges)
+                    .child(verdict_badge),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("모바일 QA · {}", req.suite_id))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("{} · 커밋 {}", req.af_run, short_sha)),
+                    ),
+            );
+
+        if let Some(note) = req.bot_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("봇 메모 (판정 입력 아님)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(note.to_string()),
+                    ),
+            );
+        }
+
+        if req.state != QaRequestState::Draft {
+            let mut platform_row = div().w_full().flex().items_center().flex_wrap().gap(px(6.0));
+            for &platform in &req.required_platforms {
+                let latest = latest_attempt_for_platform(&req.attempts, platform);
+                let pill = match latest {
+                    Some(att) if att.state == QaJobState::Reported => {
+                        match att.result.as_ref().map(|r| r.status) {
+                            Some(QaVerdict::Pass) => status_pill(
+                                palette,
+                                "✓",
+                                format!("{} 통과", platform.display_label()),
+                                StatusTone::Done,
+                            ),
+                            Some(QaVerdict::Fail) => status_pill(
+                                palette,
+                                "✕",
+                                format!("{} 실패", platform.display_label()),
+                                StatusTone::Failed,
+                            ),
+                            Some(QaVerdict::Blocked) => {
+                                let label = attempt_reason_code(att)
+                                    .map(|c| blocked_reason_info(c).label)
+                                    .unwrap_or("판정 못 함");
+                                status_pill(
+                                    palette,
+                                    "⚠",
+                                    format!("{} {label}", platform.display_label()),
+                                    StatusTone::Refusal,
+                                )
+                            }
+                            Some(QaVerdict::Unknown) | None => dashed_unfilled_pill(
+                                palette,
+                                "?",
+                                format!("{} 실행 미확인", platform.display_label()),
+                            ),
+                        }
+                    }
+                    Some(att) if att.state == QaJobState::Cancelled => status_pill(
+                        palette,
+                        "⊘",
+                        format!("{} 취소됨", platform.display_label()),
+                        StatusTone::Refusal,
+                    ),
+                    Some(_) => status_pill(
+                        palette,
+                        "◐",
+                        format!("{} 진행 중", platform.display_label()),
+                        StatusTone::Running,
+                    ),
+                    None => dashed_unfilled_pill(
+                        palette,
+                        "?",
+                        format!("{} 대기", platform.display_label()),
+                    ),
+                };
+                platform_row = platform_row.child(pill);
+            }
+            card = card.child(platform_row);
+        }
+
+        let mut actions_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.0));
+
+        let mut buttons = div().flex().items_center().flex_wrap().gap(px(6.0));
+        if can_approve_qa_request(QaSessionCapability::Owner, req, self.connected) {
+            let on_approve = self.callbacks.on_approve_qa_request.clone();
+            let req_id = req.request_id.clone();
+            let sha = req.commit_sha.clone();
+            buttons = buttons.child(
+                div()
+                    .id(("bots-qa-approve", id.1))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .text_color(action_fg)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if !gate_blocked {
+                            on_approve(req_id.clone(), sha.clone());
+                        }
+                    })
+                    .child("승인하고 실행"),
+            );
+        }
+        if can_discard_qa(QaSessionCapability::Owner, req, self.connected) {
+            let on_discard = self.callbacks.on_discard_qa_request.clone();
+            let req_id = req.request_id.clone();
+            buttons = buttons.child(
+                div()
+                    .id(("bots-qa-discard", id.1))
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_color(danger_fg)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if !gate_blocked {
+                            on_discard(req_id.clone());
+                        }
+                    })
+                    .child("초안 버리기"),
+            );
+        }
+
+        let needs_followup = req.state != QaRequestState::Draft
+            && matches!(
+                verdict,
+                OverallQaVerdict::Fail | OverallQaVerdict::Blocked | OverallQaVerdict::Unknown
+            );
+        if needs_followup {
+            let on_open_session = self.callbacks.on_open_new_session.clone();
+            buttons = buttons.child(
+                div()
+                    .id(("bots-qa-coding", id.1))
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::MD))
+                    .bg(done_bg)
+                    .border_1()
+                    .border_color(done_border)
+                    .text_color(done_fg)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        on_open_session();
+                    })
+                    .child("코딩 세션 열기"),
+            );
+            for (plat_ix, &platform) in req.required_platforms.iter().enumerate() {
+                let latest = latest_attempt_for_platform(&req.attempts, platform);
+                let should_rerun = latest.is_some_and(|att| {
+                    att.state == QaJobState::Reported
+                        && !matches!(att.result.as_ref().map(|r| r.status), Some(QaVerdict::Pass))
+                });
+                if should_rerun {
+                    let on_rerun = self.callbacks.on_rerun_qa_job.clone();
+                    let req_id = req.request_id.clone();
+                    let label = format!("{}만 다시 돌리기", platform.display_label());
+                    buttons = buttons.child(
+                        div()
+                            .id(("bots-qa-rerun", id.1 * 10 + plat_ix))
+                            .px(px(10.0))
+                            .py(px(5.5))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_color(rgb(palette.fg2))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                if !gate_blocked {
+                                    on_rerun(req_id.clone(), platform);
+                                }
+                            })
+                            .child(label),
+                    );
+                }
+            }
+        }
+
+        let on_open_qa = self.callbacks.on_open_task_qa.clone();
+        let af_run = req.af_run.clone();
+        buttons = buttons.child(
+            div()
+                .id(("bots-qa-open-tab", id.1))
+                .px(px(10.0))
+                .py(px(5.5))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_color(rgb(palette.fg2))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_click(move |_, _, _| {
+                    on_open_qa(af_run.clone());
+                })
+                .child("QA 탭에서 열기"),
+        );
+
+        actions_row = actions_row.child(buttons).child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child("통과해도 병합·완료는 승인되지 않습니다"),
+        );
+
+        card.child(actions_row)
+    }
+
+    fn render_room_workspace(
+        &self,
+        room: &RoomSummary,
+        messages: &[RoomMessage],
+        is_focused: bool,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let terminal = room_is_terminal(room);
+        let gate_blocked =
+            self.estop_active || self.host_mode != HostMode::Normal || self.busy;
+        let disabled = self.is_input_disabled();
+        let member_ids = room.member_bot_ids();
+        let progress_label = room_progress_label(room);
+        let mode_label = room.mode_kind().display_label();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let room_qas = qa_requests_for_room(&self.qa_requests, room);
+
+        let mut header_badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("그룹 대화 · {}", room.name)),
+            )
+            .child(status_pill(palette, "⇄", mode_label, StatusTone::Idle))
+            .child(status_pill(
+                palette,
+                "•",
+                progress_label,
+                if terminal {
+                    StatusTone::Refusal
+                } else {
+                    StatusTone::Running
+                },
+            ));
+
+        if room.is_halted_loop() {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "⊘",
+                "HALTED_LOOP · 반복 멈춤",
+                StatusTone::Failed,
+            ));
+        } else if terminal {
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "▣",
+                room.state.clone(),
+                StatusTone::Refusal,
+            ));
+        }
+
+        if let Some(first_qa) = room_qas.first() {
+            let participants = first_qa.participants.len().max(member_ids.len());
+            header_badges = header_badges.child(status_pill(
+                palette,
+                "◎",
+                format!(
+                    "QA 요청 1 · 봇 {participants} · hops {}/{}",
+                    room.hop_count,
+                    room.effective_max_hops()
+                ),
+                StatusTone::Needs,
+            ));
+        }
+
+        let mut controls = div().flex().items_center().flex_wrap().gap(px(6.0));
+        if !terminal {
+            let on_advance = self.callbacks.on_advance_room.clone();
+            let room_id = room.room_id.clone();
+            let turn_seq = Some(room.turn_seq);
+            let can_advance = self.connected && !gate_blocked;
+            let (adv_bg, adv_fg) = primary_action_style(palette, can_advance);
+            controls = controls.child(
+                div()
+                    .id("room-advance-btn")
+                    .px(px(11.0))
+                    .py(px(5.5))
+                    .rounded(px(radius::MD))
+                    .bg(adv_bg)
+                    .text_color(adv_fg)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if can_advance {
+                            on_advance(room_id.clone(), turn_seq);
+                        }
+                    })
+                    .child("다음 턴 진행"),
+            );
+
+            let on_halt = self.callbacks.on_halt_room.clone();
+            let halt_room_id = room.room_id.clone();
+            let can_halt = self.connected;
+            controls = controls.child(
+                div()
+                    .id("room-halt-btn")
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_color(danger_fg)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        if can_halt {
+                            on_halt(halt_room_id.clone());
+                        }
+                    })
+                    .child("대화 멈추기"),
+            );
+        }
+        let on_archive = self.callbacks.on_archive_room.clone();
+        let archive_room_id = room.room_id.clone();
+        let can_archive = self.connected;
+        controls = controls.child(
+            div()
+                .id("room-archive-btn")
+                .px(px(10.0))
+                .py(px(5.5))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_color(rgb(palette.fg2))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_click(move |_, _, _| {
+                    if can_archive {
+                        on_archive(archive_room_id.clone());
+                    }
+                })
+                .child("보관"),
+        );
+
+        let mut member_pills = div().w_full().flex().items_center().flex_wrap().gap(px(6.0));
+        for (idx, bot_id) in member_ids.iter().enumerate() {
+            let is_turn_owner = room.turn_owner.as_deref() == Some(bot_id.as_str());
+            let title = self
+                .bots
+                .iter()
+                .find(|b| &b.bot_id == bot_id)
+                .map(display_bot_title)
+                .unwrap_or(bot_id.as_str());
+            member_pills = member_pills.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::PILL))
+                    .bg(if is_turn_owner {
+                        palette.tint_bg(palette.ember)
+                    } else {
+                        rgb(palette.s1)
+                    })
+                    .border_1()
+                    .border_color(if is_turn_owner {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if is_turn_owner {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_turn_owner {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .child(format!("{}. {}", idx + 1, title))
+                    .when(is_turn_owner, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.ember))
+                                .child("차례"),
+                        )
+                    }),
+            );
+        }
+
+        let header = div()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .bg(rgb(palette.s1))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(header_badges)
+                    .child(controls),
+            )
+            .child(member_pills)
+            .when_some(
+                room.halt_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                |d, reason| {
+                    d.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::SM))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(11.5))
+                            .text_color(danger_fg)
+                            .child(format!("중단 사유: {reason}")),
+                    )
+                },
+            );
+
+        let mut feed_inner = div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .pb(px(spacing::CHAT_TAIL_BREATHING_PX));
+
+        if messages.is_empty() && room_qas.is_empty() {
+            feed_inner = feed_inner.child(
+                div()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(13.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
+            );
+        }
+
+        for (ix, msg) in messages.iter().enumerate() {
+            let is_user = msg.sender_role.trim().eq_ignore_ascii_case("user");
+            let sender_label = if is_user {
+                "나".to_string()
+            } else if let Some(bot_id) = msg.sender_bot_id.as_deref() {
+                self.bots
+                    .iter()
+                    .find(|b| b.bot_id == bot_id)
+                    .map(|b| display_bot_title(b).to_string())
+                    .unwrap_or_else(|| bot_id.to_string())
+            } else {
+                "봇".to_string()
+            };
+
+            let mut meta_row = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_user {
+                            rgb(palette.ember)
+                        } else {
+                            rgb(palette.fg)
+                        })
+                        .child(sender_label),
+                );
+            if let Some(hop) = msg.hop {
+                meta_row = meta_row.child(status_pill(
+                    palette,
+                    "#",
+                    format!("hop {hop}"),
+                    StatusTone::Idle,
+                ));
+            }
+            if let Some(handoff_id) = msg.handoff_to.as_deref() {
+                let target_title = self
+                    .bots
+                    .iter()
+                    .find(|b| b.bot_id == handoff_id)
+                    .map(|b| display_bot_title(b).to_string())
+                    .unwrap_or_else(|| handoff_id.to_string());
+                meta_row = meta_row.child(status_pill(
+                    palette,
+                    "→",
+                    format!("넘김: {target_title}"),
+                    StatusTone::Running,
+                ));
+            }
+
+            feed_inner = feed_inner.child(
+                div()
+                    .id(("room-msg", ix))
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .rounded(px(radius::LG))
+                    .bg(if is_user {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.s1)
+                    })
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(meta_row)
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(rgb(palette.fg))
+                            .child(render_inline_markdown(
+                                &msg.content,
+                                palette,
+                                rgb(palette.fg),
+                                rgb(palette.s2),
+                            )),
+                    ),
+            );
+        }
+
+        for (ix, req) in room_qas.iter().enumerate() {
+            feed_inner = feed_inner.child(self.render_bot_qa_card(
+                ("room-inline-qa", ix),
+                req,
+                gate_blocked,
+                Some((room.hop_count, room.effective_max_hops())),
+                palette,
+            ));
+        }
+
+        let feed = div()
+            .id("room-feed-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.runs_scroll)
+            .px(px(24.0))
+            .pt(px(18.0))
+            .flex()
+            .justify_center()
+            .child(feed_inner);
+
+        let current_text = self.composer.text().to_string();
+        let can_submit = !disabled
+            && (!self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty())
+            && !self.composer.is_composing();
+        let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
+        let placeholder: SharedString = room_composer_placeholder(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+            room,
+        )
+        .into();
+
+        let composer_card = div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(if is_focused && !disabled {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .shadow(palette.lift_2())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(4.0))
+                    .pt(px(4.0))
+                    .child(BotsComposerInputHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        text: current_text,
+                        placeholder,
+                        selected: self.composer.selected_range(),
+                        marked: self.composer.marked_range(),
+                        focused: is_focused,
+                        caret_visible,
+                        disabled,
+                        scroll_y: self.composer_scroll_y,
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .pt(px(6.0))
+                    .pb(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child("단일 에이전트 봇 대화와 별개로 상한 내 턴 교대가 관리됩니다"),
+                    )
+                    .child(
+                        div()
+                            .id("room-submit-btn")
+                            .size(px(32.0))
+                            .rounded(px(radius::MD))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(submit_bg)
+                            .shadow(palette.lift_1())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_submit(cx);
+                            }))
+                            .child(icon_svg(
+                                IconName::ChevronRight,
+                                15.0,
+                                Hsla::from(submit_fg),
+                            )),
+                    ),
+            );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(feed)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(24.0))
+                    .pt(px(spacing::COMPOSER_TOP_GAP_PX))
+                    .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
+                    .flex()
+                    .justify_center()
+                    .child(composer_card),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9432,6 +10393,95 @@ fn build_bot_working_card_data(
     })
 }
 
+/// Filters active (non-discarded) QA requests associated with a single bot or its grouped room.
+pub fn qa_requests_for_bot<'a>(requests: &'a [QaRequest], bot_id: &str) -> Vec<&'a QaRequest> {
+    requests
+        .iter()
+        .filter(|req| {
+            req.discarded_at.is_none()
+                && (req.requested_by_bot_id.as_deref() == Some(bot_id)
+                    || req.participants.iter().any(|p| p == bot_id))
+        })
+        .collect()
+}
+
+/// Filters active (non-discarded) QA requests scoped to a multi-bot group room.
+pub fn qa_requests_for_room<'a>(
+    pane_requests: &'a [QaRequest],
+    room: &'a RoomSummary,
+) -> Vec<&'a QaRequest> {
+    if !room.qa_requests.is_empty() {
+        return room
+            .qa_requests
+            .iter()
+            .filter(|req| req.discarded_at.is_none())
+            .collect();
+    }
+    let member_ids = room.member_bot_ids();
+    pane_requests
+        .iter()
+        .filter(|req| {
+            req.discarded_at.is_none()
+                && req.participants.len() > 1
+                && req
+                    .participants
+                    .iter()
+                    .any(|p| member_ids.iter().any(|m| m == p))
+        })
+        .collect()
+}
+
+/// Returns `true` when a group room is halted, completed, or archived and accepts no more turns.
+pub fn room_is_terminal(room: &RoomSummary) -> bool {
+    let state = room.state.trim().to_ascii_uppercase();
+    matches!(
+        state.as_str(),
+        "HALTED_LOOP" | "HALTED" | "COMPLETED" | "ARCHIVED"
+    )
+}
+
+/// Formats bounded progress text for a group room (`pipeline` hops vs `standup` member turns).
+pub fn room_progress_label(room: &RoomSummary) -> String {
+    match room.mode_kind() {
+        RoomMode::Pipeline => format!("{}/{}", room.hop_count, room.effective_max_hops()),
+        RoomMode::Standup => {
+            let total = room.members.len();
+            let done = (room.standup_next_index as usize).min(total);
+            format!("{done}/{total}명 차례")
+        }
+        RoomMode::Coordinator | RoomMode::Unknown => {
+            format!("{}턴", room.turn_seq.max(0))
+        }
+    }
+}
+
+fn room_composer_placeholder(
+    connected: bool,
+    host_mode: HostMode,
+    estop_active: bool,
+    room: &RoomSummary,
+) -> String {
+    if !connected {
+        return "원격 연결이 끊겨 그룹 대화가 잠겨 있습니다.".to_string();
+    }
+    if host_mode == HostMode::BootHold {
+        return "재개 대기(boot-hold) 중이라 그룹 대화가 잠겨 있습니다.".to_string();
+    }
+    if matches!(host_mode, HostMode::Quarantine | HostMode::Adopting) {
+        return "격리 모드(읽기 전용)에서는 그룹 대화에 입력할 수 없습니다.".to_string();
+    }
+    if estop_active {
+        return "전체 봇 멈춤이 켜져 있어 입력이 잠겨 있습니다.".to_string();
+    }
+    if room.is_halted_loop() {
+        return "반복 멈춤(HALTED_LOOP) 상태라 새 입력이 잠겨 있습니다.".to_string();
+    }
+    if room_is_terminal(room) {
+        return "종료되거나 보관된 그룹 대화입니다.".to_string();
+    }
+    format!("{}에 메시지 보내기…", room.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10464,5 +11514,75 @@ mod tests {
             Some(&stopped_turn),
         ));
         assert!(!is_bot_working_active(&[], &[], SessionLiveness::Idle, None));
+    }
+
+    #[test]
+    fn bot_qa_request_filtering_excludes_discarded_and_room_modes_format_progress() {
+        use desk_protocol::{QaRequestState, RoomMemberRef};
+
+        let active_req = QaRequest {
+            request_id: "req-1".to_string(),
+            project_id: "proj-1".to_string(),
+            af_run: "run-1".to_string(),
+            card_key: None,
+            af_request_id: None,
+            commit_sha: "abc12345".to_string(),
+            suite_id: "smoke".to_string(),
+            suite_version: "1".to_string(),
+            required_platforms: vec![QaPlatform::Android],
+            payload_sha256: String::new(),
+            state: QaRequestState::Draft,
+            approved_by: None,
+            approved_at: None,
+            participants: vec!["bot-a".to_string(), "bot-b".to_string()],
+            requested_by_bot_id: Some("bot-a".to_string()),
+            bot_note: Some("로그인 확인 요청".to_string()),
+            discarded_at: None,
+            node_online: true,
+            attempts: Vec::new(),
+            is_af_run_done: false,
+        };
+        let mut discarded_req = active_req.clone();
+        discarded_req.request_id = "req-2".to_string();
+        discarded_req.discarded_at = Some("2026-11-29T00:00:00Z".to_string());
+
+        let requests = vec![active_req, discarded_req];
+        assert_eq!(qa_requests_for_bot(&requests, "bot-a").len(), 1);
+        assert_eq!(qa_requests_for_bot(&requests, "bot-b").len(), 1);
+        assert!(qa_requests_for_bot(&requests, "bot-c").is_empty());
+
+        let pipeline_room = RoomSummary {
+            room_id: "room-pipe".to_string(),
+            name: "배포 점검".to_string(),
+            mode: "pipeline".to_string(),
+            state: "ACTIVE".to_string(),
+            hop_count: 2,
+            max_hops: 6,
+            members: vec![
+                RoomMemberRef::Id("bot-a".to_string()),
+                RoomMemberRef::Id("bot-b".to_string()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(room_progress_label(&pipeline_room), "2/6");
+        assert!(!room_is_terminal(&pipeline_room));
+        assert_eq!(qa_requests_for_room(&requests, &pipeline_room).len(), 1);
+
+        let standup_room = RoomSummary {
+            room_id: "room-standup".to_string(),
+            name: "주간 리뷰".to_string(),
+            mode: "standup".to_string(),
+            state: "HALTED_LOOP".to_string(),
+            standup_next_index: 2,
+            members: vec![
+                RoomMemberRef::Id("bot-a".to_string()),
+                RoomMemberRef::Id("bot-b".to_string()),
+                RoomMemberRef::Id("bot-c".to_string()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(room_progress_label(&standup_room), "2/3명 차례");
+        assert!(room_is_terminal(&standup_room));
+        assert!(standup_room.is_halted_loop());
     }
 }

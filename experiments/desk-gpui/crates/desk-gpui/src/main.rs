@@ -112,9 +112,9 @@ use crate::remote_attach::RemoteAttachProgress;
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
-    BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, SidebarCallbacks, SidebarSelection,
-    TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title,
-    project_live_status_badge,
+    BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
+    SidebarSelection, TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem,
+    normalize_session_title, project_live_status_badge,
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
@@ -498,6 +498,7 @@ impl DeskApp {
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
         let task_qa_tx = backend.ui_tx.clone();
+        let task_room_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
@@ -583,6 +584,9 @@ impl DeskApp {
                     }),
                     on_open_task_qa: Arc::new(move |af_run| {
                         let _ = task_qa_tx.try_send(BackendMsg::OpenTaskQa(af_run));
+                    }),
+                    on_select_room: Arc::new(move |room_id| {
+                        let _ = task_room_tx.try_send(BackendMsg::SelectRoom(room_id));
                     }),
                 },
             )
@@ -791,6 +795,14 @@ impl DeskApp {
         let backend_for_bot_deny_approval = backend.clone();
         let backend_for_bot_avatar = backend.clone();
         let backend_for_bot_model = backend.clone();
+        let backend_for_bot_qa_approve = backend.clone();
+        let backend_for_bot_qa_discard = backend.clone();
+        let backend_for_bot_qa_rerun = backend.clone();
+        let backend_for_room_send = backend.clone();
+        let backend_for_room_advance = backend.clone();
+        let backend_for_room_halt = backend.clone();
+        let backend_for_room_archive = backend.clone();
+        let bot_open_qa_tx = backend.ui_tx.clone();
         let bot_open_connections_tx = backend.ui_tx.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
@@ -949,6 +961,30 @@ impl DeskApp {
                     on_open_connections: Arc::new(move || {
                         let _ = bot_open_connections_tx.try_send(BackendMsg::NavigateConnections);
                     }),
+                    on_approve_qa_request: Arc::new(move |req_id, sha| {
+                        backend_for_bot_qa_approve.approve_qa_request(req_id, sha);
+                    }),
+                    on_discard_qa_request: Arc::new(move |req_id| {
+                        backend_for_bot_qa_discard.discard_qa_request(req_id);
+                    }),
+                    on_rerun_qa_job: Arc::new(move |req_id, platform| {
+                        backend_for_bot_qa_rerun.rerun_qa_job(req_id, platform);
+                    }),
+                    on_open_task_qa: Arc::new(move |af_run| {
+                        let _ = bot_open_qa_tx.try_send(BackendMsg::OpenTaskQa(af_run));
+                    }),
+                    on_send_room_message: Arc::new(move |room_id, content, turn_seq| {
+                        backend_for_room_send.send_room_message(room_id, content, turn_seq);
+                    }),
+                    on_advance_room: Arc::new(move |room_id, turn_seq| {
+                        backend_for_room_advance.advance_room(room_id, turn_seq);
+                    }),
+                    on_halt_room: Arc::new(move |room_id| {
+                        backend_for_room_halt.halt_room(room_id);
+                    }),
+                    on_archive_room: Arc::new(move |room_id| {
+                        backend_for_room_archive.archive_room(room_id);
+                    }),
                 },
             )
         });
@@ -1052,6 +1088,7 @@ impl DeskApp {
         let qa_backend_approve = backend.clone();
         let qa_backend_cancel = backend.clone();
         let qa_backend_rerun = backend.clone();
+        let qa_backend_discard = backend.clone();
         let qa_pane = cx.new(|_| {
             QaPane::new(QaPaneCallbacks {
                 on_refresh: Arc::new(move |pid, run| {
@@ -1068,6 +1105,9 @@ impl DeskApp {
                 }),
                 on_rerun_job: Arc::new(move |req_id, platform| {
                     qa_backend_rerun.rerun_qa_job(req_id, platform);
+                }),
+                on_discard_request: Arc::new(move |req_id| {
+                    qa_backend_discard.discard_qa_request(req_id);
                 }),
             })
         });
@@ -1087,6 +1127,7 @@ impl DeskApp {
         }
 
         let backend_for_add_bot = backend.clone();
+        let backend_for_create_room = backend.clone();
         let backend_for_load_tpl = backend.clone();
         let backend_for_preview_tpl = backend.clone();
         let backend_for_preview_link = backend.clone();
@@ -1104,6 +1145,9 @@ impl DeskApp {
                     let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
                 }),
             );
+            modal.set_on_create_room(Arc::new(move |req| {
+                backend_for_create_room.create_room(req);
+            }));
             modal.set_on_open_bot(Arc::new(move |bot_id| {
                 let _ = add_bot_open_tx.try_send(BackendMsg::CloseAddBotModal);
                 let _ = add_bot_open_tx.try_send(BackendMsg::SelectBot(bot_id));
@@ -2310,6 +2354,7 @@ impl DeskApp {
                 self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
                 self.backend.refresh_qa_requests(None, None);
+                self.backend.refresh_rooms(None);
                 self.backend.refresh_factory_settings();
                 cx.notify();
             }
@@ -2469,9 +2514,13 @@ impl DeskApp {
                             }
                             cx.notify();
                         });
+                        let reqs_for_bots = reqs.clone();
                         self.qa_pane.update(cx, |pane, cx| {
                             pane.error_message = None;
                             pane.set_requests(reqs, cx);
+                        });
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_qa_requests(reqs_for_bots, cx);
                         });
                     }
                     Err(err) => {
@@ -3343,6 +3392,123 @@ impl DeskApp {
                 });
                 self.backend.load_bot_scope(bot_id);
                 self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::SelectRoom(room_id) => {
+                self.center_mode = CenterMode::Bots;
+                self.pending_bot_focus = true;
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.select_room(Some(room_id.clone()), cx);
+                });
+                self.backend.load_room(room_id);
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::RoomsLoaded(result) => {
+                if let Ok(rooms) = result {
+                    let sidebar_rooms: Vec<RoomSidebarItem> =
+                        rooms.iter().map(room_summary_to_sidebar_item).collect();
+                    self.task_pane.update(cx, |pane, cx| {
+                        pane.rooms = sidebar_rooms;
+                        cx.notify();
+                    });
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.set_rooms(rooms, cx);
+                    });
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+            }
+            BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
+                match result {
+                    Ok(detail) => {
+                        let item = room_summary_to_sidebar_item(&detail.room);
+                        self.task_pane.update(cx, |pane, cx| {
+                            if let Some(slot) =
+                                pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                            {
+                                *slot = item;
+                            } else {
+                                pane.rooms.push(item);
+                            }
+                            cx.notify();
+                        });
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_room_detail(detail, cx);
+                            pane.set_error(None, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_error(Some(err), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::RoomCreated(result) => {
+                match result {
+                    Ok(room) => {
+                        let room_id = room.room_id.clone();
+                        let item = room_summary_to_sidebar_item(&room);
+                        self.show_add_bot_modal = false;
+                        self.add_bot_modal.update(cx, |modal, cx| {
+                            modal.state.submitting = false;
+                            modal.state.error_message = None;
+                            cx.notify();
+                        });
+                        self.task_pane.update(cx, |pane, cx| {
+                            if let Some(slot) =
+                                pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                            {
+                                *slot = item;
+                            } else {
+                                pane.rooms.push(item);
+                            }
+                            cx.notify();
+                        });
+                        self.center_mode = CenterMode::Bots;
+                        self.pending_bot_focus = true;
+                        let detail = desk_protocol::RoomDetail {
+                            messages: room.messages.clone(),
+                            room,
+                        };
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_room_detail(detail, cx);
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                        self.sync_sidebar_selection(cx);
+                    }
+                    Err(err) => {
+                        self.add_bot_modal.update(cx, |modal, cx| {
+                            modal.state.submitting = false;
+                            modal.state.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::RoomArchived(result) => {
+                match result {
+                    Ok(room_id) => {
+                        self.task_pane.update(cx, |pane, cx| {
+                            pane.rooms.retain(|r| r.room_id != room_id);
+                            cx.notify();
+                        });
+                        self.bots_pane.update(cx, |pane, cx| {
+                            if pane.active_room_id() == Some(room_id.as_str()) {
+                                pane.select_room(None, cx);
+                            }
+                        });
+                        self.sync_sidebar_selection(cx);
+                    }
+                    Err(err) => {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_error(Some(err), cx);
+                        });
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::BotsLoaded { estop, bots } => {
@@ -4928,6 +5094,19 @@ fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope
     }
 }
 
+fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSidebarItem {
+    RoomSidebarItem {
+        room_id: room.room_id.clone(),
+        name: room.name.clone(),
+        mode: room.mode.clone(),
+        state: room.state.clone(),
+        hop_count: room.hop_count,
+        max_hops: room.effective_max_hops(),
+        member_count: room.member_bot_ids().len(),
+        standup_next_index: room.standup_next_index,
+    }
+}
+
 fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
     let is_primary = bot.is_primary();
     let name = if !bot.display_name.trim().is_empty() {
@@ -5039,11 +5218,21 @@ impl DeskApp {
                 .clone()
                 .map(SidebarSelection::Project)
                 .unwrap_or(SidebarSelection::Home),
-            CenterMode::Bots => self
-                .active_bot_id
-                .clone()
-                .map(SidebarSelection::Bot)
-                .unwrap_or(SidebarSelection::Home),
+            CenterMode::Bots => {
+                if let Some(room_id) = self
+                    .bots_pane
+                    .read(cx)
+                    .active_room_id()
+                    .map(str::to_string)
+                {
+                    SidebarSelection::Room(room_id)
+                } else {
+                    self.active_bot_id
+                        .clone()
+                        .map(SidebarSelection::Bot)
+                        .unwrap_or(SidebarSelection::Home)
+                }
+            }
             CenterMode::Connections => SidebarSelection::Connections,
             CenterMode::Settings => SidebarSelection::Settings,
         };

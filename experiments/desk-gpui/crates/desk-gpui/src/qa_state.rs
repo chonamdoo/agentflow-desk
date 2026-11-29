@@ -87,11 +87,30 @@ pub struct QaBindingSummary {
 
 impl QaBindingSummary {
     pub fn from_attempt(request: &QaRequest, attempt: &QaAttempt) -> Option<Self> {
-        let res = attempt.result.as_ref()?;
-        let hashes_match = !res.artifact_sha256.is_empty()
-            && !res.installed_sha256.is_empty()
-            && res.artifact_sha256 == res.installed_sha256
-            && res.built_commit_sha == request.commit_sha;
+        let res = attempt.result.as_ref();
+        let chain = attempt.binding_chain.as_ref();
+        if res.is_none() && chain.is_none() {
+            return None;
+        }
+        let artifact_sha256 = res.map(|r| r.artifact_sha256.clone()).unwrap_or_default();
+        let installed_sha256 = chain
+            .map(|c| c.installed_sha.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| res.map(|r| r.installed_sha256.clone()))
+            .unwrap_or_default();
+        let built_sha = chain
+            .map(|c| c.built_sha.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| res.map(|r| r.built_commit_sha.as_str()))
+            .unwrap_or("");
+        let hashes_match = if let Some(c) = chain {
+            c.matched
+        } else {
+            !artifact_sha256.is_empty()
+                && !installed_sha256.is_empty()
+                && artifact_sha256 == installed_sha256
+                && built_sha == request.commit_sha
+        };
         Some(Self {
             card_key: request
                 .card_key
@@ -99,14 +118,178 @@ impl QaBindingSummary {
                 .unwrap_or_else(|| format!("run:{}", request.af_run)),
             af_run: request.af_run.clone(),
             commit_sha: request.commit_sha.clone(),
-            artifact_sha256: res.artifact_sha256.clone(),
-            installed_sha256: res.installed_sha256.clone(),
+            artifact_sha256,
+            installed_sha256,
             hashes_match,
-            device_name: res.device_name.clone(),
-            os_version: res.os_version.clone(),
+            device_name: res.map(|r| r.device_name.clone()).unwrap_or_default(),
+            os_version: res.map(|r| r.os_version.clone()).unwrap_or_default(),
             attempt: attempt.attempt,
         })
     }
+}
+
+/// Visual status for a single link in the 6-link binding chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingLinkStatus {
+    Matched,
+    Mismatch,
+    Pending,
+}
+
+/// Single step in the 6-link QA binding chain (`1 승인 → 2 체크아웃 → 3 빌드 → 4 설치 → 5 실행 → 6 대조`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingChainLink {
+    pub step_num: u8,
+    pub label: &'static str,
+    pub detail: String,
+    pub status: BindingLinkStatus,
+}
+
+fn short_chain_val(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "—".to_string()
+    } else if trimmed.len() <= 8 {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(8).collect()
+    }
+}
+
+/// Builds the 6-link binding chain for display from [`QaRequest`] and [`QaAttempt`].
+pub fn build_binding_chain_links(request: &QaRequest, attempt: &QaAttempt) -> Vec<BindingChainLink> {
+    let chain = attempt.binding_chain.as_ref();
+    let res = attempt.result.as_ref();
+    let reason = attempt_reason_code(attempt);
+    let is_binding_mismatch = reason == Some("binding_mismatch");
+
+    let approved_sha = chain
+        .map(|c| c.approved_sha.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(request.commit_sha.as_str());
+    let checkout_sha = chain.map(|c| c.checkout_sha.as_str()).unwrap_or("");
+    let built_sha = chain
+        .map(|c| c.built_sha.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| res.map(|r| r.built_commit_sha.as_str()))
+        .unwrap_or("");
+    let installed_sha = chain
+        .map(|c| c.installed_sha.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| res.map(|r| r.installed_sha256.as_str()))
+        .unwrap_or("");
+    let artifact_sha = res.map(|r| r.artifact_sha256.as_str()).unwrap_or("");
+    let run_id = chain
+        .map(|c| c.run_id.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| res.map(|r| r.app_qa_run_id.as_str()))
+        .unwrap_or("");
+
+    let approved_status = if approved_sha.trim().is_empty() {
+        BindingLinkStatus::Pending
+    } else {
+        BindingLinkStatus::Matched
+    };
+    let checkout_status = if checkout_sha.trim().is_empty() {
+        BindingLinkStatus::Pending
+    } else if !approved_sha.is_empty() && checkout_sha != approved_sha {
+        BindingLinkStatus::Mismatch
+    } else {
+        BindingLinkStatus::Matched
+    };
+    let built_status = if built_sha.trim().is_empty() {
+        BindingLinkStatus::Pending
+    } else if !approved_sha.is_empty() && built_sha != approved_sha {
+        BindingLinkStatus::Mismatch
+    } else {
+        BindingLinkStatus::Matched
+    };
+    let installed_status = if installed_sha.trim().is_empty() {
+        if is_binding_mismatch {
+            BindingLinkStatus::Mismatch
+        } else {
+            BindingLinkStatus::Pending
+        }
+    } else if (!artifact_sha.is_empty() && installed_sha != artifact_sha) || is_binding_mismatch {
+        BindingLinkStatus::Mismatch
+    } else {
+        BindingLinkStatus::Matched
+    };
+    let run_status = if run_id.trim().is_empty() {
+        BindingLinkStatus::Pending
+    } else {
+        BindingLinkStatus::Matched
+    };
+
+    let any_mismatch = [
+        approved_status,
+        checkout_status,
+        built_status,
+        installed_status,
+        run_status,
+    ]
+    .contains(&BindingLinkStatus::Mismatch)
+        || is_binding_mismatch;
+
+    let compare_matched = chain.map(|c| c.matched).unwrap_or_else(|| {
+        !any_mismatch
+            && !approved_sha.is_empty()
+            && !built_sha.is_empty()
+            && !installed_sha.is_empty()
+            && built_sha == approved_sha
+            && (artifact_sha.is_empty() || installed_sha == artifact_sha)
+    });
+    let compare_status = if any_mismatch || chain.is_some_and(|c| !c.matched) {
+        BindingLinkStatus::Mismatch
+    } else if compare_matched {
+        BindingLinkStatus::Matched
+    } else {
+        BindingLinkStatus::Pending
+    };
+    let compare_detail = match compare_status {
+        BindingLinkStatus::Matched => "일치".to_string(),
+        BindingLinkStatus::Mismatch => "불일치".to_string(),
+        BindingLinkStatus::Pending => "대기".to_string(),
+    };
+
+    vec![
+        BindingChainLink {
+            step_num: 1,
+            label: "승인",
+            detail: short_chain_val(approved_sha),
+            status: approved_status,
+        },
+        BindingChainLink {
+            step_num: 2,
+            label: "체크아웃",
+            detail: short_chain_val(checkout_sha),
+            status: checkout_status,
+        },
+        BindingChainLink {
+            step_num: 3,
+            label: "빌드",
+            detail: short_chain_val(built_sha),
+            status: built_status,
+        },
+        BindingChainLink {
+            step_num: 4,
+            label: "설치",
+            detail: short_chain_val(installed_sha),
+            status: installed_status,
+        },
+        BindingChainLink {
+            step_num: 5,
+            label: "실행",
+            detail: short_chain_val(run_id),
+            status: run_status,
+        },
+        BindingChainLink {
+            step_num: 6,
+            label: "대조",
+            detail: compare_detail,
+            status: compare_status,
+        },
+    ]
 }
 
 /// Computes the overall QA verdict strictly over all `required_platforms` latest attempts (§8.8).
@@ -240,6 +423,119 @@ pub fn can_approve_qa(
     connected && capability == QaSessionCapability::Owner && state == QaRequestState::Draft
 }
 
+/// Returns `true` when an owner session may approve a non-discarded draft [`QaRequest`].
+pub fn can_approve_qa_request(
+    capability: QaSessionCapability,
+    request: &QaRequest,
+    connected: bool,
+) -> bool {
+    can_approve_qa(capability, request.state, connected) && request.discarded_at.is_none()
+}
+
+/// Returns `true` when an owner session may discard a non-discarded draft [`QaRequest`].
+pub fn can_discard_qa(
+    capability: QaSessionCapability,
+    request: &QaRequest,
+    connected: bool,
+) -> bool {
+    connected
+        && capability == QaSessionCapability::Owner
+        && request.state == QaRequestState::Draft
+        && request.discarded_at.is_none()
+}
+
+/// Computes whether the QA node is considered online across pane state and active request metadata.
+pub fn effective_qa_node_online(pane_node_online: bool, active_request: Option<&QaRequest>) -> bool {
+    pane_node_online && active_request.is_none_or(|r| r.node_online)
+}
+
+/// Canonical 8 `판정 못 함` reason codes reported by `rust-qa-core`.
+#[cfg(test)]
+pub const CANONICAL_BLOCKED_CODES: [&str; 8] = [
+    "device_unavailable",
+    "build_failed",
+    "install_failed",
+    "binding_mismatch",
+    "required_missing",
+    "no_report",
+    "interrupted",
+    "infra_error",
+];
+
+/// Localized Korean label and explanation for a `BLOCKED` QA reason code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockedReasonInfo {
+    pub code: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+}
+
+/// Resolves the Korean label and description for a `BLOCKED` reason code matching `ds-qa.html`.
+pub fn blocked_reason_info(code: &str) -> BlockedReasonInfo {
+    match code.trim() {
+        "device_unavailable" => BlockedReasonInfo {
+            code: "device_unavailable",
+            label: "기기 없음 · 미준비",
+            description: "AVD나 Simulator가 안 떴습니다",
+        },
+        "build_failed" => BlockedReasonInfo {
+            code: "build_failed",
+            label: "빌드 실패",
+            description: "후보 커밋이 빌드되지 않았습니다",
+        },
+        "install_failed" => BlockedReasonInfo {
+            code: "install_failed",
+            label: "설치 실패",
+            description: "기기에 올라가지 않았습니다",
+        },
+        "binding_mismatch" => BlockedReasonInfo {
+            code: "binding_mismatch",
+            label: "결속 불일치",
+            description: "설치된 바이너리가 승인한 커밋의 것이 아닙니다",
+        },
+        "required_missing" => BlockedReasonInfo {
+            code: "required_missing",
+            label: "필수 테스트 미실행 · 0개",
+            description: "돌지 않은 필수 테스트가 있거나 목록이 비었습니다",
+        },
+        "no_report" => BlockedReasonInfo {
+            code: "no_report",
+            label: "리포트 없음",
+            description: "실행은 끝났는데 결과 파일이 없습니다",
+        },
+        "interrupted" => BlockedReasonInfo {
+            code: "interrupted",
+            label: "실행 도중 중단",
+            description: "노드가 자식을 끝내고 기기를 반납한 뒤 보고했습니다",
+        },
+        "infra_error" => BlockedReasonInfo {
+            code: "infra_error",
+            label: "인프라 오류",
+            description: "QA 노드나 실행 환경 오류로 결과를 내지 못했습니다",
+        },
+        "suite_mismatch" => BlockedReasonInfo {
+            code: "suite_mismatch",
+            label: "suite 불일치",
+            description: "카탈로그 항목이 승인 당시와 달라졌습니다",
+        },
+        _ => BlockedReasonInfo {
+            code: "unknown",
+            label: "판정 못 함",
+            description: "실행 결과를 판정할 수 없었습니다",
+        },
+    }
+}
+
+/// Returns the canonical reason code attached to an attempt or its result.
+pub fn attempt_reason_code(attempt: &QaAttempt) -> Option<&str> {
+    attempt
+        .reason_code
+        .as_deref()
+        .or_else(|| attempt.result.as_ref().and_then(|r| r.code.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Formats the honest in-flight cancel label (§8.6: never optimistic `"취소 완료"`).
 pub fn cancel_status_label(attempt: &QaAttempt, node_online: bool) -> Option<&'static str> {
     if attempt.state == QaJobState::Cancelled {
@@ -257,21 +553,6 @@ pub fn cancel_status_label(attempt: &QaAttempt, node_online: bool) -> Option<&'s
     None
 }
 
-/// Humanizes a `BLOCKED` reason code matching `ds-qa.html`.
-pub fn blocked_code_label(code: &str) -> &'static str {
-    match code.trim() {
-        "device_unavailable" => "기기 없음 · 미준비",
-        "build_failed" => "빌드 실패",
-        "install_failed" => "설치 실패",
-        "binding_mismatch" => "결속 불일치",
-        "required_missing" => "필수 테스트 미실행 · 0개",
-        "no_report" => "리포트 없음",
-        "interrupted" => "실행 도중 중단",
-        "suite_mismatch" => "suite 불일치",
-        _ => "판정 못 함",
-    }
-}
-
 /// Humanizes a single QA job state matching `ds-qa.html`.
 pub fn job_state_label(state: QaJobState) -> &'static str {
     match state {
@@ -287,7 +568,7 @@ pub fn job_state_label(state: QaJobState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use desk_protocol::QaJobResult;
+    use desk_protocol::{QaBindingChain, QaJobResult};
 
     fn make_attempt(
         platform: QaPlatform,
@@ -302,6 +583,8 @@ mod tests {
             cause: "initial".to_string(),
             cancel_requested_at: None,
             node_id: Some("namdoo-mbp".to_string()),
+            reason_code: None,
+            binding_chain: None,
             result: verdict.map(|status| QaJobResult {
                 status,
                 code: None,
@@ -438,6 +721,11 @@ mod tests {
             state: QaRequestState::Approved,
             approved_by: Some("desktop_owner".to_string()),
             approved_at: None,
+            participants: vec![],
+            requested_by_bot_id: None,
+            bot_note: None,
+            discarded_at: None,
+            node_online: true,
             attempts: vec![att1, att2, ios1],
             is_af_run_done: false,
         };
@@ -486,5 +774,77 @@ mod tests {
             cancel_status_label(&running, false),
             Some("취소 요청됨 · 노드 오프라인")
         );
+    }
+
+    #[test]
+    fn qa_state_covers_all_eight_reason_codes_and_six_link_binding_chain() {
+        for code in CANONICAL_BLOCKED_CODES {
+            let info = blocked_reason_info(code);
+            assert_eq!(info.code, code);
+            assert_ne!(info.label, "판정 못 함");
+            assert!(!info.description.is_empty());
+        }
+
+        let mut att = make_attempt(
+            QaPlatform::Android,
+            1,
+            QaJobState::Reported,
+            Some(QaVerdict::Blocked),
+        );
+        att.reason_code = Some("binding_mismatch".to_string());
+        att.binding_chain = Some(QaBindingChain {
+            approved_sha: "7c1e4d9".to_string(),
+            checkout_sha: "7c1e4d9".to_string(),
+            built_sha: "7c1e4d9".to_string(),
+            installed_sha: "4b17ce0920aa".to_string(),
+            run_id: "dq-7f31-android-1".to_string(),
+            matched: false,
+        });
+        let req = QaRequest {
+            request_id: "req1".to_string(),
+            project_id: "proj-1".to_string(),
+            af_run: "run-91c4".to_string(),
+            card_key: Some("card:142".to_string()),
+            af_request_id: None,
+            commit_sha: "7c1e4d9".to_string(),
+            suite_id: "af-mobile-smoke".to_string(),
+            suite_version: "v4".to_string(),
+            required_platforms: vec![QaPlatform::Android],
+            payload_sha256: "c81b7f20ae44".to_string(),
+            state: QaRequestState::Draft,
+            approved_by: None,
+            approved_at: None,
+            participants: vec!["bot-1".to_string()],
+            requested_by_bot_id: Some("bot-1".to_string()),
+            bot_note: Some("확인 부탁".to_string()),
+            discarded_at: None,
+            node_online: false,
+            attempts: vec![att.clone()],
+            is_af_run_done: false,
+        };
+
+        let links = build_binding_chain_links(&req, &att);
+        assert_eq!(links.len(), 6);
+        assert_eq!(links[0].label, "승인");
+        assert_eq!(links[0].status, BindingLinkStatus::Matched);
+        assert_eq!(links[3].label, "설치");
+        assert_eq!(links[3].status, BindingLinkStatus::Mismatch);
+        assert_eq!(links[5].label, "대조");
+        assert_eq!(links[5].status, BindingLinkStatus::Mismatch);
+
+        assert!(can_discard_qa(QaSessionCapability::Owner, &req, true));
+        assert!(!can_discard_qa(QaSessionCapability::ReadOnly, &req, true));
+        assert!(!can_discard_qa(QaSessionCapability::Owner, &req, false));
+        assert!(!effective_qa_node_online(true, Some(&req)));
+
+        let mut discarded_req = req.clone();
+        discarded_req.discarded_at = Some("2026-11-29T01:00:00Z".to_string());
+        discarded_req.state = QaRequestState::Closed;
+        assert!(!can_discard_qa(QaSessionCapability::Owner, &discarded_req, true));
+        assert!(!can_approve_qa_request(
+            QaSessionCapability::Owner,
+            &discarded_req,
+            true
+        ));
     }
 }
